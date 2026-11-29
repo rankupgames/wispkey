@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::audit;
 use crate::core::Vault;
 use crate::integrate::{self, IntegrateClient};
-use crate::policy::{self, PolicyConfig};
+use crate::policy;
 use crate::proxy::lifecycle::{self, ProxyState};
 use crate::proxy::prove_synthetic_token_substitution;
 use crate::secure_files;
@@ -350,48 +350,30 @@ fn check_proxy_readiness(status: &lifecycle::ProxyStatus) -> Check {
 
 fn check_policy_validity() -> Check {
     let path = policy::policies_path();
-    if !path.exists() {
+    if matches!(path.try_exists(), Ok(false)) {
         return Check::pass(
             "policy.validity",
             "no policies.toml; requests are allowed by default",
         );
     }
 
-    match std::fs::read_to_string(&path) {
-        Ok(content) => match toml::from_str::<PolicyConfig>(&content) {
-            Ok(config) => match policy::validate_policy_config(&config) {
-                Ok(()) => Check::pass(
-                    "policy.validity",
-                    format!(
-                        "{} {} parsed from {}",
-                        config.policy.len(),
-                        if config.policy.len() == 1 {
-                            "policy"
-                        } else {
-                            "policies"
-                        },
-                        path.display()
-                    ),
-                ),
-                Err(error) => Check::fail(
-                    "policy.validity",
-                    error,
-                    format!("Fix {} or run `wispkey policy check`.", path.display()),
-                ),
-            },
-            Err(_error) => Check::fail(
-                "policy.validity",
-                format!("could not parse {}", path.display()),
-                format!(
-                    "Fix the TOML in {} or run `wispkey policy init`.",
-                    path.display()
-                ),
+    let result = policy::load_policy_config_from_path(&path)
+        .map_err(|error| error.to_string())
+        .and_then(|config| policy::validate_policy_config(&config).map(|()| config.policy.len()));
+    match result {
+        Ok(count) => Check::pass(
+            "policy.validity",
+            format!(
+                "{} {} parsed from {}",
+                count,
+                if count == 1 { "policy" } else { "policies" },
+                path.display()
             ),
-        },
+        ),
         Err(error) => Check::fail(
             "policy.validity",
-            format!("could not read {}: {error}", path.display()),
-            format!("Restore read access to {}.", path.display()),
+            error,
+            format!("Fix {} or run `wispkey policy check`.", path.display()),
         ),
     }
 }

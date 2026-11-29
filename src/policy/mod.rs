@@ -9,7 +9,7 @@
  * Last Modified: 2026-04-13
  */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -64,9 +64,12 @@ struct RateLimit {
     window: Duration,
 }
 
+const MAX_RATE_WINDOW: Duration = Duration::from_secs(86400);
+
+#[derive(Default)]
 struct RateBucket {
-    timestamps: Vec<Instant>,
-    window: Duration,
+    timestamps: VecDeque<Instant>,
+    last_discarded: Option<Instant>,
 }
 
 /// Evaluates requests against loaded policies and enforces rate limits.
@@ -132,6 +135,7 @@ pub(crate) struct PolicyRequest<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PolicyInputError {
     Io,
+    Empty,
     TooLarge,
     InvalidUtf8,
     Parse,
@@ -141,6 +145,7 @@ impl fmt::Display for PolicyInputError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
             Self::Io => "could not read policy file",
+            Self::Empty => "policy file is blank",
             Self::TooLarge => "policy file exceeds the size limit",
             Self::InvalidUtf8 => "policy file is not valid UTF-8",
             Self::Parse => "policy file is not valid TOML",
@@ -151,7 +156,7 @@ impl fmt::Display for PolicyInputError {
 
 enum RateState<'a> {
     Live(&'a Mutex<HashMap<String, RateBucket>>),
-    Fresh(&'a mut HashMap<String, RateBucket>, Instant),
+    Fresh(&'a mut HashMap<String, u64>),
 }
 
 impl PolicyEngine {
@@ -221,7 +226,7 @@ impl PolicyEngine {
         let mut evaluations = Vec::with_capacity(self.policies.len());
         let mut decisive_policy_index = None;
         let mut simulation_buckets = HashMap::new();
-        let mut rate_state = RateState::Fresh(&mut simulation_buckets, Instant::now());
+        let mut rate_state = RateState::Fresh(&mut simulation_buckets);
 
         for (index, policy) in self.policies.iter().enumerate() {
             let trace =
@@ -556,7 +561,7 @@ fn parse_rate_limit(s: &str) -> Option<RateLimit> {
         "second" | "s" => Duration::from_secs(1),
         "minute" | "m" => Duration::from_secs(60),
         "hour" | "h" => Duration::from_secs(3600),
-        "day" | "d" => Duration::from_secs(86400),
+        "day" | "d" => MAX_RATE_WINDOW,
         _ => return None,
     };
     Some(RateLimit {
@@ -572,57 +577,62 @@ fn check_rate_limit(
     parsed: RateLimit,
     rate_state: &mut RateState<'_>,
 ) -> Option<String> {
-    let denial_reason = || {
+    let bucket_key = format!("{}:{}", policy_name, credential_name);
+    let allowed = match rate_state {
+        RateState::Live(buckets) => buckets.lock().is_ok_and(|mut buckets| {
+            consume_live_quota(&mut buckets, bucket_key, &parsed, Instant::now())
+        }),
+        RateState::Fresh(buckets) => {
+            let used = buckets.entry(bucket_key).or_default();
+            if *used >= parsed.max_requests {
+                false
+            } else {
+                *used += 1;
+                true
+            }
+        }
+    };
+    (!allowed).then(|| {
         format!(
             "rate limit exceeded ({}) for policy '{}'",
             limit_str, policy_name
         )
-    };
+    })
+}
 
-    match rate_state {
-        RateState::Live(buckets) => {
-            let bucket_key = format!("{}:{}", policy_name, credential_name);
-            if let Ok(mut buckets) = buckets.lock() {
-                let now = Instant::now();
-                for bucket in buckets.values_mut() {
-                    bucket
-                        .timestamps
-                        .retain(|timestamp| now.duration_since(*timestamp) < bucket.window);
-                }
-                buckets.retain(|_, bucket| !bucket.timestamps.is_empty());
-
-                let bucket = buckets.entry(bucket_key).or_insert_with(|| RateBucket {
-                    timestamps: Vec::new(),
-                    window: parsed.window,
-                });
-                bucket.window = parsed.window;
-                bucket
-                    .timestamps
-                    .retain(|timestamp| now.duration_since(*timestamp) < parsed.window);
-                if bucket.timestamps.len() as u64 >= parsed.max_requests {
-                    return Some(denial_reason());
-                }
-                bucket.timestamps.push(now);
-            }
-            None
-        }
-        RateState::Fresh(buckets, base_time) => {
-            let bucket_key = format!("{}:{}", policy_name, credential_name);
-            let bucket = buckets.entry(bucket_key).or_insert_with(|| RateBucket {
-                timestamps: Vec::new(),
-                window: parsed.window,
-            });
-            bucket.window = parsed.window;
-            bucket
-                .timestamps
-                .retain(|timestamp| base_time.duration_since(*timestamp) < parsed.window);
-            if bucket.timestamps.len() as u64 >= parsed.max_requests {
-                return Some(denial_reason());
-            }
-            bucket.timestamps.push(*base_time);
-            None
-        }
+fn consume_live_quota(
+    buckets: &mut HashMap<String, RateBucket>,
+    key: String,
+    limit: &RateLimit,
+    now: Instant,
+) -> bool {
+    buckets.retain(|_, bucket| {
+        bucket
+            .timestamps
+            .back()
+            .is_some_and(|latest| now.duration_since(*latest) < MAX_RATE_WINDOW)
+    });
+    let bucket = buckets.entry(key).or_default();
+    let expired = bucket
+        .timestamps
+        .partition_point(|timestamp| now.duration_since(*timestamp) >= limit.window);
+    if (bucket.timestamps.len() - expired) as u64 >= limit.max_requests
+        || bucket
+            .last_discarded
+            .is_some_and(|timestamp| now.duration_since(timestamp) < limit.window)
+    {
+        return false;
     }
+
+    // The newest N uses suffice to enforce a quota of N in any window.
+    // Remember the cutoff so a higher quota cannot assume discarded uses never happened.
+    bucket.timestamps.push_back(now);
+    let capacity = usize::try_from(limit.max_requests).unwrap_or(usize::MAX);
+    let excess = bucket.timestamps.len().saturating_sub(capacity);
+    if let Some(discarded) = bucket.timestamps.drain(..excess).next_back() {
+        bucket.last_discarded = Some(discarded);
+    }
+    true
 }
 
 fn parse_time_window(window_str: &str) -> Option<(NaiveTime, NaiveTime)> {
@@ -687,6 +697,9 @@ pub fn policies_path() -> PathBuf {
 }
 
 pub(crate) fn parse_policy_config(content: &str) -> Result<PolicyConfig, PolicyInputError> {
+    if content.trim().is_empty() {
+        return Err(PolicyInputError::Empty);
+    }
     toml::from_str::<PolicyConfig>(content).map_err(|_| PolicyInputError::Parse)
 }
 
@@ -1025,6 +1038,30 @@ mod tests {
         let fourth = engine.evaluate("test-cred", None, "h", "/", "GET");
         assert!(fourth.is_some());
         assert!(fourth.unwrap().reason.contains("rate limit"));
+    }
+
+    #[test]
+    fn extended_rate_window_counts_uses_after_the_old_window_expires() {
+        let mut buckets = HashMap::new();
+        let started = Instant::now();
+        let short = parse_rate_limit("2/second").unwrap();
+        let long = parse_rate_limit("2/minute").unwrap();
+        let raised = parse_rate_limit("3/minute").unwrap();
+        let mut consume = |key: &str, limit: &RateLimit, seconds| {
+            consume_live_quota(
+                &mut buckets,
+                key.into(),
+                limit,
+                started + Duration::from_secs(seconds),
+            )
+        };
+        assert!(consume("target", &short, 0));
+        assert!(consume("target", &short, 1));
+        assert!(consume("target", &short, 2));
+        assert!(consume("unrelated", &short, 3));
+        assert!(!consume("target", &long, 4));
+        assert!(!consume("target", &raised, 4));
+        assert!(consume("target", &raised, 60));
     }
 
     #[test]
