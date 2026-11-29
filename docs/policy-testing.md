@@ -132,3 +132,5 @@ proxy's monotonic rate buckets are not read or mutated by simulation.
 Live quota checks can count retained uses in longer windows up to one day.
 If an edit raises the quota and its window still overlaps discarded uses,
 requests are denied until those uses age out of the window.
+Same-named rules have separate quotas. Their counters follow the order of the
+rules with that name in the policy file.

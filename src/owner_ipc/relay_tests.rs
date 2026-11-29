@@ -205,7 +205,7 @@ fn queued_release_checks_the_latest_policy() {
     let ledger = RelayDeliveryLedger::new(Utc::now());
     let epoch = bound_stage(&fixture).epoch;
     let deny_policy =
-        format!("{rate_policy}\n[[policy]]\nname = 'deny'\ncredential = 'http-key'\ndeny = true\n");
+        format!("[[policy]]\nname = 'deny'\ncredential = 'http-key'\ndeny = true\n\n{rate_policy}");
     let http = relay_http_client_builder()
         .resolve("api.example.test", "127.0.0.1:443".parse().unwrap())
         .build()
