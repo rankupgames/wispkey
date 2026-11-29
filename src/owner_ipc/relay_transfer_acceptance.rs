@@ -443,7 +443,7 @@ fn old_confirm() {
     }
     rt.block_on(drain(
         &RelayDeliveryLedger::new(Utc::now()),
-        &PolicyEngine::load(),
+        &mut PolicyEngine::load(),
         None,
     ));
     assert!(vault.relay_release_paused_for_transfer(ACCOUNT, 1).unwrap());

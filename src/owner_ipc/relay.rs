@@ -667,7 +667,7 @@ fn enqueue(job: Job) -> Result<(), Value> {
 /// Runs relay network work until the owner server stops.
 pub(super) async fn run_worker() {
     let ledger = RelayDeliveryLedger::new(Utc::now());
-    let policy = PolicyEngine::load();
+    let mut policy = PolicyEngine::load();
     let http = relay_http_client_builder().build().ok();
     let (sender, mut jobs) = mpsc::channel(JOB_QUEUE);
     if let Ok(mut slot) = JOBS.lock() {
@@ -683,7 +683,7 @@ pub(super) async fn run_worker() {
                 Some(Job::Transfer { epoch, replacement, sealed }) => {
                     finish_replacement(epoch, replacement.submit(epoch, &sealed).await);
                 }
-                Some(Job::Drain) => drain(&ledger, &policy, http.as_ref()).await,
+                Some(Job::Drain) => drain(&ledger, &mut policy, http.as_ref()).await,
                 None => std::future::pending().await,
             },
             _ = poll.tick() => poll_inbox().await,
@@ -862,7 +862,7 @@ async fn verified_owner(
 
 async fn drain(
     ledger: &RelayDeliveryLedger,
-    policy: &PolicyEngine,
+    policy: &mut PolicyEngine,
     http: Option<&reqwest::Client>,
 ) {
     let Some((epoch, binding)) = current_binding() else {
@@ -932,13 +932,14 @@ async fn execute_release(
     staged: &Staged,
     epoch: u64,
     ledger: &RelayDeliveryLedger,
-    policy: &PolicyEngine,
+    policy: &mut PolicyEngine,
     http: Option<&reqwest::Client>,
 ) -> Option<Completion> {
     let (issued_at, _) = Vault::session_metadata().ok()?;
     let Some(http) = http else {
         return Some(failed(&staged.request_id, staged));
     };
+    policy.reload();
     let prepared = Vault::open_with_session().ok().and_then(|vault| {
         prepare_relay_http(&vault, ledger, policy, &staged.opened, Utc::now()).ok()
     });

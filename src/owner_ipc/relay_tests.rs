@@ -173,6 +173,77 @@ fn bound_stage(fixture: &Fixture) -> MutexGuard<'static, Stage> {
 }
 
 #[test]
+fn queued_release_checks_the_latest_policy() {
+    if !isolated("queued_release_checks_the_latest_policy") {
+        return;
+    }
+    let fixture = fixture();
+    fixture
+        .vault
+        .add_classified_credential(
+            AddCredentialRequest::new("http-key", CredentialType::BearerToken, "synthetic-bearer")
+                .hosts(Some("api.example.test"))
+                .project(Some("default")),
+            Some(AccessRing::Routine),
+        )
+        .unwrap();
+    let path = crate::policy::policies_path();
+    let rate_policy = "[[policy]]\nname = 'rate'\ncredential = 'rate-key'\nrate_limit = '1/hour'\n";
+    std::fs::write(&path, rate_policy).unwrap();
+    let mut policy = PolicyEngine::load();
+    assert!(
+        policy
+            .evaluate("http-key", None, "api.example.test", "/v1", "GET")
+            .is_none()
+    );
+    assert!(
+        policy
+            .evaluate("rate-key", None, "api.example.test", "/v1", "GET")
+            .is_none()
+    );
+
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let Staging::Release(staged) = fixture.stage(&fixture.delivered("http-request", "http-key"))
+    else {
+        panic!("expected queued release");
+    };
+    let epoch = bound_stage(&fixture).epoch;
+    std::fs::write(
+        &path,
+        format!("{rate_policy}\n[[policy]]\nname = 'deny'\ncredential = 'http-key'\ndeny = true\n"),
+    )
+    .unwrap();
+    let http = relay_http_client_builder()
+        .resolve("api.example.test", "127.0.0.1:443".parse().unwrap())
+        .build()
+        .unwrap();
+    let outcome = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(execute_release(
+            &staged,
+            epoch,
+            &ledger,
+            &mut policy,
+            Some(&http),
+        ))
+        .unwrap();
+    assert_eq!(outcome.outcome, Outcome::Failed);
+    assert!(outcome.sealed.is_none());
+    assert!(
+        policy
+            .evaluate("http-key", None, "api.example.test", "/v1", "GET")
+            .is_some()
+    );
+    assert!(
+        policy
+            .evaluate("rate-key", None, "api.example.test", "/v1", "GET")
+            .is_some()
+    );
+}
+
+#[test]
 fn delivered_requests_prompt_or_queue_by_tier() {
     if !isolated("delivered_requests_prompt_or_queue_by_tier") {
         return;

@@ -171,6 +171,10 @@ impl PolicyEngine {
         }
     }
 
+    pub(crate) fn reload(&mut self) {
+        self.policies = load_policies_from_disk().policy;
+    }
+
     /// Returns the loaded policy list.
     pub fn policies(&self) -> &[Policy] {
         &self.policies
@@ -717,7 +721,7 @@ pub(crate) fn load_policy_config_from_path(path: &Path) -> Result<PolicyConfig, 
 /// Reads and validates the policies TOML file, denying all credential use on failure.
 pub fn load_policies_from_disk() -> PolicyConfig {
     let path = policies_path();
-    if !path.exists() {
+    if matches!(path.try_exists(), Ok(false)) {
         return PolicyConfig { policy: Vec::new() };
     }
     match load_policy_config_from_path(&path) {
