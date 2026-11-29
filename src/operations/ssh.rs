@@ -450,7 +450,7 @@ async fn best_effort_cancel(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use russh::keys::{Algorithm, PrivateKey, PublicKey};
+    use russh::keys::{Algorithm, PrivateKey};
     use russh::{Channel, ChannelId, server};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -576,7 +576,7 @@ pub(crate) mod tests {
         async fn auth_publickey(
             &mut self,
             account: &str,
-            _: &PublicKey,
+            _: server::VerifiedPublicKey<'_>,
         ) -> Result<server::Auth, Self::Error> {
             Ok(if account == "restricted" {
                 server::Auth::Accept

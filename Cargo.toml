@@ -49,7 +49,7 @@ hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "x2
 argon2 = { version = "0.5", features = ["std"] }
 
 # Database
-rusqlite = { version = "0.32", features = ["backup", "bundled"] }
+rusqlite = { version = "0.41", features = ["backup", "bundled", "fallible_uint"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -84,7 +84,7 @@ hyper-rustls = { version = "0.27.8", features = ["http1", "http2", "ring"] }
 open = "5.3.3"
 urlencoding = "2.1.3"
 url = "2"
-russh = { version = "0.63.3", default-features = false, features = ["ring"] }
+russh = { version = "0.65.4", default-features = false, features = ["ring"] }
 zeroize = "1"
 tokio-postgres = "0.7.18"
 tokio-postgres-rustls = { version = "0.14.0", features = ["ring"] }
@@ -114,7 +114,7 @@ windows-sys = { version = "0.59", features = [
 [dev-dependencies]
 tempfile = "3"
 # SQLite read barrier for deterministic two-connection profile race regression.
-rusqlite = { version = "0.32", features = ["functions"] }
+rusqlite = { version = "0.41", features = ["functions"] }
 
 [build-dependencies]
 cc = "1"

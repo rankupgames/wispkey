@@ -230,8 +230,8 @@ fn updates_pair_preserving_all_other_columns_registry_and_bundle() {
     let after = rows(dir, "credentials");
     let c = db(dir);
     let stmt = c.prepare("SELECT * FROM credentials").unwrap();
-    for (i, name) in stmt.column_names().iter().enumerate() {
-        if ["encrypted_value", "updated_at"].contains(name) {
+    for (i, name) in stmt.column_names().enumerate() {
+        if ["encrypted_value", "updated_at"].contains(&name) {
             assert_ne!(before[0][i], after[0][i], "{name}");
         } else {
             assert_eq!(before[0][i], after[0][i], "{name}");
