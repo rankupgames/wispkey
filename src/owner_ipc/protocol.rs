@@ -45,6 +45,8 @@ pub(super) fn vault_error(error: VaultError) -> Value {
             "invalid_input"
         }
         VaultError::ProjectNotFound(_) | VaultError::PartitionNotFound(_) => "invalid_input",
+        VaultError::InvalidMasterPasswordChange(_) => "invalid_input",
+        VaultError::LifecycleBusy => "busy",
         _ => "unavailable",
     };
     error_body(code, &error.to_string())

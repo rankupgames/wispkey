@@ -118,13 +118,12 @@ pub(crate) fn read_encrypted_payload_with_limit<T: for<'de> Deserialize<'de>>(
     decrypt_payload_bytes(magic, &data, passphrase, max_bytes)
 }
 
-/// Authenticate an in-memory encrypted bundle before parsing any payload fields.
-pub(crate) fn decrypt_payload_bytes<T: for<'de> Deserialize<'de>>(
+/// Check the size and framing of a bundle without a key or payload access.
+pub(crate) fn validate_encrypted_payload_frame(
     magic: &[u8; 4],
     data: &[u8],
-    passphrase: &str,
     max_bytes: u64,
-) -> Result<T> {
+) -> Result<()> {
     if data.len() as u64 > max_bytes {
         return Err(VaultError::InvalidBundle(
             "bundle exceeds size limit".into(),
@@ -141,12 +140,23 @@ pub(crate) fn decrypt_payload_bytes<T: for<'de> Deserialize<'de>>(
             "unsupported bundle version".into(),
         ));
     }
+    if data.len() < BUNDLE_HEADER_LEN + AES_256_GCM.tag_len() {
+        return Err(VaultError::InvalidBundle("truncated ciphertext".into()));
+    }
+    Ok(())
+}
+
+/// Authenticate an in-memory encrypted bundle before parsing any payload fields.
+pub(crate) fn decrypt_payload_bytes<T: for<'de> Deserialize<'de>>(
+    magic: &[u8; 4],
+    data: &[u8],
+    passphrase: &str,
+    max_bytes: u64,
+) -> Result<T> {
+    validate_encrypted_payload_frame(magic, data, max_bytes)?;
 
     let salt = &data[5..37];
     let nonce_and_ciphertext = &data[37..];
-    if nonce_and_ciphertext.len() < 12 {
-        return Err(VaultError::InvalidBundle("truncated ciphertext".into()));
-    }
 
     let derived_key = derive_bundle_key(passphrase, salt)?;
     let plaintext = aes_gcm_decrypt(&derived_key, nonce_and_ciphertext).map_err(|e| match e {

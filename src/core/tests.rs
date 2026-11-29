@@ -1,7 +1,7 @@
 use super::*;
 use argon2::{Argon2, PasswordHasher};
 
-fn test_vault(password: &str) -> Vault {
+pub(super) fn test_vault(password: &str) -> Vault {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("vault.db");
     let db = Connection::open(&db_path).unwrap();
@@ -208,9 +208,9 @@ fn lookup_by_wisp_token_decrypts() {
 /// Release a real competing writer only when SQLite asks the caller to wait.
 /// A deferred read-to-write upgrade bypasses this callback and returns BUSY.
 fn with_reserved_writer<T>(
-    vault: &Vault,
+    vault: &mut Vault,
     before_commit: impl FnOnce() + Send + 'static,
-    action: impl FnOnce() -> T,
+    action: impl FnOnce(&Vault) -> T,
 ) -> (T, bool) {
     use std::cell::RefCell;
     use std::sync::mpsc::{Receiver, Sender, channel};
@@ -257,8 +257,8 @@ fn with_reserved_writer<T>(
         });
     });
     vault.db.busy_handler(Some(release_writer)).unwrap();
-    let result = action();
-    vault.db.busy_handler(None).unwrap();
+    let result = action(vault);
+    vault.db.busy_handler(None::<fn(i32) -> bool>).unwrap();
     let waited = WRITER_RELEASE.with(|state| state.borrow_mut().take().is_none());
     // Also release the writer when old behavior returned BUSY without waiting.
     let _ = release_tx.send(());
@@ -268,7 +268,7 @@ fn with_reserved_writer<T>(
 
 #[test]
 fn token_lookup_waits_for_writer_before_reading_and_updates_last_use() {
-    let vault = test_vault("pw");
+    let mut vault = test_vault("pw");
     let credential = vault
         .add_credential(
             AddCredentialRequest::new("contended-token", CredentialType::ApiKey, "fixture-value")
@@ -276,9 +276,9 @@ fn token_lookup_waits_for_writer_before_reading_and_updates_last_use() {
         )
         .unwrap();
     let (result, waited) = with_reserved_writer(
-        &vault,
+        &mut vault,
         || {},
-        || vault.lookup_by_wisp_token(&credential.wisp_token),
+        |vault| vault.lookup_by_wisp_token(&credential.wisp_token),
     );
     assert!(waited, "writer admission must invoke the busy handler");
     let (found, plaintext) = result.unwrap();
@@ -295,15 +295,15 @@ fn token_lookup_waits_for_writer_before_reading_and_updates_last_use() {
 
 #[test]
 fn attach_source_failure_reports_committed_credentials_and_can_retry() {
-    let vault = test_vault("pw");
+    let mut vault = test_vault("pw");
     let workspace = tempfile::tempdir().unwrap();
     let source = workspace.path().join(".env.production");
     let original = "API_TOKEN=fixture-attach-secret\n";
     fs::write(&source, original).unwrap();
     let source_for_writer = source.clone();
-    let attach = || {
+    let attach = |vault: &Vault| {
         crate::migrate::attach_env_file(
-            &vault,
+            vault,
             source.to_str().unwrap(),
             &["API_TOKEN".into()],
             "attach-source-failure",
@@ -312,7 +312,7 @@ fn attach_source_failure_reports_committed_credentials_and_can_retry() {
         )
     };
     let (result, waited) = with_reserved_writer(
-        &vault,
+        &mut vault,
         move || {
             fs::remove_file(&source_for_writer).unwrap();
             fs::create_dir(&source_for_writer).unwrap();
@@ -335,7 +335,7 @@ fn attach_source_failure_reports_committed_credentials_and_can_retry() {
     );
     fs::remove_dir(&source).unwrap();
     fs::write(&source, original).unwrap();
-    let retried = attach().unwrap();
+    let retried = attach(&vault).unwrap();
     assert_eq!(retried.imported, 0);
     assert_eq!(retried.reused, 1);
     assert_eq!(retried.updated, 1);

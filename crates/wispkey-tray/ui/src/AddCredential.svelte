@@ -30,7 +30,7 @@
       <label for="credential-secret">Secret</label><div class="password-input"><input id="credential-secret" type={entry.revealSecret ? "text" : "password"} bind:value={entry.form.value} autocomplete="off" required /><button type="button" class="icon-button reveal" aria-label={entry.revealSecret ? "Hide secret" : "Show secret"} aria-pressed={entry.revealSecret} onclick={() => (entry.revealSecret = !entry.revealSecret)}><Icon name="eye" /></button></div>
     {/if}
   {/if}
-  <label class="check destination"><input type="checkbox" bind:checked={entry.destinationConfirmed} />Save to {entry.form.project || "selected project"} / {entry.form.partition || "selected partition"}</label>
+  <label class="check destination"><input type="checkbox" bind:checked={entry.destinationConfirmed} /><span>Save to <span class="mono">{entry.form.project || "selected project"} / {entry.form.partition || "selected partition"}</span></span></label>
   <div class="actions"><button type="button" disabled={busy} onclick={() => navigate("intake")}>Cancel</button><button class="primary" type="submit" disabled={busy}>{entry.mode === "website_login" ? "Generate and save" : "Save"}</button></div>
 </form>
 <datalist id="partitions">{#each entry.partitions as item}<option value={item.name}></option>{/each}</datalist>

@@ -1,6 +1,13 @@
 use crate::core::Vault;
 use crate::mcp;
 
+pub async fn handle_relay_mcp_serve() {
+    if let Err(e) = mcp::run_relay_mcp_server().await {
+        eprintln!("MCP server error: {}", e);
+        std::process::exit(1);
+    }
+}
+
 pub async fn handle_mcp_serve() {
     if Vault::open_with_session().is_err()
         && let Ok(password) = std::env::var("WISPKEY_PASSWORD")

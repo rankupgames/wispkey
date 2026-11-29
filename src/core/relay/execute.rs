@@ -1,0 +1,378 @@
+//! Owner-side execution of an allowed relay HTTP read.
+//!
+//! [`Vault::relay_prepare_http`] is the only path that decrypts a credential
+//! for a relay request. It never returns the secret: it returns a
+//! [`PreparedRelayHttp`] that only the proxy layer can send, once.
+//!
+//! Enforcement, in order. Every step fails closed with `AuthRejected`:
+//! 1. Before any database read: the action is `http.get` or `http.head`, and
+//!    the target is a canonical `https` URL with a domain host and no user
+//!    info or fragment.
+//! 2. In one immediate transaction with the session pinned: the request is
+//!    unexpired, the pairing is active for the account, owner generation,
+//!    requester key and reply key, and a recorded `allowed` decision exists
+//!    for the exact request digest.
+//! 3. The signed project and credential resolve inside the pairing project,
+//!    to the decision's credential id and revision, with a usable registry
+//!    lifecycle. Routine credentials need an unattended release. Restricted
+//!    credentials need an owner-approved release. Critical credentials need
+//!    a passphrase-approved decision bound to the Critical revision.
+//! 4. Before decryption: the credential type has a defined header scheme,
+//!    the credential has a non-empty host restriction, and the caller's
+//!    destination check (host restriction and policy) passes.
+//! 5. The delivery ledger claims the request. A claimed request never
+//!    prepares again, also after a later failure.
+//! 6. Decrypt, release check again, write the audit row, validate the pinned
+//!    session, commit.
+//!
+//! Lock, password change, pairing revocation and a new owner generation all
+//! fail step 2 or 6 when they come first. After commit the prepared value is
+//! already in memory, so the root must send it at once and then seal the
+//! result. `relay_seal_result` checks the active pairing again.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Mutex;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use zeroize::Zeroizing;
+
+use super::approval::{expired, request_digest};
+use super::envelope::{OpenedRelayRequest, RelayOutcome, RelayRequest};
+use super::rejected;
+use crate::core::access_ring::AccessRing;
+use crate::core::rows::credential_from_row;
+use crate::core::{Credential, CredentialType, Result, Vault};
+
+/// The HTTP read actions a relay request can name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayHttpMethod {
+    Get,
+    Head,
+}
+
+impl RelayHttpMethod {
+    fn from_action(action: &str) -> Option<Self> {
+        match action {
+            "http.get" => Some(Self::Get),
+            "http.head" => Some(Self::Head),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+        }
+    }
+}
+
+/// Facts the destination check receives before decryption.
+pub struct RelayDestination<'a> {
+    pub credential_name: &'a str,
+    pub credential_hosts: &'a [String],
+    pub host: &'a str,
+    pub path: &'a str,
+    pub method: RelayHttpMethod,
+}
+
+/// One allowed request, ready to send once. It has no `Clone`, and `Debug`
+/// shows no secret. The header value is zeroed on drop.
+pub struct PreparedRelayHttp {
+    pub(crate) method: RelayHttpMethod,
+    pub(crate) url: url::Url,
+    pub(crate) header_name: String,
+    pub(crate) header_value: Zeroizing<String>,
+}
+
+impl fmt::Debug for PreparedRelayHttp {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PreparedRelayHttp")
+            .field("method", &self.method)
+            .field("url", &self.url.as_str())
+            .field("header_name", &self.header_name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// In-process at-most-once marker for relay deliveries.
+///
+/// It refuses decisions recorded before the ledger started, so a restarted
+/// owner process cannot deliver a request that an earlier process may have
+/// sent. Use one ledger per vault for the life of the owner process.
+pub struct RelayDeliveryLedger {
+    started_at: DateTime<Utc>,
+    claimed: Mutex<HashMap<(String, String), u64>>,
+}
+
+impl RelayDeliveryLedger {
+    pub fn new(started_at: DateTime<Utc>) -> Self {
+        Self {
+            started_at,
+            claimed: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn claim(
+        &self,
+        pairing_id: &str,
+        client_request_id: &str,
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<()> {
+        let mut claimed = self
+            .claimed
+            .lock()
+            .map_err(|_| rejected("relay delivery ledger unavailable"))?;
+        claimed.retain(|_, expires| *expires > now_ms);
+        let key = (pairing_id.to_owned(), client_request_id.to_owned());
+        if claimed.contains_key(&key) {
+            return Err(rejected("relay request already delivered"));
+        }
+        claimed.insert(key, expires_at_ms);
+        Ok(())
+    }
+}
+
+struct AllowedDecision {
+    digest: String,
+    outcome: String,
+    credential_id: Option<String>,
+    revision: Option<String>,
+    decided_at: String,
+}
+
+/// Canonical HTTPS target with a domain host. The signed text must equal the
+/// parsed form, so the approved text is the sent URL.
+pub(crate) fn parse_relay_http_target(target: &str) -> Result<url::Url> {
+    let url = url::Url::parse(target).map_err(|_| rejected("relay target invalid"))?;
+    let canonical = url.as_str() == target
+        && url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && matches!(url.host(), Some(url::Host::Domain(domain)) if domain.contains('.'));
+    if !canonical {
+        return Err(rejected("relay target invalid"));
+    }
+    Ok(url)
+}
+
+impl RelayRequest {
+    pub(crate) fn validate_http_input(&self) -> Result<()> {
+        self.validate()?;
+        RelayHttpMethod::from_action(&self.action).ok_or(rejected("relay action unsupported"))?;
+        parse_relay_http_target(&self.target)?;
+        Ok(())
+    }
+}
+
+/// Header names a credential may not set: framing, routing and hop-by-hop.
+fn header_name_allowed(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && ![
+            "host",
+            "connection",
+            "content-length",
+            "transfer-encoding",
+            "te",
+            "trailer",
+            "upgrade",
+            "keep-alive",
+            "proxy-authorization",
+            "proxy-connection",
+        ]
+        .contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// The header that carries the credential. `ApiKey` has no defined scheme and
+/// `QueryParam` would change the approved URL, so both are unsupported.
+fn credential_header(credential_type: &CredentialType) -> Result<String> {
+    match credential_type {
+        CredentialType::BearerToken | CredentialType::BasicAuth => Ok("authorization".into()),
+        CredentialType::CustomHeader { header_name } if header_name_allowed(header_name) => {
+            Ok(header_name.to_ascii_lowercase())
+        }
+        _ => Err(rejected("relay credential type unsupported")),
+    }
+}
+
+fn header_value(credential_type: &CredentialType, secret: &str) -> Zeroizing<String> {
+    use base64::Engine;
+    Zeroizing::new(match credential_type {
+        CredentialType::BearerToken => format!("Bearer {secret}"),
+        CredentialType::BasicAuth => format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(secret.as_bytes())
+        ),
+        _ => secret.to_owned(),
+    })
+}
+
+impl Vault {
+    /// Prepares the one delivery of an allowed relay HTTP read. See the
+    /// module docs for the enforcement order. `check_destination` returns a
+    /// static denial reason; the proxy layer supplies host and policy checks.
+    pub fn relay_prepare_http(
+        &self,
+        opened: &OpenedRelayRequest,
+        ledger: &RelayDeliveryLedger,
+        check_destination: impl FnOnce(&RelayDestination<'_>) -> std::result::Result<(), &'static str>,
+        now: DateTime<Utc>,
+    ) -> Result<PreparedRelayHttp> {
+        let request = opened.request();
+        let method = RelayHttpMethod::from_action(&request.action)
+            .ok_or(rejected("relay action unsupported"))?;
+        let url = parse_relay_http_target(&request.target)?;
+        let _ = self.ensure_unlocked()?;
+        if expired(opened, now) {
+            return Err(rejected("relay request expired"));
+        }
+        let context = opened.context();
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let session = self.pin_current_session()?;
+        if self.relay_release_paused_for_transfer(&context.account, context.owner_generation)? {
+            return Err(rejected("relay releases paused for owner transfer"));
+        }
+        let pairing = self
+            .relay_active_pairing(opened)?
+            .ok_or(rejected("requester not paired"))?;
+        let decision = self
+            .relay_allowed_decision(&pairing.id, &context.client_request_id)?
+            .ok_or(rejected("relay decision unavailable"))?;
+        if decision.outcome != RelayOutcome::Allowed.as_str()
+            || decision.digest != request_digest(opened)
+        {
+            return Err(rejected("relay decision unavailable"));
+        }
+        let decided_at = DateTime::parse_from_rfc3339(&decision.decided_at)
+            .map_err(|_| rejected("relay decision unavailable"))?;
+        if decided_at < ledger.started_at {
+            return Err(rejected("relay request already delivered"));
+        }
+        let scope = self
+            .relay_credential_scope(opened, &pairing, now)?
+            .map_err(rejected)?;
+        if decision.credential_id.as_deref() != Some(scope.id.as_str())
+            || decision.revision.as_deref() != Some(scope.revision.as_str())
+        {
+            return Err(rejected("relay credential changed"));
+        }
+        let origin = url.origin().ascii_serialization();
+        let release = || match scope.ring {
+            AccessRing::Routine => self.ensure_auth_usable(&scope.id, true, Some(&origin)),
+            AccessRing::Restricted => self.ensure_owner_approved_release(&scope.id, Some(&origin)),
+            // Only the passphrase path can write Allowed for this Critical revision.
+            AccessRing::Critical => self.ensure_auth_lifecycle(&scope.id, true, Some(&origin)),
+        };
+        release()?;
+        let credential = self.relay_credential_metadata(&pairing.project_id, &scope.id)?;
+        let header_name = credential_header(&credential.credential_type)?;
+        if credential.hosts.is_empty() {
+            return Err(rejected("relay credential host restriction missing"));
+        }
+        let host = url.host_str().ok_or(rejected("relay target invalid"))?;
+        check_destination(&RelayDestination {
+            credential_name: &credential.name,
+            credential_hosts: &credential.hosts,
+            host,
+            path: url.path(),
+            method,
+        })
+        .map_err(rejected)?;
+        let now_ms = u64::try_from(now.timestamp_millis()).unwrap_or(u64::MAX);
+        ledger.claim(
+            &pairing.id,
+            &context.client_request_id,
+            context.expires_at_ms,
+            now_ms,
+        )?;
+        let encoded: String = self
+            .db
+            .query_row(
+                "SELECT c.encrypted_value FROM credentials c JOIN partitions p ON p.id=c.partition_id
+                 WHERE c.id=?1 AND p.project_id=?2",
+                params![scope.id, pairing.project_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| rejected("relay credential unavailable"))?;
+        let ciphertext = self.decode_auth_ciphertext(&scope.id, &encoded)?;
+        let key = self.ensure_unlocked()?;
+        let plaintext = Zeroizing::new(self.decrypt_bytes(key, &ciphertext)?);
+        release()?;
+        let secret = std::str::from_utf8(&plaintext)
+            .map_err(|_| rejected("relay credential type unsupported"))?;
+        let header_value = header_value(&credential.credential_type, secret);
+        crate::audit::try_log_event(
+            &self.db,
+            "RelayCredentialReleased",
+            Some(&credential.name),
+            Some(&credential.wisp_token),
+            Some(host),
+            Some(url.path()),
+            Some(method.as_str()),
+            None,
+            false,
+            Some(&format!("pairing={}", pairing.id)),
+            Some(&request.project),
+        )?;
+        session.validate(self)?;
+        tx.commit()?;
+        Ok(PreparedRelayHttp {
+            method,
+            url,
+            header_name,
+            header_value,
+        })
+    }
+
+    fn relay_allowed_decision(
+        &self,
+        pairing_id: &str,
+        client_request_id: &str,
+    ) -> Result<Option<AllowedDecision>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT request_digest, outcome, credential_id, credential_revision, decided_at
+                 FROM relay_decisions WHERE pairing_id=?1 AND client_request_id=?2",
+                params![pairing_id, client_request_id],
+                |row| {
+                    Ok(AllowedDecision {
+                        digest: row.get(0)?,
+                        outcome: row.get(1)?,
+                        credential_id: row.get(2)?,
+                        revision: row.get(3)?,
+                        decided_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    fn relay_credential_metadata(
+        &self,
+        project_id: &str,
+        credential_id: &str,
+    ) -> Result<Credential> {
+        self.db
+            .query_row(
+                "SELECT c.id, c.name, c.description, c.credential_type, c.wisp_token, c.hosts, c.tags,
+                        c.created_at, c.updated_at, c.last_used_at, c.partition_id, c.origin,
+                        c.lifecycle_state, c.review_at
+                 FROM credentials c JOIN partitions p ON c.partition_id = p.id
+                 WHERE p.project_id = ?1 AND c.id = ?2",
+                params![project_id, credential_id],
+                credential_from_row,
+            )
+            .optional()?
+            .ok_or(rejected("relay credential unavailable"))
+    }
+}

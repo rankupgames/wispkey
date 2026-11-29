@@ -1,6 +1,7 @@
 """Keep paused workflows and the Jenkins source/lane contract consistent."""
 
 import importlib.util
+import json
 from pathlib import Path
 import re
 import unittest
@@ -47,6 +48,21 @@ class CiContractTests(unittest.TestCase):
         ):
             with self.subTest(guard=guard):
                 self.assertIn(guard, pipeline)
+
+    def test_repository_workflow_dispatches_only_the_registered_lanes(self):
+        workflow = (ROOT / '.github/workflows/jenkins.yml').read_text()
+        manifest = json.loads(blocks(workflow, 'JENKINS_CI')[0].split('\n', 1)[1])
+        self.assertEqual(manifest['project'], 'wispkey')
+        self.assertEqual(set(manifest['lanes']), set(request.LANES))
+        jobs = workflow.split('\njobs:\n', 1)[1]
+        self.assertEqual(set(re.findall(r'(?m)^  ([a-z-]+):$', jobs)), set(request.LANES))
+        for name, lane in manifest['lanes'].items():
+            self.assertEqual(lane['command'], 'bash ci/jenkins/check.sh ' + name)
+            self.assertEqual(lane['pullRequests'], 'same-repository')
+        condition = "if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+        self.assertEqual(jobs.count(condition), len(request.LANES))
+        self.assertEqual(jobs.count('source-sha: ${{ github.event.pull_request.head.sha || github.sha }}'), len(request.LANES))
+        self.assertNotIn('secrets: inherit', jobs)
 
 
 if __name__ == '__main__':

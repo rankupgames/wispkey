@@ -740,6 +740,98 @@ fn corrupt_or_wrong_passphrase_downloads_never_modify_the_vault() {
 }
 
 #[test]
+fn download_only_pull_saves_exact_ciphertext_without_a_vault_and_fails_closed() {
+    let server = Server::new();
+    let source = tempfile::tempdir().unwrap();
+    let remote_only = tempfile::tempdir().unwrap();
+    let output_dir = tempfile::tempdir().unwrap();
+    init_vault(source.path());
+    server.configure(source.path());
+    server.configure(remote_only.path());
+    add(source.path(), "cloud-key", SECRET, "personal");
+    let revision = transfer(source.path(), "push")["partitions"][0]["remote_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (stored, requests_before) = {
+        let state = server.state.lock().unwrap();
+        let record = state.records.values().next().unwrap();
+        (record.bytes.clone(), state.requests.len())
+    };
+    let destination = output_dir.path().join("personal.wkcs");
+    let destination_arg = destination.to_str().unwrap();
+    let download = |extra: &[&str]| {
+        let mut args = vec![
+            "--format",
+            "json",
+            "cloud",
+            "pull",
+            "personal",
+            "--project",
+            "default",
+            "--download-to",
+            destination_arg,
+        ];
+        args.extend_from_slice(extra);
+        run_wispkey_without_password(remote_only.path(), &args)
+    };
+
+    server.state.lock().unwrap().corrupt = true;
+    let corrupt = download(&[]);
+    assert!(!corrupt.status.success());
+    assert!(String::from_utf8_lossy(&corrupt.stderr).contains("ciphertext_hash_mismatch"));
+    server.state.lock().unwrap().corrupt = false;
+    {
+        let mut state = server.state.lock().unwrap();
+        let record = state.records.values_mut().next().unwrap();
+        record.bytes[4] ^= 0x80;
+        record.metadata["content_hash"] = json!(hash(&record.bytes));
+    }
+    let bad_frame = download(&[]);
+    assert!(!bad_frame.status.success());
+    assert!(String::from_utf8_lossy(&bad_frame.stderr).contains("invalid_ciphertext_frame"));
+    assert!(!destination.exists());
+    {
+        let mut state = server.state.lock().unwrap();
+        let record = state.records.values_mut().next().unwrap();
+        record.bytes.clone_from(&stored);
+        record.metadata["content_hash"] = json!(hash(&stored));
+    }
+    assert!(
+        !download(&["--expected-revision", "0".repeat(32).as_str()])
+            .status
+            .success()
+    );
+    assert!(!destination.exists());
+
+    let saved = download(&["--expected-revision", &revision]);
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    let report: Value = serde_json::from_slice(&saved.stdout).unwrap();
+    assert_eq!(report["remote_revision"], revision.as_str());
+    assert_eq!(report["decrypted"], false);
+    assert_eq!(report["applied"], false);
+    assert_eq!(std::fs::read(&destination).unwrap(), stored);
+    assert!(!remote_only.path().join("vault.db").exists());
+
+    let again = download(&[]);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("download_destination_exists"));
+    assert_eq!(std::fs::read(&destination).unwrap(), stored);
+    for bytes in [&saved.stdout, &saved.stderr, &again.stderr] {
+        assert!(!String::from_utf8_lossy(bytes).contains(SECRET));
+    }
+    let requests = server.state.lock().unwrap().requests[requests_before..].to_vec();
+    assert!(
+        requests.iter().all(|(method, _)| method == "GET"),
+        "{requests:?}"
+    );
+}
+
+#[test]
 fn later_import_failure_rolls_back_earlier_rows_and_preserves_other_partitions() {
     let server = Server::new();
     let first = tempfile::tempdir().unwrap();

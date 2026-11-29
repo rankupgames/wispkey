@@ -38,6 +38,18 @@ wispkey cloud login
 wispkey cloud pull production --bundle-passphrase-file /private/cloud.pass
 ```
 
+A signed-in device with a locked or absent vault can save one encrypted
+snapshot without decrypting or importing it:
+
+```sh
+wispkey cloud pull production --project client-alpha --download-to ./production.wkcs
+```
+
+The command uses the Cloud sign-in and writes a new owner-only file. It rejects
+an existing path, checks the response against the server's revision, size and
+checksum, and checks the bundle header. Add `--expected-revision` to pin the
+download to a known revision.
+
 `WISPKEY_BUNDLE_PASSPHRASE` also supplies the sync passphrase for trusted
 noninteractive use. `WISPKEY_PASSWORD` only unlocks the local vault; it is never
 used as the sync passphrase. Without a passphrase file/environment variable, the

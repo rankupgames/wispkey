@@ -236,6 +236,7 @@ fn load_policy_engine(
 fn policy_input_error_message(error: PolicyInputError) -> &'static str {
     match error {
         PolicyInputError::Io => "could not read policy input",
+        PolicyInputError::Empty => "policy input is blank",
         PolicyInputError::TooLarge => "policy input exceeds the size limit",
         PolicyInputError::InvalidUtf8 => "policy input is not valid UTF-8",
         PolicyInputError::Parse => "policy input is not valid TOML",

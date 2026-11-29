@@ -895,7 +895,7 @@ fn create_bootstrap_token_table(db: &Connection) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn harden_db_file(path: &Path) -> Result<()> {
+pub(super) fn harden_db_file(path: &Path) -> Result<()> {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
@@ -904,7 +904,7 @@ fn harden_db_file(path: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn harden_db_file(_path: &Path) -> Result<()> {
+pub(super) fn harden_db_file(_path: &Path) -> Result<()> {
     Ok(())
 }
 

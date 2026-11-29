@@ -26,7 +26,7 @@ The on-disk frame is the shared WispKey bundle frame used by `.wkbundle` and `.w
 
 The passphrase is stretched with Argon2id (`m=65536`, `t=3`, `p=4`) to a 256-bit key. Authentication is provided by AES-GCM. A SHA-256 integrity hash of the canonical JSON payload is stored inside the ciphertext and checked by `backup verify`.
 
-Payload `format_version` is `1`. `source_schema_version` records the vault schema at export time (currently `13`). Restores from schema 6 through the current version insert known columns and apply SQLite defaults for newer columns. A backup from a newer WispKey is rejected. Operation audit rows are included, but grants, attempts and live session authorization are omitted. Short-lived browser fill requests are not exported or restored; request fresh approval after restoring a vault.
+Payload `format_version` is `1`. `source_schema_version` records the vault schema at export time. Restores from schema 6 through the current version insert known columns and apply SQLite defaults for newer columns. A backup from a newer WispKey is rejected. Operation audit rows are included, but grants, attempts and live session authorization are omitted. Short-lived browser fill requests are not exported or restored; request fresh approval after restoring a vault.
 
 ### Included
 
@@ -51,6 +51,7 @@ Use `--exclude` to omit groups. Parent excludes cascade: `projects` also drops p
 | `session`, `session-device-seed`, `session-protector` | Machine-bound unlock material |
 | `proxy.pid`, `proxy.json` | Live process state and management token |
 | `owner.sock`, `owner.json` | Live owner IPC |
+| Relay device keys, pairings and approvals | Bound to the installation that owns the Cloud relay |
 | Instance bearer secrets | Never stored; only Argon2id hashes exist |
 | Bootstrap token secrets | Never stored; only Argon2id hashes exist |
 | `WISPKEY_SIDELOAD_*` values | Process environment only |
@@ -98,6 +99,11 @@ Restored bootstrap tokens are revoked. During a merge, only tokens inserted from
 - **Lost master password.** Unrecoverable. The backup passphrase only unwraps the archive. Credential blobs remain encrypted with the original master key.
 - **Lost backup passphrase.** The `.wkbackup` file is unreadable.
 - **Lost or reset device.** Copied `session` or `session-protector` files will not unlock on another machine. Restore the backup, then `wispkey unlock` with the master password.
+- **Lost Cloud relay owner.** Restoring vault credentials does not restore the
+  relay owner keys. A replacement installation needs a signature from the
+  current owner before taking over. Complete [signed transfer](tray.md#moving-the-relay-owner)
+  while both installations are available. If the owner is lost, relay ownership
+  cannot be recovered from a backup.
 - **Corrupt `vault.db`.** Restore onto an empty `--target` or use `--replace`. Verify the archive first.
 - **Partial backup.** Excluded tables and sidecars are not recreated. Inspect the recorded scope before restore.
 - **Cross-file consistency.** Database rows are read in one SQLite transaction. Sidecars are read separately, so stop WispKey and quiesce vault-sidecar writers for a consistent backup.

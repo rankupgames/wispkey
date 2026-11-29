@@ -150,3 +150,65 @@ References: [Clerk CLI PKCE guide](https://clerk.com/blog/adding-clerk-auth-to-y
 [Clerk official Frontend API resource contract](https://raw.githubusercontent.com/clerk/openapi-specs/main/fapi/2026-05-12.yml),
 [Clerk opaque-token behavior](https://clerk.com/docs/guides/development/machine-auth/token-formats),
 [RFC 8252 loopback redirects](https://www.rfc-editor.org/rfc/rfc8252#section-7.3).
+
+## Relay sign-in
+
+Owner relay uses a separate grant with only the `wispkey:relay` scope. It never
+reads, sends or replaces the sync token, and a sync token is never a relay grant.
+
+```sh
+wispkey cloud relay login
+wispkey cloud relay status
+wispkey cloud relay logout
+```
+
+Login uses the same browser, PKCE, deployment and origin checks as sync login.
+It discovers the relay client with `GET /api/v1/auth/cli-config?scope=wispkey:relay`.
+The CLI then calls `GET /api/v1/owner` with the new token. That call must return
+the same account and a verified OAuth binding whose scope is exactly
+`wispkey:relay`. A different binding, scope, account or lifetime fails closed and
+stores nothing. A changed account requires `wispkey cloud relay logout` first.
+
+The grant is stored in `~/.wispkey/cloud-relay.json` with owner-only permissions.
+`cloud.json` keeps no relay token. Relay logout clears that file first and then
+asks the API to revoke the grant. Sync sign-in stays unchanged, and sync logout
+also leaves the relay file alone.
+
+## Remote requester
+
+When the owner's relay is available, sign in as a requester. Then request
+pairing for one project.
+
+```sh
+wispkey cloud relay login --requester
+wispkey cloud relay pair --project default --label "Work laptop"
+```
+
+Compare the 16-character code printed on stderr with the code in the owner
+tray before approving. The command waits for the owner-signed pairing decision.
+
+```sh
+wispkey cloud relay request --project default --credential service-api --url https://api.example.com/status
+```
+
+The request supports `--method get` or `--method head`. A successful delivery
+reports the verified upstream HTTP status. A refused request exits nonzero.
+The CLI reports a lost submission reply as unconfirmed and keeps the receipt
+in memory for the command's lifetime.
+
+Set a remote requester's MCP command to `wispkey mcp serve --relay`. Its only
+tool is `wispkey_relay_http_request`. Pass `project`, `credential`, `method`
+(`GET` or `HEAD`) and `url`. Owner policy determines when the tray asks for
+approval. The tool returns the request ID, terminal outcome and verified HTTP
+status. If submission is unconfirmed, check the owner tray before retrying.
+
+For local tools that use HTTP instead of MCP, run `wispkey serve --relay`
+(`--random-port` and `--daemon` also work). It opens no vault and has no
+general proxy, token substitution or vault API. It listens only on loopback TCP
+and writes its address and management token to the owner-only `proxy.json`.
+Send `POST /api/relay/http` with that token in `Authorization: Bearer` and the
+same JSON fields as the MCP tool. Requests with an `Origin` header are refused.
+The response holds the request ID, terminal outcome and verified HTTP status,
+never the upstream body. The proxy accepts four concurrent requests and never
+replays a request. `wispkey proxy status` and `proxy stop` show and stop it as
+mode `relay`.

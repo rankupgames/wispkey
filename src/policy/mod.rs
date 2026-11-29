@@ -9,7 +9,7 @@
  * Last Modified: 2026-04-13
  */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -64,15 +64,26 @@ struct RateLimit {
     window: Duration,
 }
 
+const MAX_RATE_WINDOW: Duration = Duration::from_secs(86400);
+
+#[derive(Default)]
 struct RateBucket {
-    timestamps: Vec<Instant>,
-    window: Duration,
+    timestamps: VecDeque<Instant>,
+    last_discarded: Option<Instant>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct RateKey {
+    policy_name: String,
+    occurrence: usize,
+    credential_name: String,
 }
 
 /// Evaluates requests against loaded policies and enforces rate limits.
 pub struct PolicyEngine {
     policies: Vec<Policy>,
-    rate_buckets: Arc<Mutex<HashMap<String, RateBucket>>>,
+    policy_occurrences: Vec<usize>,
+    rate_buckets: Arc<Mutex<HashMap<RateKey, RateBucket>>>,
 }
 
 /// Describes why a policy denied a request.
@@ -132,6 +143,7 @@ pub(crate) struct PolicyRequest<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PolicyInputError {
     Io,
+    Empty,
     TooLarge,
     InvalidUtf8,
     Parse,
@@ -141,6 +153,7 @@ impl fmt::Display for PolicyInputError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
             Self::Io => "could not read policy file",
+            Self::Empty => "policy file is blank",
             Self::TooLarge => "policy file exceeds the size limit",
             Self::InvalidUtf8 => "policy file is not valid UTF-8",
             Self::Parse => "policy file is not valid TOML",
@@ -150,25 +163,42 @@ impl fmt::Display for PolicyInputError {
 }
 
 enum RateState<'a> {
-    Live(&'a Mutex<HashMap<String, RateBucket>>),
-    Fresh(&'a mut HashMap<String, RateBucket>, Instant),
+    Live(&'a Mutex<HashMap<RateKey, RateBucket>>),
+    Fresh,
+}
+
+/// Identify same-named rules by their order within that name. Unrelated
+/// rules and changes to quota values leave the identity intact.
+fn policy_occurrences(policies: &[Policy]) -> Vec<usize> {
+    let mut counts = HashMap::new();
+    policies
+        .iter()
+        .map(|policy| {
+            let count = counts.entry(policy.name.as_str()).or_insert(0);
+            let occurrence = *count;
+            *count += 1;
+            occurrence
+        })
+        .collect()
 }
 
 impl PolicyEngine {
     /// Loads policies from the default TOML file on disk.
     pub fn load() -> Self {
-        let config = load_policies_from_disk();
+        Self::from_config(load_policies_from_disk())
+    }
+
+    pub(crate) fn from_config(config: PolicyConfig) -> Self {
         PolicyEngine {
+            policy_occurrences: policy_occurrences(&config.policy),
             policies: config.policy,
             rate_buckets: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    pub(crate) fn from_config(config: PolicyConfig) -> Self {
-        PolicyEngine {
-            policies: config.policy,
-            rate_buckets: Arc::new(Mutex::new(HashMap::new())),
-        }
+    pub(crate) fn reload(&mut self) {
+        self.policies = load_policies_from_disk().policy;
+        self.policy_occurrences = policy_occurrences(&self.policies);
     }
 
     /// Returns the loaded policy list.
@@ -216,12 +246,14 @@ impl PolicyEngine {
     ) -> PolicySimulation {
         let mut evaluations = Vec::with_capacity(self.policies.len());
         let mut decisive_policy_index = None;
-        let mut simulation_buckets = HashMap::new();
-        let mut rate_state = RateState::Fresh(&mut simulation_buckets, Instant::now());
-
         for (index, policy) in self.policies.iter().enumerate() {
-            let trace =
-                self.evaluate_single(index, policy, request, evaluated_at.time(), &mut rate_state);
+            let trace = self.evaluate_single(
+                index,
+                policy,
+                request,
+                evaluated_at.time(),
+                &RateState::Fresh,
+            );
             if decisive_policy_index.is_none() && trace.outcome == PolicyOutcome::Denied {
                 decisive_policy_index = Some(index);
             }
@@ -240,11 +272,11 @@ impl PolicyEngine {
         &self,
         request: PolicyRequest<'_>,
         evaluated_at: DateTime<Local>,
-        mut rate_state: RateState<'_>,
+        rate_state: RateState<'_>,
     ) -> Option<PolicyDenial> {
         for (index, policy) in self.policies.iter().enumerate() {
             let trace =
-                self.evaluate_single(index, policy, request, evaluated_at.time(), &mut rate_state);
+                self.evaluate_single(index, policy, request, evaluated_at.time(), &rate_state);
             if trace.outcome == PolicyOutcome::Denied {
                 return Some(PolicyDenial {
                     policy_name: trace.name,
@@ -272,7 +304,7 @@ impl PolicyEngine {
         policy: &Policy,
         request: PolicyRequest<'_>,
         local_time: NaiveTime,
-        rate_state: &mut RateState<'_>,
+        rate_state: &RateState<'_>,
     ) -> PolicyTrace {
         let name = policy.name.clone();
         if !policy_matches_credential(policy, request.credential_name) {
@@ -405,6 +437,7 @@ impl PolicyEngine {
             };
             if let Some(reason) = check_rate_limit(
                 &policy.name,
+                self.policy_occurrences[index],
                 request.credential_name,
                 limit_str,
                 parsed,
@@ -552,7 +585,7 @@ fn parse_rate_limit(s: &str) -> Option<RateLimit> {
         "second" | "s" => Duration::from_secs(1),
         "minute" | "m" => Duration::from_secs(60),
         "hour" | "h" => Duration::from_secs(3600),
-        "day" | "d" => Duration::from_secs(86400),
+        "day" | "d" => MAX_RATE_WINDOW,
         _ => return None,
     };
     Some(RateLimit {
@@ -563,62 +596,65 @@ fn parse_rate_limit(s: &str) -> Option<RateLimit> {
 
 fn check_rate_limit(
     policy_name: &str,
+    occurrence: usize,
     credential_name: &str,
     limit_str: &str,
     parsed: RateLimit,
-    rate_state: &mut RateState<'_>,
+    rate_state: &RateState<'_>,
 ) -> Option<String> {
-    let denial_reason = || {
+    let allowed = match rate_state {
+        RateState::Live(buckets) => buckets.lock().is_ok_and(|mut buckets| {
+            let key = RateKey {
+                policy_name: policy_name.into(),
+                occurrence,
+                credential_name: credential_name.into(),
+            };
+            consume_live_quota(&mut buckets, key, &parsed, Instant::now())
+        }),
+        // A simulation evaluates each rule once with a full quota.
+        RateState::Fresh => parsed.max_requests > 0,
+    };
+    (!allowed).then(|| {
         format!(
             "rate limit exceeded ({}) for policy '{}'",
             limit_str, policy_name
         )
-    };
+    })
+}
 
-    match rate_state {
-        RateState::Live(buckets) => {
-            let bucket_key = format!("{}:{}", policy_name, credential_name);
-            if let Ok(mut buckets) = buckets.lock() {
-                let now = Instant::now();
-                for bucket in buckets.values_mut() {
-                    bucket
-                        .timestamps
-                        .retain(|timestamp| now.duration_since(*timestamp) < bucket.window);
-                }
-                buckets.retain(|_, bucket| !bucket.timestamps.is_empty());
-
-                let bucket = buckets.entry(bucket_key).or_insert_with(|| RateBucket {
-                    timestamps: Vec::new(),
-                    window: parsed.window,
-                });
-                bucket.window = parsed.window;
-                bucket
-                    .timestamps
-                    .retain(|timestamp| now.duration_since(*timestamp) < parsed.window);
-                if bucket.timestamps.len() as u64 >= parsed.max_requests {
-                    return Some(denial_reason());
-                }
-                bucket.timestamps.push(now);
-            }
-            None
-        }
-        RateState::Fresh(buckets, base_time) => {
-            let bucket_key = format!("{}:{}", policy_name, credential_name);
-            let bucket = buckets.entry(bucket_key).or_insert_with(|| RateBucket {
-                timestamps: Vec::new(),
-                window: parsed.window,
-            });
-            bucket.window = parsed.window;
-            bucket
-                .timestamps
-                .retain(|timestamp| base_time.duration_since(*timestamp) < parsed.window);
-            if bucket.timestamps.len() as u64 >= parsed.max_requests {
-                return Some(denial_reason());
-            }
-            bucket.timestamps.push(*base_time);
-            None
-        }
+fn consume_live_quota(
+    buckets: &mut HashMap<RateKey, RateBucket>,
+    key: RateKey,
+    limit: &RateLimit,
+    now: Instant,
+) -> bool {
+    buckets.retain(|_, bucket| {
+        bucket
+            .timestamps
+            .back()
+            .is_some_and(|latest| now.duration_since(*latest) < MAX_RATE_WINDOW)
+    });
+    let bucket = buckets.entry(key).or_default();
+    let expired = bucket
+        .timestamps
+        .partition_point(|timestamp| now.duration_since(*timestamp) >= limit.window);
+    if (bucket.timestamps.len() - expired) as u64 >= limit.max_requests
+        || bucket
+            .last_discarded
+            .is_some_and(|timestamp| now.duration_since(timestamp) < limit.window)
+    {
+        return false;
     }
+
+    // The newest N uses suffice to enforce a quota of N in any window.
+    // Remember the cutoff so a higher quota cannot assume discarded uses never happened.
+    bucket.timestamps.push_back(now);
+    let capacity = usize::try_from(limit.max_requests).unwrap_or(usize::MAX);
+    let excess = bucket.timestamps.len().saturating_sub(capacity);
+    if let Some(discarded) = bucket.timestamps.drain(..excess).next_back() {
+        bucket.last_discarded = Some(discarded);
+    }
+    true
 }
 
 fn parse_time_window(window_str: &str) -> Option<(NaiveTime, NaiveTime)> {
@@ -683,6 +719,9 @@ pub fn policies_path() -> PathBuf {
 }
 
 pub(crate) fn parse_policy_config(content: &str) -> Result<PolicyConfig, PolicyInputError> {
+    if content.trim().is_empty() {
+        return Err(PolicyInputError::Empty);
+    }
     toml::from_str::<PolicyConfig>(content).map_err(|_| PolicyInputError::Parse)
 }
 
@@ -717,7 +756,7 @@ pub(crate) fn load_policy_config_from_path(path: &Path) -> Result<PolicyConfig, 
 /// Reads and validates the policies TOML file, denying all credential use on failure.
 pub fn load_policies_from_disk() -> PolicyConfig {
     let path = policies_path();
-    if !path.exists() {
+    if matches!(path.try_exists(), Ok(false)) {
         return PolicyConfig { policy: Vec::new() };
     }
     match load_policy_config_from_path(&path) {
@@ -1024,6 +1063,34 @@ mod tests {
     }
 
     #[test]
+    fn extended_rate_window_counts_uses_after_the_old_window_expires() {
+        let mut buckets = HashMap::new();
+        let started = Instant::now();
+        let short = parse_rate_limit("2/second").unwrap();
+        let long = parse_rate_limit("2/minute").unwrap();
+        let raised = parse_rate_limit("3/minute").unwrap();
+        let mut consume = |key: &str, limit: &RateLimit, seconds| {
+            consume_live_quota(
+                &mut buckets,
+                RateKey {
+                    policy_name: key.into(),
+                    occurrence: 0,
+                    credential_name: "cred".into(),
+                },
+                limit,
+                started + Duration::from_secs(seconds),
+            )
+        };
+        assert!(consume("target", &short, 0));
+        assert!(consume("target", &short, 1));
+        assert!(consume("target", &short, 2));
+        assert!(consume("unrelated", &short, 3));
+        assert!(!consume("target", &long, 4));
+        assert!(!consume("target", &raised, 4));
+        assert!(consume("target", &raised, 60));
+    }
+
+    #[test]
     fn parse_rate_limit_variants() {
         assert!(parse_rate_limit("10/minute").is_some());
         assert!(parse_rate_limit("5/hour").is_some());
@@ -1159,22 +1226,30 @@ mod tests {
     }
 
     #[test]
-    fn simulation_preserves_ordered_rate_checks_in_local_state() {
-        let mut first = empty_policy("same-bucket");
-        first.rate_limit = Some("1/minute".into());
-        let mut second = empty_policy("same-bucket");
-        second.rate_limit = Some("1/minute".into());
-        let engine = test_engine(vec![first, second]);
-
-        let simulation = engine.simulate(request("cred"), local_at(12, 0));
-
-        assert_eq!(simulation.decisive_policy_index, Some(1));
-        assert!(
-            engine
-                .evaluate("cred", None, "api.example.com", "/v1/data", "GET")
-                .is_some()
-        );
-        assert_eq!(engine.rate_buckets.lock().expect("rate lock").len(), 1);
+    fn same_named_rules_enforce_independent_quotas() {
+        let mut first = empty_policy("shared-name");
+        first.rate_limit = Some("1/second".into());
+        let mut second = empty_policy("shared-name");
+        second.rate_limit = Some("2/minute".into());
+        let mut engine = test_engine(vec![first, second]);
+        let request = request("cred");
+        let at = local_at(12, 0);
+        assert!(engine.evaluate_at(request, at).is_none());
+        for expected in [
+            None,
+            Some("rate limit exceeded (2/minute) for policy 'shared-name'"),
+        ] {
+            // Advance both histories without sleeping or changing wall time.
+            for bucket in engine.rate_buckets.lock().unwrap().values_mut() {
+                for timestamp in &mut bucket.timestamps {
+                    *timestamp -= Duration::from_secs(2);
+                }
+            }
+            let denial = engine.evaluate_at(request, at).map(|value| value.reason);
+            assert_eq!(denial.as_deref(), expected);
+        }
+        engine.policies[1].rate_limit = Some("1/minute".into());
+        assert_eq!(engine.simulate(request, at).decisive_policy_index, None);
     }
 
     #[test]

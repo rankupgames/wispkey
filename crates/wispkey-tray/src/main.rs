@@ -42,6 +42,7 @@ enum UserEvent {
         activity: u64,
     },
     MenuLock(Value),
+    RelayPending(bool),
     Files {
         window_id: WindowId,
         paths: Vec<PathBuf>,
@@ -186,6 +187,16 @@ fn main() {
                 } else {
                     "WispKey: lock failed; check the vault and retry"
                 }));
+            }
+            Event::UserEvent(UserEvent::RelayPending(pending)) => {
+                open.set_text(if pending {
+                    "Review WispKey approvals"
+                } else {
+                    "Open WispKey"
+                });
+                if pending && popout.is_none() {
+                    popout = open_popout(target, &proxy, anchor);
+                }
             }
             Event::UserEvent(UserEvent::Response {
                 window_id,

@@ -8,7 +8,7 @@
  */
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -18,10 +18,18 @@ use crate::secure_files;
 #[cfg(feature = "experimental-sync")]
 pub mod coordinator;
 mod oauth;
+pub(crate) mod relay;
+mod requester;
 mod sync;
 #[cfg(feature = "experimental-sync")]
 pub mod watch;
+pub use oauth::relay::{RelayStatus, relay_status};
 pub use oauth::{LogoutReport, OAuthSession};
+pub(crate) use requester::{
+    RequesterCallback, RequesterError, RequesterFlow, RequesterOutcome, RequesterReceipt,
+    RequesterSigner,
+};
+pub use requester::{RequesterIdentity, ensure_relay_requester, relay_requester_identity};
 pub use sync::{PartitionState, SyncMode, recover_partition};
 
 /// Result alias for cloud operations.
@@ -268,6 +276,11 @@ pub fn config_path() -> PathBuf {
     Vault::vault_dir().join("cloud.json")
 }
 
+/// Path to the separate owner-only relay grant. It never holds the sync token.
+pub fn relay_auth_path() -> PathBuf {
+    Vault::vault_dir().join("cloud-relay.json")
+}
+
 /// Path to the sync manifests file.
 pub fn sync_manifests_path() -> PathBuf {
     Vault::vault_dir().join("cloud-manifests.json")
@@ -275,21 +288,25 @@ pub fn sync_manifests_path() -> PathBuf {
 
 /// Loads cloud config from disk, returning defaults if the file doesn't exist.
 pub fn load_config() -> CloudResult<CloudConfig> {
-    let path = config_path();
+    read_private_json(&config_path(), "cloud_config")
+}
+
+fn read_private_json<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+    name: &str,
+) -> CloudResult<T> {
     if !path.exists() {
-        return Ok(CloudConfig::default());
+        return Ok(T::default());
     }
-    let metadata = fs::symlink_metadata(&path)
+    let metadata = fs::symlink_metadata(path)
         .map_err(|_| CloudError::ApiError("config read failed".into()))?;
     if metadata.file_type().is_symlink() {
-        return Err(CloudError::ApiError("unsafe_cloud_config".into()));
+        return Err(CloudError::ApiError(format!("unsafe_{name}")));
     }
-    let raw = zeroize::Zeroizing::new(secure_files::read_private_string(&path, 131072).map_err(
+    let raw = zeroize::Zeroizing::new(secure_files::read_private_string(path, 131072).map_err(
         |_| CloudError::ApiError("config must be a bounded owner-only regular file".into()),
     )?);
-    let parsed: CloudConfig = serde_json::from_str(&raw)
-        .map_err(|_| CloudError::ApiError("invalid_cloud_config".into()))?;
-    Ok(parsed)
+    serde_json::from_str(&raw).map_err(|_| CloudError::ApiError(format!("invalid_{name}")))
 }
 
 /// Atomically writes cloud config to disk (write-to-temp then rename).
@@ -299,13 +316,16 @@ pub fn save_config(config: &CloudConfig) -> CloudResult<()> {
 }
 
 fn save_config_unlocked(config: &CloudConfig) -> CloudResult<()> {
-    let path = config_path();
+    write_private_json(&config_path(), config)
+}
+
+fn write_private_json<T: Serialize>(path: &Path, value: &T) -> CloudResult<()> {
     if let Some(parent) = path.parent() {
         secure_files::ensure_private_directory(parent)
             .map_err(|error| CloudError::ApiError(format!("config directory failed: {error}")))?;
     }
     let data = zeroize::Zeroizing::new(
-        serde_json::to_string_pretty(config)
+        serde_json::to_string_pretty(value)
             .map_err(|_| CloudError::ApiError("config serialize failed".into()))?,
     );
     let temp_path = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
@@ -314,7 +334,7 @@ fn save_config_unlocked(config: &CloudConfig) -> CloudResult<()> {
     {
         return Err(CloudError::ApiError("config temporary file exists".into()));
     }
-    if fs::rename(&temp_path, &path).is_err() {
+    if fs::rename(&temp_path, path).is_err() {
         let _ = fs::remove_file(&temp_path);
         return Err(CloudError::ApiError("config finalize failed".into()));
     }

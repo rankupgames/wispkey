@@ -1,0 +1,1230 @@
+//! Owner relay setup and approvals over owner IPC.
+//!
+//! Dispatch stays synchronous and serialized; Cloud sign-in, inbox reads and
+//! outcome writes run in one background worker fed by a bounded queue.
+//! Inbox delivery and the tray capability stay off until device pairing and
+//! signed transfer are connected.
+
+use super::protocol::{error_body, required_string, vault_error};
+use crate::cloud::CloudClient;
+use crate::cloud::relay::{
+    DeliveredRequest, Outcome, Presence, RelayClient, RelayError, VaultOwnerSigner, Write,
+};
+use crate::core::access_ring::AccessRing;
+use crate::core::relay::{
+    OpenedRelayPairIntent, OpenedRelayRequest, OpenedRelayTransferIntent, RelayContext,
+    RelayDeliveryLedger, RelayOutcome, RelayPairOutcome, RelayRequestStatus, RelayResolution,
+};
+use crate::core::{Vault, VaultError};
+use crate::policy::PolicyEngine;
+use crate::proxy::relay::{
+    RelayHttpReport, prepare_relay_http, relay_http_client_builder, send_relay_http,
+};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+#[path = "relay_replacement.rs"]
+mod replacement;
+use replacement::ReplacementTransfer;
+
+const MAX_STAGED: usize = 32;
+const MAX_COMPLETIONS: usize = 32;
+const JOB_QUEUE: usize = 4;
+/// Envelope kind byte of a sealed pair intent; see `core::relay::pairing`.
+const PAIR_ENVELOPE_KIND: u8 = 3;
+/// Envelope kind byte of a sealed transfer intent; see `core::relay::transfer`.
+const TRANSFER_ENVELOPE_KIND: u8 = 5;
+const INBOX_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+
+static STAGE: OnceLock<Mutex<Stage>> = OnceLock::new();
+static JOBS: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
+
+/// Cloud account and owner generation verified for this device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnerBinding {
+    origin: String,
+    account: String,
+    generation: u64,
+}
+
+/// A signed request waiting for the owner. It exists only in memory.
+struct Staged {
+    opened: OpenedRelayRequest,
+    request_id: uuid::Uuid,
+    generation: u64,
+    revision: u64,
+    ring: AccessRing,
+    agent: String,
+    device: String,
+}
+
+/// A signed pair intent waiting for the owner to compare the code.
+struct StagedPairing {
+    intent: OpenedRelayPairIntent,
+    request_id: uuid::Uuid,
+    generation: u64,
+    revision: u64,
+}
+
+/// A signed transfer intent waiting for the owner to compare the code.
+/// It is bound to the session that staged it.
+struct StagedTransfer {
+    intent: OpenedRelayTransferIntent,
+    request_id: uuid::Uuid,
+    generation: u64,
+    revision: u64,
+    session_issued_at: DateTime<Utc>,
+}
+
+struct Unavailable {
+    credential: String,
+    reason: &'static str,
+}
+
+/// An outcome to write once. Ambiguous writes are dropped, never retried.
+#[derive(Debug)]
+struct Completion {
+    request_id: uuid::Uuid,
+    generation: u64,
+    revision: u64,
+    outcome: Outcome,
+    sealed: Option<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Stage {
+    /// Increments on every clear so stale background work cannot write state.
+    epoch: u64,
+    owner: Option<OwnerBinding>,
+    sign_in_running: bool,
+    approvals: BTreeMap<String, Staged>,
+    pairings: BTreeMap<String, StagedPairing>,
+    unavailable: BTreeMap<String, Unavailable>,
+    completions: VecDeque<Completion>,
+    releases: VecDeque<Staged>,
+    /// At most one transfer intent, keyed by Cloud request id.
+    transfer: Option<(String, StagedTransfer)>,
+    replacement: Option<Arc<ReplacementTransfer>>,
+    replacement_running: bool,
+    /// The worker is executing a release; transfer waits for it.
+    release_in_flight: bool,
+    /// The owner signed a transfer offer for this binding. A lock does not
+    /// withdraw a proof the replacement may already have received.
+    transfer_fence: Option<OwnerBinding>,
+}
+
+impl Stage {
+    fn releases_fenced(&self) -> bool {
+        self.owner.is_some() && self.owner == self.transfer_fence
+    }
+}
+
+enum Job {
+    SignIn {
+        epoch: u64,
+        session_issued_at: DateTime<Utc>,
+    },
+    Transfer {
+        epoch: u64,
+        replacement: Arc<ReplacementTransfer>,
+        sealed: String,
+    },
+    Drain,
+}
+
+fn stage() -> Result<MutexGuard<'static, Stage>, Value> {
+    STAGE
+        .get_or_init(|| Mutex::new(Stage::default()))
+        .lock()
+        .map_err(|_| error_body("unavailable", "relay is unavailable; restart the desktop"))
+}
+
+/// Reports whether the owner tray has a decision to show.
+pub(super) fn approval_pending() -> Result<bool, Value> {
+    let mut stage = stage()?;
+    expire_staged(&mut stage, now_ms());
+    Ok(!stage.approvals.is_empty() || !stage.pairings.is_empty() || stage.transfer.is_some())
+}
+
+/// Drops staged requests, pending outcomes and the owner binding.
+pub(super) fn clear_relay() {
+    if let Ok(mut stage) = stage() {
+        let epoch = stage.epoch.wrapping_add(1);
+        let sign_in_running = stage.sign_in_running;
+        let release_in_flight = stage.release_in_flight;
+        let transfer_fence = stage.transfer_fence.take();
+        *stage = Stage {
+            epoch,
+            sign_in_running,
+            release_in_flight,
+            transfer_fence,
+            ..Stage::default()
+        };
+    }
+}
+
+/// Clears relay state when the session ends and expires stale approvals.
+pub(super) fn expire_relay() {
+    let session_ended = Vault::session_metadata().is_err();
+    let Ok(mut stage) = stage() else { return };
+    if session_ended {
+        if stage.owner.is_some()
+            || !stage.approvals.is_empty()
+            || !stage.pairings.is_empty()
+            || !stage.unavailable.is_empty()
+            || stage.transfer.is_some()
+            || stage.replacement.is_some()
+            || stage.replacement_running
+        {
+            drop(stage);
+            clear_relay();
+        }
+        return;
+    }
+    expire_staged(&mut stage, now_ms());
+}
+
+fn expire_staged(stage: &mut Stage, now_ms: u64) {
+    // Cloud expires the request; an expired intent is never approvable.
+    stage
+        .pairings
+        .retain(|_, staged| staged.intent.context().expires_at_ms > now_ms);
+    if stage
+        .transfer
+        .as_ref()
+        .is_some_and(|(_, staged)| staged.intent.context().expires_at_ms <= now_ms)
+    {
+        stage.transfer = None;
+    }
+    if stage
+        .replacement
+        .as_ref()
+        .is_some_and(|replacement| replacement.context().expires_at_ms <= now_ms)
+    {
+        stage.replacement = None;
+    }
+    let expired: Vec<String> = stage
+        .approvals
+        .iter()
+        .filter(|(_, staged)| staged.opened.context().expires_at_ms <= now_ms)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in expired {
+        if let Some(staged) = stage.approvals.remove(&id)
+            && stage.unavailable.len() < MAX_STAGED
+        {
+            stage.unavailable.insert(
+                id,
+                Unavailable {
+                    credential: staged.opened.request().credential.clone(),
+                    reason: "expired",
+                },
+            );
+        }
+    }
+}
+
+pub(super) fn status() -> Result<Value, Value> {
+    let vault = Vault::open_with_session().map_err(vault_error)?;
+    let approval_passphrase_set = vault.relay_critical_passphrase_set().map_err(vault_error)?;
+    let session = crate::cloud::relay_status()
+        .map_err(|_| error_body("unavailable", "relay sign-in state is unavailable"))?;
+    let mut stage = stage()?;
+    expire_staged(&mut stage, now_ms());
+    let owner_signed_in = session.authenticated
+        && stage.owner.as_ref().is_some_and(|owner| {
+            session.account_id.as_deref() == Some(owner.account.as_str())
+                && session.api_origin.as_deref() == Some(owner.origin.as_str())
+        });
+    let transfer = match &stage.transfer {
+        Some((id, staged)) if owner_signed_in => json!({
+            "id": id,
+            "stage": "confirm",
+            "from": staged.intent.owner().device_id,
+            "to": staged.intent.replacement().device_id,
+            "code": staged.intent.comparison_code(),
+        }),
+        _ => stage
+            .replacement
+            .as_ref()
+            .filter(|replacement| {
+                session.authenticated
+                    && session.api_origin.as_deref() == Some(replacement.origin())
+                    && session.account_id.as_deref() == Some(replacement.context().account.as_str())
+            })
+            .map_or(Value::Null, |replacement| replacement.preview()),
+    };
+    Ok(json!({
+        "approval_passphrase_set": approval_passphrase_set,
+        "owner_signed_in": owner_signed_in,
+        "transfer": transfer,
+    }))
+}
+
+pub(super) fn list_approvals() -> Result<Value, Value> {
+    Vault::open_with_session().map_err(vault_error)?;
+    let mut stage = stage()?;
+    expire_staged(&mut stage, now_ms());
+    let pairings = stage.pairings.iter().map(|(id, staged)| {
+        let intent = &staged.intent;
+        json!({
+            "id": id,
+            "tier": "device",
+            "device": format!("{} · {}", intent.label(), intent.project()),
+            "code": intent.comparison_code(),
+        })
+    });
+    let approvals: Vec<Value> = pairings
+        .chain(stage.approvals.iter().map(|(id, staged)| {
+            let request = staged.opened.request();
+            json!({
+                "id": id,
+                "tier": staged.ring.as_str(),
+                "credential": request.credential,
+                "agent": staged.agent,
+                "device": staged.device,
+                "action": request.action,
+                "destination": request.target,
+            })
+        }))
+        .collect();
+    let unavailable: Vec<Value> = stage
+        .unavailable
+        .iter()
+        .map(|(id, entry)| json!({ "id": id, "credential": entry.credential, "reason": entry.reason }))
+        .collect();
+    Ok(json!({ "approvals": approvals, "unavailable": unavailable }))
+}
+
+pub(super) fn set_approval_passphrase(params: &Value) -> Result<Value, Value> {
+    let passphrase = Zeroizing::new(required_string(params, "approval_passphrase")?);
+    let confirm = Zeroizing::new(required_string(params, "confirm_approval_passphrase")?);
+    if passphrase.as_str() != confirm.as_str() {
+        return Err(error_body(
+            "invalid_input",
+            "approval passphrases do not match",
+        ));
+    }
+    let vault = Vault::open_with_session().map_err(vault_error)?;
+    if vault.relay_critical_passphrase_set().map_err(vault_error)? {
+        return Err(error_body(
+            "unsupported",
+            "approval passphrase is already set; changing it needs the current passphrase",
+        ));
+    }
+    vault
+        .relay_set_critical_passphrase(None, &passphrase)
+        .map_err(relay_error)?;
+    Ok(json!({ "accepted": true }))
+}
+
+/// Queues Cloud sign-in and owner claim in the background worker.
+pub(super) fn owner_sign_in() -> Result<Value, Value> {
+    let vault = Vault::open_with_session().map_err(vault_error)?;
+    if !vault.relay_critical_passphrase_set().map_err(vault_error)? {
+        return Err(error_body(
+            "invalid_input",
+            "set the approval passphrase before signing in",
+        ));
+    }
+    let mut stage = stage()?;
+    if stage.sign_in_running || stage.replacement_running {
+        return Err(error_body("busy", "relay sign-in is already running"));
+    }
+    let (session_issued_at, _) = Vault::session_metadata().map_err(vault_error)?;
+    enqueue(Job::SignIn {
+        epoch: stage.epoch,
+        session_issued_at,
+    })?;
+    stage.sign_in_running = true;
+    Ok(json!({ "accepted": true }))
+}
+
+pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
+    let id = required_string(params, "id")?;
+    let decision = required_string(params, "decision")?;
+    let passphrase = params
+        .get("approval_passphrase")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(|value| Zeroizing::new(value.to_string()));
+    let vault = Vault::open_with_session().map_err(vault_error)?;
+    let mut stage = stage()?;
+    expire_staged(&mut stage, now_ms());
+    if stage.releases_fenced() {
+        return Err(error_body("busy", "ownership transfer is in progress"));
+    }
+    if stage.pairings.contains_key(&id) {
+        return decide_pairing(&vault, &mut stage, &id, &decision);
+    }
+    let staged = stage
+        .approvals
+        .get(&id)
+        .ok_or_else(|| error_body("not_found", "approval is no longer pending"))?;
+    if !stage.owner.as_ref().is_some_and(|owner| {
+        owner.generation == staged.generation && owner.account == staged.opened.context().account
+    }) {
+        return Err(error_body("unavailable", "relay owner binding changed"));
+    }
+    let resolution = match (decision.as_str(), staged.ring) {
+        ("deny", _) => RelayResolution::Deny,
+        ("allow", AccessRing::Critical) => RelayResolution::AllowCritical {
+            passphrase: passphrase
+                .as_deref()
+                .map(String::as_str)
+                .ok_or_else(|| error_body("invalid_input", "approval_passphrase is required"))?,
+        },
+        ("allow", AccessRing::Restricted) => RelayResolution::AllowOnce,
+        ("allow_24h", AccessRing::Restricted) => RelayResolution::AllowWindow { seconds: 86_400 },
+        ("allow_24h", _) => {
+            return Err(error_body(
+                "invalid_input",
+                "allow_24h is only for restricted",
+            ));
+        }
+        _ => return Err(error_body("invalid_input", "decision is not supported")),
+    };
+    if decision != "deny" && stage.releases.len() >= MAX_STAGED {
+        return Err(error_body("busy", "relay release queue is full"));
+    }
+    let now = Utc::now();
+    vault
+        .relay_resolve(&staged.opened, resolution, now)
+        .map_err(relay_error)?;
+    if decision == "deny" {
+        let completion = denied_completion(&vault, staged, now)?;
+        stage.approvals.remove(&id);
+        push_completion(&mut stage, completion);
+    } else {
+        let staged = stage
+            .approvals
+            .remove(&id)
+            .expect("approval under stage lock");
+        push_release(&mut stage, staged);
+    }
+    Ok(json!({ "accepted": true }))
+}
+
+/// Pairs or denies the exact staged intent and queues the owner-signed result.
+/// No credential or body is sent.
+fn decide_pairing(
+    vault: &Vault,
+    stage: &mut Stage,
+    id: &str,
+    decision: &str,
+) -> Result<Value, Value> {
+    let staged = stage.pairings.get(id).expect("pairing under stage lock");
+    let intent = &staged.intent;
+    if !stage.owner.as_ref().is_some_and(|owner| {
+        owner.generation == staged.generation
+            && owner.account == intent.context().account
+            && owner.origin == intent.origin()
+    }) {
+        return Err(error_body("unavailable", "relay owner binding changed"));
+    }
+    let now = now_ms();
+    let (outcome, result) = match decision {
+        "allow" => {
+            vault
+                .relay_approve_pairing(intent, intent.project(), now)
+                .map_err(relay_error)?;
+            (Outcome::Released, RelayPairOutcome::Paired)
+        }
+        "deny" => (Outcome::Denied, RelayPairOutcome::Denied),
+        _ => return Err(error_body("invalid_input", "decision is not supported")),
+    };
+    let sealed = vault
+        .relay_seal_pair_result(intent, result, now)
+        .map_err(relay_error)?;
+    let sealed = URL_SAFE_NO_PAD
+        .decode(sealed)
+        .map_err(|_| error_body("unavailable", "relay result is invalid"))?;
+    let completion = Completion {
+        request_id: staged.request_id,
+        generation: staged.generation,
+        revision: staged.revision,
+        outcome,
+        sealed: Some(sealed),
+    };
+    stage.pairings.remove(id);
+    push_completion(stage, completion);
+    Ok(json!({ "accepted": true }))
+}
+
+pub(super) fn remove_unavailable(params: &Value) -> Result<Value, Value> {
+    let id = required_string(params, "id")?;
+    Vault::open_with_session().map_err(vault_error)?;
+    stage()?
+        .unavailable
+        .remove(&id)
+        .map(|_| json!({ "accepted": true }))
+        .ok_or_else(|| error_body("not_found", "request metadata is not listed"))
+}
+
+/// Verifies the passphrase locally before the replacement sends its intent.
+pub(super) fn prepare_transfer(params: &Value) -> Result<Value, Value> {
+    let id = required_string(params, "id")?;
+    let passphrase = Zeroizing::new(required_string(params, "approval_passphrase")?);
+    let vault = Vault::open_with_session().map_err(vault_error)?;
+    let (issued_at, _) = Vault::session_metadata().map_err(vault_error)?;
+    let mut stage = stage()?;
+    expire_staged(&mut stage, now_ms());
+    let replacement = stage
+        .replacement
+        .as_ref()
+        .filter(|replacement| {
+            replacement.context().client_request_id == id
+                && replacement.session_issued_at == issued_at
+        })
+        .cloned()
+        .ok_or_else(|| error_body("not_found", "transfer is no longer pending"))?;
+    if stage.replacement_running {
+        return Err(error_body(
+            "busy",
+            "transfer is already waiting for approval",
+        ));
+    }
+    let sealed = replacement
+        .release(&vault, &passphrase)
+        .map_err(relay_error)?;
+    enqueue(Job::Transfer {
+        epoch: stage.epoch,
+        replacement,
+        sealed,
+    })?;
+    stage.replacement_running = true;
+    Ok(json!({"accepted": true}))
+}
+
+/// Owner side: after the owner compares the code, fences releases, signs the
+/// Cloud transfer offer for the exact staged replacement keys and queues the
+/// device-signed sealed offer. No password, vault key or credential is sent.
+pub(super) fn confirm_transfer(params: &Value) -> Result<Value, Value> {
+    let id = required_string(params, "id")?;
+    let vault = Vault::open_with_session().map_err(vault_error)?;
+    let (session_issued_at, _) = Vault::session_metadata().map_err(vault_error)?;
+    let mut stage = stage()?;
+    expire_staged(&mut stage, now_ms());
+    let (staged_id, staged) = stage
+        .transfer
+        .as_ref()
+        .ok_or_else(|| error_body("not_found", "transfer is no longer pending"))?;
+    if *staged_id != id {
+        return Err(error_body("not_found", "transfer is no longer pending"));
+    }
+    let intent = &staged.intent;
+    if staged.session_issued_at != session_issued_at
+        || !stage.owner.as_ref().is_some_and(|owner| {
+            owner.generation == staged.generation
+                && owner.account == intent.context().account
+                && owner.origin == intent.origin()
+        })
+    {
+        return Err(error_body("unavailable", "relay owner binding changed"));
+    }
+    if stage.release_in_flight {
+        return Err(error_body("busy", "a relay release is still running"));
+    }
+    if stage.completions.len() >= MAX_COMPLETIONS {
+        return Err(error_body("busy", "the relay outcome queue is full"));
+    }
+    let (_, staged) = stage.transfer.take().expect("transfer under stage lock");
+    fence_releases(&mut stage);
+    let signed = sign_transfer(&vault, &staged);
+    let (outcome, sealed, error) = match signed {
+        Ok(sealed) => (Outcome::Released, Some(sealed), None),
+        Err(error) => (Outcome::Failed, None, Some(error)),
+    };
+    // The signed offer has a shorter lifetime than ordinary outcomes.
+    stage.completions.push_front(Completion {
+        request_id: staged.request_id,
+        generation: staged.generation,
+        revision: staged.revision,
+        outcome,
+        sealed,
+    });
+    let _ = enqueue(Job::Drain);
+    error.map_or_else(|| Ok(json!({ "accepted": true })), Err)
+}
+
+/// Stops approvals and releases before the owner signs the offer. Cloud
+/// settles the pending requests when the replacement claim commits.
+fn fence_releases(stage: &mut Stage) {
+    stage.transfer_fence = stage.owner.clone();
+    stage.approvals.clear();
+    stage.pairings.clear();
+    stage.releases.clear();
+}
+
+/// Signs the Cloud offer with the current owner device and seals it to the
+/// replacement's reply key. The caller holds no session pin.
+fn sign_transfer(vault: &Vault, staged: &StagedTransfer) -> Result<Vec<u8>, Value> {
+    let intent = &staged.intent;
+    let offer_failed = || error_body("unavailable", "relay transfer offer failed");
+    let (signing_key, encryption_key) = intent.replacement_keys().map_err(relay_error)?;
+    let client = RelayClient::load().map_err(|_| error_body("unavailable", "cloud unavailable"))?;
+    if client.origin() != intent.origin() {
+        return Err(error_body("unavailable", "relay owner binding changed"));
+    }
+    let signer = VaultOwnerSigner::load().map_err(relay_error)?;
+    if signer.device_id != intent.owner().device_id {
+        return Err(error_body("unavailable", "relay owner binding changed"));
+    }
+    let offer = client
+        .prepare_transfer(
+            staged.generation,
+            &signer,
+            &intent.replacement().device_id,
+            &signing_key,
+            &encryption_key,
+        )
+        .map_err(|error| error_body("unavailable", network_code(error)))?;
+    let sealed = vault
+        .relay_seal_transfer_result(intent, &offer, now_ms())
+        .map_err(relay_error)?;
+    URL_SAFE_NO_PAD.decode(sealed).map_err(|_| offer_failed())
+}
+
+fn denied_completion(
+    vault: &Vault,
+    staged: &Staged,
+    now: DateTime<Utc>,
+) -> Result<Completion, Value> {
+    sealed_completion(
+        vault,
+        staged,
+        Outcome::Denied,
+        RelayOutcome::Denied,
+        None,
+        now,
+    )
+}
+
+fn sealed_completion(
+    vault: &Vault,
+    staged: &Staged,
+    outcome: Outcome,
+    decision: RelayOutcome,
+    body: Option<&[u8]>,
+    now: DateTime<Utc>,
+) -> Result<Completion, Value> {
+    let sealed = vault
+        .relay_seal_result(&staged.opened, decision, body, ms(now))
+        .map_err(relay_error)?;
+    let sealed = URL_SAFE_NO_PAD
+        .decode(sealed)
+        .map_err(|_| error_body("unavailable", "relay result is invalid"))?;
+    Ok(Completion {
+        request_id: staged.request_id,
+        generation: staged.generation,
+        revision: staged.revision,
+        outcome,
+        sealed: Some(sealed),
+    })
+}
+
+fn push_release(stage: &mut Stage, staged: Staged) {
+    if stage.releases_fenced() || stage.releases.len() == MAX_STAGED {
+        push_completion(stage, failed(&staged.request_id, &staged));
+    } else {
+        stage.releases.push_back(staged);
+        let _ = enqueue(Job::Drain);
+    }
+}
+
+fn push_completion(stage: &mut Stage, completion: Completion) {
+    if stage.completions.len() >= MAX_COMPLETIONS {
+        // The Cloud request expires; a dropped outcome never releases anything.
+        tracing::warn!("relay outcome queue is full; outcome dropped");
+        return;
+    }
+    stage.completions.push_back(completion);
+    // A full queue already holds a drain job.
+    let _ = enqueue(Job::Drain);
+}
+
+fn enqueue(job: Job) -> Result<(), Value> {
+    let jobs = JOBS
+        .lock()
+        .map_err(|_| error_body("unavailable", "relay worker is unavailable"))?;
+    let sender = jobs
+        .as_ref()
+        .ok_or_else(|| error_body("unavailable", "relay worker is unavailable"))?;
+    sender.try_send(job).map_err(|error| match error {
+        mpsc::error::TrySendError::Full(_) => error_body("busy", "relay worker is busy"),
+        mpsc::error::TrySendError::Closed(_) => {
+            error_body("unavailable", "relay worker is unavailable")
+        }
+    })
+}
+
+/// Runs relay network work until the owner server stops.
+pub(super) async fn run_worker() {
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let mut policy = PolicyEngine::load();
+    let http = relay_http_client_builder().build().ok();
+    let (sender, mut jobs) = mpsc::channel(JOB_QUEUE);
+    if let Ok(mut slot) = JOBS.lock() {
+        *slot = Some(sender);
+    }
+    let mut poll = tokio::time::interval(INBOX_POLL);
+    loop {
+        tokio::select! {
+            job = jobs.recv() => match job {
+                Some(Job::SignIn { epoch, session_issued_at }) => {
+                    finish_sign_in(epoch, sign_in(epoch, session_issued_at).await);
+                }
+                Some(Job::Transfer { epoch, replacement, sealed }) => {
+                    finish_replacement(epoch, replacement.submit(epoch, &sealed).await);
+                }
+                Some(Job::Drain) => drain(&ledger, &mut policy, http.as_ref()).await,
+                None => std::future::pending().await,
+            },
+            _ = poll.tick() => poll_inbox().await,
+        }
+    }
+}
+
+enum SignInOutcome {
+    Owner {
+        binding: OwnerBinding,
+        releases_paused: bool,
+    },
+    Replacement(Arc<ReplacementTransfer>),
+}
+
+fn finish_sign_in(epoch: u64, result: Result<SignInOutcome, &'static str>) {
+    let Ok(mut stage) = stage() else { return };
+    stage.sign_in_running = false;
+    match result {
+        Ok(SignInOutcome::Owner {
+            binding,
+            releases_paused,
+        }) if stage.epoch == epoch => {
+            if stage.owner.as_ref() != Some(&binding) {
+                let transfer_fence = stage
+                    .transfer_fence
+                    .take()
+                    .filter(|fence| fence == &binding);
+                *stage = Stage {
+                    epoch,
+                    transfer_fence,
+                    ..Stage::default()
+                };
+            }
+            if releases_paused {
+                stage.transfer_fence = Some(binding.clone());
+            }
+            stage.owner = Some(binding);
+            stage.replacement = None;
+        }
+        Ok(SignInOutcome::Replacement(replacement)) if stage.epoch == epoch => {
+            let transfer_fence = stage.transfer_fence.take();
+            *stage = Stage {
+                epoch,
+                transfer_fence,
+                replacement: Some(replacement),
+                ..Stage::default()
+            };
+        }
+        Ok(_) => {}
+        Err(code) => tracing::warn!(code, "relay owner sign-in failed"),
+    }
+}
+
+fn finish_replacement(epoch: u64, result: Result<OwnerBinding, &'static str>) {
+    let Ok(mut stage) = stage() else { return };
+    if stage.epoch != epoch {
+        return;
+    }
+    stage.replacement_running = false;
+    stage.replacement = None;
+    match result {
+        Ok(binding) => {
+            // All queued work belonged to the previous owner generation.
+            *stage = Stage {
+                epoch: epoch.wrapping_add(1),
+                owner: Some(binding),
+                ..Stage::default()
+            };
+        }
+        Err(code) => tracing::warn!(code, "relay owner transfer did not complete"),
+    }
+}
+
+/// Cloud sign-in, local device key, then claim or verify this device as owner.
+async fn sign_in(
+    epoch: u64,
+    session_issued_at: DateTime<Utc>,
+) -> Result<SignInOutcome, &'static str> {
+    ensure_current_session(epoch, session_issued_at)?;
+    let signed_in = crate::cloud::relay_status()
+        .map_err(|_| "sign_in_state_unavailable")?
+        .authenticated;
+    if !signed_in {
+        CloudClient::for_relay()
+            .map_err(|_| "cloud_unavailable")?
+            .relay_login()
+            .await
+            .map_err(|_| "sign_in_failed")?;
+    }
+    ensure_current_session(epoch, session_issued_at)?;
+    Vault::open_with_session()
+        .and_then(|vault| vault.relay_device_ensure().map(drop))
+        .map_err(|_| "locked")?;
+    let signer = VaultOwnerSigner::load().map_err(|_| "device_unavailable")?;
+    let client = RelayClient::load().map_err(|_| "cloud_unavailable")?;
+    let lookup = client.owner().await.map_err(network_code)?;
+    ensure_current_session(epoch, session_issued_at)?;
+    let owner = match lookup.owner {
+        Some(owner) => owner,
+        None => match client
+            .claim(&signer.device_id, &signer, &signer.encryption_public_key)
+            .await
+            .map_err(network_code)?
+        {
+            Write::Created(owner) | Write::Replayed(owner) => owner,
+        },
+    };
+    if owner.device_id != signer.device_id
+        || owner.signing_public_key != signer.signing_public_key
+        || owner.encryption_public_key != signer.encryption_public_key
+    {
+        let replacement =
+            ReplacementTransfer::stage(client, lookup.account, owner, session_issued_at)?;
+        ensure_current_session(epoch, session_issued_at)?;
+        return Ok(SignInOutcome::Replacement(Arc::new(replacement)));
+    }
+    ensure_current_session(epoch, session_issued_at)?;
+    let releases_paused = Vault::open_with_session()
+        .and_then(|vault| {
+            vault.relay_release_paused_for_transfer(&lookup.account, owner.generation)
+        })
+        .map_err(|_| "release_pause_unavailable")?;
+    ensure_current_session(epoch, session_issued_at)?;
+    Ok(SignInOutcome::Owner {
+        binding: OwnerBinding {
+            origin: client.origin().to_owned(),
+            account: lookup.account,
+            generation: owner.generation,
+        },
+        releases_paused,
+    })
+}
+
+fn ensure_current_session(
+    epoch: u64,
+    session_issued_at: DateTime<Utc>,
+) -> Result<(), &'static str> {
+    if stage().map_err(|_| "unavailable")?.epoch != epoch
+        || !Vault::session_metadata().is_ok_and(|(issued_at, _)| issued_at == session_issued_at)
+    {
+        return Err("session_changed");
+    }
+    Ok(())
+}
+
+fn network_code(error: RelayError) -> &'static str {
+    match error {
+        RelayError::Unconfirmed => "unconfirmed",
+        RelayError::Rejected { .. } => "rejected",
+        _ => "unavailable",
+    }
+}
+
+/// Loads a client and signer that still match the verified owner binding.
+async fn verified_owner(
+    binding: &OwnerBinding,
+) -> Result<(RelayClient, VaultOwnerSigner), &'static str> {
+    let signer = VaultOwnerSigner::load().map_err(|_| "device_unavailable")?;
+    let client = RelayClient::load().map_err(|_| "cloud_unavailable")?;
+    if client.origin() != binding.origin {
+        return Err("owner_changed");
+    }
+    let lookup = client.owner().await.map_err(network_code)?;
+    let owner = lookup.owner.ok_or("owner_missing")?;
+    if lookup.account != binding.account
+        || owner.generation != binding.generation
+        || owner.device_id != signer.device_id
+        || owner.signing_public_key != signer.signing_public_key
+        || owner.encryption_public_key != signer.encryption_public_key
+    {
+        return Err("owner_changed");
+    }
+    Ok((client, signer))
+}
+
+async fn drain(
+    ledger: &RelayDeliveryLedger,
+    policy: &mut PolicyEngine,
+    http: Option<&reqwest::Client>,
+) {
+    let Some((epoch, binding)) = current_binding() else {
+        return;
+    };
+    loop {
+        let (completion, release) = {
+            let Ok(mut stage) = stage() else { return };
+            if stage.epoch != epoch {
+                return;
+            }
+            let completion = stage.completions.pop_front();
+            let release = if completion.is_none() {
+                stage.releases.pop_front()
+            } else {
+                None
+            };
+            stage.release_in_flight = release.is_some();
+            (completion, release)
+        };
+        let _in_flight = release.is_some().then_some(ReleaseInFlight);
+        if completion.is_none() && release.is_none() {
+            return;
+        }
+        let Ok((client, signer)) = verified_owner(&binding).await else {
+            tracing::warn!("relay owner unverified; outcome dropped");
+            continue;
+        };
+        if current_binding().is_none_or(|(current, _)| current != epoch) {
+            return;
+        }
+        let completion = match release {
+            Some(staged) => {
+                if staged.generation != binding.generation
+                    || staged.opened.context().account != binding.account
+                {
+                    continue;
+                }
+                execute_release(&staged, epoch, ledger, policy, http).await
+            }
+            None => completion,
+        };
+        let Some(completion) = completion else {
+            continue;
+        };
+        if completion.generation != binding.generation {
+            continue;
+        }
+        if let Err(error) = client
+            .complete(
+                completion.request_id,
+                completion.generation,
+                completion.revision,
+                completion.outcome,
+                completion.sealed.as_deref(),
+                &signer,
+            )
+            .await
+        {
+            // Never retry: an unconfirmed write may already be final in Cloud.
+            tracing::warn!(code = network_code(error), "relay outcome not confirmed");
+        }
+    }
+}
+
+async fn execute_release(
+    staged: &Staged,
+    epoch: u64,
+    ledger: &RelayDeliveryLedger,
+    policy: &mut PolicyEngine,
+    http: Option<&reqwest::Client>,
+) -> Option<Completion> {
+    let (issued_at, _) = Vault::session_metadata().ok()?;
+    let Some(http) = http else {
+        return Some(failed(&staged.request_id, staged));
+    };
+    policy.reload();
+    let prepared = Vault::open_with_session().ok().and_then(|vault| {
+        prepare_relay_http(&vault, ledger, policy, &staged.opened, Utc::now()).ok()
+    });
+    let Some(prepared) = prepared else {
+        return Some(failed(&staged.request_id, staged));
+    };
+    ensure_current_session(epoch, issued_at).ok()?;
+    let report = send_relay_http(prepared, http).await;
+    match report {
+        RelayHttpReport::Refused { .. } => return Some(failed(&staged.request_id, staged)),
+        RelayHttpReport::Failed { .. } => return None,
+        RelayHttpReport::Delivered { .. } => {}
+    }
+    ensure_current_session(epoch, issued_at).ok()?;
+    let vault = Vault::open_with_session().ok()?;
+    sealed_completion(
+        &vault,
+        staged,
+        Outcome::Released,
+        RelayOutcome::Allowed,
+        Some(&report.to_body()),
+        Utc::now(),
+    )
+    .ok()
+}
+
+/// Clears `release_in_flight` when a popped release finishes or is dropped.
+struct ReleaseInFlight;
+
+impl Drop for ReleaseInFlight {
+    fn drop(&mut self) {
+        if let Ok(mut stage) = stage() {
+            stage.release_in_flight = false;
+        }
+    }
+}
+
+fn current_binding() -> Option<(u64, OwnerBinding)> {
+    let stage = stage().ok()?;
+    stage.owner.clone().map(|owner| (stage.epoch, owner))
+}
+
+async fn poll_inbox() {
+    let Some((epoch, binding)) = current_binding() else {
+        return;
+    };
+    let (client, signer) = match verified_owner(&binding).await {
+        Ok(verified) => verified,
+        Err("owner_changed" | "owner_missing") => {
+            if let Ok(mut stage) = stage()
+                && stage.epoch == epoch
+            {
+                *stage = Stage {
+                    epoch: epoch.wrapping_add(1),
+                    transfer_fence: stage.transfer_fence.take(),
+                    ..Stage::default()
+                };
+            }
+            return;
+        }
+        Err(_) => return,
+    };
+    let Ok(inbox) = client
+        .inbox(binding.generation, Presence::Unlocked, &signer)
+        .await
+    else {
+        // Delivery may have happened; those requests expire in Cloud.
+        return;
+    };
+    let Ok(vault) = Vault::open_with_session() else {
+        return;
+    };
+    let Ok(mut stage) = stage() else { return };
+    if stage.epoch != epoch {
+        return;
+    }
+    for delivered in inbox.requests {
+        let staging = stage_delivered(&vault, &binding, inbox.generation, &delivered, Utc::now());
+        apply_staging(&mut stage, delivered.request.id, staging);
+    }
+}
+
+/// What to do with one delivered request.
+enum Staging {
+    Approval(Box<Staged>),
+    Pairing(Box<StagedPairing>),
+    Transfer(Box<StagedTransfer>),
+    Release(Box<Staged>),
+    Unavailable(Unavailable, Completion),
+    Complete(Completion),
+    /// The request does not belong to this owner binding; let it expire.
+    Ignore,
+}
+
+fn apply_staging(stage: &mut Stage, request_id: uuid::Uuid, staging: Staging) {
+    let id = request_id.hyphenated().to_string();
+    match staging {
+        Staging::Approval(staged)
+            if !stage.releases_fenced() && stage.approvals.len() < MAX_STAGED =>
+        {
+            stage.approvals.insert(id, *staged);
+        }
+        Staging::Approval(staged) => push_completion(stage, failed(&staged.request_id, &staged)),
+        Staging::Pairing(staged) if stage.pairings.len() < MAX_STAGED => {
+            stage.pairings.insert(id, *staged);
+        }
+        Staging::Pairing(staged) => push_completion(
+            stage,
+            Completion {
+                request_id: staged.request_id,
+                generation: staged.generation,
+                revision: staged.revision,
+                outcome: Outcome::Failed,
+                sealed: None,
+            },
+        ),
+        Staging::Transfer(staged) if stage.transfer.is_none() => {
+            stage.transfer = Some((id, *staged));
+        }
+        Staging::Transfer(staged) => push_completion(
+            stage,
+            Completion {
+                request_id: staged.request_id,
+                generation: staged.generation,
+                revision: staged.revision,
+                outcome: Outcome::Failed,
+                sealed: None,
+            },
+        ),
+        Staging::Release(staged) => push_release(stage, *staged),
+        Staging::Unavailable(entry, completion) => {
+            if stage.unavailable.len() < MAX_STAGED {
+                stage.unavailable.insert(id, entry);
+            }
+            push_completion(stage, completion);
+        }
+        Staging::Complete(completion) => push_completion(stage, completion),
+        Staging::Ignore => {}
+    }
+}
+
+fn failed(request_id: &uuid::Uuid, staged: &Staged) -> Completion {
+    Completion {
+        request_id: *request_id,
+        generation: staged.generation,
+        revision: staged.revision,
+        outcome: Outcome::Failed,
+        sealed: None,
+    }
+}
+
+/// Opens and classifies one delivered request against the verified owner
+/// binding. Routine and valid-window releases queue for worker execution.
+fn stage_delivered(
+    vault: &Vault,
+    binding: &OwnerBinding,
+    generation: u64,
+    delivered: &DeliveredRequest,
+    now: DateTime<Utc>,
+) -> Staging {
+    let request = &delivered.request;
+    let failure = |outcome| Completion {
+        request_id: request.id,
+        generation,
+        revision: request.revision,
+        outcome,
+        sealed: None,
+    };
+    if generation != binding.generation || request.owner_generation != binding.generation {
+        return Staging::Ignore;
+    }
+    let Ok(expires_at_ms) = u64::try_from(request.expires_at) else {
+        return Staging::Complete(failure(Outcome::Failed));
+    };
+    let context = RelayContext {
+        account: binding.account.clone(),
+        owner_generation: generation,
+        requester_signing_key: URL_SAFE_NO_PAD.encode(delivered.requester_public_key),
+        client_request_id: request.client_request_id.clone(),
+        expires_at_ms,
+    };
+    let sealed = URL_SAFE_NO_PAD.encode(&delivered.sealed_request);
+    if delivered.sealed_request.get(1) == Some(&PAIR_ENVELOPE_KIND) {
+        // Only an explicit pair intent can stage a pairing; it never releases.
+        return match vault.relay_open_pair_intent(&binding.origin, &context, &sealed, ms(now)) {
+            Ok(intent) => Staging::Pairing(Box::new(StagedPairing {
+                intent,
+                request_id: request.id,
+                generation,
+                revision: request.revision,
+            })),
+            Err(_) => Staging::Complete(failure(Outcome::Failed)),
+        };
+    }
+    if delivered.sealed_request.get(1) == Some(&TRANSFER_ENVELOPE_KIND) {
+        // Only an explicit transfer intent can stage a transfer; the owner
+        // still confirms it in the native UI.
+        let opened = Vault::session_metadata().and_then(|(issued_at, _)| {
+            vault
+                .relay_open_transfer_intent(&binding.origin, &context, &sealed, ms(now))
+                .map(|intent| (intent, issued_at))
+        });
+        return match opened {
+            Ok((intent, session_issued_at)) => Staging::Transfer(Box::new(StagedTransfer {
+                intent,
+                request_id: request.id,
+                generation,
+                revision: request.revision,
+                session_issued_at,
+            })),
+            Err(_) => Staging::Complete(failure(Outcome::Failed)),
+        };
+    }
+    let Ok(opened) = vault.relay_open_request(&context, &sealed, ms(now)) else {
+        return Staging::Complete(failure(Outcome::Failed));
+    };
+    let view = match vault.relay_inspect(&opened, now) {
+        Ok(view) => view,
+        Err(VaultError::AuthRejected("credential unavailable")) => {
+            let entry = Unavailable {
+                credential: opened.request().credential.clone(),
+                reason: "unknown_credential",
+            };
+            return Staging::Unavailable(entry, failure(Outcome::Failed));
+        }
+        Err(_) => return Staging::Complete(failure(Outcome::Failed)),
+    };
+    match view.status {
+        RelayRequestStatus::Expired => {
+            let entry = Unavailable {
+                credential: view.credential,
+                reason: "expired",
+            };
+            return Staging::Unavailable(entry, failure(Outcome::Failed));
+        }
+        RelayRequestStatus::Undecided | RelayRequestStatus::Pending => {}
+        RelayRequestStatus::Allowed | RelayRequestStatus::Denied => {
+            return Staging::Complete(failure(Outcome::Failed));
+        }
+    }
+    let staged = Staged {
+        request_id: request.id,
+        generation,
+        revision: request.revision,
+        ring: view.ring,
+        agent: view.pairing_label,
+        device: view.requester_signing_key.chars().take(12).collect(),
+        opened,
+    };
+    match vault.relay_authorize(&staged.opened, now) {
+        Ok(decision) if decision.outcome == RelayOutcome::Allowed => {
+            Staging::Release(Box::new(staged))
+        }
+        Ok(decision) if decision.outcome == RelayOutcome::NeedsApproval => {
+            Staging::Approval(Box::new(staged))
+        }
+        Ok(decision) if decision.outcome == RelayOutcome::Denied => {
+            denied_completion(vault, &staged, now).map_or_else(
+                |_| Staging::Complete(failure(Outcome::Failed)),
+                Staging::Complete,
+            )
+        }
+        _ => Staging::Complete(failure(Outcome::Failed)),
+    }
+}
+
+fn relay_error(error: VaultError) -> Value {
+    match error {
+        VaultError::AuthRejected(reason) => error_body("rejected", reason),
+        error => vault_error(error),
+    }
+}
+
+fn ms(now: DateTime<Utc>) -> u64 {
+    u64::try_from(now.timestamp_millis()).unwrap_or(u64::MAX)
+}
+
+fn now_ms() -> u64 {
+    ms(Utc::now())
+}
+
+#[cfg(test)]
+#[path = "relay_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "relay_transfer_acceptance.rs"]
+mod transfer_acceptance;
