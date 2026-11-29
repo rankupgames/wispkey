@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -1316,15 +1316,14 @@ impl Vault {
     }
 
     pub(crate) fn resolve_project_id(&self, project_name: &str) -> Result<String> {
-        let id: String = self
-            .db
+        self.db
             .query_row(
                 "SELECT id FROM projects WHERE name = ?1",
                 params![project_name],
                 |row| row.get(0),
             )
-            .map_err(|_| VaultError::ProjectNotFound(project_name.to_string()))?;
-        Ok(id)
+            .optional()?
+            .ok_or_else(|| VaultError::ProjectNotFound(project_name.to_string()))
     }
 
     /// Lists credentials whose partition belongs to the named project.

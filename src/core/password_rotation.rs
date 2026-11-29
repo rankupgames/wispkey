@@ -203,7 +203,7 @@ impl Vault {
         let cloud_states = self.cloud_states()?;
         let mut cloud_before = Vec::with_capacity(cloud_states.len());
         for state in &cloud_states {
-            let snapshot = self.cloud_snapshot(&state.project, &state.partition)?;
+            let snapshot = self.rotation_cloud_snapshot(&state.project, &state.partition)?;
             cloud_before.push(
                 snapshot
                     .as_ref()
@@ -220,7 +220,7 @@ impl Vault {
 
         self.master_key = Some(*new_key);
         for (state, old_hash) in cloud_states.iter().zip(cloud_before) {
-            let snapshot = self.cloud_snapshot(&state.project, &state.partition)?;
+            let snapshot = self.rotation_cloud_snapshot(&state.project, &state.partition)?;
             let previous_key_hash = snapshot
                 .as_ref()
                 .map(|snapshot| Self::cloud_snapshot_hash_with_key(snapshot, old_key))
@@ -255,6 +255,18 @@ impl Vault {
             None,
         )?;
         Ok(())
+    }
+
+    fn rotation_cloud_snapshot(
+        &self,
+        project: &str,
+        partition: &str,
+    ) -> Result<Option<super::cloud_sync::Snapshot>> {
+        match self.cloud_snapshot(project, partition) {
+            // Sync metadata can outlive its local project.
+            Err(VaultError::ProjectNotFound(_)) => Ok(None),
+            result => result,
+        }
     }
 
     /// Re-encrypts every row of a master-key ciphertext column and proves each
@@ -479,6 +491,58 @@ mod tests {
 
     fn unlocks_with(password: &str) -> bool {
         Vault::open().unwrap().unlock(password).is_ok()
+    }
+
+    #[test]
+    fn rotation_preserves_deleted_project_sync_metadata() {
+        if !isolated("rotation_preserves_deleted_project_sync_metadata") {
+            return;
+        }
+        let vault = fixture();
+        vault.create_project("retired", "").unwrap();
+        vault
+            .add_credential(
+                AddCredentialRequest::new("moved-key", CredentialType::ApiKey, "synthetic-moved")
+                    .project(Some("retired")),
+            )
+            .unwrap();
+        let state = serde_json::json!({
+            "project": "retired", "partition": super::DEFAULT_PARTITION_NAME,
+            "remote_id": "remote", "revision": "1", "local_hash": "previous",
+            "last_success": null, "last_error": null, "conflict_revision": null,
+            "pending": null
+        })
+        .to_string();
+        let key = "cloud_sync_v1:test:retired";
+        vault
+            .db
+            .execute(
+                "INSERT INTO vault_meta (key, value) VALUES (?1, ?2)",
+                params![key, state],
+            )
+            .unwrap();
+        vault.delete_project("retired").unwrap();
+        drop(vault);
+
+        assert!(
+            Vault::change_master_password(OLD, NEW, NEW)
+                .unwrap()
+                .session_active
+        );
+        let vault = Vault::open_with_session().unwrap();
+        assert_eq!(
+            vault.decrypt_credential_value("moved-key").unwrap(),
+            "synthetic-moved"
+        );
+        let stored: String = vault
+            .db
+            .query_row(
+                "SELECT value FROM vault_meta WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, state);
     }
 
     #[test]
