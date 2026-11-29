@@ -36,6 +36,7 @@ pub async fn handle_serve(
             &listen_specs,
             require_identity,
             no_require_identity,
+            false,
         );
         return;
     }
@@ -113,6 +114,13 @@ pub async fn handle_serve(
     } else {
         proxy::start_proxy_with_listeners(listener_configs, all_projects).await
     } {
+        Ok(StartProxyOutcome::AlreadyRunning(metadata)) if metadata.mode == proxy::RELAY_MODE => {
+            eprintln!(
+                "Error: a relay-mode proxy is already running (PID {}, port {}). Stop it with `wispkey proxy stop` first.",
+                metadata.pid, metadata.port
+            );
+            std::process::exit(1);
+        }
         Ok(StartProxyOutcome::AlreadyRunning(metadata)) => {
             println!(
                 "WispKey proxy is already running (PID {}, port {}).",
@@ -142,6 +150,45 @@ pub async fn handle_serve(
                     None,
                 );
             }
+            eprintln!("Proxy error: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Remote-only proxy. It never opens the vault, reads sideloads or writes vault audit.
+pub async fn handle_relay_serve(port: u16, daemon: bool) {
+    if daemon {
+        spawn_daemon(port, false, &[], false, false, true);
+        return;
+    }
+    if port == 0 {
+        println!("Starting WispKey relay proxy on a random loopback port...");
+    } else {
+        println!("Starting WispKey relay proxy on localhost:{}...", port);
+    }
+    println!(
+        "Remote-only: POST {} with the management token from proxy.json.",
+        proxy::RELAY_HTTP_PATH
+    );
+    match proxy::start_relay_proxy(port).await {
+        Ok(StartProxyOutcome::AlreadyRunning(metadata)) if metadata.mode == proxy::RELAY_MODE => {
+            println!(
+                "WispKey relay proxy is already running (PID {}, port {}).",
+                metadata.pid, metadata.port
+            );
+        }
+        Ok(StartProxyOutcome::AlreadyRunning(metadata)) => {
+            eprintln!(
+                "Error: a {} proxy is already running (PID {}, port {}). Stop it with `wispkey proxy stop` first.",
+                metadata.mode, metadata.pid, metadata.port
+            );
+            std::process::exit(1);
+        }
+        Ok(StartProxyOutcome::Stopped { port }) => {
+            println!("WispKey relay proxy stopped (port {}).", port);
+        }
+        Err(e) => {
             eprintln!("Proxy error: {}", e);
             std::process::exit(1);
         }
@@ -213,13 +260,15 @@ fn print_proxy_status(status: &lifecycle::ProxyStatus) {
             println!("PID:         {}", metadata.pid);
             println!("Port:        {}", metadata.port);
             println!("Mode:        {}", metadata.mode);
-            println!(
-                "Scope:       {}",
-                metadata
-                    .project_scope
-                    .as_deref()
-                    .unwrap_or("ALL (no project filtering)")
-            );
+            if metadata.mode != proxy::RELAY_MODE {
+                println!(
+                    "Scope:       {}",
+                    metadata
+                        .project_scope
+                        .as_deref()
+                        .unwrap_or("ALL (no project filtering)")
+                );
+            }
             println!("Started:     {}", metadata.started_at);
             if let Some(parent_pid) = metadata.parent_pid {
                 println!("Parent PID:  {}", parent_pid);
@@ -241,6 +290,7 @@ fn spawn_daemon(
     listen_specs: &[String],
     require_identity: bool,
     no_require_identity: bool,
+    relay: bool,
 ) {
     let executable = std::env::current_exe().unwrap_or_else(|e| {
         eprintln!("Error: cannot find executable path: {}", e);
@@ -288,6 +338,9 @@ fn spawn_daemon(
     }
     if no_require_identity {
         args.push("--no-require-identity".into());
+    }
+    if relay {
+        args.push("--relay".into());
     }
 
     match std::process::Command::new(executable)

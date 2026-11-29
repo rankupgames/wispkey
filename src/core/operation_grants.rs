@@ -1134,7 +1134,7 @@ fn credential_revision(db: &Connection, project_id: &str, id: &str) -> GrantResu
     credential_revision_at(db, project_id, id, Utc::now())
 }
 
-fn credential_revision_at(
+pub(crate) fn credential_revision_at(
     db: &Connection,
     project_id: &str,
     id: &str,

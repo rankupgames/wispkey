@@ -257,6 +257,15 @@ fn owner_method_allowed(method: &str) -> bool {
             | "import_cancel"
             | "get_settings"
             | "set_settings"
+            | "change_master_password"
+            | "relay_status"
+            | "relay_list_approvals"
+            | "relay_set_approval_passphrase"
+            | "relay_owner_sign_in"
+            | "relay_decide_approval"
+            | "relay_remove_unavailable"
+            | "relay_prepare_transfer"
+            | "relay_confirm_transfer"
     )
 }
 
@@ -315,6 +324,10 @@ mod tests {
         assert!(!owner_method_allowed("shutdown"));
         assert!(!owner_method_allowed("cloud_login"));
         assert!(owner_method_allowed("import_commit"));
+        assert!(owner_method_allowed("change_master_password"));
+        assert!(owner_method_allowed("relay_decide_approval"));
+        assert!(owner_method_allowed("relay_prepare_transfer"));
+        assert!(owner_method_allowed("relay_confirm_transfer"));
         for method in ["get_token", "shutdown", "cloud_login"] {
             let (_, command) = decode(&json!({"method":method}).to_string()).unwrap();
             assert!(matches!(command, HostCommand::Unavailable));

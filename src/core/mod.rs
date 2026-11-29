@@ -30,6 +30,9 @@ mod instances;
 mod local_import;
 pub(crate) mod operation_grants;
 mod operation_session;
+mod password_rotation;
+pub mod relay;
+pub use password_rotation::MasterPasswordChange;
 mod protector;
 mod rows;
 pub use existing_login::{
@@ -167,6 +170,12 @@ pub enum VaultError {
     InvalidBootstrapToken,
     #[error("bootstrap token '{0}' not found")]
     BootstrapTokenNotFound(String),
+    #[error("{0}")]
+    InvalidMasterPasswordChange(&'static str),
+    #[error(
+        "vault lifecycle is busy; stop the proxy, MCP and other vault processes before changing the master password"
+    )]
+    LifecycleBusy,
 }
 
 /// Convenient `Result` alias using [`VaultError`] as the error type.
@@ -1306,7 +1315,7 @@ impl Vault {
         Ok(count)
     }
 
-    fn resolve_project_id(&self, project_name: &str) -> Result<String> {
+    pub(crate) fn resolve_project_id(&self, project_name: &str) -> Result<String> {
         let id: String = self
             .db
             .query_row(

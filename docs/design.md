@@ -1,16 +1,20 @@
 # Desktop design
 
-[Paper source](https://app.paper.design/file/01M3FEACTDT4SF44FVZRZQK8P4/p-4-0).
-The Desktop page owns the approved 460px dark popout. The System page owns its shared parts.
-Account, organization, provider and Cloud views remain outside the local desktop implementation.
+[Paper source](https://app.paper.design/file/01M3FEACTDT4SF44FVZRZQK8P4/p-J-0).
+The Desktop Tray page owns the approved 460px dark popout and its tokens.
+Account, organization and provider views remain outside the local desktop implementation.
+Relay views appear only when the vault is unlocked and owner IPC status lists the `relay` capability.
 
-| Paper views | Implementation |
+| Paper artboards | Implementation |
 | --- | --- |
-| A1–A4 intake, file drop and input actions; A6 navigation | `crates/wispkey-tray/ui/src/Intake.svelte`, `App.svelte`, `app.css`, `Icon.svelte` |
-| A5 credentials and Recent filter | `Credentials.svelte`, `inventory.svelte.js` |
-| B1–B3 unlock, invalid password and first vault | `Unlock.svelte`, `App.svelte` vault status and unlock |
-| C1–C2 credential entry and host validation | `AddCredential.svelte`, `credential-entry.svelte.js`, `hosts.js` |
-| D1–D5 scan, metadata review, stored, tokenized and source failure | `Intake.svelte`, `intake.svelte.js` |
+| Vault: unlock, invalid password and first vault | `Unlock.svelte`, `App.svelte` vault status and unlock |
+| Intake: dropzone, input actions and navigation | `crates/wispkey-tray/ui/src/Intake.svelte`, `App.svelte`, `app.css`, `Icon.svelte` |
+| Import: scan, review, conflicts, stored and source failure | `Intake.svelte`, `intake.svelte.js` |
+| Credentials: filters, rotate and remove review | `Credentials.svelte`, `inventory.svelte.js` |
+| Add credential: entry and host validation | `AddCredential.svelte`, `credential-entry.svelte.js`, `hosts.js` |
+| Settings: start at login | `App.svelte` |
+| Settings: change vault password | `ChangePassword.svelte`, `App.svelte` |
+| Relay: passphrase, owner, device, requests, unavailable and transfer | `Relay.svelte`, `relay.svelte.js`, `App.svelte` |
 
 The UI uses Svelte 5 and custom CSS tokens exported from Paper. It embeds into one HTML file.
 The native host owns clipboard, file selection, file drops and popout placement. The CLI owns vault and import operations.
@@ -25,5 +29,36 @@ intake each own a destination and confirmation. All start in the active project;
 changing an inventory filter never changes a save destination. Native token copy
 remains metadata-only in the renderer. Late import results retain counts and a
 source-failure flag while source paths and messages are removed.
+
+## Relay renderer contract
+
+The renderer holds public metadata only. It never receives credential values, keys or
+Cloud tokens. Approval passphrases stay in `relay.svelte.js` until their request is sent,
+then clear. Privacy events, navigation and capability loss clear relay state and ignore
+late replies. An invalid projection clears the view and shows an error.
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `status` | `{}` | adds `capabilities: ["relay"]` and `relay_pending` for an initialized vault |
+| `relay_status` | `{}` | `{ approval_passphrase_set, owner_signed_in, transfer }` |
+| `relay_list_approvals` | `{}` | `{ approvals: Approval[], unavailable: Unavailable[] }` |
+| `relay_set_approval_passphrase` | `{ approval_passphrase, confirm_approval_passphrase }` | `{ accepted: true }` |
+| `relay_owner_sign_in` | `{}` | `{ accepted: true }`; the native host owns the Cloud sign-in |
+| `relay_decide_approval` | `{ id, decision, approval_passphrase? }` | `{ accepted: true }` |
+| `relay_remove_unavailable` | `{ id }` | `{ accepted: true }`; removes request metadata, never a credential |
+| `relay_prepare_transfer` | `{ id, approval_passphrase }` | `{ accepted: true }` after local verification and worker enqueue |
+| `relay_confirm_transfer` | `{ id }` | `{ accepted: true }` after the old owner signs and queues the offer |
+
+- `transfer`: `null`, `{ id, stage: "prepare", device, code }` or `{ id, stage: "confirm", from, to, code }`.
+- `Approval`: `{ id, tier: "device", device, code }`, or `{ id, tier: "restricted" | "critical", credential, agent, device, action, destination }`.
+- `decision`: `deny` or `allow`; `allow_24h` only for `restricted`. Critical `allow` requires `approval_passphrase`.
+- `Unavailable`: `{ id, credential, reason: "expired" | "unknown_credential" }`.
+
+All strings are non-empty. If a mutation reply omits `accepted: true`, the renderer reloads status.
+The native bridge supports setup, sign-in, approval listing, allow, deny and metadata removal.
+The replacement reports `owner_signed_in` after Cloud confirms its new owner binding.
+The old owner's release pause persists for the signed generation. If an offer expires,
+start a fresh transfer.
+The tray opens Approvals for pending decisions when its popout is closed.
 
 The desktop screenshot in Paper is presentation context, not an application asset.

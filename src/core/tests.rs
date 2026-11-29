@@ -1,7 +1,7 @@
 use super::*;
 use argon2::{Argon2, PasswordHasher};
 
-fn test_vault(password: &str) -> Vault {
+pub(super) fn test_vault(password: &str) -> Vault {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("vault.db");
     let db = Connection::open(&db_path).unwrap();

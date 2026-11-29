@@ -4,6 +4,7 @@
 </script>
 
 <form class="vault-form" onsubmit={unlockVault}>
+  <p class="vault-title">WispKey</p>
   <label for="master-password">Master password</label>
   <div class="password-input" class:invalid={!!message}>
     <input id="master-password" type={fields.revealPassword ? "text" : "password"} bind:value={fields.password} autocomplete={vault.initialized ? "current-password" : "new-password"} required disabled={busy} />
@@ -16,6 +17,6 @@
     <p class="muted">A lost master password cannot be reset.</p>
     <button class="primary" type="submit" disabled={busy}>Create vault</button>
   {:else}
-    <label class="check remember"><input type="checkbox" bind:checked={fields.remember} disabled={busy} />Remember this device</label>
+    <label class="check remember"><input type="checkbox" bind:checked={fields.remember} disabled={busy} /><span>Remember this device</span></label>
   {/if}
 </form>

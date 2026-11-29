@@ -113,6 +113,11 @@ impl SessionFileStore {
         }
     }
 
+    /// Deletes the session file. The caller must hold [`Self::lock`].
+    pub(super) fn clear_locked(&self) -> Result<()> {
+        clear_invalid_session_file(&self.session_path)
+    }
+
     pub(super) fn lock(&self) -> Result<SessionGuard> {
         let path = self.session_path.with_extension("lock");
         secure_files::create_private(&path, b"")?;

@@ -54,7 +54,9 @@ pub use backup::{
 #[cfg(feature = "experimental-sync")]
 pub use cloud::handle_cloud_watch;
 pub use cloud::{
-    handle_cloud_login, handle_cloud_logout, handle_cloud_recover, handle_cloud_status,
+    handle_cloud_download, handle_cloud_login, handle_cloud_logout, handle_cloud_recover,
+    handle_cloud_relay_login, handle_cloud_relay_logout, handle_cloud_relay_pair,
+    handle_cloud_relay_request, handle_cloud_relay_status, handle_cloud_status,
     handle_cloud_transfer,
 };
 pub use credential_sharing::{handle_credential_export, handle_credential_import};
@@ -80,7 +82,7 @@ pub use login::{
     GenerateLoginArgs, handle_activate, handle_archive, handle_generate,
     handle_list as handle_login_list, handle_restore,
 };
-pub use mcp::handle_mcp_serve;
+pub use mcp::{handle_mcp_serve, handle_relay_mcp_serve};
 pub use operations::{
     handle_operation_audit, handle_operation_authorize, handle_operation_cancel,
     handle_operation_check, handle_operation_execute, handle_operation_identity,
@@ -98,7 +100,9 @@ pub use projects::{
     handle_project_create, handle_project_current, handle_project_delete, handle_project_export,
     handle_project_import, handle_project_list, handle_project_use,
 };
-pub use proxy::{handle_proxy_cleanup, handle_proxy_status, handle_proxy_stop, handle_serve};
+pub use proxy::{
+    handle_proxy_cleanup, handle_proxy_status, handle_proxy_stop, handle_relay_serve, handle_serve,
+};
 pub use run::{RunArgs, handle_run};
 pub use shared::set_json_output;
 pub use status::handle_status;

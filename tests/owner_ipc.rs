@@ -751,6 +751,99 @@ async fn owner_ipc_duplicate_name_fails_closed() {
 }
 
 #[tokio::test]
+async fn owner_ipc_changes_master_password_and_fails_closed() {
+    let dir = tempfile::tempdir().expect("vault dir");
+    let mut server = start_owner_ipc(dir.path());
+    let initialized = owner_call(
+        dir.path(),
+        json!({"id":"create","method":"initialize","params":{
+            "password":"test-password", "password_confirmation":"test-password"
+        }}),
+    )
+    .await;
+    assert_eq!(
+        initialized["result"]["session_active"], true,
+        "{initialized}"
+    );
+    let change = |current: &str, new: &str, confirm: &str| {
+        json!({"id":"change","method":"change_master_password","params":{
+            "current_password": current, "new_password": new, "confirm_password": confirm
+        }})
+    };
+    let source = dir.path().join(".env.rotation-fixture");
+    std::fs::write(&source, "FIXTURE_API_KEY=synthetic-rotation-import\n").unwrap();
+    let preview = owner_call(
+        dir.path(),
+        json!({"method":"import_preview","params":{"paths":[source]}}),
+    )
+    .await;
+    assert_eq!(preview["ok"], true, "{preview}");
+    let review = json!({"method":"import_review","params":{
+        "plan_id":preview["result"]["plan_id"]
+    }});
+    let mismatch = owner_call(
+        dir.path(),
+        change(
+            "test-password",
+            "rotated-fixture-password",
+            "other-fixture-password",
+        ),
+    )
+    .await;
+    assert_eq!(mismatch["error"]["code"], "invalid_input", "{mismatch}");
+    let wrong = owner_call(
+        dir.path(),
+        change(
+            "wrong-fixture-password",
+            "rotated-fixture-password",
+            "rotated-fixture-password",
+        ),
+    )
+    .await;
+    assert_eq!(wrong["error"]["code"], "unauthorized", "{wrong}");
+    let pending = owner_call(dir.path(), review.clone()).await;
+    assert_eq!(pending["ok"], true, "{pending}");
+    let changed = owner_call(
+        dir.path(),
+        change(
+            "test-password",
+            "rotated-fixture-password",
+            "rotated-fixture-password",
+        ),
+    )
+    .await;
+    assert_eq!(changed["result"]["session_active"], true, "{changed}");
+    assert_eq!(changed["result"]["protector_cleared"], true, "{changed}");
+    let discarded = owner_call(dir.path(), review).await;
+    assert_eq!(
+        discarded["error"]["code"], "plan_unavailable",
+        "{discarded}"
+    );
+    let _ = owner_call(dir.path(), json!({"id":"lock","method":"lock"})).await;
+    let old = owner_call(
+        dir.path(),
+        json!({"id":"old","method":"unlock","params":{"password":"test-password"}}),
+    )
+    .await;
+    assert_eq!(old["error"]["code"], "unauthorized", "{old}");
+    let new = owner_call(
+        dir.path(),
+        json!({"id":"new","method":"unlock","params":{"password":"rotated-fixture-password"}}),
+    )
+    .await;
+    assert_eq!(new["result"]["session_active"], true, "{new}");
+    let logs = server.captured_logs();
+    for value in [
+        "test-password",
+        "rotated-fixture-password",
+        "other-fixture-password",
+        "wrong-fixture-password",
+    ] {
+        assert!(!logs.contains(value));
+    }
+}
+
+#[tokio::test]
 async fn owner_ipc_redacts_secrets_from_logs() {
     let dir = tempfile::tempdir().expect("vault dir");
     init_vault(dir.path());
@@ -840,5 +933,82 @@ async fn second_owner_server_is_rejected_without_replacing_discovery() {
             &dir.path().join("owner.json")
         )
         .await
+    );
+}
+
+#[tokio::test]
+async fn owner_ipc_relay_setup_is_metadata_only_and_unsupported_paths_fail_typed() {
+    let dir = tempfile::tempdir().expect("vault dir");
+    init_vault(dir.path());
+    let mut server = start_owner_ipc(dir.path());
+    let probe = "relay-approval-passphrase-log-probe";
+    let call = |request| owner_call(dir.path(), request);
+
+    let status = call(json!({"id":"1","method":"status"})).await;
+    assert_eq!(status["result"]["capabilities"], json!(["relay"]));
+    assert_eq!(status["result"]["relay_pending"], false);
+    let relay = call(json!({"id":"2","method":"relay_status"})).await;
+    assert_eq!(relay["ok"], true, "{relay}");
+    assert_eq!(relay["result"]["approval_passphrase_set"], false);
+    assert_eq!(relay["result"]["owner_signed_in"], false);
+    assert!(relay["result"]["transfer"].is_null());
+
+    let mismatch = call(
+        json!({"id":"3","method":"relay_set_approval_passphrase","params":{
+            "approval_passphrase": probe, "confirm_approval_passphrase": "different-passphrase"
+        }}),
+    )
+    .await;
+    assert_eq!(mismatch["error"]["code"], "invalid_input");
+    let set = call(
+        json!({"id":"4","method":"relay_set_approval_passphrase","params":{
+            "approval_passphrase": probe, "confirm_approval_passphrase": probe
+        }}),
+    )
+    .await;
+    assert_eq!(set["ok"], true, "{set}");
+    let again = call(
+        json!({"id":"5","method":"relay_set_approval_passphrase","params":{
+            "approval_passphrase": probe, "confirm_approval_passphrase": probe
+        }}),
+    )
+    .await;
+    assert_eq!(again["error"]["code"], "unsupported");
+    let relay = call(json!({"id":"6","method":"relay_status"})).await;
+    assert_eq!(relay["result"]["approval_passphrase_set"], true);
+
+    let listed = call(json!({"id":"7","method":"relay_list_approvals"})).await;
+    assert_eq!(
+        listed["result"],
+        json!({"approvals": [], "unavailable": []})
+    );
+    let decided = call(json!({"id":"8","method":"relay_decide_approval","params":{
+        "id": "00000000-0000-4000-8000-000000000000", "decision": "allow"
+    }}))
+    .await;
+    assert_eq!(decided["error"]["code"], "not_found");
+    for (id, method) in [
+        ("9", "relay_prepare_transfer"),
+        ("10", "relay_confirm_transfer"),
+    ] {
+        let response = call(json!({"id":id,"method":method,"params":{
+            "id": "synthetic-missing-transfer", "approval_passphrase": probe
+        }}))
+        .await;
+        assert_eq!(response["error"]["code"], "not_found", "{method}");
+    }
+
+    let lock = call(json!({"id":"11","method":"lock"})).await;
+    assert_eq!(lock["ok"], true);
+    for (id, method) in [("12", "relay_status"), ("13", "relay_list_approvals")] {
+        let response = call(json!({"id":id,"method":method})).await;
+        assert_eq!(response["error"]["code"], "locked", "{method}");
+    }
+
+    let _ = call(json!({"id":"14","method":"shutdown"})).await;
+    let stderr = server.captured_logs();
+    assert!(
+        !stderr.contains(probe),
+        "approval passphrase leaked: {stderr}"
     );
 }

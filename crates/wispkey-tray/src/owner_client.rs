@@ -12,6 +12,8 @@ use crate::UserEvent;
 
 // Reject unstarted work before the renderer's 30-second response deadline.
 const OWNER_QUEUE_TTL: Duration = Duration::from_secs(29);
+const APPROVAL_POLL: Duration = Duration::from_secs(5);
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) struct OwnerClient {
     jobs: SyncSender<OwnerJob>,
@@ -35,7 +37,24 @@ impl OwnerClient {
     pub(super) fn start(proxy: EventLoopProxy<UserEvent>) -> Self {
         let (jobs, receiver) = mpsc::sync_channel::<OwnerJob>(16);
         std::thread::spawn(move || {
-            for job in receiver {
+            let mut pending = false;
+            loop {
+                let job = match receiver.recv_timeout(APPROVAL_POLL) {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let response = call_owner(json!({"method":"status"}), APPROVAL_TIMEOUT);
+                        if let Some(next) = response["result"]["relay_pending"].as_bool()
+                            && next != pending
+                        {
+                            pending = next;
+                            if proxy.send_event(UserEvent::RelayPending(pending)).is_err() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                };
                 let id = job.request.get("id").cloned().unwrap_or(Value::Null);
                 let response = dispatch_owner(job.request, job.deadline);
                 let event = match job.destination {
@@ -103,17 +122,17 @@ fn dispatch_owner(mut request: Value, deadline: Instant) -> Value {
             "operation expired before starting; no request was sent",
         );
     }
-    call_owner(request)
+    call_owner(request, Duration::from_secs(30))
 }
 
-fn call_owner(request: Value) -> Value {
+fn call_owner(request: Value, timeout: Duration) -> Value {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("owner runtime")
         .block_on(async {
             tokio::time::timeout(
-                Duration::from_secs(30),
+                timeout,
                 wispkey::owner_ipc::call(&wispkey::owner_ipc::socket_path(), request),
             )
             .await

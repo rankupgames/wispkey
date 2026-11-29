@@ -819,3 +819,111 @@ fn call_mcp_tool_with_password(
 
     serde_json::from_slice(&output.stdout).expect("mcp response json")
 }
+
+fn call_relay_mcp(vault_dir: &std::path::Path, request: Value) -> Value {
+    let mut child = wispkey_bin()
+        .args(["mcp", "serve", "--relay"])
+        .env("WISPKEY_VAULT_PATH", vault_dir)
+        .env("WISPKEY_PASSWORD", "test-password")
+        .env("WISPKEY_SIDELOAD_OPENAI", "synthetic-sideload-value")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn relay mcp server");
+    {
+        let stdin = child.stdin.as_mut().expect("mcp stdin");
+        writeln!(stdin, "{request}").expect("write mcp request");
+    }
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("wait for relay mcp server");
+    assert!(output.status.success(), "relay mcp serve failed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("synthetic-sideload-value"));
+    serde_json::from_slice(&output.stdout).expect("mcp response json")
+}
+
+fn relay_tool_body(response: &Value) -> Value {
+    assert_eq!(response["result"]["isError"], true);
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text");
+    serde_json::from_str(text).expect("relay tool json")
+}
+
+#[test]
+fn relay_mode_lists_only_the_relay_request_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let response = call_relay_mcp(
+        dir.path(),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    );
+    let tools = response["result"]["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "wispkey_relay_http_request");
+    let schema = &tools[0]["inputSchema"];
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["properties"]["method"]["enum"],
+        serde_json::json!(["GET", "HEAD"])
+    );
+    assert!(!dir.path().join("vault.db").exists());
+}
+
+#[test]
+fn relay_mode_rejects_local_tools_without_vault_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    init_vault(dir.path());
+    for name in ["wispkey_list", "wispkey_get_token", "wispkey_proxy_status"] {
+        let response = call_relay_mcp(
+            dir.path(),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": name, "arguments": {"name": "openai"}}}),
+        );
+        assert_eq!(
+            relay_tool_body(&response)["error"],
+            "tool_unavailable_in_relay_mode"
+        );
+    }
+}
+
+#[test]
+fn relay_request_fails_closed_without_relay_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let response = call_relay_mcp(
+        dir.path(),
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "wispkey_relay_http_request", "arguments": {
+                "project": "default", "credential": "service-api",
+                "method": "GET", "url": "https://api.example.com/status"}}}),
+    );
+    let body = relay_tool_body(&response);
+    assert!(
+        matches!(
+            body["error"].as_str(),
+            Some("relay_not_signed_in" | "relay_requester_unavailable")
+        ),
+        "{body}"
+    );
+    assert!(body.get("request_id").is_none());
+    assert!(!dir.path().join("vault.db").exists());
+}
+
+#[test]
+fn relay_request_rejects_unsupported_input_before_network() {
+    let dir = tempfile::tempdir().unwrap();
+    for (method, url, code) in [
+        ("POST", "https://api.example.com/", "method_unsupported"),
+        ("GET", "http://api.example.com/", "url_invalid"),
+        ("GET", "https://api.example.com/#x", "url_invalid"),
+    ] {
+        let response = call_relay_mcp(
+            dir.path(),
+            serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "wispkey_relay_http_request", "arguments": {
+                    "project": "default", "credential": "service-api",
+                    "method": method, "url": url}}}),
+        );
+        assert_eq!(relay_tool_body(&response)["error"], code);
+    }
+}

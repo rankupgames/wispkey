@@ -286,6 +286,13 @@ impl CloudClient {
         ))
     }
 
+    fn remote_partition_id(&self, project: &str, partition: &str) -> CloudResult<String> {
+        let scope = self.scope_prefix()?;
+        Ok(digest(
+            format!("wispkey-partition-v1\0{scope}\0{project}\0{partition}").as_bytes(),
+        ))
+    }
+
     fn state_key(&self, id: &str) -> CloudResult<String> {
         Ok(format!("{}{id}", self.scope_prefix()?))
     }
@@ -312,9 +319,7 @@ impl CloudClient {
         project: &str,
         partition: &str,
     ) -> CloudResult<PartitionState> {
-        let scope = self.scope_prefix()?;
-        let id =
-            digest(format!("wispkey-partition-v1\0{scope}\0{project}\0{partition}").as_bytes());
+        let id = self.remote_partition_id(project, partition)?;
         let value: Option<String> = vault
             .db()
             .query_row(
@@ -348,9 +353,7 @@ impl CloudClient {
         partition: &str,
     ) -> CloudResult<bool> {
         let state = self.load_state(vault, project, partition)?;
-        let scope = self.scope_prefix()?;
-        let expected_id =
-            digest(format!("wispkey-partition-v1\0{scope}\0{project}\0{partition}").as_bytes());
+        let expected_id = self.remote_partition_id(project, partition)?;
         Ok(state.project == project
             && state.partition == partition
             && state.remote_id == expected_id
@@ -457,6 +460,22 @@ impl CloudClient {
         guard: &dyn Fn() -> crate::core::Result<()>,
     ) -> CloudResult<(Snapshot, Vec<u8>)> {
         guard()?;
+        let bytes = self.fetch_ciphertext(remote).await?;
+        guard()?;
+        let snapshot: Snapshot =
+            crate::bundle::decrypt_payload_bytes(MAGIC, &bytes, password, MAX_BYTES as u64)
+                .map_err(|_| invalid("bundle_authentication_failed"))?;
+        if !matches!(snapshot.version, 1..=4)
+            || snapshot.project != project
+            || snapshot.partition != partition
+        {
+            return Err(invalid("bundle_scope_mismatch"));
+        }
+        Ok((snapshot, bytes))
+    }
+
+    /// Conditional payload fetch bound to the metadata revision, hash and size.
+    async fn fetch_ciphertext(&self, remote: &RemotePartition) -> CloudResult<Vec<u8>> {
         let response = self
             .request(
                 reqwest::Method::GET,
@@ -484,17 +503,45 @@ impl CloudClient {
         {
             return Err(invalid("ciphertext_hash_mismatch"));
         }
-        guard()?;
-        let snapshot: Snapshot =
-            crate::bundle::decrypt_payload_bytes(MAGIC, &bytes, password, MAX_BYTES as u64)
-                .map_err(|_| invalid("bundle_authentication_failed"))?;
-        if !matches!(snapshot.version, 1..=4)
-            || snapshot.project != project
-            || snapshot.partition != partition
-        {
-            return Err(invalid("bundle_scope_mismatch"));
+        Ok(bytes)
+    }
+
+    /// Saves one verified encrypted snapshot without a vault, key or decryption.
+    /// The destination must be new; an existing file is never replaced.
+    pub async fn download_ciphertext(
+        &mut self,
+        project: &str,
+        partition: &str,
+        expected_revision: Option<&str>,
+        destination: &std::path::Path,
+    ) -> CloudResult<serde_json::Value> {
+        self.refresh_account().await?;
+        self.check_tier_limit("pull")?;
+        let id = self.remote_partition_id(project, partition)?;
+        let remote = self
+            .remote(&id)
+            .await?
+            .ok_or_else(|| invalid("remote_partition_missing"))?;
+        if expected_revision.is_some_and(|revision| revision != remote.revision) {
+            return Err(invalid("revision_mismatch"));
         }
-        Ok((snapshot, bytes))
+        let bytes = self.fetch_ciphertext(&remote).await?;
+        crate::bundle::validate_encrypted_payload_frame(MAGIC, &bytes, MAX_BYTES as u64)
+            .map_err(|_| invalid("invalid_ciphertext_frame"))?;
+        if !crate::secure_files::publish_private(destination, &bytes)? {
+            return Err(invalid("download_destination_exists"));
+        }
+        Ok(json!({
+            "ok": true,
+            "project": project,
+            "partition": partition,
+            "remote_revision": remote.revision,
+            "content_hash": remote.content_hash,
+            "size_bytes": bytes.len(),
+            "path": destination.display().to_string(),
+            "decrypted": false,
+            "applied": false,
+        }))
     }
 
     async fn send_pending(

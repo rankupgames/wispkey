@@ -127,6 +127,10 @@ struct ServeArgs {
     /// Do not require per-request instance identity on any listener
     #[arg(long, conflicts_with = "require_identity")]
     no_require_identity: bool,
+
+    /// Remote-only mode: one GET/HEAD HTTPS request API through the paired relay; no local vault
+    #[arg(long, conflicts_with_all = ["all_projects", "listen", "require_identity", "no_require_identity"])]
+    relay: bool,
 }
 
 #[derive(Args)]
@@ -1193,6 +1197,38 @@ enum InstanceScopeCommands {
 }
 
 #[derive(Subcommand)]
+enum CloudRelayCommands {
+    /// Sign in with only the `wispkey:relay` scope
+    Login {
+        /// Also initialize this device's requester keys for the signed-in account
+        #[arg(long)]
+        requester: bool,
+    },
+    /// Show relay sign-in metadata
+    Status,
+    /// Pair this requester device with the owner tray for one project
+    Pair {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        label: String,
+    },
+    /// Request an HTTPS read and return its status
+    Request {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        credential: String,
+        #[arg(long, default_value = "get", value_parser = ["get", "head"])]
+        method: String,
+        #[arg(long)]
+        url: String,
+    },
+    /// Clear the local relay grant, then try remote revocation
+    Logout,
+}
+
+#[derive(Subcommand)]
 enum CloudCommands {
     /// Bounded foreground polling of an already manually paired partition
     #[cfg(feature = "experimental-sync")]
@@ -1210,6 +1246,11 @@ enum CloudCommands {
     },
     Login,
     Logout,
+    /// Separate owner-relay sign-in; it never uses or replaces the sync sign-in
+    Relay {
+        #[command(subcommand)]
+        command: CloudRelayCommands,
+    },
     /// Encrypt and conditionally upload a partition
     Push {
         partition: String,
@@ -1219,8 +1260,17 @@ enum CloudCommands {
     /// Authenticate and atomically import a partition
     Pull {
         partition: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "download_to")]
         bundle_passphrase_file: Option<String>,
+        /// Save the verified encrypted snapshot to this new file; no vault, decryption or import
+        #[arg(long, requires = "project")]
+        download_to: Option<String>,
+        /// Project of the snapshot to download (required with --download-to)
+        #[arg(long, requires = "download_to")]
+        project: Option<String>,
+        /// Fail unless the remote snapshot has this revision
+        #[arg(long, requires = "download_to")]
+        expected_revision: Option<String>,
     },
     /// Sync tracked partitions in the active project
     Sync {
@@ -1279,7 +1329,11 @@ impl From<IntegrateClient> for wispkey::integrate::IntegrateClient {
 #[derive(Subcommand)]
 enum McpCommands {
     /// Start MCP server (stdio transport)
-    Serve,
+    Serve {
+        /// Expose only the remote relay request tool through the paired requester
+        #[arg(long)]
+        relay: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1530,17 +1584,22 @@ async fn main() {
             listen,
             require_identity,
             no_require_identity,
+            relay,
         }) => {
             let effective_port = if random_port { 0 } else { port };
-            Box::pin(cli::handle_serve(
-                effective_port,
-                daemon,
-                all_projects,
-                listen,
-                require_identity,
-                no_require_identity,
-            ))
-            .await;
+            if relay {
+                cli::handle_relay_serve(effective_port, daemon).await;
+            } else {
+                Box::pin(cli::handle_serve(
+                    effective_port,
+                    daemon,
+                    all_projects,
+                    listen,
+                    require_identity,
+                    no_require_identity,
+                ))
+                .await;
+            }
         }
         Commands::Import {
             path,
@@ -2046,9 +2105,8 @@ async fn main() {
         },
         Commands::Cloud { command } => Box::pin(dispatch_cloud(command)).await,
         Commands::Mcp { command } => match command {
-            McpCommands::Serve => {
-                cli::handle_mcp_serve().await;
-            }
+            McpCommands::Serve { relay: true } => cli::handle_relay_mcp_serve().await,
+            McpCommands::Serve { relay: false } => cli::handle_mcp_serve().await,
         },
         Commands::Guard { command } => match command {
             GuardCommands::Shell => cli::handle_guard_shell().await,
@@ -2078,6 +2136,22 @@ async fn dispatch_cloud(command: CloudCommands) {
         CloudCommands::Status { remote } => Box::pin(cli::handle_cloud_status(remote)).await,
         CloudCommands::Login => cli::handle_cloud_login().await,
         CloudCommands::Logout => cli::handle_cloud_logout().await,
+        CloudCommands::Relay { command } => match command {
+            CloudRelayCommands::Login { requester } => {
+                cli::handle_cloud_relay_login(requester).await
+            }
+            CloudRelayCommands::Status => cli::handle_cloud_relay_status(),
+            CloudRelayCommands::Pair { project, label } => {
+                cli::handle_cloud_relay_pair(&project, &label).await
+            }
+            CloudRelayCommands::Request {
+                project,
+                credential,
+                method,
+                url,
+            } => cli::handle_cloud_relay_request(&project, &credential, &method, &url).await,
+            CloudRelayCommands::Logout => cli::handle_cloud_relay_logout().await,
+        },
         CloudCommands::Push {
             partition,
             bundle_passphrase_file,
@@ -2092,7 +2166,23 @@ async fn dispatch_cloud(command: CloudCommands) {
         }
         CloudCommands::Pull {
             partition,
+            download_to: Some(destination),
+            project: Some(project),
+            expected_revision,
+            ..
+        } => {
+            cli::handle_cloud_download(
+                &project,
+                &partition,
+                expected_revision.as_deref(),
+                &destination,
+            )
+            .await
+        }
+        CloudCommands::Pull {
+            partition,
             bundle_passphrase_file,
+            ..
         } => {
             Box::pin(cli::handle_cloud_transfer(
                 Some(&partition),

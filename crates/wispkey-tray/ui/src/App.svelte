@@ -5,11 +5,14 @@
   import AddCredential from "./AddCredential.svelte";
   import Credentials from "./Credentials.svelte";
   import Intake from "./Intake.svelte";
+  import ChangePassword from "./ChangePassword.svelte";
+  import Relay from "./Relay.svelte";
   import { request, cancelPending } from "./ipc.js";
   import { createSession } from "./session.svelte.js";
   import { createCredentialEntry } from "./credential-entry.svelte.js";
   import { createInventory } from "./inventory.svelte.js";
   import { createIntake } from "./intake.svelte.js";
+  import { createRelay } from "./relay.svelte.js";
   import "./app.css";
 
   const requestedView = window.__WISPKEY_VIEW;
@@ -17,10 +20,12 @@
   const navigation = $state({ view: initialView });
   const feedback = $state({ message: "", notice: "", mutationNotice: "" });
   const fields = $state({ password: "", confirmation: "", revealPassword: false, remember: false });
+  const passwordChange = $state({ current: "", next: "", confirmation: "" });
   const session = createSession({ request, cancelPending });
   const entry = createCredentialEntry({ session, request, feedback, fail: failure, loadProjects, requestedView });
   const inventory = createInventory({ session, request, feedback, fail: failure, isUnlocked: () => unlocked });
   const intake = createIntake({ session, request, feedback, fail: failure, isUnlocked: () => unlocked, navigation });
+  const relay = createRelay({ session, request, feedback, fail: failure, isAvailable: () => relayAvailable });
   let vault = $state(null);
   let menuOpen = $state(false);
   let dragging = $state(false);
@@ -34,13 +39,18 @@
   const message = $derived(feedback.message);
   const notice = $derived(feedback.notice);
   const unlocked = $derived(vault?.initialized === true && vault?.session_active === true);
+  const relayAvailable = $derived(unlocked && Array.isArray(vault?.capabilities) && vault.capabilities.includes("relay"));
 
   function clearSecrets() {
     fields.password = "";
     fields.confirmation = "";
     fields.revealPassword = false;
+    passwordChange.current = "";
+    passwordChange.next = "";
+    passwordChange.confirmation = "";
     entry.clearSecrets();
     intake.clearSecrets();
+    relay.clearSecrets();
   }
 
   function clearPrivateState() {
@@ -49,6 +59,7 @@
     intake.clearPrivate();
     if (view === "scanning") session.abandonPreview();
     inventory.clearPrivate();
+    relay.clearPrivate();
     menuOpen = false;
   }
 
@@ -86,6 +97,11 @@
       if (wasUnlocked) clearPrivateState();
       if (view !== "settings") navigation.view = "unlock";
     }
+    if (view === "relay" && !relayAvailable) {
+      session.invalidate();
+      relay.clearPrivate();
+      if (unlocked) navigation.view = "settings";
+    }
     if (!scopeInitialized && typeof next.active_project === "string") {
       entry.form.project = next.active_project;
       intake.project = next.active_project;
@@ -93,6 +109,7 @@
       scopeInitialized = true;
     }
     if (!wasUnlocked && unlocked && view === "unlock") await enterUnlocked();
+    if (view === "relay" && relayAvailable && !busy) await relay.load();
   }
 
   async function loadProjects() {
@@ -115,6 +132,7 @@
     feedback.notice = "";
     feedback.mutationNotice = "";
     clearSecrets();
+    if (view === "relay") relay.clearPrivate();
     if (view === "scanning") session.abandonPreview();
     intake.discardPlan();
     intake.outcome = null;
@@ -122,6 +140,7 @@
     if (next === "credentials") await inventory.loadCredentials();
     if (next === "add") await entry.loadPartitions(entry.form.project);
     if (next === "settings") await loadSettings();
+    if (next === "relay") await relay.load();
   }
 
   async function unlockVault(event) {
@@ -155,6 +174,44 @@
     vault = { ...vault, session_active: false };
     navigation.view = "unlock";
     feedback.message = "";
+  }
+
+  async function changePassword(event) {
+    event.preventDefault();
+    if (busy) return;
+    feedback.message = "";
+    feedback.notice = "";
+    const params = { current_password: passwordChange.current, new_password: passwordChange.next, confirm_password: passwordChange.confirmation };
+    clearSecrets();
+    if (!params.new_password || params.new_password !== params.confirm_password) {
+      feedback.message = "Passwords must match";
+      return;
+    }
+    const owner = session.begin();
+    const response = await request("change_master_password", params);
+    session.finish(owner);
+    if (!response.ok) {
+      if (response.error?.code === "busy") feedback.message = "Stop the WispKey proxy and MCP server, then try again.";
+      else failure(response);
+      if (response.error?.code === "timeout") await refreshStatus();
+      return;
+    }
+    const active = response.result.session_active;
+    if (typeof active !== "boolean" || response.result.protector_cleared !== true) {
+      await refreshStatus();
+      feedback.message = "Check whether the password changed before you retry.";
+      return;
+    }
+    if (!active) {
+      clearPrivateState();
+      vault = { ...vault, session_active: false };
+      navigation.view = "unlock";
+      feedback.notice = feedback.mutationNotice = "Password changed. Unlock with the new password.";
+      return;
+    }
+    if (view === "password") navigation.view = "settings";
+    feedback.notice = feedback.mutationNotice = "Vault password changed";
+    await refreshStatus();
   }
 
   async function loadSettings() {
@@ -192,6 +249,10 @@
     start: async (isAlive) => {
       await refreshStatus();
       if (!isAlive() || !unlocked) return;
+      if (requestedView === "intake" && relayAvailable && vault.relay_pending === true) {
+        await navigate("relay");
+        return;
+      }
       await loadScope();
       if (view === "credentials") await inventory.loadCredentials();
       if (view === "settings") await loadSettings();
@@ -231,7 +292,7 @@
     {/if}
     <span class="logo" role="img" aria-label="WispKey"><Icon name="key" /></span>
     <span class="spacer"></span>
-    <button class="lock-control" disabled={!unlocked || busy} aria-label={unlocked ? "Lock vault" : vault?.initialized === false ? "No vault" : "Vault locked"} onclick={lockVault}><Icon name={unlocked ? "unlock" : "lock"} />{vault?.initialized === false ? "No vault" : unlocked ? "Unlocked" : "Locked"}</button>
+    <button class="lock-control" class:unlocked disabled={!unlocked || busy} aria-label={unlocked ? "Lock vault" : vault?.initialized === false ? "No vault" : "Vault locked"} onclick={lockVault}><Icon name={unlocked ? "unlock" : "lock"} />{vault?.initialized === false ? "No vault" : unlocked ? "Unlocked" : "Locked"}</button>
     <button class="icon-button" aria-label="Settings" onclick={() => navigate("settings")}><Icon name="settings" /></button>
   </header>
   <section class="content" aria-busy={busy}>
@@ -239,11 +300,17 @@
       <div class="empty"><p>Connecting to vault</p><button onclick={refreshStatus}>Retry</button></div>
     {:else if view === "settings"}
       <h1>Settings</h1>
-      <label class="check"><input type="checkbox" bind:checked={startAtLogin} disabled={!autostartSupported} />Start at login</label>
+      <label class="check"><input type="checkbox" bind:checked={startAtLogin} disabled={!autostartSupported} /><span>Start at login</span></label>
       {#if !autostartSupported}<p class="muted">Start at login is not supported on this platform.</p>{/if}
+      {#if unlocked}<button class="text-button" onclick={() => navigate("password")}>Change vault password</button>{/if}
+      {#if relayAvailable}<button class="text-button" onclick={() => navigate("relay")}>Approvals</button>{/if}
       <div class="actions"><button onclick={() => navigate(unlocked ? "intake" : "unlock")}>Back</button><button class="primary" disabled={!autostartSupported} onclick={saveSettings}>Save</button></div>
     {:else if !unlocked}
       <Unlock {vault} {fields} {message} {busy} {unlockVault} />
+    {:else if view === "password"}
+      <ChangePassword {passwordChange} {busy} {changePassword} {navigate} />
+    {:else if view === "relay" && relayAvailable}
+      <Relay {relay} {busy} {navigate} />
     {:else if view === "add"}
       <AddCredential {entry} {projects} {busy} {feedback} {navigate} />
     {:else if view === "credentials"}

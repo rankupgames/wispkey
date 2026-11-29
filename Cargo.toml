@@ -1,6 +1,6 @@
 [package]
 name = "wispkey"
-version = "0.4.0"
+version = "0.8.0"
 default-run = "wispkey"
 edition = "2024"
 authors = ["Miguel A. Lopez <miguel@rankupgames.com>"]
@@ -45,6 +45,7 @@ clap = { version = "4", features = ["derive", "env"] }
 
 # Encryption
 ring = "0.17"
+hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "x25519", "aes", "getrandom"] }
 argon2 = { version = "0.5", features = ["std"] }
 
 # Database
