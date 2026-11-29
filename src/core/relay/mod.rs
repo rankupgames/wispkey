@@ -3,8 +3,8 @@
 //!
 //! The relay tables are created on first relay use with `IF NOT EXISTS`, so
 //! the vault schema version does not change and older clients ignore them.
-//! Full-vault backups exclude relay state: device keys are machine-bound and a
-//! restored vault must claim and pair again.
+//! Full-vault backups exclude relay state. A restored vault needs a signed
+//! transfer to take over an existing Cloud owner binding.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

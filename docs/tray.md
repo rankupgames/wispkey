@@ -150,6 +150,13 @@ OS dialog behavior, clipboard delivery or system-tray menu clicks.
 
 Windows owner IPC calls allow five seconds each for connection and request writing, then 30 seconds for the response. A timeout does not cancel admitted owner work; check the result before retrying. Timeout messages identify the phase and prior phase durations without request contents. Server logs include request-handling duration and success status. If a launcher captures stderr, it must continuously drain the pipe; an unread log pipe can stall request handling. The integration harness drains logs while retaining at most 256 KiB, and tests log pressure and concurrent clients without automatic retries.
 
+## Moving the relay owner
+
+Use signed transfer in the tray while both machines are available. Vault backups
+preserve credentials and omit the relay device keys. A restored vault on a new
+machine still needs the current owner's signature to take over the Cloud relay.
+Recovery after losing the current owner machine is a separate, unsupported flow.
+
 ## Desktop dry-run bundles
 
 A manual Release run with `dry_run=true` builds paired CLI and tray binaries for

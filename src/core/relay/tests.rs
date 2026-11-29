@@ -1620,6 +1620,44 @@ fn approved_pairing_binds_one_project_and_rejects_replay() {
     );
     assert_eq!(vault.relay_pairings().unwrap().len(), 1);
 
+    // A signed return transfer advances the generation. The owner must
+    // approve the requester again and the old decisions cannot carry over.
+    let mut next_context = context;
+    next_context.owner_generation = 3;
+    let next_intent = keys
+        .seal_pair_intent(
+            &device,
+            ORIGIN,
+            &next_context,
+            "default",
+            "synthetic laptop",
+        )
+        .unwrap();
+    let next = vault
+        .relay_open_pair_intent(ORIGIN, &next_context, next_intent.sealed(), at)
+        .unwrap();
+    let next_pairing = vault.relay_approve_pairing(&next, "default", at).unwrap();
+    assert_ne!(next_pairing.id, pairing.id);
+    assert_eq!(vault.relay_pairings().unwrap()[0].owner_generation, 3);
+    assert_eq!(vault.relay_pairings().unwrap().len(), 1);
+    assert_eq!(
+        rejected_reason(vault.relay_approve_pairing(&reopened, "default", at)),
+        "relay requester already paired"
+    );
+    assert_eq!(
+        vault.relay_authorize(&request, now()).unwrap().outcome,
+        RelayOutcome::Denied
+    );
+    let old_decisions: i64 = vault
+        .db
+        .query_row(
+            "SELECT count(*) FROM relay_decisions WHERE pairing_id = ?1",
+            [&pairing.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(old_decisions, 0);
+
     // A locked vault cannot approve or answer a fresh requester.
     let fresh = RequesterKeys::generate().unwrap();
     let (context, intent) = pair_intent(&device, &fresh, "req-synthetic-000004");

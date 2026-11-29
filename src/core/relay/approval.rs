@@ -157,8 +157,7 @@ pub(super) struct CredentialScope {
 }
 
 impl Vault {
-    /// Pairs the requester of an opened request. One pairing exists per
-    /// requester key; pairing again with the same key is rejected.
+    /// Pairs the requester of an opened request.
     pub fn relay_pair(
         &self,
         opened: &OpenedRelayRequest,
@@ -170,12 +169,16 @@ impl Vault {
         if !valid_text(label, 128) {
             return Err(rejected("relay pairing label invalid"));
         }
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let project_id = self.resolve_project_id(project)?;
-        self.relay_insert_pairing(opened.context(), opened.reply_key(), project_id, label)
+        let pairing =
+            self.relay_insert_pairing(opened.context(), opened.reply_key(), project_id, label)?;
+        tx.commit()?;
+        Ok(pairing)
     }
 
-    /// Inserts one active pairing. The unique requester key rejects a second
-    /// pairing for the same key, including after revocation.
+    /// Inserts an active pairing inside the caller's transaction. A fresh
+    /// owner generation can replace an older pairing for the same account.
     pub(super) fn relay_insert_pairing(
         &self,
         context: &RelayContext,
@@ -193,22 +196,36 @@ impl Vault {
             active: true,
             created_at: Utc::now().to_rfc3339(),
         };
-        self.db
-            .execute(
-                "INSERT INTO relay_pairings (id, account, owner_generation, requester_signing_key, reply_key, project_id, label, state, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8)",
-                params![
-                    pairing.id,
-                    pairing.account,
-                    pairing.owner_generation as i64,
-                    pairing.requester_signing_key,
-                    reply_key,
-                    pairing.project_id,
-                    pairing.label,
-                    pairing.created_at
-                ],
-            )
-            .map_err(|_| rejected("relay requester already paired"))?;
+        self.db.execute(
+            "DELETE FROM relay_pairings
+             WHERE requester_signing_key = ?1 AND account = ?2 AND owner_generation < ?3",
+            params![
+                pairing.requester_signing_key,
+                pairing.account,
+                pairing.owner_generation as i64
+            ],
+        )?;
+        let inserted = self.db.execute(
+            "INSERT INTO relay_pairings (
+                 id, account, owner_generation, requester_signing_key,
+                 reply_key, project_id, label, state, created_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8)
+             ON CONFLICT(requester_signing_key) DO NOTHING",
+            params![
+                pairing.id,
+                pairing.account,
+                pairing.owner_generation as i64,
+                pairing.requester_signing_key,
+                reply_key,
+                pairing.project_id,
+                pairing.label,
+                pairing.created_at
+            ],
+        )?;
+        if inserted == 0 {
+            return Err(rejected("relay requester already paired"));
+        }
         Ok(pairing)
     }
 
