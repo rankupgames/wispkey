@@ -7,6 +7,7 @@
       "permissions:\n  contents: read",
       "permissions:\n  contents: read",
       "permissions:\n  contents: read\n  id-token: write\n  attestations: write",
+      "permissions:\n  contents: read\n  id-token: write\n  attestations: write",
       "permissions:\n  contents: read",
       "permissions:\n  contents: write",
       "permissions:\n  contents: read",
@@ -16,6 +17,7 @@
       "env:\n  RUSTC_WRAPPER: ''\n  CARGO_TERM_COLOR: always\n  CARGO_INCREMENTAL: 0",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
+      "env:\n  TARGET: ${{ matrix.target }}\n  BINARY: wispkey${{ matrix.suffix }}\n  TRAY: wispkey-tray${{ matrix.suffix }}\n  ARCHIVE: wispkey-with-tray-${{ matrix.target }}.${{ matrix.extension }}\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}",
@@ -26,6 +28,8 @@
     "job_gates": [
       "    needs: verify",
       "    needs: [verify, build]",
+      "    needs: verify",
+      "    if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true }}",
       "    needs: [verify, smoke]",
       "    needs: [verify, smoke, homebrew-local]",
       "    needs: [verify, provenance]",
@@ -76,6 +80,24 @@
         "actions/download-artifact",
         [
           "with:\n  name: wispkey-${{ matrix.target }}\n  path: dist"
+        ]
+      ],
+      [
+        "actions/checkout",
+        [
+          "with:\n  persist-credentials: false"
+        ]
+      ],
+      [
+        "Swatinem/rust-cache",
+        [
+          "with:\n  shared-key: release-tray-${{ matrix.target }}"
+        ]
+      ],
+      [
+        "actions/upload-artifact",
+        [
+          "with:\n  name: desktop-tray-${{ matrix.target }}-${{ github.sha }}\n  path: |\n    dist/${{ env.ARCHIVE }}\n    dist/SHA256SUMS.txt\n  retention-days: 7\n  if-no-files-found: error"
         ]
       ],
       [
@@ -491,5 +513,37 @@
         ]
       ]
     ]
+  },
+  "jenkins.yml": {
+    "events": [
+      "on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]"
+    ],
+    "permissions": [
+      "permissions: {}"
+    ],
+    "environment": [
+      "env:\n  JENKINS_CI: |\n    {\n      \"schemaVersion\": 1,\n      \"project\": \"wispkey\",\n      \"lanes\": {\n        \"rust\": {\n          \"status\": \"jenkins/wispkey/rust\",\n          \"runner\": {\n            \"os\": \"linux\",\n            \"profile\": \"small-web\"\n          },\n          \"execution\": \"local-first\",\n          \"resources\": {\n            \"vcpus\": 8,\n            \"memoryMiB\": 16384,\n            \"diskGiB\": 40\n          },\n          \"pullRequests\": \"same-repository\",\n          \"timeoutMinutes\": 60,\n          \"command\": \"bash ci/jenkins/check.sh rust\",\n          \"cleanup\": \"\",\n          \"artifacts\": \"\"\n        },\n        \"tray\": {\n          \"status\": \"jenkins/wispkey/tray\",\n          \"runner\": {\n            \"os\": \"linux\",\n            \"profile\": \"small-web\"\n          },\n          \"execution\": \"local-first\",\n          \"resources\": {\n            \"vcpus\": 8,\n            \"memoryMiB\": 16384,\n            \"diskGiB\": 40\n          },\n          \"pullRequests\": \"same-repository\",\n          \"timeoutMinutes\": 60,\n          \"command\": \"bash ci/jenkins/check.sh tray\",\n          \"cleanup\": \"\",\n          \"artifacts\": \"\"\n        },\n        \"browser\": {\n          \"status\": \"jenkins/wispkey/browser\",\n          \"runner\": {\n            \"os\": \"linux\",\n            \"profile\": \"small-web\"\n          },\n          \"execution\": \"local-first\",\n          \"resources\": {\n            \"vcpus\": 8,\n            \"memoryMiB\": 16384,\n            \"diskGiB\": 40\n          },\n          \"pullRequests\": \"same-repository\",\n          \"timeoutMinutes\": 60,\n          \"command\": \"bash ci/jenkins/check.sh browser\",\n          \"cleanup\": \"\",\n          \"artifacts\": \"target/jenkins/artifacts/wispkey-browser-extensions.tar\"\n        },\n        \"postgres\": {\n          \"status\": \"jenkins/wispkey/postgres\",\n          \"runner\": {\n            \"os\": \"linux\",\n            \"profile\": \"default-4\"\n          },\n          \"execution\": \"jenkins-only\",\n          \"pullRequests\": \"same-repository\",\n          \"timeoutMinutes\": 60,\n          \"command\": \"bash ci/jenkins/check.sh postgres\",\n          \"cleanup\": \"\",\n          \"artifacts\": \"\"\n        },\n        \"cross-node\": {\n          \"status\": \"jenkins/wispkey/cross-node\",\n          \"runner\": {\n            \"os\": \"linux\",\n            \"profile\": \"default-4\"\n          },\n          \"execution\": \"jenkins-only\",\n          \"pullRequests\": \"same-repository\",\n          \"timeoutMinutes\": 60,\n          \"command\": \"bash ci/jenkins/check.sh cross-node\",\n          \"cleanup\": \"\",\n          \"artifacts\": \"\"\n        }\n      }\n    }"
+    ],
+    "job_gates": [
+      "    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository",
+      "    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository",
+      "    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository",
+      "    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository",
+      "    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+    ],
+    "action_inputs": []
+  },
+  "jenkins-submit.yml": {
+    "events": [
+      "on:\n  workflow_call:\n    inputs:\n      source-sha: {required: true, type: string}\n      branch: {required: true, type: string}\n      check-type: {required: true, type: string}\n      machine: {required: false, type: string, default: ''}\n      pr-number: {required: false, type: string, default: ''}\n    secrets:\n      JENKINS_TRIGGER_USER: {required: true}\n      JENKINS_TRIGGER_TOKEN: {required: true}\n      CF_ACCESS_CLIENT_ID: {required: true}\n      CF_ACCESS_CLIENT_SECRET: {required: true}"
+    ],
+    "permissions": [
+      "permissions: {}"
+    ],
+    "environment": [
+      "env:\n  JENKINS_URL: ${{ vars.HOMELAB_JENKINS_URL }}\n  JENKINS_USER: ${{ secrets.JENKINS_TRIGGER_USER }}\n  JENKINS_TOKEN: ${{ secrets.JENKINS_TRIGGER_TOKEN }}\n  CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}\n  CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}\n  REPOSITORY: ${{ github.repository }}\n  SOURCE_SHA: ${{ inputs.source-sha }}\n  SOURCE_BRANCH: ${{ inputs.branch }}\n  CHECK_TYPE: ${{ inputs.check-type }}\n  MACHINE_CONFIG: ${{ inputs.machine }}\n  PULL_REQUEST: ${{ inputs.pr-number }}"
+    ],
+    "job_gates": [],
+    "action_inputs": []
   }
 }

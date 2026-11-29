@@ -2,6 +2,8 @@
 
 The optional tray application is a desktop extension of the WispKey CLI. The CLI remains the shared core. The tray talks to the vault through authenticated, current-user-only owner IPC and never puts secrets on argv or in an unauthenticated localhost web form.
 
+Use **Settings → Approvals** to set the approval passphrase and connect the owner to Cloud. When a decision arrives and the popout is closed, the tray opens Approvals. The tray menu also shows **Review WispKey approvals** while a decision is pending.
+
 ## Quick start
 
 ```bash
@@ -147,6 +149,27 @@ OS dialog behavior, clipboard delivery or system-tray menu clicks.
 ## IPC troubleshooting
 
 Windows owner IPC calls allow five seconds each for connection and request writing, then 30 seconds for the response. A timeout does not cancel admitted owner work; check the result before retrying. Timeout messages identify the phase and prior phase durations without request contents. Server logs include request-handling duration and success status. If a launcher captures stderr, it must continuously drain the pipe; an unread log pipe can stall request handling. The integration harness drains logs while retaining at most 256 KiB, and tests log pressure and concurrent clients without automatic retries.
+
+## Desktop dry-run bundles
+
+A manual Release run with `dry_run=true` builds paired CLI and tray binaries for
+macOS Apple Silicon, macOS Intel, and Windows x64. The
+`desktop-tray-<target>-<commit>` run artifact contains the archive and
+`SHA256SUMS.txt` for seven days. The job rebuilds the embedded UI, tests the tray,
+checks the extracted binaries and `VERSION`, and attests the bundle. Both
+binaries must stay in the same directory so `wispkey tray` can find the GUI.
+
+For a Mac upgrade, select `aarch64-apple-darwin` on Apple Silicon or
+`x86_64-apple-darwin` on Intel. Verify the archive against the reviewed commit
+before replacing the installed pair:
+
+```sh
+gh attestation verify "$archive" --repo rankupgames/wispkey \
+  --signer-workflow rankupgames/wispkey/.github/workflows/release.yml \
+  --source-digest "$commit" --deny-self-hosted-runners
+```
+
+Tag runs publish the standalone CLI through the regular release workflow.
 
 ## Frontend build maintenance
 
