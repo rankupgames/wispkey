@@ -63,13 +63,27 @@ fn open(
     credential: &str,
     at: DateTime<Utc>,
 ) -> OpenedRelayRequest {
+    open_request(
+        vault,
+        device,
+        keys,
+        request_id,
+        &relay_request(credential),
+        at,
+    )
+}
+
+fn open_request(
+    vault: &Vault,
+    device: &RelayDevicePublic,
+    keys: &RequesterKeys,
+    request_id: &str,
+    request: &RelayRequest,
+    at: DateTime<Utc>,
+) -> OpenedRelayRequest {
     let context = context(keys, request_id, at);
     let sealed = keys
-        .seal_request(
-            &device.encryption_public_key,
-            &context,
-            &relay_request(credential),
-        )
+        .seal_request(&device.encryption_public_key, &context, request)
         .unwrap();
     vault
         .relay_open_request(&context, &sealed, now_ms(at))
@@ -820,12 +834,30 @@ fn prune_removes_stale_approval_metadata_only() {
 
 #[test]
 fn daily_relay_approval_covers_paired_requests_and_expires() {
-    if !isolated("daily_relay_approval_covers_paired_requests_and_expires") {
+    if !isolated_with(
+        "daily_relay_approval_covers_paired_requests_and_expires",
+        "0",
+    ) {
         return;
     }
     let (vault, device, keys, _) = session_paired();
     vault.relay_set_critical_passphrase(None, CRITICAL).unwrap();
-    let (critical, _) = authorize(&vault, &device, &keys, REQUEST_ID, "critical-key");
+    let mut critical_http = relay_request("critical-http");
+    critical_http.action = "http.get".into();
+    vault
+        .add_classified_credential(
+            AddCredentialRequest::new(
+                &critical_http.credential,
+                CredentialType::BearerToken,
+                "synthetic-critical-http-secret",
+            )
+            .hosts(Some("api.example.test"))
+            .project(Some("default")),
+            Some(AccessRing::Critical),
+        )
+        .unwrap();
+    let critical = open_request(&vault, &device, &keys, REQUEST_ID, &critical_http, now());
+    vault.relay_authorize(&critical, now()).unwrap();
     let (restricted, _) = authorize(
         &vault,
         &device,
@@ -840,7 +872,15 @@ fn daily_relay_approval_covers_paired_requests_and_expires() {
         "req-daily-changed",
         "restricted-key",
     );
+    let (changed_without_day, _) = authorize(
+        &vault,
+        &device,
+        &keys,
+        "req-daily-changed-inactive",
+        "restricted-key",
+    );
     let at = now();
+    let ledger = RelayDeliveryLedger::new(at);
     assert!(matches!(
         vault.relay_resolve_for_day(&critical, "wrong passphrase", at),
         Err(VaultError::AuthRejected(
@@ -860,6 +900,15 @@ fn daily_relay_approval_covers_paired_requests_and_expires() {
         .unwrap();
     assert_eq!(daily_start_events, 1);
     assert_eq!(
+        rejected_reason(vault.relay_prepare_http(&critical, &ledger, |_| Ok(()), at)),
+        "daily relay approval ended"
+    );
+    assert!(
+        vault
+            .relay_prepare_http_with_day(&critical, &ledger, |_| Ok(()), at, Some(&day))
+            .is_ok()
+    );
+    assert_eq!(
         vault
             .relay_authorize_with_day(&restricted, at, Some(&day))
             .unwrap()
@@ -867,6 +916,18 @@ fn daily_relay_approval_covers_paired_requests_and_expires() {
         RelayOutcome::Allowed
     );
     update_restricted(&vault, "changed synthetic credential");
+    assert_eq!(
+        vault
+            .relay_authorize(&changed_without_day, at)
+            .unwrap()
+            .reason,
+        "relay credential changed"
+    );
+    assert!(
+        vault
+            .relay_resolve(&changed_without_day, RelayResolution::AllowOnce, at)
+            .is_err()
+    );
     assert_eq!(
         vault
             .relay_authorize_with_day(&changed, at, Some(&day))
@@ -938,7 +999,33 @@ fn daily_relay_approval_covers_paired_requests_and_expires() {
         "requester not paired"
     );
     let expires_at = at + Duration::hours(24);
-    assert_eq!(day.expires_at(), expires_at);
+    assert_eq!(day.effective_deadline(None), expires_at);
+    let queued_at = expires_at - Duration::seconds(1);
+    let queued = open_request(
+        &vault,
+        &device,
+        &keys,
+        "req-daily-queued",
+        &critical_http,
+        queued_at,
+    );
+    assert_eq!(
+        vault
+            .relay_authorize_with_day(&queued, queued_at, Some(&day))
+            .unwrap()
+            .outcome,
+        RelayOutcome::Allowed
+    );
+    assert_eq!(
+        rejected_reason(vault.relay_prepare_http_with_day(
+            &queued,
+            &ledger,
+            |_| Ok(()),
+            expires_at,
+            Some(&day)
+        )),
+        "daily relay approval ended"
+    );
     let expired = open(
         &vault,
         &device,
@@ -975,6 +1062,26 @@ fn daily_relay_approval_covers_paired_requests_and_expires() {
     let fresh_day = vault
         .relay_resolve_for_day(&rotated, NEXT_CRITICAL, now())
         .unwrap();
+    assert_eq!(
+        rejected_reason(vault.relay_prepare_http_with_day(
+            &queued,
+            &ledger,
+            |_| Ok(()),
+            queued_at,
+            Some(&day)
+        )),
+        "daily relay approval ended"
+    );
+    assert_eq!(
+        rejected_reason(vault.relay_prepare_http_with_day(
+            &queued,
+            &ledger,
+            |_| Ok(()),
+            queued_at,
+            Some(&fresh_day)
+        )),
+        "relay credential changed"
+    );
     Vault::lock_session().unwrap();
     let mut reopened_vault = Vault::open().unwrap();
     reopened_vault.unlock(OLD).unwrap();
@@ -1235,14 +1342,7 @@ mod http {
         request_id: &str,
         request: RelayRequest,
     ) -> OpenedRelayRequest {
-        let at = now();
-        let context = context(keys, request_id, at);
-        let sealed = keys
-            .seal_request(&device.encryption_public_key, &context, &request)
-            .unwrap();
-        vault
-            .relay_open_request(&context, &sealed, now_ms(at))
-            .unwrap()
+        open_request(vault, device, keys, request_id, &request, now())
     }
 
     fn http_request(credential: &str, action: &str, target: &str) -> RelayRequest {
@@ -1267,7 +1367,7 @@ mod http {
         policy: &PolicyEngine,
         opened: &OpenedRelayRequest,
     ) -> &'static str {
-        match prepare_relay_http(vault, ledger, policy, opened, now()) {
+        match prepare_relay_http(vault, ledger, policy, opened, now(), None) {
             Err(RelayHttpReport::Refused { reason }) => reason,
             other => panic!("expected refusal, got {other:?}"),
         }
@@ -1347,7 +1447,8 @@ mod http {
             )
             .unwrap();
 
-        let prepared = prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now()).unwrap();
+        let prepared =
+            prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), None).unwrap();
         assert!(!format!("{prepared:?}").contains(SECRET));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1500,7 +1601,7 @@ mod http {
         let late =
             DateTime::from_timestamp_millis(expiring.context().expires_at_ms as i64).unwrap();
         assert!(matches!(
-            prepare_relay_http(&vault, &ledger, &policy, &expiring, late),
+            prepare_relay_http(&vault, &ledger, &policy, &expiring, late, None),
             Err(RelayHttpReport::Refused {
                 reason: "relay request expired"
             })
@@ -1575,7 +1676,7 @@ mod http {
             method: RelayHttpMethod::Head,
         };
         assert_eq!(check_relay_destination(&no_policy(), &destination), Ok(()));
-        assert!(prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now()).is_ok());
+        assert!(prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), None).is_ok());
     }
 }
 

@@ -11,7 +11,8 @@
 //! 2. In one immediate transaction with the session pinned: the request is
 //!    unexpired, the pairing is active for the account, owner generation,
 //!    requester key and reply key, and a recorded `allowed` decision exists
-//!    for the exact request digest.
+//!    for the exact request digest. A daily decision also requires its
+//!    original live owner grant.
 //! 3. The signed project and credential resolve inside the pairing project,
 //!    to the decision's credential id and revision, with a usable registry
 //!    lifecycle. Routine credentials need an unattended release. Restricted
@@ -38,7 +39,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use zeroize::Zeroizing;
 
-use super::approval::{expired, request_digest};
+use super::approval::{DAILY_REVISION_PREFIX, RelayApprovalDay, expired, request_digest};
 use super::envelope::{OpenedRelayRequest, RelayOutcome, RelayRequest};
 use super::rejected;
 use crate::core::access_ring::AccessRing;
@@ -227,6 +228,17 @@ impl Vault {
         check_destination: impl FnOnce(&RelayDestination<'_>) -> std::result::Result<(), &'static str>,
         now: DateTime<Utc>,
     ) -> Result<PreparedRelayHttp> {
+        self.relay_prepare_http_with_day(opened, ledger, check_destination, now, None)
+    }
+
+    pub(crate) fn relay_prepare_http_with_day(
+        &self,
+        opened: &OpenedRelayRequest,
+        ledger: &RelayDeliveryLedger,
+        check_destination: impl FnOnce(&RelayDestination<'_>) -> std::result::Result<(), &'static str>,
+        now: DateTime<Utc>,
+        day: Option<&RelayApprovalDay>,
+    ) -> Result<PreparedRelayHttp> {
         let request = opened.request();
         let method = RelayHttpMethod::from_action(&request.action)
             .ok_or(rejected("relay action unsupported"))?;
@@ -260,8 +272,26 @@ impl Vault {
         let scope = self
             .relay_credential_scope(opened, &pairing, now)?
             .map_err(rejected)?;
+        let revision = decision.revision.as_deref();
+        let bound_day =
+            if revision.is_some_and(|revision| revision.starts_with(DAILY_REVISION_PREFIX)) {
+                let day = day.ok_or(rejected("daily relay approval ended"))?;
+                if !day.active_for(
+                    self,
+                    &context.account,
+                    context.owner_generation,
+                    session.issued_at(),
+                    now.max(Utc::now()),
+                )? {
+                    return Err(rejected("daily relay approval ended"));
+                }
+                Some(day)
+            } else {
+                None
+            };
+        let expected_revision = bound_day.map(|day| day.bind_revision(&scope.revision));
         if decision.credential_id.as_deref() != Some(scope.id.as_str())
-            || decision.revision.as_deref() != Some(scope.revision.as_str())
+            || revision != Some(expected_revision.as_deref().unwrap_or(&scope.revision))
         {
             return Err(rejected("relay credential changed"));
         }
@@ -287,6 +317,9 @@ impl Vault {
             method,
         })
         .map_err(rejected)?;
+        if bound_day.is_some_and(|day| day.expired(now.max(Utc::now()))) {
+            return Err(rejected("daily relay approval ended"));
+        }
         let now_ms = u64::try_from(now.timestamp_millis()).unwrap_or(u64::MAX);
         ledger.claim(
             &pairing.id,
@@ -324,6 +357,9 @@ impl Vault {
             Some(&request.project),
         )?;
         session.validate(self)?;
+        if bound_day.is_some_and(|day| day.expired(now.max(Utc::now()))) {
+            return Err(rejected("daily relay approval ended"));
+        }
         tx.commit()?;
         Ok(PreparedRelayHttp {
             method,

@@ -381,12 +381,22 @@ fn is_timeout_expired_at(
     issued_at: DateTime<Utc>,
     timeout_minutes: i64,
 ) -> bool {
+    session_deadline(issued_at, timeout_minutes)
+        .map(|deadline| deadline.is_some_and(|expires_at| now >= expires_at))
+        .unwrap_or(true)
+}
+
+pub(super) fn session_deadline(
+    issued_at: DateTime<Utc>,
+    timeout_minutes: i64,
+) -> Result<Option<DateTime<Utc>>> {
     if timeout_minutes <= 0 {
-        return false;
+        return Ok(None);
     }
     chrono::Duration::try_minutes(timeout_minutes)
         .and_then(|duration| issued_at.checked_add_signed(duration))
-        .is_none_or(|expires_at| now >= expires_at)
+        .map(Some)
+        .ok_or(VaultError::InvalidSessionTimeout)
 }
 
 pub(super) fn validate_timeout_minutes(timeout_minutes: i64) -> Result<i64> {

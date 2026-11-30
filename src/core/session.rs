@@ -246,6 +246,13 @@ impl Vault {
         Ok((record.issued_at, record.timeout_minutes))
     }
 
+    pub(crate) fn session_deadline(
+        issued_at: DateTime<Utc>,
+        timeout_minutes: i64,
+    ) -> Result<Option<DateTime<Utc>>> {
+        super::session_store::session_deadline(issued_at, timeout_minutes)
+    }
+
     /// Status of a remembered OS or file protector, if any.
     #[must_use]
     pub fn protector_status() -> ProtectorStatus {

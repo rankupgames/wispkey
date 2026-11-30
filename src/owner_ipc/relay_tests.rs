@@ -325,6 +325,15 @@ fn daily_approval_admits_pending_relay_requests() {
         let stage = stage().unwrap();
         assert!(stage.approvals.is_empty());
         assert_eq!(stage.releases.len(), 2);
+        let (day, deadline) = active_approval_day(&fixture.vault, &stage, Utc::now())
+            .unwrap()
+            .unwrap();
+        let (issued_at, _) = Vault::session_metadata().unwrap();
+        assert_eq!(deadline, issued_at + chrono::Duration::minutes(30));
+        assert_eq!(
+            day.effective_deadline(Vault::session_deadline(issued_at, 0).unwrap()),
+            day.effective_deadline(None)
+        );
         let later = fixture.delivered("daily-next-critical", "critical-key");
         assert!(matches!(
             stage_delivered(
@@ -333,10 +342,27 @@ fn daily_approval_admits_pending_relay_requests() {
                 1,
                 &later,
                 Utc::now(),
-                stage.approval_day.as_ref()
+                Some(day)
             ),
             Staging::Release(_),
         ));
+    }
+    let pending = fixture.delivered("daily-session-refresh", "restricted-key");
+    let mut vault = Vault::open_with_session().unwrap();
+    vault.restore_or_refresh_session(Some(0)).unwrap();
+    {
+        let mut stage = stage().unwrap();
+        let staging = fixture.stage(&pending);
+        assert!(matches!(staging, Staging::Approval(_)));
+        apply_staging(&mut stage, pending.request.id, staging);
+        assert!(
+            active_approval_day(&vault, &stage, Utc::now())
+                .unwrap()
+                .is_none()
+        );
+        release_daily_pending(&vault, &mut stage, Utc::now());
+        assert_eq!(stage.approvals.len(), 1);
+        assert_eq!(stage.releases.len(), 2);
     }
     clear_relay();
     assert!(stage().unwrap().approval_day.is_none());

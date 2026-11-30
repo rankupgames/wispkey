@@ -28,9 +28,12 @@ use crate::core::{Result, Vault, VaultError};
 const CRITICAL_PASSPHRASE_SETTING: &str = "critical_passphrase_hash";
 const MIN_CRITICAL_PASSPHRASE_CHARS: usize = 12;
 const PENDING: &str = "needs_approval";
+const DAILY_APPROVAL_REASON: &str = "daily relay approval";
+pub(super) const DAILY_REVISION_PREFIX: &str = "daily:";
 
 /// In-memory proof of one passphrase check. It is never accepted from IPC.
 pub(crate) struct RelayApprovalDay {
+    id: Uuid,
     account: String,
     generation: u64,
     session_issued_at: DateTime<Utc>,
@@ -40,8 +43,17 @@ pub(crate) struct RelayApprovalDay {
 }
 
 impl RelayApprovalDay {
-    pub(crate) fn expires_at(&self) -> DateTime<Utc> {
-        self.expires_at
+    pub(crate) fn effective_deadline(
+        &self,
+        session_deadline: Option<DateTime<Utc>>,
+    ) -> DateTime<Utc> {
+        session_deadline.map_or(self.expires_at, |deadline| deadline.min(self.expires_at))
+    }
+
+    /// Bind a final decision to this live grant using the existing revision
+    /// field. Older clients reject the tagged value as a revision mismatch.
+    pub(super) fn bind_revision(&self, revision: &str) -> String {
+        format!("{DAILY_REVISION_PREFIX}{}:{revision}", self.id)
     }
 
     pub(crate) fn expired(&self, now: DateTime<Utc>) -> bool {
@@ -420,32 +432,58 @@ impl Vault {
         {
             return Err(rejected("relay request replayed"));
         }
-        let daily = day
-            .map(|day| {
-                day.active_for(
+        let active_day = match day {
+            Some(day)
+                if day.active_for(
                     self,
                     &context.account,
                     context.owner_generation,
                     session.issued_at(),
                     now,
-                )
-            })
-            .transpose()?
-            .unwrap_or(false);
-        let (mut result, scope) = self.relay_evaluate(opened, &pairing, now, daily)?;
-        if daily
-            && result.outcome == RelayOutcome::Allowed
-            && let Some(row) = &existing
-            && let Some(scope) = &scope
-            && (row.credential_id.as_deref() != Some(scope.id.as_str())
-                || row.revision.as_deref() != Some(scope.revision.as_str()))
-        {
-            result = decision(RelayOutcome::Denied, "relay credential changed");
-        }
-        let (credential_id, revision) = scope
-            .map(|scope| (Some(scope.id), Some(scope.revision)))
-            .unwrap_or_default();
-        let changed = if existing.is_none() {
+                )? =>
+            {
+                Some(day)
+            }
+            _ => None,
+        };
+        let (mut result, scope) =
+            self.relay_evaluate(opened, &pairing, now, active_day.is_some())?;
+        let grant = active_day.filter(|_| {
+            result.outcome == RelayOutcome::Allowed
+                && scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.ring != AccessRing::Routine)
+        });
+        let changed = if let Some(row) = existing {
+            if scope.as_ref().is_some_and(|scope| {
+                row.credential_id.as_deref() != Some(scope.id.as_str())
+                    || row.revision.as_deref() != Some(scope.revision.as_str())
+            }) {
+                result = decision(RelayOutcome::Denied, "relay credential changed");
+            }
+            if result.outcome == RelayOutcome::NeedsApproval {
+                session.validate(self)?;
+                return Ok(result);
+            }
+            self.relay_update_pending(
+                &pairing.id,
+                &context.client_request_id,
+                &digest,
+                result.outcome,
+                row.revision.as_deref(),
+                grant.filter(|_| result.outcome == RelayOutcome::Allowed),
+                now,
+            )?
+        } else {
+            let (credential_id, revision) = scope
+                .map(|scope| {
+                    let revision = match grant {
+                        Some(day) => day.bind_revision(&scope.revision),
+                        None => scope.revision,
+                    };
+                    (Some(scope.id), Some(revision))
+                })
+                .unwrap_or_default();
             self.db.execute(
                 "INSERT INTO relay_decisions (pairing_id, client_request_id, request_digest, outcome, credential_id, credential_revision, expires_at_ms, decided_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -459,16 +497,6 @@ impl Vault {
                     context.expires_at_ms as i64,
                     now.to_rfc3339()
                 ],
-            )?
-        } else {
-            self.relay_update_pending(
-                &pairing.id,
-                &context.client_request_id,
-                &digest,
-                result.outcome,
-                credential_id.as_deref(),
-                revision.as_deref(),
-                now,
             )?
         };
         if changed != 1 {
@@ -646,21 +674,10 @@ impl Vault {
                 _ => return Err(rejected("relay approval tier unsupported")),
             }
         };
-        let changed = self.relay_update_pending(
-            &pairing.id,
-            &context.client_request_id,
-            &digest,
-            result.outcome,
-            pending.credential_id.as_deref(),
-            pending.revision.as_deref(),
-            now,
-        )?;
-        if changed != 1 {
-            return Err(rejected("relay request replayed"));
-        }
         let day = verified_hash
             .filter(|_| start_day)
             .map(|hash| RelayApprovalDay {
+                id: Uuid::new_v4(),
                 account: context.account.clone(),
                 generation: context.owner_generation,
                 session_issued_at: session.issued_at(),
@@ -669,6 +686,18 @@ impl Vault {
                     + std::time::Duration::from_secs(MAX_RESTRICTED_WINDOW_SECONDS as u64),
                 passphrase_binding: ring::digest::digest(&ring::digest::SHA256, hash.as_bytes()),
             });
+        let changed = self.relay_update_pending(
+            &pairing.id,
+            &context.client_request_id,
+            &digest,
+            result.outcome,
+            pending.revision.as_deref(),
+            day.as_ref(),
+            now,
+        )?;
+        if changed != 1 {
+            return Err(rejected("relay request replayed"));
+        }
         if day.is_some() {
             crate::audit::try_log_event(
                 &self.db,
@@ -814,20 +843,22 @@ impl Vault {
         client_request_id: &str,
         digest: &str,
         outcome: RelayOutcome,
-        credential_id: Option<&str>,
         revision: Option<&str>,
+        day: Option<&RelayApprovalDay>,
         now: DateTime<Utc>,
     ) -> Result<usize> {
+        let daily_revision = day
+            .zip(revision)
+            .map(|(day, revision)| day.bind_revision(revision));
         Ok(self.db.execute(
-            "UPDATE relay_decisions SET outcome=?4, credential_id=?5, credential_revision=?6, decided_at=?7
-             WHERE pairing_id=?1 AND client_request_id=?2 AND request_digest=?3 AND outcome=?8",
+            "UPDATE relay_decisions SET outcome=?4, credential_revision=COALESCE(?5, credential_revision), decided_at=?6
+             WHERE pairing_id=?1 AND client_request_id=?2 AND request_digest=?3 AND outcome=?7",
             params![
                 pairing_id,
                 client_request_id,
                 digest,
                 outcome.as_str(),
-                credential_id,
-                revision,
+                daily_revision,
                 now.to_rfc3339(),
                 PENDING
             ],
@@ -951,7 +982,7 @@ impl Vault {
                 {
                     decision(RelayOutcome::Denied, "access ring denied")
                 } else if daily {
-                    decision(RelayOutcome::Allowed, "daily relay approval")
+                    decision(RelayOutcome::Allowed, DAILY_APPROVAL_REASON)
                 } else if self.db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM relay_approvals
                      WHERE pairing_id=?1 AND credential_id=?2 AND credential_revision=?3
@@ -972,9 +1003,7 @@ impl Vault {
                     decision(RelayOutcome::NeedsApproval, "restricted needs approval")
                 }
             }
-            AccessRing::Critical if daily => {
-                decision(RelayOutcome::Allowed, "daily relay approval")
-            }
+            AccessRing::Critical if daily => decision(RelayOutcome::Allowed, DAILY_APPROVAL_REASON),
             AccessRing::Critical => {
                 decision(RelayOutcome::NeedsApproval, "critical needs passphrase")
             }

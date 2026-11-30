@@ -106,7 +106,7 @@ struct Stage {
     sign_in_running: bool,
     sign_in_failure: Option<&'static str>,
     approvals: BTreeMap<String, Staged>,
-    approval_day: Option<RelayApprovalDay>,
+    approval_day: Option<Arc<RelayApprovalDay>>,
     pairings: BTreeMap<String, StagedPairing>,
     unavailable: BTreeMap<String, Unavailable>,
     completions: VecDeque<Completion>,
@@ -256,21 +256,10 @@ pub(super) fn status() -> Result<Value, Value> {
             session.account_id.as_deref() == Some(owner.account.as_str())
                 && session.api_origin.as_deref() == Some(owner.origin.as_str())
         });
-    let approval_day_expires_at = if owner_signed_in
-        && let Some(owner) = stage.owner.as_ref()
-        && let Some(day) = stage.approval_day.as_ref()
-        && let Ok((issued_at, _)) = Vault::session_metadata()
-        && day
-            .active_for(
-                &vault,
-                &owner.account,
-                owner.generation,
-                issued_at,
-                Utc::now(),
-            )
+    let approval_day_expires_at = if owner_signed_in {
+        active_approval_day(&vault, &stage, Utc::now())
             .map_err(relay_error)?
-    {
-        Some(day.expires_at().to_rfc3339())
+            .map(|(_, expires_at)| expires_at.to_rfc3339())
     } else {
         None
     };
@@ -451,19 +440,39 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
         push_release(&mut stage, staged);
     }
     if let Some(day) = day {
-        stage.approval_day = Some(day);
+        stage.approval_day = Some(Arc::new(day));
         release_daily_pending(&vault, &mut stage, Utc::now());
     }
     Ok(json!({ "accepted": true }))
 }
 
-fn release_daily_pending(vault: &Vault, stage: &mut Stage, now: DateTime<Utc>) {
-    let Some(day) = stage.approval_day.as_ref() else {
-        return;
+fn active_approval_day<'a>(
+    vault: &Vault,
+    stage: &'a Stage,
+    now: DateTime<Utc>,
+) -> crate::core::Result<Option<(&'a RelayApprovalDay, DateTime<Utc>)>> {
+    let (Some(owner), Some(day)) = (stage.owner.as_ref(), stage.approval_day.as_deref()) else {
+        return Ok(None);
     };
+    let Ok((issued_at, timeout)) = Vault::session_metadata() else {
+        return Ok(None);
+    };
+    let deadline = day.effective_deadline(Vault::session_deadline(issued_at, timeout)?);
+    if now >= deadline
+        || !day.active_for(vault, &owner.account, owner.generation, issued_at, now)?
+    {
+        return Ok(None);
+    }
+    Ok(Some((day, deadline)))
+}
+
+fn release_daily_pending(vault: &Vault, stage: &mut Stage, now: DateTime<Utc>) {
     if stage.releases_fenced() {
         return;
     }
+    let Ok(Some((day, _))) = active_approval_day(vault, stage, now) else {
+        return;
+    };
     let decisions: Vec<_> = stage
         .approvals
         .iter()
@@ -1034,8 +1043,17 @@ async fn execute_release(
         return Some(failed(&staged.request_id, staged));
     };
     policy.reload();
+    let day = stage().ok()?.approval_day.clone();
     let prepared = Vault::open_with_session().ok().and_then(|vault| {
-        prepare_relay_http(&vault, ledger, policy, &staged.opened, Utc::now()).ok()
+        prepare_relay_http(
+            &vault,
+            ledger,
+            policy,
+            &staged.opened,
+            Utc::now(),
+            day.as_deref(),
+        )
+        .ok()
     });
     let Some(prepared) = prepared else {
         return Some(failed(&staged.request_id, staged));
@@ -1119,7 +1137,7 @@ async fn poll_inbox() {
             inbox.generation,
             &delivered,
             now,
-            stage.approval_day.as_ref(),
+            stage.approval_day.as_deref(),
         );
         apply_staging(&mut stage, delivered.request.id, staging);
     }
