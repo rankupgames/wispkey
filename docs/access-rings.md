@@ -30,6 +30,7 @@ in `vault_meta`. A missing or other policy version denies every release.
 | Webhook signature verification | Unattended | `routine` |
 | Auth bundle resolution | Unattended | `routine` |
 | Owner egress: `exec`, `run`, `inject`, worktree environments | Unattended | `routine` |
+| Local `exec --approve --stdin` in the tray | One decision per command within 24 hours of tray password unlock | `restricted` |
 | Browser fill after Windows Hello or Touch ID | Owner approved | `routine`, `restricted` |
 | One-use operation grant after the owner password | Owner approved | `routine`, `restricted` |
 | Cloud relay to an approved HTTPS destination | Paired device with tier-specific or active daily approval | `routine`, `restricted`, `critical` |

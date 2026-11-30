@@ -39,13 +39,13 @@ impl Vault {
         let binding = self.operation_session_binding_from_record(store.load_locked()?)?;
         if binding.revision != revision {
             return Err(VaultError::AuthRejected(
-                "owner session changed after import review",
+                "owner session changed before credential use",
             ));
         }
         let result = action()?;
         if self.operation_session_binding_from_record(store.load_locked()?)? != binding {
             return Err(VaultError::AuthRejected(
-                "owner session changed during import",
+                "owner session changed during credential use",
             ));
         }
         transaction.commit()?;
@@ -57,6 +57,17 @@ impl Vault {
     /// replacement in another process must invalidate an outstanding grant.
     pub(crate) fn operation_session_binding(&self) -> Result<OperationSessionBinding> {
         self.operation_session_binding_from_record(session_store().load()?)
+    }
+
+    pub(crate) fn bind_issued_operation_session(
+        &self,
+        issued_at: DateTime<Utc>,
+    ) -> Result<OperationSessionBinding> {
+        let record = session_store().load()?;
+        if record.issued_at != issued_at {
+            return Err(VaultError::SessionInvalid);
+        }
+        self.operation_session_binding_from_record(record)
     }
 
     pub(super) fn operation_session_binding_from_record(

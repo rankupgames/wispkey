@@ -155,6 +155,10 @@ struct ExecArgs {
     #[arg(long)]
     askpass: bool,
 
+    /// Request fresh approval in the tray for a restricted credential
+    #[arg(long, requires = "stdin_channel", conflicts_with_all = ["env_vars", "askpass"])]
+    approve: bool,
+
     /// Child command and arguments after --
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
@@ -1520,6 +1524,7 @@ async fn dispatch(command: Commands) {
             stdin_channel,
             env_vars,
             askpass,
+            approve,
             command,
         }) => {
             cli::handle_exec(cli::ExecArgs {
@@ -1528,6 +1533,7 @@ async fn dispatch(command: Commands) {
                 stdin: stdin_channel,
                 env: &env_vars,
                 askpass,
+                approve,
                 command: &command,
             })
             .await;

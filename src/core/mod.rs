@@ -985,7 +985,7 @@ impl Vault {
         project_name: &str,
         name: &str,
     ) -> Result<String> {
-        self.decrypt_credential_for_use(project_name, name, false, false)
+        self.decrypt_credential_for_use(project_name, name, false, None)
     }
 
     pub(crate) fn decrypt_credential_for_delegated_use(
@@ -993,7 +993,7 @@ impl Vault {
         project_name: &str,
         name: &str,
     ) -> Result<String> {
-        self.decrypt_credential_for_use(project_name, name, true, false)
+        self.decrypt_credential_for_use(project_name, name, true, None)
     }
 
     /// Owner CLI plaintext egress (exec, run, inject). A cached unlock is not
@@ -1003,7 +1003,40 @@ impl Vault {
         project_name: &str,
         name: &str,
     ) -> Result<String> {
-        self.decrypt_credential_for_use(project_name, name, false, true)
+        self.decrypt_credential_for_use(
+            project_name,
+            name,
+            false,
+            Some(access_ring::RingRelease::Unattended),
+        )
+    }
+
+    pub(crate) fn decrypt_credential_for_approved_exec(
+        &self,
+        project: &str,
+        name: &str,
+        expected_id: &str,
+        revision: DateTime<Utc>,
+        session: &str,
+    ) -> Result<String> {
+        self.with_current_operation_session(session, || {
+            let credential = self.get_credential_in_project(project, name)?;
+            if credential.id != expected_id
+                || credential.updated_at != revision
+                || self.access_ring_in_project(project, name)?
+                    != access_ring::AccessRing::Restricted
+            {
+                return Err(VaultError::AuthRejected(
+                    "credential changed after command approval",
+                ));
+            }
+            self.decrypt_credential_for_use(
+                project,
+                name,
+                false,
+                Some(access_ring::RingRelease::OwnerApproved),
+            )
+        })
     }
 
     fn decrypt_credential_for_use(
@@ -1011,7 +1044,7 @@ impl Vault {
         project_name: &str,
         name: &str,
         delegated: bool,
-        owner_egress: bool,
+        release: Option<access_ring::RingRelease>,
     ) -> Result<String> {
         let transaction = if self.db.is_autocommit() {
             Some(self.db.unchecked_transaction()?)
@@ -1021,8 +1054,8 @@ impl Vault {
         let credential = self.get_credential_in_project(project_name, name)?;
         let ensure_release = || -> Result<()> {
             self.ensure_auth_usable(&credential.id, delegated, None)?;
-            if owner_egress {
-                self.ensure_access_ring(&credential.id, access_ring::RingRelease::Unattended)?;
+            if let Some(release) = release {
+                self.ensure_access_ring(&credential.id, release)?;
             }
             Ok(())
         };

@@ -9,6 +9,7 @@ const scope = "synthetic-project";
 async function fixture(page, view = "intake", options = {}) {
   await page.addInitScript(({ view, options }) => {
     window.__WISPKEY_VIEW = view;
+    window.__wispkeyPreload = options.preload === true;
     window.calls = [];
     window.heldReplies = [];
     window.releaseReply = (method, index = 0) => {
@@ -19,10 +20,13 @@ async function fixture(page, view = "intake", options = {}) {
       window.__wispkeyResolve(reply.id, reply.response);
     };
     window.fixtureRelay = options.relay || {};
+    const localRequests = options.localRequests || [];
+    let localApprovalsReady = false;
     window.fixtureState = {
       initialized: options.initialized !== false,
       session_active: !["unlock"].includes(view),
       active_project: "synthetic-project",
+      exec_approval_pending: localRequests.length > 0,
       ...options.status,
     };
     window.ipc = { postMessage(raw) {
@@ -37,10 +41,19 @@ async function fixture(page, view = "intake", options = {}) {
       else if (method === "unlock" || method === "initialize") {
         window.fixtureState.initialized = true;
         window.fixtureState.session_active = true;
+        localApprovalsReady = method === "unlock";
         result = { initialized: true, session_active: true };
       } else if (method === "lock") {
         window.fixtureState.session_active = false;
+        localApprovalsReady = false;
         result = { session_active: false };
+      } else if (method === "exec_approval_list") {
+        result = { ready: localApprovalsReady, approvals: localRequests };
+      } else if (method === "exec_approval_decide") {
+        const index = localRequests.findIndex((item) => item.id === request.params.id);
+        if (index >= 0) localRequests.splice(index, 1);
+        window.fixtureState.exec_approval_pending = localRequests.length > 0;
+        result = { accepted: true };
       } else if (method === "list_projects") result = { projects: options.projects || [{ name: "synthetic-project", active: true }] };
       else if (method === "list_partitions") result = { partitions: [{ name: "default" }] };
       else if (method === "list_credentials") result = { credentials: (options.credentials || []).filter((credential) => request.params.all_projects || credential.project === request.params.project) };
@@ -120,6 +133,39 @@ test("embedded vault unlock works without a secure web origin", async ({ page })
   await page.getByRole("button", { name: "Unlock", exact: true }).click();
   await expect(page.getByRole("button", { name: "Lock vault", exact: true })).toBeVisible();
   expect(await operations(page, "unlock")).toHaveLength(1);
+});
+
+test("one tray unlock allows separate local command decisions without another password", async ({ page }) => {
+  const localRequests = ["first", "second"].map((id) => ({
+    id, project: scope, credential: "restricted-fixture", command: ["/fixture/bin/task", id], directory: "/fixture",
+  }));
+  await fixture(page, "unlock", { localRequests });
+  await page.getByLabel("Master password", { exact: true }).fill("synthetic-master-password");
+  await page.getByRole("button", { name: "Unlock", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Approve local command" })).toBeVisible();
+  await expect(page.getByLabel(/password/i)).toHaveCount(0);
+  await page.getByRole("button", { name: "Approve once" }).click();
+  await expect(page.locator("pre")).toContainText('"second"');
+  await page.getByRole("button", { name: "Deny", exact: true }).click();
+  await expect(page.getByText("No pending local commands")).toBeVisible();
+  expect((await operations(page, "exec_approval_decide")).map(({ params }) => params)).toEqual([
+    { id: "first", decision: "allow" }, { id: "second", decision: "deny" },
+  ]);
+  expect(await operations(page, "unlock")).toHaveLength(1);
+});
+
+test("the preloaded tray waits for its first open before asking for vault state", async ({ page }) => {
+  await fixture(page, "intake", { preload: true });
+  await expect(page.locator("#app")).toBeEmpty();
+  expect(await operations(page, "status")).toHaveLength(0);
+  await page.evaluate(() => {
+    window.__wispkeyOpened = true;
+    window.dispatchEvent(new Event("wispkey-open"));
+    window.dispatchEvent(new Event("wispkey-open"));
+  });
+  await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
+  await expect(page.locator("main")).toHaveCount(1);
+  expect(await operations(page, "status")).toHaveLength(1);
 });
 
 test("dropzone reveals integrated actions for keyboard and hover without changing height", async ({ page }) => {

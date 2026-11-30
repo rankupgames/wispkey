@@ -22,6 +22,8 @@
   const feedback = $state({ message: "", notice: "", mutationNotice: "" });
   const fields = $state({ password: "", confirmation: "", revealPassword: false, remember: false });
   const passwordChange = $state({ current: "", next: "", confirmation: "" });
+  let execApproval = $state(null);
+  let execApprovalReady = $state(false);
   const session = createSession({ request, cancelPending });
   const entry = createCredentialEntry({ session, request, feedback, fail: failure, loadProjects, requestedView });
   const inventory = createInventory({ session, request, feedback, fail: failure, isUnlocked: () => unlocked });
@@ -61,6 +63,8 @@
     if (view === "scanning") session.abandonPreview();
     inventory.clearPrivate();
     relay.clearPrivate();
+    execApproval = null;
+    execApprovalReady = false;
     menuOpen = false;
   }
 
@@ -110,7 +114,47 @@
       scopeInitialized = true;
     }
     if (!wasUnlocked && unlocked && view === "unlock") await enterUnlocked();
+    if (unlocked && !busy && view === "intake" && next.exec_approval_pending === true) {
+      await navigate("exec_approval");
+    } else if (unlocked && !busy && view === "exec_approval") {
+      await loadExecApproval();
+    }
     if (view === "relay" && relayAvailable && !busy) await relay.load();
+  }
+
+  async function loadExecApproval() {
+    const epoch = session.generation;
+    const response = await request("exec_approval_list");
+    if (epoch !== session.generation || view !== "exec_approval") return;
+    if (!response.ok) { failure(response); return; }
+    const items = response.result.approvals;
+    if (!Array.isArray(items)) { feedback.message = "Invalid command approval list"; return; }
+    const next = items.find((item) => item?.id === execApproval?.id) ?? items[0] ?? null;
+    if (next && (typeof next.id !== "string" || typeof next.project !== "string" ||
+        typeof next.credential !== "string" || typeof next.directory !== "string" ||
+        !Array.isArray(next.command) || !next.command.every((arg) => typeof arg === "string"))) {
+      feedback.message = "Invalid command approval"; return;
+    }
+    execApproval = next;
+    execApprovalReady = response.result.ready === true;
+  }
+
+  function commandText(value) {
+    return JSON.stringify(value, null, 2).replace(/[\u202a-\u202e\u2066-\u2069]/g,
+      (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
+  }
+
+  async function decideExec(decision) {
+    if (busy || !execApproval || !execApprovalReady) return;
+    session.invalidate();
+    const owner = session.begin();
+    const epoch = session.generation;
+    const response = await request("exec_approval_decide", { id: execApproval.id, decision });
+    session.finish(owner);
+    if (epoch !== session.generation) return;
+    if (!response.ok) failure(response);
+    else feedback.notice = decision === "allow" ? "Command approved" : "Command denied";
+    await loadExecApproval();
   }
 
   async function loadProjects() {
@@ -142,6 +186,7 @@
     if (next === "add") await entry.loadPartitions(entry.form.project);
     if (next === "settings") await loadSettings();
     if (next === "relay") await relay.load();
+    if (next === "exec_approval") await loadExecApproval();
   }
 
   async function unlockVault(event) {
@@ -255,7 +300,7 @@
     root,
     start: async (isAlive) => {
       await refreshStatus();
-      if (!isAlive() || !unlocked) return;
+      if (!isAlive() || !unlocked || view === "exec_approval") return;
       if (requestedView === "intake" && relayAvailable && vault.relay_pending === true) {
         await navigate("relay");
         return;
@@ -312,11 +357,34 @@
       <button class="text-button" onclick={openUpdateDownloads}>Download main builds</button>
       {#if unlocked}<button class="text-button" onclick={() => navigate("password")}>Change vault password</button>{/if}
       {#if relayAvailable}<button class="text-button" onclick={() => navigate("relay")}>Approvals</button>{/if}
+      {#if unlocked && vault.exec_approval_pending === true}<button class="text-button" onclick={() => navigate("exec_approval")}>Local command approval</button>{/if}
       <div class="actions"><button onclick={() => navigate(unlocked ? "intake" : "unlock")}>Back</button><button class="primary" disabled={!autostartSupported} onclick={saveSettings}>Save</button></div>
-    {:else if !unlocked}
+    {:else if !unlocked || view === "unlock"}
       <Unlock {vault} {fields} {message} {busy} {unlockVault} />
     {:else if view === "password"}
       <ChangePassword {passwordChange} {busy} {changePassword} {navigate} />
+    {:else if view === "exec_approval"}
+      <h1>Approve local command</h1>
+      {#if execApproval}
+        <p>{execApproval.project} / {execApproval.credential}</p>
+        <pre style="white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12rem; overflow: auto">{commandText(execApproval.command)}</pre>
+        <p>Working directory {commandText(execApproval.directory)}</p>
+        <p>WispKey sends the saved credential to this command's standard input.</p>
+        {#if execApprovalReady}
+          <div class="actions">
+            <button type="button" disabled={busy} onclick={() => decideExec("deny")}>Deny</button>
+            <button class="primary" type="button" disabled={busy} onclick={() => decideExec("allow")}>Approve once</button>
+          </div>
+        {:else}
+          <div class="actions">
+            <button type="button" onclick={() => navigate("intake")}>Back</button>
+            <button class="primary" type="button" disabled={busy} onclick={() => navigate("unlock")}>Unlock approvals</button>
+          </div>
+        {/if}
+      {:else}
+        <p>No pending local commands</p>
+        <div class="actions"><button onclick={() => navigate("intake")}>Back</button></div>
+      {/if}
     {:else if view === "relay" && relayAvailable}
       <Relay {relay} {busy} {navigate} />
     {:else if view === "add"}
@@ -326,7 +394,7 @@
     {:else}
       <Intake {intake} {view} {dragging} {busy} {navigate} />
     {/if}
-    {#if message && (unlocked || view === "settings" || !vault)}<p class="error-text feedback" role="alert">{message}</p>{/if}
+    {#if message && ((unlocked && view !== "unlock") || view === "settings" || !vault)}<p class="error-text feedback" role="alert">{message}</p>{/if}
     {#if notice}<p class="feedback" role="status">{notice}</p>{/if}
   </section>
   <datalist id="projects">{#each projects as item}<option value={item.name}></option>{/each}</datalist>

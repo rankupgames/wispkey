@@ -278,6 +278,8 @@ fn owner_method_allowed(method: &str) -> bool {
             | "get_settings"
             | "set_settings"
             | "change_master_password"
+            | "exec_approval_list"
+            | "exec_approval_decide"
             | "relay_status"
             | "relay_list_approvals"
             | "relay_set_approval_passphrase"

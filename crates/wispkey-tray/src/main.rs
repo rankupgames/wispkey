@@ -25,7 +25,7 @@ use bridge::RendererBridge;
 use owner_client::{OwnerClient, wait_for_owner_endpoint};
 #[cfg(target_os = "macos")]
 use popout::macos_application_menu;
-use popout::{Anchor, Popout, dismiss, open_popout, tray_icon_image};
+use popout::{Anchor, Popout, dismiss, open_popout, prepare_popout, tray_icon_image};
 
 enum UserEvent {
     Menu(MenuId),
@@ -42,7 +42,9 @@ enum UserEvent {
         activity: u64,
     },
     MenuLock(Value),
-    RelayPending(bool),
+    ApprovalPending(bool),
+    #[cfg(target_os = "macos")]
+    WebviewLoaded(WindowId),
     Files {
         window_id: WindowId,
         paths: Vec<PathBuf>,
@@ -64,8 +66,8 @@ fn main() {
                 .add_directive("wispkey=info".parse().expect("static directive")),
         )
         .init();
-    if !wait_for_owner_endpoint() {
-        eprintln!("Error: owner IPC is unavailable; start it with `wispkey tray`");
+    if let Err(error) = wait_for_owner_endpoint() {
+        eprintln!("Error: {error}");
         std::process::exit(1);
     }
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -108,6 +110,8 @@ fn main() {
         .build()
         .expect("tray icon");
     let mut popout: Option<Popout> = None;
+    let mut prepared = None;
+    let mut prepare_on_idle = true;
     let mut keepalive: Option<Window> = None;
     let mut bridge = RendererBridge::default();
     let mut anchor = None;
@@ -125,6 +129,13 @@ fn main() {
                         .expect("keepalive window"),
                 );
             }
+            Event::MainEventsCleared
+                if cfg!(target_os = "macos") && popout.is_none() && prepare_on_idle =>
+            {
+                // Load the embedded page while idle. It remains unmounted until opened.
+                prepare_on_idle = false;
+                prepared = prepare_popout(target, &proxy);
+            }
             Event::UserEvent(UserEvent::Tray(TrayIconEvent::Click {
                 rect,
                 button: MouseButton::Left,
@@ -135,13 +146,13 @@ fn main() {
                 if popout.is_some() {
                     dismiss(&mut popout, &owner);
                 } else {
-                    popout = open_popout(target, &proxy, anchor);
+                    popout = open_popout(target, &proxy, anchor, &mut prepared);
                 }
             }
             Event::UserEvent(UserEvent::Menu(id)) if id == open_id => {
                 if popout.is_none() {
                     anchor = tray.rect().map(Anchor::from).or(anchor);
-                    popout = open_popout(target, &proxy, anchor);
+                    popout = open_popout(target, &proxy, anchor, &mut prepared);
                 }
                 if let Some(dialog) = &popout {
                     dialog.focus();
@@ -185,7 +196,7 @@ fn main() {
                     "WispKey: lock failed; check the vault and retry"
                 }));
             }
-            Event::UserEvent(UserEvent::RelayPending(pending)) => {
+            Event::UserEvent(UserEvent::ApprovalPending(pending)) => {
                 open.set_text(if pending {
                     "Review WispKey approvals"
                 } else {
@@ -193,7 +204,13 @@ fn main() {
                 });
                 if pending && popout.is_none() {
                     anchor = tray.rect().map(Anchor::from).or(anchor);
-                    popout = open_popout(target, &proxy, anchor);
+                    popout = open_popout(target, &proxy, anchor, &mut prepared);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(UserEvent::WebviewLoaded(window_id)) => {
+                if let Some(dialog) = popout.as_ref().filter(|dialog| dialog.id() == window_id) {
+                    dialog.notify_opened();
                 }
             }
             Event::UserEvent(UserEvent::Response {
@@ -247,6 +264,9 @@ fn main() {
                 }
             }
             _ => {}
+        }
+        if popout.is_some() {
+            prepare_on_idle = true;
         }
     });
 }

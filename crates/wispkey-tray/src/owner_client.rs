@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tao::event_loop::EventLoopProxy;
 use tao::window::WindowId;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::UserEvent;
 
@@ -38,17 +38,25 @@ impl OwnerClient {
         let (jobs, receiver) = mpsc::sync_channel::<OwnerJob>(16);
         std::thread::spawn(move || {
             let mut pending = false;
+            let mut approval = None;
             loop {
                 let job = match receiver.recv_timeout(APPROVAL_POLL) {
                     Ok(job) => job,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         let response = call_owner(json!({"method":"status"}), APPROVAL_TIMEOUT);
-                        if let Some(next) = response["result"]["relay_pending"].as_bool()
-                            && next != pending
-                        {
+                        let result = &response["result"];
+                        if response["ok"] == true && result["session_active"] != true {
+                            approval = None;
+                        }
+                        let next = result["relay_pending"] == true
+                            || result["exec_approval_pending"] == true;
+                        if response["ok"] == true && next != pending {
                             pending = next;
-                            if proxy.send_event(UserEvent::RelayPending(pending)).is_err() {
+                            if proxy
+                                .send_event(UserEvent::ApprovalPending(pending))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -56,7 +64,7 @@ impl OwnerClient {
                     }
                 };
                 let id = job.request.get("id").cloned().unwrap_or(Value::Null);
-                let response = dispatch_owner(job.request, job.deadline);
+                let response = dispatch_owner(job.request, job.deadline, &mut approval);
                 let event = match job.destination {
                     ResponseDestination::MenuLock => UserEvent::MenuLock(response),
                     ResponseDestination::Renderer => UserEvent::Response {
@@ -114,7 +122,11 @@ impl OwnerClient {
     }
 }
 
-fn dispatch_owner(mut request: Value, deadline: Instant) -> Value {
+fn dispatch_owner(
+    mut request: Value,
+    deadline: Instant,
+    approval: &mut Option<Zeroizing<String>>,
+) -> Value {
     if Instant::now() >= deadline {
         clear_json(&mut request);
         return failure(
@@ -122,7 +134,40 @@ fn dispatch_owner(mut request: Value, deadline: Instant) -> Value {
             "operation expired before starting; no request was sent",
         );
     }
-    call_owner(request, Duration::from_secs(30))
+    let method = request["method"].as_str().unwrap_or("");
+    let unlocking = method == "unlock";
+    let local_decision = matches!(method, "exec_approval_list" | "exec_approval_decide");
+    let reset = matches!(method, "lock" | "change_master_password");
+    if unlocking || local_decision {
+        let Some(params) = request["params"].as_object_mut() else {
+            clear_json(&mut request);
+            return failure("invalid_input", "desktop action requires an object");
+        };
+        if unlocking {
+            params.insert("local_approvals".to_owned(), Value::Bool(true));
+        } else {
+            let mut caller_value = params.remove("approval").unwrap_or(Value::Null);
+            clear_json(&mut caller_value);
+            if let Some(capability) = approval {
+                params.insert("approval".to_owned(), json!(capability.as_str()));
+            }
+        }
+    }
+
+    let mut response = call_owner(request, Duration::from_secs(30));
+    if unlocking && response["ok"] == true {
+        // The renderer supplies the password, but never receives this capability.
+        *approval = match response["result"]
+            .as_object_mut()
+            .and_then(|result| result.remove("exec_approval_capability"))
+        {
+            Some(Value::String(capability)) => Some(Zeroizing::new(capability)),
+            _ => None,
+        };
+    } else if reset && response["ok"] == true {
+        *approval = None;
+    }
+    response
 }
 
 fn call_owner(request: Value, timeout: Duration) -> Value {
@@ -147,7 +192,7 @@ fn call_owner(request: Value, timeout: Duration) -> Value {
         })
 }
 
-pub(super) fn wait_for_owner_endpoint() -> bool {
+pub(super) fn wait_for_owner_endpoint() -> Result<(), &'static str> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -156,10 +201,14 @@ pub(super) fn wait_for_owner_endpoint() -> bool {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if wispkey::owner_ipc::is_live().await {
-                return true;
+                return if wispkey::owner_ipc::desktop_build_matches().await {
+                    Ok(())
+                } else {
+                    Err("Restart WispKey with the CLI and tray from the same build")
+                };
             }
             if tokio::time::Instant::now() >= deadline {
-                return false;
+                return Err("Owner IPC is unavailable. Start it with `wispkey tray`");
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -188,6 +237,7 @@ mod tests {
         let response = dispatch_owner(
             json!({"method":"synthetic_expired", "params":{"value":"synthetic-secret"}}),
             Instant::now(),
+            &mut None,
         );
         assert_eq!(response["ok"], false);
         assert_eq!(response["error"]["code"], "timeout");
