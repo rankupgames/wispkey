@@ -20,6 +20,10 @@ pub(crate) struct SessionPin {
 }
 
 impl SessionPin {
+    pub(crate) fn issued_at(&self) -> DateTime<Utc> {
+        self.issued_at
+    }
+
     pub(crate) fn validate(&self, vault: &Vault) -> Result<()> {
         let record = self.store.load_locked()?;
         validate_session_key(vault, &record)?;

@@ -819,6 +819,184 @@ fn prune_removes_stale_approval_metadata_only() {
 }
 
 #[test]
+fn daily_relay_approval_covers_paired_requests_and_expires() {
+    if !isolated("daily_relay_approval_covers_paired_requests_and_expires") {
+        return;
+    }
+    let (vault, device, keys, _) = session_paired();
+    vault.relay_set_critical_passphrase(None, CRITICAL).unwrap();
+    let (critical, _) = authorize(&vault, &device, &keys, REQUEST_ID, "critical-key");
+    let (restricted, _) = authorize(
+        &vault,
+        &device,
+        &keys,
+        "req-daily-restricted",
+        "restricted-key",
+    );
+    let (changed, _) = authorize(
+        &vault,
+        &device,
+        &keys,
+        "req-daily-changed",
+        "restricted-key",
+    );
+    let at = now();
+    assert!(matches!(
+        vault.relay_resolve_for_day(&critical, "wrong passphrase", at),
+        Err(VaultError::AuthRejected(
+            "relay critical passphrase rejected"
+        ))
+    ));
+    let day = vault
+        .relay_resolve_for_day(&critical, CRITICAL, at)
+        .unwrap();
+    let daily_start_events: u32 = vault
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE event_type='RelayDailyApprovalStarted'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(daily_start_events, 1);
+    assert_eq!(
+        vault
+            .relay_authorize_with_day(&restricted, at, Some(&day))
+            .unwrap()
+            .outcome,
+        RelayOutcome::Allowed
+    );
+    update_restricted(&vault, "changed synthetic credential");
+    assert_eq!(
+        vault
+            .relay_authorize_with_day(&changed, at, Some(&day))
+            .unwrap()
+            .reason,
+        "relay credential changed"
+    );
+
+    let other = RequesterKeys::generate().unwrap();
+    let unpaired = open(
+        &vault,
+        &device,
+        &other,
+        "req-daily-unpaired",
+        "critical-key",
+        at,
+    );
+    assert_eq!(
+        vault
+            .relay_authorize_with_day(&unpaired, at, Some(&day))
+            .unwrap()
+            .reason,
+        "requester not paired"
+    );
+    let pairing = open(
+        &vault,
+        &device,
+        &other,
+        "pair-daily-second",
+        "routine-key",
+        at,
+    );
+    let second_pairing = vault
+        .relay_pair(&pairing, "default", "second synthetic agent")
+        .unwrap();
+    let another = open(
+        &vault,
+        &device,
+        &other,
+        "req-daily-another",
+        "critical-key",
+        at,
+    );
+    assert_eq!(
+        vault
+            .relay_authorize_with_day(&another, at, Some(&day))
+            .unwrap()
+            .reason,
+        "daily relay approval"
+    );
+    assert_eq!(
+        rejected_reason(vault.relay_authorize_with_day(&another, at, Some(&day))),
+        "relay request replayed"
+    );
+    vault.relay_revoke_pairing(&second_pairing.id).unwrap();
+    let revoked = open(
+        &vault,
+        &device,
+        &other,
+        "req-daily-revoked",
+        "critical-key",
+        at,
+    );
+    assert_eq!(
+        vault
+            .relay_authorize_with_day(&revoked, at, Some(&day))
+            .unwrap()
+            .reason,
+        "requester not paired"
+    );
+    let expires_at = at + Duration::hours(24);
+    assert_eq!(day.expires_at(), expires_at);
+    let expired = open(
+        &vault,
+        &device,
+        &keys,
+        "req-daily-expired",
+        "critical-key",
+        expires_at,
+    );
+    assert_eq!(
+        vault
+            .relay_authorize_with_day(&expired, expires_at, Some(&day))
+            .unwrap()
+            .outcome,
+        RelayOutcome::NeedsApproval
+    );
+    vault
+        .relay_set_critical_passphrase(Some(CRITICAL), NEXT_CRITICAL)
+        .unwrap();
+    let rotated = open(
+        &vault,
+        &device,
+        &keys,
+        "req-daily-rotated",
+        "critical-key",
+        at,
+    );
+    assert_eq!(
+        vault
+            .relay_authorize_with_day(&rotated, at, Some(&day))
+            .unwrap()
+            .outcome,
+        RelayOutcome::NeedsApproval
+    );
+    let fresh_day = vault
+        .relay_resolve_for_day(&rotated, NEXT_CRITICAL, now())
+        .unwrap();
+    Vault::lock_session().unwrap();
+    let mut reopened_vault = Vault::open().unwrap();
+    reopened_vault.unlock(OLD).unwrap();
+    let at = now();
+    let reopened = open(
+        &reopened_vault,
+        &device,
+        &keys,
+        "req-daily-reopened",
+        "critical-key",
+        at,
+    );
+    assert_eq!(
+        reopened_vault
+            .relay_authorize_with_day(&reopened, at, Some(&fresh_day))
+            .unwrap()
+            .outcome,
+        RelayOutcome::NeedsApproval
+    );
+}
+
+#[test]
 fn critical_passphrase_is_checked_each_time_and_survives_rotation() {
     if !isolated("critical_passphrase_is_checked_each_time_and_survives_rotation") {
         return;

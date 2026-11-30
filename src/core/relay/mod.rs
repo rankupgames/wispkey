@@ -21,6 +21,7 @@ mod pairing;
 mod tests;
 mod transfer;
 
+pub(crate) use approval::RelayApprovalDay;
 pub use approval::{
     RelayApprovalView, RelayDecision, RelayPairing, RelayRequestStatus, RelayResolution,
 };

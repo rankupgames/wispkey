@@ -12,8 +12,9 @@ use crate::cloud::relay::{
 use crate::cloud::{CloudClient, CloudError};
 use crate::core::access_ring::AccessRing;
 use crate::core::relay::{
-    OpenedRelayPairIntent, OpenedRelayRequest, OpenedRelayTransferIntent, RelayContext,
-    RelayDeliveryLedger, RelayOutcome, RelayPairOutcome, RelayRequestStatus, RelayResolution,
+    OpenedRelayPairIntent, OpenedRelayRequest, OpenedRelayTransferIntent, RelayApprovalDay,
+    RelayContext, RelayDeliveryLedger, RelayOutcome, RelayPairOutcome, RelayRequestStatus,
+    RelayResolution,
 };
 use crate::core::{Vault, VaultError};
 use crate::policy::PolicyEngine;
@@ -105,6 +106,7 @@ struct Stage {
     sign_in_running: bool,
     sign_in_failure: Option<&'static str>,
     approvals: BTreeMap<String, Staged>,
+    approval_day: Option<RelayApprovalDay>,
     pairings: BTreeMap<String, StagedPairing>,
     unavailable: BTreeMap<String, Unavailable>,
     completions: VecDeque<Completion>,
@@ -193,6 +195,13 @@ pub(super) fn expire_relay() {
 }
 
 fn expire_staged(stage: &mut Stage, now_ms: u64) {
+    if stage
+        .approval_day
+        .as_ref()
+        .is_some_and(|day| day.expired(Utc::now()))
+    {
+        stage.approval_day = None;
+    }
     // Cloud expires the request; an expired intent is never approvable.
     stage
         .pairings
@@ -247,6 +256,24 @@ pub(super) fn status() -> Result<Value, Value> {
             session.account_id.as_deref() == Some(owner.account.as_str())
                 && session.api_origin.as_deref() == Some(owner.origin.as_str())
         });
+    let approval_day_expires_at = if owner_signed_in
+        && let Some(owner) = stage.owner.as_ref()
+        && let Some(day) = stage.approval_day.as_ref()
+        && let Ok((issued_at, _)) = Vault::session_metadata()
+        && day
+            .active_for(
+                &vault,
+                &owner.account,
+                owner.generation,
+                issued_at,
+                Utc::now(),
+            )
+            .map_err(relay_error)?
+    {
+        Some(day.expires_at().to_rfc3339())
+    } else {
+        None
+    };
     let transfer = match &stage.transfer {
         Some((id, staged)) if owner_signed_in => json!({
             "id": id,
@@ -268,6 +295,7 @@ pub(super) fn status() -> Result<Value, Value> {
     Ok(json!({
         "approval_passphrase_set": approval_passphrase_set,
         "owner_signed_in": owner_signed_in,
+        "approval_day_expires_at": approval_day_expires_at,
         "transfer": transfer,
     }))
 }
@@ -378,31 +406,39 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
     }) {
         return Err(error_body("unavailable", "relay owner binding changed"));
     }
-    let resolution = match (decision.as_str(), staged.ring) {
-        ("deny", _) => RelayResolution::Deny,
-        ("allow", AccessRing::Critical) => RelayResolution::AllowCritical {
-            passphrase: passphrase
-                .as_deref()
-                .map(String::as_str)
-                .ok_or_else(|| error_body("invalid_input", "approval_passphrase is required"))?,
-        },
-        ("allow", AccessRing::Restricted) => RelayResolution::AllowOnce,
-        ("allow_24h", AccessRing::Restricted) => RelayResolution::AllowWindow { seconds: 86_400 },
-        ("allow_24h", _) => {
-            return Err(error_body(
-                "invalid_input",
-                "allow_24h is only for restricted",
-            ));
-        }
-        _ => return Err(error_body("invalid_input", "decision is not supported")),
-    };
     if decision != "deny" && stage.releases.len() >= MAX_STAGED {
         return Err(error_body("busy", "relay release queue is full"));
     }
     let now = Utc::now();
-    vault
-        .relay_resolve(&staged.opened, resolution, now)
-        .map_err(relay_error)?;
+    let mut day = None;
+    if decision == "allow_24h" && staged.ring == AccessRing::Critical {
+        let passphrase = passphrase
+            .as_deref()
+            .map(String::as_str)
+            .ok_or_else(|| error_body("invalid_input", "approval_passphrase is required"))?;
+        day = Some(
+            vault
+                .relay_resolve_for_day(&staged.opened, passphrase, now)
+                .map_err(relay_error)?,
+        );
+    } else {
+        let resolution = match (decision.as_str(), staged.ring) {
+            ("deny", _) => RelayResolution::Deny,
+            ("allow", AccessRing::Critical) => RelayResolution::AllowCritical {
+                passphrase: passphrase.as_deref().map(String::as_str).ok_or_else(|| {
+                    error_body("invalid_input", "approval_passphrase is required")
+                })?,
+            },
+            ("allow", AccessRing::Restricted) => RelayResolution::AllowOnce,
+            ("allow_24h", AccessRing::Restricted) => {
+                RelayResolution::AllowWindow { seconds: 86_400 }
+            }
+            _ => return Err(error_body("invalid_input", "decision is not supported")),
+        };
+        vault
+            .relay_resolve(&staged.opened, resolution, now)
+            .map_err(relay_error)?;
+    }
     if decision == "deny" {
         let completion = denied_completion(&vault, staged, now)?;
         stage.approvals.remove(&id);
@@ -414,7 +450,44 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
             .expect("approval under stage lock");
         push_release(&mut stage, staged);
     }
+    if let Some(day) = day {
+        stage.approval_day = Some(day);
+        release_daily_pending(&vault, &mut stage, Utc::now());
+    }
     Ok(json!({ "accepted": true }))
+}
+
+fn release_daily_pending(vault: &Vault, stage: &mut Stage, now: DateTime<Utc>) {
+    let Some(day) = stage.approval_day.as_ref() else {
+        return;
+    };
+    if stage.releases_fenced() {
+        return;
+    }
+    let decisions: Vec<_> = stage
+        .approvals
+        .iter()
+        .filter_map(|(id, staged)| {
+            let result = vault
+                .relay_authorize_with_day(&staged.opened, now, Some(day))
+                .ok()?;
+            (result.outcome != RelayOutcome::NeedsApproval).then(|| (id.clone(), result.outcome))
+        })
+        .take(MAX_STAGED.saturating_sub(stage.releases.len()))
+        .collect();
+    for (id, outcome) in decisions {
+        let staged = stage
+            .approvals
+            .remove(&id)
+            .expect("approval under stage lock");
+        if outcome == RelayOutcome::Allowed {
+            push_release(stage, staged);
+        } else {
+            let completion = denied_completion(vault, &staged, now)
+                .unwrap_or_else(|_| failed(&staged.request_id, &staged));
+            push_completion(stage, completion);
+        }
+    }
 }
 
 /// Pairs or denies the exact staged intent and queues the owner-signed result.
@@ -1037,8 +1110,17 @@ async fn poll_inbox() {
     if stage.epoch != epoch {
         return;
     }
+    let now = Utc::now();
+    release_daily_pending(&vault, &mut stage, now);
     for delivered in inbox.requests {
-        let staging = stage_delivered(&vault, &binding, inbox.generation, &delivered, Utc::now());
+        let staging = stage_delivered(
+            &vault,
+            &binding,
+            inbox.generation,
+            &delivered,
+            now,
+            stage.approval_day.as_ref(),
+        );
         apply_staging(&mut stage, delivered.request.id, staging);
     }
 }
@@ -1120,6 +1202,7 @@ fn stage_delivered(
     generation: u64,
     delivered: &DeliveredRequest,
     now: DateTime<Utc>,
+    day: Option<&RelayApprovalDay>,
 ) -> Staging {
     let request = &delivered.request;
     let failure = |outcome| Completion {
@@ -1210,7 +1293,7 @@ fn stage_delivered(
         device: view.requester_signing_key.chars().take(12).collect(),
         opened,
     };
-    match vault.relay_authorize(&staged.opened, now) {
+    match vault.relay_authorize_with_day(&staged.opened, now, day) {
         Ok(decision) if decision.outcome == RelayOutcome::Allowed => {
             Staging::Release(Box::new(staged))
         }

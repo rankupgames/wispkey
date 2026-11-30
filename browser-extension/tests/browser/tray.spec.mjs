@@ -694,19 +694,23 @@ test("approval decisions send exact request IDs and clear the critical passphras
   await expect(page.getByRole("status")).toHaveText("Request allowed");
   await device.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(2);
-  await critical.getByRole("button", { name: "Allow", exact: true }).click();
+  await critical.getByRole("button", { name: "Allow paired agents for 24 hours", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
   expect(await operations(page, "relay_decide_approval")).toHaveLength(2);
   await critical.getByLabel("Approval passphrase", { exact: true }).fill("synthetic-passphrase");
-  await critical.getByRole("button", { name: "Allow", exact: true }).click();
+  await critical.getByRole("button", { name: "Allow paired agents for 24 hours", exact: true }).click();
   await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(3);
   await expect(critical.getByLabel("Approval passphrase", { exact: true })).toHaveValue("");
+  await page.evaluate(() => {
+    window.fixtureRelay.status.approval_day_expires_at = new Date(Date.now() + 86400000).toISOString();
+  });
+  await expect(page.getByText(/^Daily approval ends at /)).toBeVisible();
   await critical.getByRole("button", { name: "Deny", exact: true }).click();
   await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(4);
   expect((await operations(page, "relay_decide_approval")).map((call) => call.params)).toEqual([
     { id: "synthetic-restricted-request", decision: "allow_24h" },
     { id: "synthetic-device-request", decision: "allow" },
-    { id: "synthetic-critical-request", decision: "allow", approval_passphrase: "synthetic-passphrase" },
+    { id: "synthetic-critical-request", decision: "allow_24h", approval_passphrase: "synthetic-passphrase" },
     { id: "synthetic-critical-request", decision: "deny" },
   ]);
 });

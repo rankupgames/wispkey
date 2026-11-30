@@ -102,7 +102,7 @@ impl Fixture {
     }
 
     fn stage(&self, delivered: &DeliveredRequest) -> Staging {
-        stage_delivered(&self.vault, &self.binding, 1, delivered, Utc::now())
+        stage_delivered(&self.vault, &self.binding, 1, delivered, Utc::now(), None)
     }
 }
 
@@ -293,6 +293,53 @@ fn delivered_requests_prompt_or_queue_by_tier() {
     let mut other = fixture.delivered("othergen-000001", "restricted-key");
     other.request.owner_generation = 2;
     assert!(matches!(fixture.stage(&other), Staging::Ignore));
+}
+
+#[test]
+fn daily_approval_admits_pending_relay_requests() {
+    if !isolated("daily_approval_admits_pending_relay_requests") {
+        return;
+    }
+    let fixture = fixture();
+    fixture
+        .vault
+        .relay_set_critical_passphrase(None, CRITICAL)
+        .unwrap();
+    let restricted = fixture.delivered("daily-restricted", "restricted-key");
+    let critical = fixture.delivered("daily-critical", "critical-key");
+    {
+        let mut stage = bound_stage(&fixture);
+        for delivered in [&restricted, &critical] {
+            let staging = fixture.stage(delivered);
+            assert!(matches!(staging, Staging::Approval(_)));
+            apply_staging(&mut stage, delivered.request.id, staging);
+        }
+    }
+    let request = json!({
+        "id": critical.request.id.hyphenated().to_string(),
+        "decision": "allow_24h",
+        "approval_passphrase": CRITICAL,
+    });
+    assert_eq!(decide_approval(&request).unwrap()["accepted"], true);
+    {
+        let stage = stage().unwrap();
+        assert!(stage.approvals.is_empty());
+        assert_eq!(stage.releases.len(), 2);
+        let later = fixture.delivered("daily-next-critical", "critical-key");
+        assert!(matches!(
+            stage_delivered(
+                &fixture.vault,
+                &fixture.binding,
+                1,
+                &later,
+                Utc::now(),
+                stage.approval_day.as_ref()
+            ),
+            Staging::Release(_),
+        ));
+    }
+    clear_relay();
+    assert!(stage().unwrap().approval_day.is_none());
 }
 
 #[test]
