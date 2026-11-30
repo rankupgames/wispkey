@@ -1,5 +1,6 @@
 body { width: 360px; padding: 18px; margin: 0; font: 14px/1.5 system-ui, sans-serif; color: #ecf3ef; background: #18211e; }
-h1 { margin: 0; font-size: 22px; }
+h1 { margin: 0; }
+h1 img { display: block; }
 #origin { overflow-wrap: anywhere; font-weight: 650; color: #8de5b8; }
 article { margin-top: 16px; padding-top: 12px; border-top: 1px solid #43544b; }
 article p { margin: 4px 0; overflow-wrap: anywhere; }

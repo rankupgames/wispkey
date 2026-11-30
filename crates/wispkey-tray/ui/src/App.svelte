@@ -1,6 +1,7 @@
 <script>
   import { onMount } from "svelte";
   import Icon from "./Icon.svelte";
+  import brandIcon from "../../../../branding/wispkey-icon.svg?inline";
   import Unlock from "./Unlock.svelte";
   import AddCredential from "./AddCredential.svelte";
   import Credentials from "./Credentials.svelte";
@@ -290,7 +291,7 @@
         {/if}
       </div>
     {/if}
-    <span class="logo" role="img" aria-label="WispKey"><Icon name="key" /></span>
+    <span class="logo"><img src={brandIcon} alt="WispKey" width="24" /></span>
     <span class="spacer"></span>
     <button class="lock-control" class:unlocked disabled={!unlocked || busy} aria-label={unlocked ? "Lock vault" : vault?.initialized === false ? "No vault" : "Vault locked"} onclick={lockVault}><Icon name={unlocked ? "unlock" : "lock"} />{vault?.initialized === false ? "No vault" : unlocked ? "Unlocked" : "Locked"}</button>
     <button class="icon-button" aria-label="Settings" onclick={() => navigate("settings")}><Icon name="settings" /></button>

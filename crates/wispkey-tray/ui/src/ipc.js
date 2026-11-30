@@ -1,12 +1,14 @@
 // The renderer receives metadata only. Native clipboard and file access stay in the host.
 const pending = {};
+let nextRequestId = 0;
 const unavailable = { ok: false, error: { code: "unavailable", message: "IPC unavailable" } };
 
 window.__wispkeyResolve = (id, response) => pending[id]?.(response);
 
 export function request(method, params = {}) {
   return new Promise((resolve) => {
-    const id = crypto.randomUUID();
+    // Requests and their replies belong to this webview instance.
+    const id = String(++nextRequestId);
     const finish = (response) => {
       if (!pending[id]) return;
       clearTimeout(timer);

@@ -153,8 +153,11 @@ References: [Clerk CLI PKCE guide](https://clerk.com/blog/adding-clerk-auth-to-y
 
 ## Relay sign-in
 
-Owner relay uses a separate grant with only the `wispkey:relay` scope. It never
-reads, sends or replaces the sync token, and a sync token is never a relay grant.
+Owner relay uses a separate grant that requests only the `wispkey:relay` scope.
+Clerk may add its `offline_access` built-in; the CLI accepts `wispkey:relay`
+alone or with `offline_access` in either order, rejects `openid`, other scopes
+and duplicates, and discards any refresh token. It never reads, sends or
+replaces the sync token, and a sync token is never a relay grant.
 
 ```sh
 wispkey cloud relay login

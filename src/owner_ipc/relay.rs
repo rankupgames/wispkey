@@ -6,10 +6,10 @@
 //! signed transfer are connected.
 
 use super::protocol::{error_body, required_string, vault_error};
-use crate::cloud::CloudClient;
 use crate::cloud::relay::{
     DeliveredRequest, Outcome, Presence, RelayClient, RelayError, VaultOwnerSigner, Write,
 };
+use crate::cloud::{CloudClient, CloudError};
 use crate::core::access_ring::AccessRing;
 use crate::core::relay::{
     OpenedRelayPairIntent, OpenedRelayRequest, OpenedRelayTransferIntent, RelayContext,
@@ -103,6 +103,7 @@ struct Stage {
     epoch: u64,
     owner: Option<OwnerBinding>,
     sign_in_running: bool,
+    sign_in_failure: Option<&'static str>,
     approvals: BTreeMap<String, Staged>,
     pairings: BTreeMap<String, StagedPairing>,
     unavailable: BTreeMap<String, Unavailable>,
@@ -175,6 +176,7 @@ pub(super) fn expire_relay() {
     let Ok(mut stage) = stage() else { return };
     if session_ended {
         if stage.owner.is_some()
+            || stage.sign_in_failure.is_some()
             || !stage.approvals.is_empty()
             || !stage.pairings.is_empty()
             || !stage.unavailable.is_empty()
@@ -237,6 +239,9 @@ pub(super) fn status() -> Result<Value, Value> {
         .map_err(|_| error_body("unavailable", "relay sign-in state is unavailable"))?;
     let mut stage = stage()?;
     expire_staged(&mut stage, now_ms());
+    if let Some(message) = stage.sign_in_failure {
+        return Err(error_body("relay_sign_in_failed", message));
+    }
     let owner_signed_in = session.authenticated
         && stage.owner.as_ref().is_some_and(|owner| {
             session.account_id.as_deref() == Some(owner.account.as_str())
@@ -342,6 +347,7 @@ pub(super) fn owner_sign_in() -> Result<Value, Value> {
         epoch: stage.epoch,
         session_issued_at,
     })?;
+    stage.sign_in_failure = None;
     stage.sign_in_running = true;
     Ok(json!({ "accepted": true }))
 }
@@ -733,8 +739,17 @@ fn finish_sign_in(epoch: u64, result: Result<SignInOutcome, &'static str>) {
                 ..Stage::default()
             };
         }
-        Ok(_) => {}
-        Err(code) => tracing::warn!(code, "relay owner sign-in failed"),
+        Err(code) if stage.epoch == epoch && code != "session_changed" => {
+            stage.sign_in_failure = Some(match code {
+                "relay_oauth_unavailable" => {
+                    "Cloud does not support relay sign-in at this address."
+                }
+                "relay_oauth_network" => "Could not reach Cloud for relay sign-in. Try again.",
+                _ => "Could not complete Cloud relay sign-in. Try again.",
+            });
+            tracing::warn!(code, "relay owner sign-in failed");
+        }
+        _ => {}
     }
 }
 
@@ -772,7 +787,13 @@ async fn sign_in(
             .map_err(|_| "cloud_unavailable")?
             .relay_login()
             .await
-            .map_err(|_| "sign_in_failed")?;
+            .map_err(|error| match error {
+                CloudError::ApiError(reason) if reason == "invalid_cli_oauth_configuration" => {
+                    "relay_oauth_unavailable"
+                }
+                CloudError::Network(_) => "relay_oauth_network",
+                _ => "sign_in_failed",
+            })?;
     }
     ensure_current_session(epoch, session_issued_at)?;
     Vault::open_with_session()

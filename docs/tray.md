@@ -17,9 +17,10 @@ wispkey-tray                     # tray icon + local Svelte 5 popout
 The popout can create a new vault or unlock the existing CLI vault. The optional
 GUI has no separate credential store. Default workspace builds remain CLI-only.
 
-Click the tray icon to toggle the dark 460px popout. Escape or closing it destroys
-form state and cancels staged imports. Moving focus away clears private form
-state and returns to Intake, so files can be dragged from another application.
+Click the tray icon to toggle the 460px popout. It centers under the icon when
+screen space allows. On macOS, clicking away closes it. On Windows and Linux,
+moving focus away clears private form state and returns to Intake. Closing the
+popout clears form state and cancels staged imports.
 These actions do not lock the shared vault. The header lock control locks immediately. Native file
 pickers keep the popout open until selection or cancellation. On Linux, use
 **Open WispKey** in the tray menu because the tray backend emits no click events.

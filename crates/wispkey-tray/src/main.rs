@@ -104,6 +104,7 @@ fn main() {
         .with_menu_on_left_click(false)
         .with_tooltip("WispKey")
         .with_icon(tray_icon_image())
+        .with_icon_as_template(true)
         .build()
         .expect("tray icon");
     let mut popout: Option<Popout> = None;
@@ -130,12 +131,7 @@ fn main() {
                 button_state: MouseButtonState::Up,
                 ..
             })) => {
-                anchor = Some(Anchor {
-                    x: rect.position.x,
-                    y: rect.position.y,
-                    width: f64::from(rect.size.width),
-                    height: f64::from(rect.size.height),
-                });
+                anchor = Some(Anchor::from(rect));
                 if popout.is_some() {
                     dismiss(&mut popout, &owner);
                 } else {
@@ -144,6 +140,7 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Menu(id)) if id == open_id => {
                 if popout.is_none() {
+                    anchor = tray.rect().map(Anchor::from).or(anchor);
                     popout = open_popout(target, &proxy, anchor);
                 }
                 if let Some(dialog) = &popout {
@@ -195,6 +192,7 @@ fn main() {
                     "Open WispKey"
                 });
                 if pending && popout.is_none() {
+                    anchor = tray.rect().map(Anchor::from).or(anchor);
                     popout = open_popout(target, &proxy, anchor);
                 }
             }
@@ -239,7 +237,11 @@ fn main() {
                 if let Some(dialog) = popout.as_mut().filter(|dialog| dialog.id() == window_id) {
                     match event {
                         WindowEvent::CloseRequested => dismiss(&mut popout, &owner),
-                        WindowEvent::Focused(focused) => dialog.focus_changed(focused, &owner),
+                        WindowEvent::Focused(focused) => {
+                            if dialog.focus_changed(focused, &owner) {
+                                dismiss(&mut popout, &owner);
+                            }
+                        }
                         _ => {}
                     }
                 }

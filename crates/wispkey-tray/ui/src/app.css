@@ -53,7 +53,7 @@ p { margin: 0; }
 strong { font-weight: 600; }
 main { display: flex; flex-direction: column; width: 460px; max-width: 100%; overflow: clip; overflow-wrap: anywhere; background: var(--ground); border: 2px solid var(--line); }
 header { display: flex; align-items: center; gap: 8px; height: 56px; flex-shrink: 0; background: var(--ground); border-bottom: 1px solid var(--line); padding: 0 12px; }
-.logo { display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; background: var(--accent); color: var(--ground); flex-shrink: 0; }
+.logo { display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; flex-shrink: 0; }
 .spacer, .grow { flex: 1; min-width: 0; }
 .icon-button { width: 32px; height: 32px; min-height: 32px; flex-shrink: 0; padding: 0; background: transparent; border-color: transparent; color: var(--muted); }
 .icon-button:hover:not(:disabled) { background: var(--raised); color: var(--ink); }
@@ -87,7 +87,8 @@ form h1 { margin-bottom: 6px; }
 form > label:not(:first-child), .field-row { margin-top: 6px; }
 .vault-form { padding: 4px 0; gap: 6px; }
 .vault-title + label { margin-top: 0; }
-.vault-title { font-family: var(--font-display); font-size: 22px; line-height: 28px; font-weight: 600; color: var(--ink); padding-bottom: 6px; }
+.vault-title { padding-bottom: 6px; }
+.vault-title img { display: block; }
 .password-input { display: flex; align-items: center; gap: 4px; height: 40px; border: 2px solid var(--line); padding: 0 5px 0 12px; background: var(--raised); }
 .password-input:focus-within { border-color: var(--focus); }
 .password-input input { flex: 1; width: 0; height: 100%; padding: 0; border: 0; background: transparent; outline: none; }

@@ -1,10 +1,11 @@
 <script>
   import Icon from "./Icon.svelte";
+  import brandLogo from "../../../../branding/wispkey-logo.svg?inline";
   let { vault, fields, message, busy, unlockVault } = $props();
 </script>
 
 <form class="vault-form" onsubmit={unlockVault}>
-  <p class="vault-title">WispKey</p>
+  <p class="vault-title"><img src={brandLogo} alt="WispKey" width="124" /></p>
   <label for="master-password">Master password</label>
   <div class="password-input" class:invalid={!!message}>
     <input id="master-password" type={fields.revealPassword ? "text" : "password"} bind:value={fields.password} autocomplete={vault.initialized ? "current-password" : "new-password"} required disabled={busy} />

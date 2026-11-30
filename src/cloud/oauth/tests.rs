@@ -285,6 +285,36 @@ fn opaque_tokens_and_verified_context_fail_closed_without_secret_errors() {
         bad.scope = Some(scope.into());
         assert!(validate_token_response(&SYNC, &bad).is_err());
     }
+    for scope in [
+        None,
+        Some("wispkey:relay"),
+        Some("wispkey:relay offline_access"),
+        Some("offline_access wispkey:relay"),
+    ] {
+        let mut granted = response();
+        granted.scope = scope.map(str::to_owned);
+        granted.refresh_token = Some(REFRESH_CANARY.into());
+        validate_token_response(&RELAY, &granted).unwrap();
+    }
+    for scope in [
+        "",
+        "openid",
+        "offline_access",
+        "openid wispkey:relay",
+        "openid offline_access",
+        "wispkey:relay openid offline_access",
+        "wispkey:relay wispkey:relay",
+        "wispkey:relay offline_access offline_access",
+        "wispkey:relay wispkey:sync",
+        "wispkey:relay offline_access ",
+        "wispkey:relay  offline_access",
+        "wispkey:relay\toffline_access",
+        "WISPKEY:RELAY",
+    ] {
+        let mut bad = response();
+        bad.scope = Some(scope.into());
+        assert!(validate_token_response(&RELAY, &bad).is_err(), "{scope:?}");
+    }
     let mut bad = response();
     bad.token_type = "MAC".into();
     assert!(validate_token_response(&SYNC, &bad).is_err());

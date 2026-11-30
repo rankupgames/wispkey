@@ -52,8 +52,13 @@ async function fixture(page, view = "intake", options = {}) {
       };
       else if (method === "import_commit") result = { imported: 1, reused: 0, skipped: 0, credentials: [], files: [{ path: ".env", status: options.sourceFailure ? "failed" : request.params.rewrite_http ? "updated" : "unchanged", ...(options.sourceFailure ? { message: "Synthetic source is read-only" } : {}) }] };
       else if (method === "copy_token") result = { copied: true };
+      else if (method === "relay_status" && window.fixtureRelay.statusError) error = window.fixtureRelay.statusError;
       else if (method === "relay_status") result = window.fixtureRelay.status;
       else if (method === "relay_list_approvals") result = { approvals: window.fixtureRelay.approvals || [], unavailable: window.fixtureRelay.unavailable || [] };
+      else if (method === "relay_owner_sign_in" && window.fixtureRelay.signInError) {
+        window.fixtureRelay.statusError = window.fixtureRelay.signInError;
+        result = { accepted: true };
+      }
       else if (method.startsWith("relay_")) result = { accepted: true };
       else if (method === "change_master_password") {
         if (options.passwordChangeError) error = options.passwordChangeError;
@@ -68,8 +73,9 @@ async function fixture(page, view = "intake", options = {}) {
       else queueMicrotask(() => window.__wispkeyResolve(request.id, response));
     } };
   }, { view, options });
-  await page.route("https://tray.test/**", (route) => route.fulfill({ contentType: "text/html", body: html.replaceAll("WISPKEY_INITIAL_VIEW", view) }));
-  await page.goto("https://tray.test/");
+  const origin = options.insecureOrigin ? "http://tray.test" : "https://tray.test";
+  await page.route(`${origin}/**`, (route) => route.fulfill({ contentType: "text/html", body: html.replaceAll("WISPKEY_INITIAL_VIEW", view) }));
+  await page.goto(`${origin}/`);
 }
 
 async function operations(page, method) {
@@ -105,6 +111,15 @@ test("embedded dark popout bootstraps without external assets or account routes"
   await page.keyboard.press("Escape");
   await expect.poll(async () => (await operations(page, "close_window")).length).toBe(1);
   await expect(page.getByRole("button", { name: /Cloud|Sync|Services|Account|Theme/i })).toHaveCount(0);
+});
+
+test("embedded vault unlock works without a secure web origin", async ({ page }) => {
+  await fixture(page, "unlock", { insecureOrigin: true });
+  expect(await page.evaluate(() => window.isSecureContext)).toBe(false);
+  await page.getByLabel("Master password", { exact: true }).fill("synthetic-master-password");
+  await page.getByRole("button", { name: "Unlock", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Lock vault", exact: true })).toBeVisible();
+  expect(await operations(page, "unlock")).toHaveLength(1);
 });
 
 test("dropzone reveals integrated actions for keyboard and hover without changing height", async ({ page }) => {
@@ -636,6 +651,26 @@ test("owner sign-in is a native request without renderer credentials", async ({ 
   await page.getByRole("button", { name: "Sign in to Cloud", exact: true }).click();
   await expect.poll(async () => (await operations(page, "relay_owner_sign_in")).length).toBe(1);
   expect((await operations(page, "relay_owner_sign_in"))[0].params).toEqual({});
+});
+
+test("owner sign-in shows a background failure and permits retry", async ({ page }) => {
+  const message = "Cloud does not support relay sign-in at this address.";
+  await fixture(page, "settings", { status: relayCapable, relay: {
+    status: { ...relayReady, owner_signed_in: false },
+    signInError: { code: "relay_sign_in_failed", message },
+  } });
+  await openApprovals(page);
+  const signIn = page.getByRole("button", { name: "Sign in to Cloud", exact: true });
+  await signIn.click();
+  await expect(page.getByRole("alert")).toHaveText(message);
+  await expect(signIn).toBeEnabled();
+  await page.evaluate(() => {
+    window.fixtureRelay.statusError = null;
+    window.fixtureRelay.signInError = null;
+  });
+  await signIn.click();
+  await expect(page.getByRole("status")).toHaveText("Waiting for Cloud sign-in.");
+  await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
 test("approval decisions send exact request IDs and clear the critical passphrase", async ({ page }) => {

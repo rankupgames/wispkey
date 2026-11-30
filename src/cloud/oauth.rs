@@ -33,7 +33,12 @@ pub(super) const SYNC: Grant = Grant {
 };
 pub(super) const RELAY: Grant = Grant {
     scope: "wispkey:relay",
-    accepted_scopes: &["wispkey:relay"],
+    // Clerk adds its `offline_access` built-in to production public-client grants.
+    accepted_scopes: &[
+        "wispkey:relay",
+        "wispkey:relay offline_access",
+        "offline_access wispkey:relay",
+    ],
     binding_context: b"wispkey-cloud-relay-oauth-v1",
     config_query: "?scope=wispkey%3Arelay",
 };
