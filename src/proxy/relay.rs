@@ -92,13 +92,15 @@ pub(crate) fn prepare_relay_http(
     policy: &PolicyEngine,
     opened: &OpenedRelayRequest,
     now: DateTime<Utc>,
+    day: Option<&crate::core::relay::RelayApprovalDay>,
 ) -> Result<PreparedRelayHttp, RelayHttpReport> {
     vault
-        .relay_prepare_http(
+        .relay_prepare_http_with_day(
             opened,
             ledger,
             |destination| check_relay_destination(policy, destination),
             now,
+            day,
         )
         .map_err(|error| RelayHttpReport::Refused {
             reason: match error {

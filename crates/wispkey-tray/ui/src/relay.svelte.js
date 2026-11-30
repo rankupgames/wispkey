@@ -2,7 +2,7 @@ import { SvelteMap } from "svelte/reactivity";
 
 // Relay approvals are public metadata. Passphrases stay in this controller only
 // until their request is sent, and every reply is checked against the epoch.
-const tiers = new Map([["device", ["deny", "allow"]], ["restricted", ["deny", "allow_24h", "allow"]], ["critical", ["deny", "allow"]]]);
+const tiers = new Map([["device", ["deny", "allow"]], ["restricted", ["deny", "allow_24h", "allow"]], ["critical", ["deny", "allow_24h", "allow"]]]);
 const reasons = ["expired", "unknown_credential"];
 const signInNotice = "Waiting for Cloud sign-in.";
 const text = (value) => typeof value === "string" && value.length > 0;
@@ -10,11 +10,14 @@ const fields = (value, names) => value && typeof value === "object" && names.eve
 
 function projectStatus(value) {
   if (typeof value?.approval_passphrase_set !== "boolean" || typeof value.owner_signed_in !== "boolean") return null;
+  const approvalDayExpiresAt = value.approval_day_expires_at ?? null;
+  if (approvalDayExpiresAt !== null && (!text(approvalDayExpiresAt) || !Number.isFinite(Date.parse(approvalDayExpiresAt)))) return null;
   const transfer = value.transfer ?? null;
   if (transfer !== null && !(transfer.stage === "prepare" ? fields(transfer, ["id", "device", "code"]) : transfer.stage === "confirm" && fields(transfer, ["id", "from", "to", "code"]))) return null;
   return {
     approval_passphrase_set: value.approval_passphrase_set,
     owner_signed_in: value.owner_signed_in,
+    approvalDayExpiresAt,
     transfer: transfer && (transfer.stage === "prepare"
       ? { id: transfer.id, stage: "prepare", device: transfer.device, code: transfer.code }
       : { id: transfer.id, stage: "confirm", from: transfer.from, to: transfer.to, code: transfer.code }),
@@ -159,7 +162,7 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
     clearSecrets();
     if (!tiers.get(item.tier)?.includes(decision)) { feedback.message = "Invalid decision"; return; }
     const params = { id: item.id, decision };
-    if (item.tier === "critical" && decision === "allow") {
+    if (item.tier === "critical" && decision !== "deny") {
       if (!passphrase) { feedback.message = "Enter the approval passphrase"; return; }
       params.approval_passphrase = passphrase;
     }
@@ -189,6 +192,7 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
   return {
     get stage() { return stage; },
     get transfer() { return status?.transfer ?? null; },
+    get approvalDayExpiresAt() { return status?.approvalDayExpiresAt ?? null; },
     get approvals() { return approvals; },
     get unavailable() { return unavailable; },
     secrets,
