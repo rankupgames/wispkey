@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: ["main"]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
@@ -85,9 +86,11 @@ jobs:
         run: cargo audit
 
       - name: cargo publish --dry-run
+        if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
         run: cargo publish --dry-run --locked
 
       - name: Generate CycloneDX SBOM
+        if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
         run: |
           set -euo pipefail
           cargo install cargo-cyclonedx --version 0.5.9 --locked
@@ -114,6 +117,7 @@ jobs:
           PY
 
       - name: Upload SBOM
+        if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: sbom
@@ -123,6 +127,7 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     needs: verify
+    if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -250,11 +255,11 @@ jobs:
           echo "$output"
           echo "$output" | grep -F "wispkey ${VERSION}"
 
-  # Manual dry-run bundles remain separate from the published CLI assets.
+  # Desktop bundles from main and manual dry runs live in Actions artifacts.
   desktop-tray:
-    name: CLI with tray ${{ matrix.target }} (dry run)
+    name: CLI with tray ${{ matrix.target }}
     needs: verify
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true }}
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == true) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:

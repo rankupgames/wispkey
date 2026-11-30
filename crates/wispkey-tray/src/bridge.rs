@@ -7,6 +7,7 @@ use crate::owner_client::{OwnerClient, clear_json, failure};
 use crate::popout::{Anchor, Popout};
 
 const MAX_RENDERER_BYTES: usize = 1024 * 1024;
+const MAIN_BUILD_DOWNLOADS: &str = "https://github.com/rankupgames/wispkey/actions/workflows/release.yml?query=branch%3Amain+event%3Apush";
 
 #[derive(Default)]
 pub(super) struct RendererBridge {
@@ -16,6 +17,7 @@ pub(super) struct RendererBridge {
 // This type is private to the native bridge; it is not an owner IPC contract.
 enum HostCommand {
     CloseWindow,
+    OpenUpdateDownloads,
     ResizeWindow(Option<f64>),
     ChooseImportFiles,
     ChooseImportDirectory,
@@ -43,6 +45,17 @@ impl RendererBridge {
         };
         match command {
             HostCommand::CloseWindow => return true,
+            HostCommand::OpenUpdateDownloads => {
+                let response = if open::that_detached(MAIN_BUILD_DOWNLOADS).is_ok() {
+                    json!({"ok":true,"result":{"opened":true}})
+                } else {
+                    failure(
+                        "browser_unavailable",
+                        "Could not open WispKey build downloads",
+                    )
+                };
+                deliver(dialog, &id, &response);
+            }
             HostCommand::ResizeWindow(height) => {
                 match height.filter(|height| height.is_finite() && *height > 0.0) {
                     Some(height) => {
@@ -129,6 +142,13 @@ fn decode(body: &str) -> Option<(Value, HostCommand)> {
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let command = match method {
         "close_window" => HostCommand::CloseWindow,
+        "open_update_downloads"
+            if request["params"]
+                .as_object()
+                .is_some_and(|params| params.is_empty()) =>
+        {
+            HostCommand::OpenUpdateDownloads
+        }
         "resize_window" => HostCommand::ResizeWindow(request["params"]["height"].as_f64()),
         "choose_import_files" => HostCommand::ChooseImportFiles,
         "choose_import_directory" => HostCommand::ChooseImportDirectory,
@@ -342,5 +362,15 @@ mod tests {
         clear_json(&mut request);
         let (_, command) = decode(r#"{"method":"import_commit"}"#).unwrap();
         assert!(matches!(command, HostCommand::Owner(_)));
+    }
+
+    #[test]
+    fn update_downloads_use_a_fixed_native_destination() {
+        let (_, command) = decode(r#"{"method":"open_update_downloads","params":{}}"#).unwrap();
+        assert!(matches!(command, HostCommand::OpenUpdateDownloads));
+        let (_, command) =
+            decode(r#"{"method":"open_update_downloads","params":{"url":"https://example.com/"}}"#)
+                .unwrap();
+        assert!(matches!(command, HostCommand::Unavailable));
     }
 }

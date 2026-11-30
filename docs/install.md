@@ -48,6 +48,10 @@ Download the archive for your platform from [Releases](https://github.com/rankup
 
 Each archive contains `wispkey` (or `wispkey.exe`), `LICENSE`, `README.md`, and a `VERSION` file with the crate version and source commit.
 
+### Desktop builds from main
+
+Each push to `main` builds the CLI and tray together for macOS Intel, macOS Apple Silicon, and Windows x64. In the tray, open **Settings → Download main builds**, select a successful run, and download the `desktop-tray-<platform>-<commit>` artifact for your machine. Sign in to GitHub to download the artifact. Each artifact includes the bundle and its SHA-256 checksum and is available for seven days. Verify the checksum before replacing your installed binaries.
+
 ## Verify checksums
 
 Download `SHA256SUMS.txt` from the same release, then verify the archive you fetched:
