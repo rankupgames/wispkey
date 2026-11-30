@@ -160,29 +160,83 @@ struct ExecArgs {
     command: Vec<String>,
 }
 
+#[derive(Args)]
+struct UnlockArgs {
+    /// Session timeout in minutes (default: 30, 0 = no expiry)
+    #[arg(long)]
+    timeout: Option<i64>,
+
+    /// Remember this unlock in the OS protector (Keychain/Credential Manager/Secret Service) or a local file protector
+    #[arg(long)]
+    remember: bool,
+
+    /// Remembered-protector timeout in minutes (default: 480, 0 = until `lock --forget`)
+    #[arg(long)]
+    protector_timeout: Option<i64>,
+
+    /// Read the master password from a file, or '-' for stdin. Never pass the password as a CLI argument.
+    #[arg(long)]
+    password_file: Option<String>,
+}
+
+#[derive(Args)]
+struct ReplaceValueArgs {
+    name: String,
+    /// Exact project (required; active project is never inferred)
+    #[arg(long)]
+    project: String,
+    /// Exact existing partition (required)
+    #[arg(long)]
+    partition: String,
+    /// Read exact UTF-8 bytes from stdin instead of a hidden confirmed prompt
+    #[arg(long)]
+    stdin: bool,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    /// Override a declared worktree setting (NAME=VALUE); repeat as needed
+    #[arg(long = "env")]
+    overrides: Vec<String>,
+    /// Explicit manifest; otherwise discover the repository binding (or local manifest outside Git)
+    #[arg(long)]
+    manifest: Option<String>,
+
+    /// Project (must match binding; explicit manifests default to active project)
+    #[arg(long)]
+    project: Option<String>,
+
+    /// Child command and arguments after --
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
+}
+
+#[derive(Args)]
+struct InjectArgs {
+    /// Template input file, or '-' for stdin
+    #[arg(short = 'i', long)]
+    input: String,
+
+    /// Rendered output file, written owner-only
+    #[arg(short = 'o', long)]
+    output: Option<String>,
+
+    /// Project override (default: active project)
+    #[arg(long)]
+    project: Option<String>,
+
+    /// Write rendered plaintext to stdout instead of an owner-only file
+    #[arg(long)]
+    stdout: bool,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Create a new vault with a master password
     Init,
 
     /// Unlock the vault for the current session
-    Unlock {
-        /// Session timeout in minutes (default: 30, 0 = no expiry)
-        #[arg(long)]
-        timeout: Option<i64>,
-
-        /// Remember this unlock in the OS protector (Keychain/Credential Manager/Secret Service) or a local file protector
-        #[arg(long)]
-        remember: bool,
-
-        /// Remembered-protector timeout in minutes (default: 480, 0 = until `lock --forget`)
-        #[arg(long)]
-        protector_timeout: Option<i64>,
-
-        /// Read the master password from a file, or '-' for stdin. Never pass the password as a CLI argument.
-        #[arg(long)]
-        password_file: Option<String>,
-    },
+    Unlock(UnlockArgs),
 
     /// Lock the current session and optionally forget a remembered unlock
     Lock {
@@ -202,18 +256,7 @@ enum Commands {
     Add(AddArgs),
 
     /// Replace an existing whole value, preserving identity and metadata
-    ReplaceValue {
-        name: String,
-        /// Exact project (required; active project is never inferred)
-        #[arg(long)]
-        project: String,
-        /// Exact existing partition (required)
-        #[arg(long)]
-        partition: String,
-        /// Read exact UTF-8 bytes from stdin instead of a hidden confirmed prompt
-        #[arg(long)]
-        stdin: bool,
-    },
+    ReplaceValue(ReplaceValueArgs),
 
     /// List all credentials (names only, never values)
     List {
@@ -265,41 +308,10 @@ enum Commands {
     },
 
     /// Run a child process with manifest-defined child-only environment variables
-    Run {
-        /// Override a declared worktree setting (NAME=VALUE); repeat as needed
-        #[arg(long = "env")]
-        overrides: Vec<String>,
-        /// Explicit manifest; otherwise discover the repository binding (or local manifest outside Git)
-        #[arg(long)]
-        manifest: Option<String>,
-
-        /// Project (must match binding; explicit manifests default to active project)
-        #[arg(long)]
-        project: Option<String>,
-
-        /// Child command and arguments after --
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
-    },
+    Run(RunArgs),
 
     /// Render a template with credential references
-    Inject {
-        /// Template input file, or '-' for stdin
-        #[arg(short = 'i', long)]
-        input: String,
-
-        /// Rendered output file, written owner-only
-        #[arg(short = 'o', long)]
-        output: Option<String>,
-
-        /// Project override (default: active project)
-        #[arg(long)]
-        project: Option<String>,
-
-        /// Write rendered plaintext to stdout instead of an owner-only file
-        #[arg(long)]
-        stdout: bool,
-    },
+    Inject(InjectArgs),
 
     /// Internal askpass helper
     #[command(hide = true)]
@@ -1393,16 +1405,20 @@ async fn main() {
     };
     cli::set_json_output(matches!(parsed.output_format, OutputFormat::Json));
 
-    match parsed.command {
+    dispatch(parsed.command).await;
+}
+
+async fn dispatch(command: Commands) {
+    match command {
         Commands::Init => {
             cli::handle_init().await;
         }
-        Commands::Unlock {
+        Commands::Unlock(UnlockArgs {
             timeout,
             remember,
             protector_timeout,
             password_file,
-        } => {
+        }) => {
             cli::handle_unlock(timeout, remember, protector_timeout, password_file).await;
         }
         Commands::Lock { forget } => {
@@ -1471,12 +1487,12 @@ async fn main() {
             })
             .await;
         }
-        Commands::ReplaceValue {
+        Commands::ReplaceValue(ReplaceValueArgs {
             name,
             project,
             partition,
             stdin,
-        } => {
+        }) => {
             cli::handle_replace_value(&name, &project, &partition, stdin);
         }
         Commands::List {
@@ -1545,12 +1561,12 @@ async fn main() {
                 cli::handle_operation_check(config.as_deref(), operation.as_deref());
             }
         },
-        Commands::Run {
+        Commands::Run(RunArgs {
             overrides,
             manifest,
             project,
             command,
-        } => {
+        }) => {
             cli::handle_run(cli::RunArgs {
                 overrides: &overrides,
                 manifest: manifest.as_deref(),
@@ -1559,12 +1575,12 @@ async fn main() {
             })
             .await;
         }
-        Commands::Inject {
+        Commands::Inject(InjectArgs {
             input,
             output,
             project,
             stdout,
-        } => {
+        }) => {
             cli::handle_inject(cli::InjectArgs {
                 input: &input,
                 output: output.as_deref(),
