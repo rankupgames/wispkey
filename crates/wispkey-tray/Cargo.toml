@@ -1,6 +1,6 @@
 [package]
 name = "wispkey-tray"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 authors = ["Miguel A. Lopez <miguel@rankupgames.com>"]
 description = "Optional WispKey desktop tray UI for secure credential entry"

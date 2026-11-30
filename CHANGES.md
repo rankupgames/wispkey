@@ -1,5 +1,12 @@
 # Changes
 
+## 0.8.1
+
+- Unlock the tray once to allow 24 hours of local command decisions. Each
+  restricted credential use still needs a separate approval.
+- The tray checks that the running owner service came from the same build.
+- Desktop release archives include the CLI and tray for macOS and Windows.
+
 ## 0.8.0
 
 ### Owner tray and Cloud relay
