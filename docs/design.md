@@ -2,6 +2,9 @@
 
 [Paper source](https://app.paper.design/file/01M3FEACTDT4SF44FVZRZQK8P4/p-J-0).
 The Desktop Tray page owns the approved 460px dark popout and its tokens.
+[WispKey Logo](https://app.paper.design/file/01M3FEACTDT4SF44FVZRZQK8P4/p-K-1)
+owns the compact logo and standalone icon. The outlined light and dark assets
+live in `branding/` and use the same path as the macOS menu bar.
 Account, organization and provider views remain outside the local desktop implementation.
 Relay views appear only when the vault is unlocked and owner IPC status lists the `relay` capability.
 
