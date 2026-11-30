@@ -6100,6 +6100,7 @@ name = "wispkey-tray"
 version = "0.8.0"
 dependencies = [
  "arboard",
+ "open",
  "png",
  "rfd",
  "rustls",

@@ -590,6 +590,15 @@ test("locked settings hide the vault password change", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Change vault password", exact: true })).toHaveCount(0);
 });
 
+test("locked Settings opens main build downloads without a vault action", async ({ page }) => {
+  await fixture(page, "settings", { status: { session_active: false } });
+  await page.getByRole("button", { name: "Download main builds" }).click();
+  const requests = await page.evaluate(() =>
+    window.calls.filter(({ method }) => method === "open_update_downloads"));
+  expect(requests).toHaveLength(1);
+  expect(requests[0].params).toEqual({});
+});
+
 const relayCapable = { capabilities: ["relay"] };
 const relayReady = { approval_passphrase_set: true, owner_signed_in: true, transfer: null };
 const relayRequests = {

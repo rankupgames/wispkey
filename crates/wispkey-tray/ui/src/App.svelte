@@ -215,6 +215,12 @@
     await refreshStatus();
   }
 
+  async function openUpdateDownloads() {
+    feedback.message = "";
+    const response = await request("open_update_downloads");
+    if (!response.ok && view === "settings") failure(response);
+  }
+
   async function loadSettings() {
     const response = await request("get_settings");
     if (!response.ok) { failure(response); return; }
@@ -303,6 +309,7 @@
       <h1>Settings</h1>
       <label class="check"><input type="checkbox" bind:checked={startAtLogin} disabled={!autostartSupported} /><span>Start at login</span></label>
       {#if !autostartSupported}<p class="muted">Start at login is not supported on this platform.</p>{/if}
+      <button class="text-button" onclick={openUpdateDownloads}>Download main builds</button>
       {#if unlocked}<button class="text-button" onclick={() => navigate("password")}>Change vault password</button>{/if}
       {#if relayAvailable}<button class="text-button" onclick={() => navigate("relay")}>Approvals</button>{/if}
       <div class="actions"><button onclick={() => navigate(unlocked ? "intake" : "unlock")}>Back</button><button class="primary" disabled={!autostartSupported} onclick={saveSettings}>Save</button></div>
