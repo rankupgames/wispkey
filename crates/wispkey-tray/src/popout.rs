@@ -1,9 +1,13 @@
 //! Native popout lifetime, geometry, file pickers and platform presentation.
 
-use std::path::PathBuf;
+use std::{io::Cursor, path::PathBuf};
 
 use serde_json::json;
-use tao::dpi::{LogicalSize, PhysicalPosition};
+#[cfg(target_os = "macos")]
+use tao::dpi::LogicalPosition;
+use tao::dpi::LogicalSize;
+#[cfg(not(target_os = "macos"))]
+use tao::dpi::PhysicalPosition;
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::window::{Window, WindowBuilder, WindowId};
 use tray_icon::Icon;
@@ -35,6 +39,17 @@ pub(super) struct Anchor {
     pub(super) height: f64,
 }
 
+impl From<tray_icon::Rect> for Anchor {
+    fn from(rect: tray_icon::Rect) -> Self {
+        Self {
+            x: rect.position.x,
+            y: rect.position.y,
+            width: f64::from(rect.size.width),
+            height: f64::from(rect.size.height),
+        }
+    }
+}
+
 impl Popout {
     pub(super) fn id(&self) -> WindowId {
         self.window.id()
@@ -52,7 +67,7 @@ impl Popout {
         let height = height.clamp(MIN_HEIGHT, MAX_HEIGHT);
         let height = monitor_height(&self.window).map_or(height, |limit| height.min(limit));
         self.window.set_inner_size(LogicalSize::new(WIDTH, height));
-        position_popout(&self.window, anchor);
+        position_popout(&self.window, anchor, height);
     }
 
     pub(super) fn choose_import_paths(&mut self, directory: bool) -> Option<Vec<PathBuf>> {
@@ -67,10 +82,14 @@ impl Popout {
         }
     }
 
-    pub(super) fn focus_changed(&mut self, focused: bool, owner: &OwnerClient) {
+    pub(super) fn focus_changed(&mut self, focused: bool, owner: &OwnerClient) -> bool {
         if focused {
             self.returning_from_picker = false;
         } else if !self.returning_from_picker {
+            if cfg!(target_os = "macos") {
+                // A queued blur can arrive after the popout has regained focus.
+                return !self.window.is_focused();
+            }
             self.activity = self.activity.wrapping_add(1);
             self.evaluate_script("window.__wispkeyBlur?.();");
             owner.queue(
@@ -80,6 +99,7 @@ impl Popout {
                 self.activity,
             );
         }
+        false
     }
 
     pub(super) fn evaluate_script(&self, script: &str) {
@@ -179,7 +199,7 @@ pub(super) fn open_popout(
         })
         .build(&window)
         .ok()?;
-    position_popout(&window, anchor);
+    position_popout(&window, anchor, MIN_HEIGHT);
     window.set_visible(true);
     window.set_focus();
     Some(Popout {
@@ -196,7 +216,7 @@ fn monitor_height(window: &Window) -> Option<f64> {
     })
 }
 
-fn position_popout(window: &Window, anchor: Option<Anchor>) {
+fn position_popout(window: &Window, anchor: Option<Anchor>, height: f64) {
     let monitor = anchor
         .and_then(|anchor| {
             window.available_monitors().find(|monitor| {
@@ -215,7 +235,6 @@ fn position_popout(window: &Window, anchor: Option<Anchor>) {
     let origin = monitor.position();
     let size = monitor.size();
     let scale = monitor.scale_factor();
-    let window_size = window.outer_size();
     let anchor = anchor.unwrap_or(Anchor {
         x: f64::from(origin.x) + f64::from(size.width) - WIDTH * scale,
         y: f64::from(origin.y) + 32.0 * scale,
@@ -230,9 +249,13 @@ fn position_popout(window: &Window, anchor: Option<Anchor>) {
             f64::from(size.width),
             f64::from(size.height),
         ),
-        (f64::from(window_size.width), f64::from(window_size.height)),
+        (WIDTH * scale, height * scale),
         8.0 * scale,
     );
+    // On macOS Tao converts physical positions using the window's current display.
+    #[cfg(target_os = "macos")]
+    window.set_outer_position(LogicalPosition::new(x / scale, y / scale));
+    #[cfg(not(target_os = "macos"))]
     window.set_outer_position(PhysicalPosition::new(x, y));
 }
 
@@ -243,7 +266,7 @@ fn popout_position(
     gap: f64,
 ) -> (f64, f64) {
     let (left, top, width, height) = monitor;
-    let x = (anchor.x + anchor.width - size.0)
+    let x = (anchor.x + (anchor.width - size.0) / 2.0)
         .clamp(left + gap, (left + width - size.0 - gap).max(left + gap));
     let y = if anchor.y < top + height / 2.0 {
         anchor.y + anchor.height + gap
@@ -268,19 +291,14 @@ pub(super) fn dismiss(popout: &mut Option<Popout>, owner: &OwnerClient) {
 }
 
 pub(super) fn tray_icon_image() -> Icon {
-    let mut rgba = vec![0u8; 32 * 32 * 4];
-    for y in 0..32 {
-        for x in 0..32 {
-            let ring = (x as i32 - 11).pow(2) + (y as i32 - 11).pow(2);
-            if (30..=75).contains(&ring)
-                || ((12..26).contains(&x) && (12..16).contains(&y))
-                || ((20..24).contains(&x) && (15..21).contains(&y))
-            {
-                rgba[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4].copy_from_slice(&[243, 243, 246, 255]);
-            }
-        }
-    }
-    Icon::from_rgba(rgba, 32, 32).expect("tray icon")
+    let mut image = png::Decoder::new(Cursor::new(include_bytes!("../assets/menu-bar.png")))
+        .read_info()
+        .expect("bundled tray PNG header");
+    let mut rgba = vec![0; image.output_buffer_size().expect("bundled tray PNG size")];
+    let frame = image
+        .next_frame(&mut rgba)
+        .expect("bundled tray PNG pixels");
+    Icon::from_rgba(rgba, frame.width, frame.height).expect("bundled tray icon must be RGBA8")
 }
 
 #[cfg(test)]
@@ -292,7 +310,7 @@ mod tests {
         let monitor = (-1920.0, 0.0, 1920.0, 1080.0);
         let top = popout_position(
             Anchor {
-                x: -40.0,
+                x: -550.0,
                 y: 0.0,
                 width: 24.0,
                 height: 24.0,
@@ -301,7 +319,7 @@ mod tests {
             (460.0, 600.0),
             8.0,
         );
-        assert_eq!(top, (-476.0, 32.0));
+        assert_eq!(top, (-768.0, 32.0));
         let right_edge = popout_position(
             Anchor {
                 x: -24.0,

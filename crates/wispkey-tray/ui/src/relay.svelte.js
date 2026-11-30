@@ -4,6 +4,7 @@ import { SvelteMap } from "svelte/reactivity";
 // until their request is sent, and every reply is checked against the epoch.
 const tiers = new Map([["device", ["deny", "allow"]], ["restricted", ["deny", "allow_24h", "allow"]], ["critical", ["deny", "allow"]]]);
 const reasons = ["expired", "unknown_credential"];
+const signInNotice = "Waiting for Cloud sign-in.";
 const text = (value) => typeof value === "string" && value.length > 0;
 const fields = (value, names) => value && typeof value === "object" && names.every((name) => text(value[name]));
 
@@ -41,11 +42,12 @@ function stageFor(status) {
 
 export function createRelay({ session, request, feedback, fail, isAvailable }) {
   let status = $state(null);
+  let signInFailed = $state(false);
   let approvals = $state([]);
   let unavailable = $state([]);
   const secrets = $state({ passphrase: "", confirmation: "", critical: new SvelteMap() });
   let loadRevision = 0;
-  const stage = $derived(stageFor(status));
+  const stage = $derived(signInFailed ? "owner" : stageFor(status));
 
   function clearSecrets() {
     secrets.passphrase = "";
@@ -56,6 +58,7 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
   function clearPrivate() {
     loadRevision += 1;
     status = null;
+    signInFailed = false;
     approvals = [];
     unavailable = [];
     clearSecrets();
@@ -72,10 +75,19 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
     const revision = ++loadRevision;
     const response = await request("relay_status");
     if (epoch !== session.generation || revision !== loadRevision) return;
-    if (!response.ok) { clearPrivate(); fail(response); return; }
+    if (!response.ok) {
+      clearPrivate();
+      signInFailed = response.error?.code === "relay_sign_in_failed";
+      if (feedback.notice === signInNotice) feedback.notice = "";
+      fail(response);
+      return;
+    }
     const next = projectStatus(response.result);
     if (!next) { invalid("Invalid relay status"); return; }
     const nextStage = stageFor(next);
+    if (signInFailed) feedback.message = "";
+    signInFailed = false;
+    if (nextStage !== "owner" && feedback.notice === signInNotice) feedback.notice = "";
     if (nextStage !== "approvals") {
       if (stage !== nextStage || status?.transfer?.id !== next.transfer?.id) clearSecrets();
       status = next;
@@ -111,7 +123,10 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
       if (epoch !== session.generation) return;
       if (!response.ok) { fail(response); return; }
       if (response.result.accepted !== true) feedback.message = "Check the approval result before retrying.";
-      else if (notice) feedback.notice = feedback.mutationNotice = notice;
+      else if (notice) {
+        feedback.notice = notice;
+        if (notice !== signInNotice) feedback.mutationNotice = notice;
+      }
       await load();
     } finally {
       session.finish(owner);
@@ -135,7 +150,7 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
   }
 
   async function signIn() {
-    if (start()) await send("relay_owner_sign_in", {}, "");
+    if (start()) await send("relay_owner_sign_in", {}, signInNotice);
   }
 
   async function decide(item, decision) {
