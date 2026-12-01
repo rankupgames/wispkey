@@ -259,7 +259,8 @@ set "probe_version="
 set "probe_tmp=%TEMP%\impeccable-probe-%RANDOM%%RANDOM%.txt"
 set "IMPECCABLE_LAUNCHER_PROBE=1"
 rem A child cmd returns control even when the PATH candidate is a batch shim.
-"%ComSpec%" /d /c ""%~1" engine-probe" >"%probe_tmp%" 2>nul
+rem Escape the outer quotes so the parent cmd keeps the candidate path quoted.
+"%ComSpec%" /d /s /c ^""%~1" engine-probe^" >"%probe_tmp%" 2>nul
 set "probe_err=%ERRORLEVEL%"
 set "IMPECCABLE_LAUNCHER_PROBE="
 if not "%probe_err%"=="0" goto probe_done
