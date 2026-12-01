@@ -3,11 +3,11 @@
 
 Platform: web (marketing site) and desktop (460px tray window, Svelte in a native shell).
 
-Assumptions: inferred from the project brief, `AGENTS.md`, `docs/DESIGN.md`, the tray UI source and the wispkey-cloud landing page. No interview channel was available.
+Assumptions: inferred from the project brief, `AGENTS.md`, [desktop design](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/design.md), the tray UI source and the wispkey-cloud landing page. No interview channel was available.
 
 ## What it is
 
-A local-first credential firewall for AI agents. Secrets live in a local encrypted vault. Agents get opaque `wk_*` wisp tokens. The proxy and MCP server swap tokens for real values at the network boundary, subject to host scope, lifecycle and access rings. Only `routine` credentials are released by the proxy and MCP.
+A local-first credential firewall for AI agents. Secrets live in a local encrypted vault. Agents get opaque `wk_*` wisp tokens. The proxy and MCP server swap tokens for real values at the network boundary, subject to host scope, lifecycle and access rings. The unlocked proxy and MCP can release routine and restricted credentials within policy. Critical credentials require an approved Cloud relay.
 
 ## Who uses it
 

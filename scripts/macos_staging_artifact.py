@@ -18,9 +18,9 @@ ARCHIVE = "wispkey-macos-arm64-staging.zip"
 BINARIES = {"wispkey", "wispkey-browser-host"}
 STATIC = {
     "LICENSE": "LICENSE",
-    "README.md": "docs/macos-staging-artifact.md",
-    "docs/browser-handoff.md": "docs/browser-handoff.md",
-    "docs/macos-browser-approval.md": "docs/macos-browser-approval.md",
+    "README.md": "packaging/browser/macos-staging-artifact.md",
+    "docs/browser-handoff.md": "browser-extension/browser-handoff.md",
+    "docs/macos-browser-approval.md": "browser-extension/macos-browser-approval.md",
     "scripts/install-browser-host-macos.py": "scripts/install-browser-host-macos.py",
 }
 EXTENSION_FILES = {"background.js", "flow.js", "popup.js", "popup.html", "popup.css", "manifest.json"}

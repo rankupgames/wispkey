@@ -1,6 +1,6 @@
 # Install and Verify WispKey
 
-WispKey ships signed, checksummed binaries for Linux, macOS, and Windows. Prefer a GitHub Release, Homebrew, or `cargo install` over an unsigned copy.
+Build from source with the [README](README.md#get-started). The tagged release workflow can publish signed, checksummed CLI binaries for Linux, macOS, and Windows. The install methods below require the matching published artifact.
 
 ## Install
 

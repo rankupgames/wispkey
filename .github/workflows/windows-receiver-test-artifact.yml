@@ -8,14 +8,18 @@ on:
       - '.github/workflows/windows-receiver-test-artifact.yml'
       - 'scripts/windows_receiver_artifact.py'
       - 'scripts/tests/test_windows_receiver_artifact.py'
-      - 'docs/windows-receiver-test-artifact.md'
+      - 'packaging/browser/windows-receiver-test-artifact.md'
+      - 'browser-extension/browser-handoff.md'
+      - 'browser-extension/browser-receiver.md'
   push:
     branches: [main]
     paths:
       - '.github/workflows/windows-receiver-test-artifact.yml'
       - 'scripts/windows_receiver_artifact.py'
       - 'scripts/tests/test_windows_receiver_artifact.py'
-      - 'docs/windows-receiver-test-artifact.md'
+      - 'packaging/browser/windows-receiver-test-artifact.md'
+      - 'browser-extension/browser-handoff.md'
+      - 'browser-extension/browser-receiver.md'
 
 permissions:
   contents: read

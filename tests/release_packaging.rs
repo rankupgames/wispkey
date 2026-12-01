@@ -126,7 +126,7 @@ fn release_publication_has_preflight_and_registry_install_acceptance() {
 
 #[test]
 fn install_docs_verify_selected_macos_checksum_entry() {
-    let docs = include_str!("../docs/install.md");
+    let docs = include_str!("../INSTALL.md");
     let readme = include_str!("../README.md");
     assert!(docs.contains(
         "Homebrew's current formula loader does not accept arbitrary remote formula URLs"

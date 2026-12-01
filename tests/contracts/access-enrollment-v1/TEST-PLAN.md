@@ -25,7 +25,7 @@ production Clerk, Cloudflare resources, live grants or personal OS key entries.
 | Redaction | Fixed-category exception excludes synthetic sensitive input |
 | Legacy compatibility | Old project/partition/share/account-only route inputs denied |
 
-Run `python3 -B -m unittest discover -s docs/contracts/access-enrollment-v1 -v`.
+Run `python3 -B -m unittest discover -s tests/contracts/access-enrollment-v1 -v`.
 Expected: 24 methods, 55 decision vectors and 27 freshness-response vectors, plus enumerated subcases. Under one
 second on the inspected host. Test count is not a cryptographic assurance measure.
 

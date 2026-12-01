@@ -39,13 +39,13 @@ printf '%s' "$SECRET_VALUE" | wispkey add "key" --type api_key --value-file -  #
 
 `wispkey add --value` still works, but warns on stderr because command-line arguments can be exposed through shell history and process listings. Prefer `--value-file <path>` or `--value-file -` for non-interactive secret input.
 
-For repeated headless unlocks, prefer `wispkey unlock --remember --password-file ~/.wispkey/master.pass` so later `wispkey unlock` calls can remint a bounded session without the password. `wispkey lock` revokes the session; `wispkey lock --forget` also drops the remembered protector. See `docs/headless-unlock.md`.
+For repeated headless unlocks, prefer `wispkey unlock --remember --password-file ~/.wispkey/master.pass` so later `wispkey unlock` calls can remint a bounded session without the password. `wispkey lock` revokes the session; `wispkey lock --forget` also drops the remembered protector. See [usage guide](USAGE.md#vault-and-recovery).
 
 ## Project Scoping
 
 Credentials are isolated by project. Each project contains partitions, which contain credentials.
 By default all commands scope to the active project.
-Credential names are unique within a project, not vault-wide. The same name can exist in different projects. CLI name lookups such as `get`, `remove`, and `rotate` resolve in the active project; API lookups can use an explicit `?project=` scope. Existing vaults migrate to schema v17 automatically. Encrypted signup profiles have explicit project/partition scope; see `docs/signup-profiles.md`. Browser fill requests are short-lived metadata, omitted from encrypted backups.
+Credential names are unique within a project, not vault-wide. The same name can exist in different projects. CLI name lookups such as `get`, `remove`, and `rotate` resolve in the active project; API lookups can use an explicit `?project=` scope. Existing vaults migrate to schema v17 automatically. Encrypted signup profiles have explicit project/partition scope; see [usage guide](USAGE.md#desktop-and-browser-handoff). Browser fill requests are short-lived metadata, omitted from encrypted backups.
 
 ```bash
 # Create a project
@@ -87,7 +87,6 @@ wispkey env attach .env.production \
   --key OPENAI_API_KEY \
   --hosts api.openai.com
 wispkey project use client-alpha
-wispkey ring production-openai-api-key --project client-alpha --set routine
 ```
 
 Attachment rewrites the same file atomically with owner-only permissions. Re-attaching matching values or tokens is idempotent. A credential with a different stored value or environment fails closed without changing the `.env` file.
@@ -122,7 +121,7 @@ Bootstrap redemption is atomic and race-safe; TTL and max-use limits are enforce
 
 ## Access Rings
 
-Each credential has an owner ring: `routine`, `restricted` or `critical`. Unclassified is `restricted`. Routine and restricted credentials follow existing scope rules while the vault is unlocked. Critical credentials require an approved Cloud relay request to an allowed HTTPS destination. Browser fill and one-use operation grants keep their own approval rules. Owner recovery, encrypted export and Cloud push use separate access rules. See `docs/access-rings.md`.
+Each credential has an owner ring: `routine`, `restricted` or `critical`. Unclassified credentials use the restricted ring. Routine and restricted credentials follow the same release rules while the vault is unlocked. Critical credentials require an approved Cloud relay request to an allowed HTTPS destination. Browser fill, one-use operations, owner recovery, and encrypted transfer have their own approval and access rules. See [access rings](USAGE.md#policy-and-lifecycle).
 
 ## Secret Injection
 
@@ -148,26 +147,26 @@ wispkey inject -i .env.template -o .env.local
 | `wispkey add <name> [--type TYPE] [--value VAL] [--value-file PATH|-] [--hosts H] [--tags T] [--partition P] [--project P] [--ring R]` | Store credential; `--ring` classifies it (default unclassified, which is restricted) |
 | `wispkey list [--partition P] [--project P] [--all-projects]` | List credentials (names only) |
 | `wispkey get <name> [--show-token]` | Credential details + wisp token |
-| `wispkey replace-value <name> --project P --partition P [--stdin]` | Owner whole-value replacement with hidden input and stale-change checks; see `docs/replace-value.md` |
+| `wispkey replace-value <name> --project P --partition P [--stdin]` | Owner whole-value replacement with hidden input and stale-change checks; see [usage guide](USAGE.md#vault-and-recovery) |
 | `wispkey remove <name>` | Delete credential |
 | `wispkey rotate <name>` | Regenerate wisp token |
 | `wispkey ring <name> [--project P] [--set routine|restricted|critical]` | Show or set the access ring; broadening asks for the owner password at a terminal |
 | `wispkey signup-profile create/list/update/remove` | Manage encrypted reusable identities; owner input from file/stdin, metadata-only output |
 | `wispkey login generate <name> --username U --url HTTPS [--project P] [--partition P] [--review-after 180d]` | Generate and store a unique website login (password never printed) |
-| `wispkey login add-existing/update-existing <name> --project P --partition P --origin HTTPS [--stdin]` | Owner typed existing-login input; see `docs/existing-website-login.md` |
+| `wispkey login add-existing/update-existing <name> --project P --partition P --origin HTTPS [--stdin]` | Owner typed existing-login input; see [usage guide](USAGE.md#desktop-and-browser-handoff) |
 | `wispkey login list/archive/restore/activate` | Website-login metadata and lifecycle; review dates never auto-delete |
 | `wispkey exec --credential <name> [--project P] [--stdin] [--env VAR]... [--askpass] -- <command> [args...]` | Audited child-process secret injection |
 | `wispkey run [--manifest PATH] [--project P] -- <command> [args...]` | Manifest-defined child-only environment injection |
 | `wispkey inject -i <infile|-> [-o <outfile>] [--project P] [--stdout]` | Render `{{ cred:<name> }}` references to owner-only file output or explicit stdout |
 | `wispkey serve [--port 7700] [--random-port] [--listen SPEC]... [--require-identity|--no-require-identity] [--all-projects] [--daemon]` | Start proxy; `SPEC` supports TCP, Unix sockets, feature-gated Linux AF_VSOCK, and Firecracker UDS-backed vsock |
 | `wispkey proxy status/stop/cleanup` | Inspect and manage local proxy lifecycle state |
-| `wispkey env bind --project P --environment development --manifest PATH [--replace]` | Bind a repository and registered worktrees to a runtime development environment; see `docs/worktree-environments.md` |
+| `wispkey env bind --project P --environment development --manifest PATH [--replace]` | Bind a repository and registered worktrees to a runtime development environment; see [usage guide](USAGE.md#worktree-environments) |
 | `wispkey env list [directory]` | Discover attachable `.env*` files; supports global `--format json` output |
 | `wispkey env attach <path> --project P --key NAME... [--environment E]` | Attach selected secrets to a project/environment and tokenize them in-place |
 | `wispkey import <path> [--prefix P] [--partition P] [--project P]` | Legacy whole-file import that writes `.env.wispkey` |
 | `wispkey status` | Vault + session + proxy status |
 | `wispkey doctor` | Secret-safe diagnostics (version, permissions, session, proxy, policy, audit, MCP, substitution) |
-| `wispkey operation identity/check/authorize/execute/status/cancel/reconcile/audit` | Owner-approved one-use SSH, Kubernetes Secret and PostgreSQL operations (see `docs/operation-runtime.md`) |
+| `wispkey operation identity/check/authorize/execute/status/cancel/reconcile/audit` | Owner-approved one-use SSH, Kubernetes Secret and PostgreSQL operations (see [usage guide](USAGE.md#worker-instances-and-scoped-operations)) |
 | `wispkey integrate <client> [--print] [--path FILE]` | Generate or write MCP client config (`cursor`, `codex`, `claude-code`, `generic-mcp`) |
 | `wispkey log [--last N] [--credential C] [--since DATE]` | Audit log |
 | `wispkey audit export [--since TS] [--until TS] [--credential C] [--encoding jsonl|json] [-o FILE]` | Export matching audit events |
@@ -179,8 +178,8 @@ wispkey inject -i .env.template -o .env.local
 | `wispkey backup create/inspect/verify/restore` | Encrypted full-vault backup, inspection, verification, and atomic restore |
 | `wispkey instance enroll/list/show/scope/bootstrap/join/revoke/requests/approve/deny` | Manage instance identities, bootstrap self-enrollment, scopes, and access requests |
 | `wispkey instance rotate-secret <name> [--if-older-than AGE] [--grace AGE]` | Due-aware instance-secret rotation for protected automation |
-| `wispkey cloud status/login/logout` | Public OAuth + S256 PKCE; see `docs/cloud-login.md` |
-| `wispkey cloud push/pull/sync` | Conditional encrypted partition sync using a separate bundle passphrase; see `docs/cloud-sync.md` |
+| `wispkey cloud status/login/logout` | Public OAuth + S256 PKCE; see [usage guide](USAGE.md#cloud-sign-in-and-encrypted-sync) |
+| `wispkey cloud push/pull/sync` | Conditional encrypted partition sync using a separate bundle passphrase; see [usage guide](USAGE.md#cloud-sign-in-and-encrypted-sync) |
 | `wispkey cloud resolve/recover` | Explicit conflict choice with encrypted recovery copies, and atomic local recovery |
 | `wispkey mcp serve [--relay]` | Start MCP over stdio. `--relay` enables the remote request tool. |
 
@@ -233,7 +232,7 @@ wispkey backup restore vault.wkbackup --dry-run
 wispkey backup restore vault.wkbackup --target /tmp/wispkey-restore-test
 ```
 
-Use `WISPKEY_BUNDLE_PASSPHRASE` or `--bundle-passphrase-file`. After restore, unlock with the original master password. Instance secrets cannot be restored; restored instances are marked `needs_reenrollment`. See `docs/vault-backup.md`.
+Use `WISPKEY_BUNDLE_PASSPHRASE` or `--bundle-passphrase-file`. After restore, unlock with the original master password. Instance secrets cannot be restored; restored instances are marked `needs_reenrollment`. See [usage guide](USAGE.md#vault-and-recovery).
 
 ## MCP Tools (for IDE agents)
 
@@ -271,12 +270,12 @@ Available tools:
 - **`wispkey_set`** -- Create or update a credential (`name`, `value` required; `type`, `description`, `hosts`, `tags`, `project`, `header_name`, `param_name` optional). Refuses to overwrite unless `overwrite: true`. On update, the wisp token is preserved. Refuses `website_login`; use `wispkey_generate_login`.
 - **`wispkey_signup_profile_list`** -- List profile IDs, revisions, labels and scope only; explicit `project` and `partition` required.
 - **`wispkey_generate_login`** -- Generate a unique website login (`name` and `url` required). Accepts either legacy `username` or an explicit `profile` ID with `profile_revision`, `project`, and `partition`. Returns metadata only—never identity or password.
-- **`wispkey_request_browser_fill`** -- Queue a five-minute one-use request (`name`, `origin`, `requester`, `reason`; optional `project`). Returns only a request ID. Requires human approval in a separate browser profile and Windows Hello or macOS Touch ID; see `docs/browser-handoff.md`.
+- **`wispkey_request_browser_fill`** -- Queue a five-minute one-use request (`name`, `origin`, `requester`, `reason`; optional `project`). Returns only a request ID. Requires human approval in a separate browser profile and Windows Hello or macOS Touch ID; see `browser-extension/browser-handoff.md`.
 - **`wispkey_browser_fill_status`** -- Read request status by `request_id`; metadata only. Completed means fields were filled, not submitted.
 - **`wispkey_delete`** -- Delete a credential by `name` (optional `project` scope)
 - **`wispkey_issue_cert`** -- Issue an X.509 leaf certificate with a CA private key held in the vault (`ca_credential` required). Generates an `ec-p256` keypair by default or signs a PEM `csr`. Returns the leaf certificate and, when generated, the leaf private key. The CA private key never leaves the vault. Optional: `common_name`, `san`, `validity_days` (default 365, max 3650), `key_type` (`ec-p256`, `ec-p384`, `rsa-2048`, `rsa-4096`), `ca_cert` when the credential is key-only, `project`.
 
-Use `wispkey mcp serve --relay` on a signed-in requester with approved project pairing. It exposes **`wispkey_relay_http_request`** with `project`, `credential`, `method` (`GET` or `HEAD`) and a canonical HTTPS `url`. Owner policy determines when the tray asks for approval. The result contains `request_id`, `outcome` and the verified `http_status`, or a fixed error code. See [docs/cloud-login.md](docs/cloud-login.md#remote-requester) for setup.
+Use `wispkey mcp serve --relay` on a signed-in requester with approved project pairing. It exposes **`wispkey_relay_http_request`** with `project`, `credential`, `method` (`GET` or `HEAD`) and a canonical HTTPS `url`. Owner policy determines when the tray asks for approval. The result contains `request_id`, `outcome` and the verified `http_status`, or a fixed error code. See [paired remote requests](USAGE.md#paired-remote-requests) for setup.
 
 ## HTTPS Proxy (Reverse Proxy Mode)
 
@@ -346,19 +345,19 @@ Workspace crate with an optional `wispkey-tray` GUI member. Default `cargo test`
 - `cargo test` compiles and boots real loopback TCP proxies; the full suite takes ~2-3 min. This is expected, not a hang.
 - Running the CLI/proxy non-interactively: set `WISPKEY_PASSWORD` to skip master-password prompts, and set `WISPKEY_VAULT_PATH` to a scratch dir (e.g. `/tmp/wk-demo`) so you never touch a real `~/.wispkey` vault.
 - `wispkey serve` is a long-running foreground process — run it in a tmux session (or `serve --daemon`). Forward-proxy (`HTTP_PROXY`) token swapping only works for plain HTTP; HTTPS requires reverse-proxy mode via the `X-Target-Url` header (see "HTTPS Proxy" above).
-- `wispkey tray --ipc-only` is a long-running owner IPC server. The optional GUI crate needs extra system libraries (`libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev` on Debian/Ubuntu); see `docs/tray.md`.
+- `wispkey tray --ipc-only` is a long-running owner IPC server. The optional GUI crate needs extra system libraries (`libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev` on Debian/Ubuntu); see [usage guide](USAGE.md#desktop-and-browser-handoff).
 
 ## Auth registry foundation
 
-Use `wispkey auth register/list/revoke` and `auth bundle set/list/resolve` for opt-in lifecycle-managed credential references. The registry inventory never returns secret values or wisp tokens; explicit bundle resolution returns opaque capabilities. Read `docs/auth-registry.md` before changing policy or transfer code. All use paths must honor registered expiry/revocation and delegated local deadlines; only encrypted recovery helpers may bypass eligibility. Keep ciphertext markers, portable auth identities and policy data together atomically. This is not OAuth refresh, browser-session capture, or cloud execution.
+Use `wispkey auth register/list/revoke` and `auth bundle set/list/resolve` for opt-in lifecycle-managed credential references. The registry inventory never returns secret values or wisp tokens; explicit bundle resolution returns opaque capabilities. Read [usage guide](USAGE.md#policy-and-lifecycle) before changing policy or transfer code. All use paths must honor registered expiry/revocation and delegated local deadlines; only encrypted recovery helpers may bypass eligibility. Keep ciphertext markers, portable auth identities and policy data together atomically. This is not OAuth refresh, browser-session capture, or cloud execution.
 
 ## Experimental browser receiver
 
-The default-off `experimental-browser-receiver` feature provides a local metadata bridge only. See `docs/browser-receiver.md`. No shipping transport, enrollment or CLI activation exists; never implement authentication by parsing caller-supplied identity or a verification boolean. Receiver requests still require the existing native owner approval. Schema16 prevents older clients ignoring the new release guard.
+The default-off `experimental-browser-receiver` feature provides a local metadata bridge only. See `browser-extension/browser-receiver.md`. No shipping transport, enrollment or CLI activation exists; never implement authentication by parsing caller-supplied identity or a verification boolean. Receiver requests still require the existing native owner approval. Schema16 prevents older clients ignoring the new release guard.
 
 ## Legacy fallback audit remediation
 
 Use `wispkey audit remediate-fallback --input PATH --output PATH` only on an offline
 snapshot. It creates a new owner-only sanitized copy and preserves the source;
-never describe it as erasure or revocation. See `docs/audit-remediation.md` for
+never describe it as erasure or revocation. See [usage guide](USAGE.md#policy-and-lifecycle) for
 platform limits, strict permissions, and separate operator retention/rotation steps.
