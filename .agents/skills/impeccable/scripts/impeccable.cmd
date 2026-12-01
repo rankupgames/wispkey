@@ -3,8 +3,7 @@ setlocal
 rem Impeccable launcher (Windows). Runs bin\windows-<arch>\impeccable.exe next
 rem to this file, else a cached or freshly downloaded engine binary.
 rem
-rem Structure notes (this file is exercised by dry parsing and string-level
-rem tests, not yet on a real Windows machine):
+rem Structure notes:
 rem - No multi-line parenthesized blocks: cmd expands %var% at block parse
 rem   time, which made the old download path read back empty %url%/%cached%.
 rem   Linear goto flow keeps every expansion on its own line, and avoids
@@ -259,7 +258,8 @@ set "probe_ok="
 set "probe_version="
 set "probe_tmp=%TEMP%\impeccable-probe-%RANDOM%%RANDOM%.txt"
 set "IMPECCABLE_LAUNCHER_PROBE=1"
-"%~1" engine-probe >"%probe_tmp%" 2>nul
+rem A child cmd returns control even when the PATH candidate is a batch shim.
+"%ComSpec%" /d /c ""%~1" engine-probe" >"%probe_tmp%" 2>nul
 set "probe_err=%ERRORLEVEL%"
 set "IMPECCABLE_LAUNCHER_PROBE="
 if not "%probe_err%"=="0" goto probe_done
