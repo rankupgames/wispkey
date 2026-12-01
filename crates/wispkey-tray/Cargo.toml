@@ -1,6 +1,6 @@
 [package]
 name = "wispkey-tray"
-version = "0.4.0"
+version = "0.8.0"
 edition = "2024"
 authors = ["Miguel A. Lopez <miguel@rankupgames.com>"]
 description = "Optional WispKey desktop tray UI for secure credential entry"
@@ -15,8 +15,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 tao = "0.32"
-tray-icon = "0.21"
+tray-icon = "0.25.1"
+png = "0.18"
 wry = "0.53"
 arboard = { version = "=3.6.1", default-features = false }
+open = "5.3.3"
 rfd = { version = "=0.15.4", default-features = false, features = ["gtk3"] }
 zeroize = "1"

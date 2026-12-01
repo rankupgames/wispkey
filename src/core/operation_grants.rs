@@ -1134,7 +1134,7 @@ fn credential_revision(db: &Connection, project_id: &str, id: &str) -> GrantResu
     credential_revision_at(db, project_id, id, Utc::now())
 }
 
-fn credential_revision_at(
+pub(crate) fn credential_revision_at(
     db: &Connection,
     project_id: &str,
     id: &str,
@@ -2024,8 +2024,12 @@ mod tests {
         for same_grant in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("grants.db");
-            db().backup(rusqlite::DatabaseName::Main, &path, None)
-                .unwrap();
+            db().backup(
+                rusqlite::MAIN_DB,
+                &path,
+                None::<fn(rusqlite::backup::Progress)>,
+            )
+            .unwrap();
             let db = Connection::open(&path).unwrap();
             let binding = binding();
             let session = session();

@@ -112,22 +112,25 @@ fn doctor_warns_when_session_is_locked() {
 fn doctor_fails_invalid_policy_file() {
     let vault_dir = tempfile::tempdir().expect("temp vault dir");
     init_vault(vault_dir.path());
-    std::fs::write(
-        vault_dir.path().join("policies.toml"),
-        "[[policy]]\nname = \"bad\"\nrate_limit = \"not-a-limit\"\n",
-    )
-    .expect("write policies");
-
-    let (ok, report) = doctor_json(vault_dir.path());
-    assert!(!ok);
-    let policy = check_named(&report, "policy.validity");
-    assert_eq!(policy["status"], "fail");
-    assert!(
-        policy["message"]
-            .as_str()
-            .expect("message")
-            .contains("rate_limit")
-    );
+    for (content, reason) in [
+        (
+            "[[policy]]\nname = \"bad\"\nrate_limit = \"not-a-limit\"\n",
+            "rate_limit",
+        ),
+        (" \t\r\n", "blank"),
+    ] {
+        std::fs::write(vault_dir.path().join("policies.toml"), content).expect("write policies");
+        let (ok, report) = doctor_json(vault_dir.path());
+        assert!(!ok);
+        let policy = check_named(&report, "policy.validity");
+        assert_eq!(policy["status"], "fail");
+        assert!(
+            policy["message"]
+                .as_str()
+                .expect("message")
+                .contains(reason)
+        );
+    }
 }
 
 #[test]

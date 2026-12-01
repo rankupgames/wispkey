@@ -14,8 +14,8 @@ release.
 | Ring | Meaning |
 |------|---------|
 | `routine` | Unattended release is allowed |
-| `restricted` | Release needs a fresh owner approval |
-| `critical` | No delegated execution or fill path exists |
+| `restricted` | Release needs owner approval |
+| `critical` | Cloud relay release needs the owner's approval passphrase or an active daily relay approval |
 
 A credential without a ring is unclassified. WispKey treats an unclassified or
 unknown stored value as `restricted`. The vault records ring policy version `1`
@@ -32,6 +32,7 @@ in `vault_meta`. A missing or other policy version denies every release.
 | Owner egress: `exec`, `run`, `inject`, worktree environments | Unattended | `routine` |
 | Browser fill after Windows Hello or Touch ID | Owner approved | `routine`, `restricted` |
 | One-use operation grant after the owner password | Owner approved | `routine`, `restricted` |
+| Cloud relay to an approved HTTPS destination | Paired device with tier-specific or active daily approval | `routine`, `restricted`, `critical` |
 
 A cached unlock, a remembered protector or `WISPKEY_PASSWORD` is not a step-up.
 Owner egress uses the session, so it is unattended. An owner approval counts
@@ -44,8 +45,17 @@ The ring check runs before the project, instance scope and website-login
 checks. Browser fill and operation grants show their existing error and hide
 the ring reason.
 
-`critical` has no delegated execution or fill path. Trusted-device presence does
-not exist yet. Owner-local reads, encrypted export, Cloud push, backup and value
+Cloud relay approvals for `restricted` cover one request or up to 24 hours for
+the same pairing, credential revision, action, and destination. On a critical
+request, **Allow paired agents for 24 hours** verifies the approval passphrase
+once for eligible relay requests across the owner's paired devices. The window
+ends when the owner session ends, the approval passphrase changes, the owner
+changes, or the desktop restarts, even if 24 hours have not passed. The relay
+still checks pairing, project, credential revision and destination policy on
+each request. WispKey audits creation of the window and each credential
+release. Browser fill and one-use operation grants stop at `restricted`.
+Owner-local reads,
+encrypted export, Cloud push, backup and value
 replacement retain the existing owner recovery and transfer boundary. Rings do
 not protect a credential from the local account that can unlock the vault. A
 process with that account's cached session and a bundle passphrase can export

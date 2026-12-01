@@ -145,11 +145,15 @@ pub(super) fn load_protector() -> Result<ProtectorRecord> {
 }
 
 pub(super) fn clear_protector() -> Result<()> {
+    match ProtectorPreference::from_env() {
+        ProtectorPreference::File => clear_file_protector(),
+        ProtectorPreference::Auto | ProtectorPreference::Os => clear_all_protectors(),
+    }
+}
+
+pub(super) fn clear_all_protectors() -> Result<()> {
     let file_result = clear_file_protector();
-    let os_result = match ProtectorPreference::from_env() {
-        ProtectorPreference::File => Ok(()),
-        ProtectorPreference::Auto | ProtectorPreference::Os => clear_os_protector(),
-    };
+    let os_result = clear_os_protector();
     file_result.and(os_result)
 }
 

@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: ["main"]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
@@ -85,9 +86,11 @@ jobs:
         run: cargo audit
 
       - name: cargo publish --dry-run
+        if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
         run: cargo publish --dry-run --locked
 
       - name: Generate CycloneDX SBOM
+        if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
         run: |
           set -euo pipefail
           cargo install cargo-cyclonedx --version 0.5.9 --locked
@@ -114,6 +117,7 @@ jobs:
           PY
 
       - name: Upload SBOM
+        if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: sbom
@@ -123,6 +127,7 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     needs: verify
+    if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -249,6 +254,154 @@ jobs:
           output="$("./${{ matrix.binary }}" --version)"
           echo "$output"
           echo "$output" | grep -F "wispkey ${VERSION}"
+
+  # Desktop bundles from main and manual dry runs live in Actions artifacts.
+  desktop-tray:
+    name: CLI with tray ${{ matrix.target }}
+    needs: verify
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == true) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            suffix: .exe
+            extension: zip
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            suffix: ''
+            extension: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            suffix: ''
+            extension: tar.gz
+    env:
+      TARGET: ${{ matrix.target }}
+      BINARY: wispkey${{ matrix.suffix }}
+      TRAY: wispkey-tray${{ matrix.suffix }}
+      ARCHIVE: wispkey-with-tray-${{ matrix.target }}.${{ matrix.extension }}
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require the triggering commit and matching tray version
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
+          python3 - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+          tray = tomllib.loads(Path("crates/wispkey-tray/Cargo.toml").read_text())["package"]["version"]
+          if tray != os.environ["VERSION"]:
+              raise SystemExit(f"wispkey-tray {tray} does not match wispkey {os.environ['VERSION']}")
+          PY
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        with:
+          toolchain: stable
+          targets: ${{ env.TARGET }}
+
+      - name: Install Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: release-tray-${{ matrix.target }}
+
+      - name: Build embedded tray UI from the lockfile
+        working-directory: crates/wispkey-tray/ui
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+
+      - name: Build CLI and tray
+        run: cargo build --release --locked --target "${TARGET}" -p wispkey -p wispkey-tray --bin wispkey --bin wispkey-tray
+
+      - name: Test the tray
+        run: cargo test --release --locked --target "${TARGET}" -p wispkey-tray
+
+      - name: Package archive
+        run: |
+          set -euo pipefail
+          bash scripts/package-release-asset.sh \
+            --target "${TARGET}" \
+            --binary "target/${TARGET}/release/${BINARY}" \
+            --tray-binary "target/${TARGET}/release/${TRAY}" \
+            --version "${VERSION}" \
+            --commit "${GITHUB_SHA}" \
+            --license LICENSE \
+            --readme README.md \
+            --out-dir dist
+          bash scripts/sha256sums.sh --dir dist --out dist/SHA256SUMS.txt
+
+      - name: Extract with the native Windows interface
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: Expand-Archive -LiteralPath "dist/$env:ARCHIVE" -DestinationPath extracted -ErrorAction Stop
+
+      - name: Extract the macOS archive
+        if: ${{ runner.os == 'macOS' }}
+        run: mkdir extracted && tar -xzf "dist/${ARCHIVE}" -C extracted
+
+      - name: Verify archive round trip
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          import sys
+          archive = Path("dist") / os.environ["ARCHIVE"]
+          digest = hashlib.file_digest(archive.open("rb"), "sha256").hexdigest()
+          if Path("dist/SHA256SUMS.txt").read_text().splitlines() != [f"{digest}  {archive.name}"]:
+              sys.exit("archive checksum mismatch")
+          expected = {"LICENSE", "README.md", "VERSION", os.environ["BINARY"], os.environ["TRAY"]}
+          if {path.name for path in Path("extracted").iterdir()} != expected:
+              sys.exit("unexpected archive payload")
+          PY
+          cmp "target/${TARGET}/release/${BINARY}" "extracted/${BINARY}"
+          cmp "target/${TARGET}/release/${TRAY}" "extracted/${TRAY}"
+          if [[ "$RUNNER_OS" == macOS ]]; then test -x "extracted/${TRAY}"; fi
+          grep -Fx "version: ${VERSION}" extracted/VERSION
+          grep -Fx "commit: ${GITHUB_SHA}" extracted/VERSION
+          output="$(./extracted/${BINARY} --version)"
+          echo "$output"
+          echo "$output" | grep -F "wispkey ${VERSION}"
+
+      - name: Attest the desktop bundle
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: dist/${{ env.ARCHIVE }}
+
+      - name: Upload run artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: desktop-tray-${{ matrix.target }}-${{ github.sha }}
+          path: |
+            dist/${{ env.ARCHIVE }}
+            dist/SHA256SUMS.txt
+          retention-days: 7
+          if-no-files-found: error
 
   homebrew-local:
     name: Homebrew formula smoke

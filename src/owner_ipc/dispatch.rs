@@ -4,7 +4,7 @@ use super::protocol::{
     PROTOCOL_VERSION, clear_request_values, error_body, optional_string,
     require_destination_confirmation, required_string, vault_error,
 };
-use super::{imports, settings};
+use super::{imports, relay, settings};
 use crate::audit;
 use crate::core::{
     self, AddCredentialRequest, CredentialType, OvhApiTemplate, Vault, VaultError,
@@ -36,8 +36,10 @@ pub(super) fn handle_request(mut request: Value) -> Value {
         "unlock" => unlock_response(params),
         "lock" => {
             imports::clear_imports();
+            relay::clear_relay();
             lock_response()
         }
+        "change_master_password" => change_master_password_response(params),
         "list_credentials" => list_credentials_response(params),
         "list_projects" => list_projects_response(),
         "list_partitions" => list_partitions_response(params),
@@ -54,6 +56,14 @@ pub(super) fn handle_request(mut request: Value) -> Value {
         "import_review" => imports::review(params),
         "import_commit" => imports::commit(params),
         "import_cancel" => imports::cancel(params),
+        "relay_status" => relay::status(),
+        "relay_list_approvals" => relay::list_approvals(),
+        "relay_set_approval_passphrase" => relay::set_approval_passphrase(params),
+        "relay_owner_sign_in" => relay::owner_sign_in(),
+        "relay_decide_approval" => relay::decide_approval(params),
+        "relay_remove_unavailable" => relay::remove_unavailable(params),
+        "relay_prepare_transfer" => relay::prepare_transfer(params),
+        "relay_confirm_transfer" => relay::confirm_transfer(params),
         "get_settings" => settings::get_settings_response(),
         "set_settings" => settings::set_settings_response(params),
         "shutdown" => Ok(json!({ "ok": true, "shutdown": true })),
@@ -86,12 +96,14 @@ fn status_response() -> Result<Value, Value> {
             "credential_count": 0,
             "owner_pid": std::process::id(),
             "protocol_version": PROTOCOL_VERSION,
+            "relay_pending": false,
         }));
     }
     let vault = Vault::open().map_err(vault_error)?;
     let session_active = Vault::open_with_session().is_ok();
     if !session_active {
         imports::clear_imports();
+        relay::clear_relay();
     }
     Ok(json!({
         "initialized": true,
@@ -103,7 +115,24 @@ fn status_response() -> Result<Value, Value> {
         "created_at": vault.vault_created_at().map_err(vault_error)?,
         "owner_pid": std::process::id(),
         "protocol_version": PROTOCOL_VERSION,
+        "capabilities": ["relay"],
+        "relay_pending": session_active && relay::approval_pending()?,
     }))
+}
+
+/// The session and remembered protector end in every committed case;
+/// `session_active` reports whether a new-key session replaced them.
+fn change_master_password_response(params: &Value) -> Result<Value, Value> {
+    let current = params
+        .get("current_password")
+        .and_then(Value::as_str)
+        .ok_or_else(|| error_body("invalid_input", "current_password is required"))?;
+    let new = zeroize::Zeroizing::new(required_string(params, "new_password")?);
+    let confirm = zeroize::Zeroizing::new(required_string(params, "confirm_password")?);
+    let change = Vault::change_master_password(current, &new, &confirm).map_err(vault_error)?;
+    imports::clear_imports();
+    relay::clear_relay();
+    Ok(json!({ "session_active": change.session_active, "protector_cleared": true }))
 }
 
 fn unlock_response(params: &Value) -> Result<Value, Value> {

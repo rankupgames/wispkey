@@ -415,7 +415,7 @@ impl Vault {
         self.ensure_access_ring(credential_id, access_ring::RingRelease::OwnerApproved)
     }
 
-    fn ensure_auth_lifecycle(
+    pub(super) fn ensure_auth_lifecycle(
         &self,
         credential_id: &str,
         delegated: bool,

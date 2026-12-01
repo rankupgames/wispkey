@@ -1,6 +1,12 @@
 use super::shared::{json_output, print_json};
 use crate::cloud::{self, CloudClient, CloudError, CloudTier};
 use crate::core::Vault;
+use crate::core::relay::RelayRequest;
+use std::time::Duration;
+
+// Leave room for clock skew inside the Cloud's five-minute admission cap.
+const RELAY_CLI_LIFETIME: Duration = Duration::from_secs(270);
+const RELAY_CLI_POLL: Duration = Duration::from_secs(2);
 
 pub async fn handle_cloud_status(remote: bool) {
     let config = match cloud::load_config() {
@@ -155,6 +161,175 @@ pub async fn handle_cloud_logout() {
     }
 }
 
+fn relay_client() -> CloudClient {
+    CloudClient::for_relay().unwrap_or_else(|error| {
+        print_cloud_error(&error);
+        std::process::exit(1)
+    })
+}
+
+fn print_relay_status(status: &cloud::RelayStatus, requester: Option<&cloud::RequesterIdentity>) {
+    if json_output() {
+        let mut output = serde_json::to_value(status).expect("relay status serializes");
+        output["requester"] = serde_json::to_value(requester).expect("identity serializes");
+        print_json(output);
+        return;
+    }
+    println!(
+        "Relay sign-in: {}",
+        if status.authenticated {
+            "active"
+        } else {
+            "inactive"
+        }
+    );
+    if let Some(account) = &status.account_id {
+        println!("Account:       {account}");
+    }
+    if let Some(origin) = &status.api_origin {
+        println!("Cloud:         {origin}");
+    }
+    if let Some(expires_at) = status.expires_at {
+        println!("Expires (Unix seconds): {expires_at}");
+    }
+    match requester {
+        Some(identity) => {
+            println!("Requester key: {}", identity.signing_public_key);
+            println!("Reply key:     {}", identity.reply_public_key);
+        }
+        None => println!("Requester key: not initialized"),
+    }
+}
+
+fn exit_on_cloud_error<T>(result: Result<T, CloudError>) -> T {
+    result.unwrap_or_else(|error| {
+        print_cloud_error(&error);
+        std::process::exit(1)
+    })
+}
+
+/// Opens a browser sign-in for the separate `wispkey:relay` grant. With
+/// `requester`, it also creates this device's requester keys once.
+pub async fn handle_cloud_relay_login(requester: bool) {
+    let status = exit_on_cloud_error(relay_client().relay_login().await);
+    let identity = if requester {
+        Some(exit_on_cloud_error(cloud::ensure_relay_requester()))
+    } else {
+        exit_on_cloud_error(cloud::relay_requester_identity())
+    };
+    print_relay_status(&status, identity.as_ref());
+}
+
+/// Shows relay sign-in metadata and public requester keys. Never creates keys.
+pub fn handle_cloud_relay_status() {
+    let status = exit_on_cloud_error(cloud::relay_status());
+    let identity = exit_on_cloud_error(cloud::relay_requester_identity());
+    print_relay_status(&status, identity.as_ref());
+}
+
+/// Requests approval for this requester identity to use one project.
+pub async fn handle_cloud_relay_pair(project: &str, label: &str) {
+    let flow = exit_on_cloud_error(cloud::RequesterFlow::load());
+    let receipt = exit_on_requester_error(
+        flow.submit_pairing(project, label, RELAY_CLI_LIFETIME)
+            .await,
+    );
+    let request_id = confirmed_relay_request_id(&receipt);
+    let code = receipt
+        .comparison_code()
+        .expect("pairing receipt includes its code");
+    eprintln!("Compare device code {code} in the owner tray before approving.");
+    let result = exit_on_requester_error(flow.wait(&receipt, RELAY_CLI_POLL).await);
+    print_requester_outcome(request_id, &result, true);
+}
+
+/// Sends one approved HTTPS read using the remote owner vault.
+pub async fn handle_cloud_relay_request(project: &str, credential: &str, method: &str, url: &str) {
+    let action = match method {
+        "get" => "http.get",
+        "head" => "http.head",
+        _ => {
+            eprintln!("Error: relay requests support GET and HEAD");
+            std::process::exit(1);
+        }
+    };
+    let flow = exit_on_cloud_error(cloud::RequesterFlow::load());
+    let receipt = exit_on_requester_error(
+        flow.submit(
+            &RelayRequest {
+                project: project.into(),
+                credential: credential.into(),
+                action: action.into(),
+                target: url.into(),
+            },
+            RELAY_CLI_LIFETIME,
+        )
+        .await,
+    );
+    let request_id = confirmed_relay_request_id(&receipt);
+    let result = exit_on_requester_error(flow.wait(&receipt, RELAY_CLI_POLL).await);
+    print_requester_outcome(request_id, &result, false);
+}
+
+fn confirmed_relay_request_id(receipt: &cloud::RequesterReceipt) -> uuid::Uuid {
+    exit_on_requester_error(
+        receipt
+            .server_id()
+            .ok_or(cloud::RequesterError::Unconfirmed),
+    )
+}
+
+fn exit_on_requester_error<T>(result: Result<T, cloud::RequesterError>) -> T {
+    result.unwrap_or_else(|error| {
+        eprintln!("Error: {error}");
+        std::process::exit(1);
+    })
+}
+
+fn print_requester_outcome(id: uuid::Uuid, callback: &cloud::RequesterCallback, pairing: bool) {
+    let outcome = callback.outcome();
+    let released = outcome == cloud::RequesterOutcome::Released;
+    let label = if released && pairing {
+        serde_json::Value::String("paired".into())
+    } else {
+        serde_json::to_value(outcome).expect("outcome serializes")
+    };
+    if json_output() {
+        print_json(
+            serde_json::json!({"request_id": id.to_string(), "outcome": label, "http_status": callback.http_status()}),
+        );
+    } else {
+        println!("Relay outcome: {}", label.as_str().expect("outcome label"));
+        if let Some(status) = callback.http_status() {
+            println!("HTTP status: {status}");
+        }
+    }
+    if !released {
+        std::process::exit(1);
+    }
+}
+
+/// Clears the local relay grant first; sync sign-in stays unchanged.
+pub async fn handle_cloud_relay_logout() {
+    match relay_client().relay_logout().await {
+        Ok(report) => {
+            if json_output() {
+                print_json(serde_json::to_value(&report).expect("logout report serializes"));
+            } else {
+                println!("{}", report.warning);
+                println!("Remote revocation: {}", report.remote_revocation);
+                if let Some(expires_at) = report.may_remain_valid_until {
+                    println!("Token expiry (Unix seconds): {expires_at}");
+                }
+            }
+        }
+        Err(error) => {
+            print_cloud_error(&error);
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Synchronizes one partition or all tracked partitions in the active project.
 pub async fn handle_cloud_transfer(
     partition: Option<&str>,
@@ -211,6 +386,39 @@ pub async fn handle_cloud_transfer(
             } else {
                 print_cloud_error(&error);
             }
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Saves one verified encrypted snapshot to a new file without opening a vault.
+pub async fn handle_cloud_download(
+    project: &str,
+    partition: &str,
+    expected_revision: Option<&str>,
+    destination: &str,
+) {
+    let config = cloud::load_config().unwrap_or_else(|error| {
+        print_cloud_error(&error);
+        std::process::exit(1)
+    });
+    let mut client = CloudClient::new(config);
+    match client
+        .download_ciphertext(
+            project,
+            partition,
+            expected_revision,
+            std::path::Path::new(destination),
+        )
+        .await
+    {
+        Ok(result) if json_output() => print_json(result),
+        Ok(result) => println!(
+            "{project} / {partition}: encrypted snapshot saved to {destination} (revision {}); not decrypted or imported",
+            result["remote_revision"].as_str().unwrap_or("unknown")
+        ),
+        Err(error) => {
+            print_cloud_error(&error);
             std::process::exit(1);
         }
     }

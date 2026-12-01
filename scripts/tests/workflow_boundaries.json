@@ -1,11 +1,12 @@
 {
   "release.yml": {
     "events": [
-      "on:\n  push:\n    tags: [\"v*\"]\n  workflow_dispatch:\n    inputs:\n      dry_run:\n        description: \"Build, test, sign, and package without publishing\"\n        type: boolean\n        default: true"
+      "on:\n  push:\n    branches: [\"main\"]\n    tags: [\"v*\"]\n  workflow_dispatch:\n    inputs:\n      dry_run:\n        description: \"Build, test, sign, and package without publishing\"\n        type: boolean\n        default: true"
     ],
     "permissions": [
       "permissions:\n  contents: read",
       "permissions:\n  contents: read",
+      "permissions:\n  contents: read\n  id-token: write\n  attestations: write",
       "permissions:\n  contents: read\n  id-token: write\n  attestations: write",
       "permissions:\n  contents: read",
       "permissions:\n  contents: write",
@@ -16,6 +17,7 @@
       "env:\n  RUSTC_WRAPPER: ''\n  CARGO_TERM_COLOR: always\n  CARGO_INCREMENTAL: 0",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
+      "env:\n  TARGET: ${{ matrix.target }}\n  BINARY: wispkey${{ matrix.suffix }}\n  TRAY: wispkey-tray${{ matrix.suffix }}\n  ARCHIVE: wispkey-with-tray-${{ matrix.target }}.${{ matrix.extension }}\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}",
@@ -25,7 +27,10 @@
     ],
     "job_gates": [
       "    needs: verify",
+      "    if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}",
       "    needs: [verify, build]",
+      "    needs: verify",
+      "    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == true) }}",
       "    needs: [verify, smoke]",
       "    needs: [verify, smoke, homebrew-local]",
       "    needs: [verify, provenance]",
@@ -76,6 +81,24 @@
         "actions/download-artifact",
         [
           "with:\n  name: wispkey-${{ matrix.target }}\n  path: dist"
+        ]
+      ],
+      [
+        "actions/checkout",
+        [
+          "with:\n  persist-credentials: false"
+        ]
+      ],
+      [
+        "Swatinem/rust-cache",
+        [
+          "with:\n  shared-key: release-tray-${{ matrix.target }}"
+        ]
+      ],
+      [
+        "actions/upload-artifact",
+        [
+          "with:\n  name: desktop-tray-${{ matrix.target }}-${{ github.sha }}\n  path: |\n    dist/${{ env.ARCHIVE }}\n    dist/SHA256SUMS.txt\n  retention-days: 7\n  if-no-files-found: error"
         ]
       ],
       [

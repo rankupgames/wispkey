@@ -5,9 +5,10 @@
  * Description: MCP (Model Context Protocol) server over stdio. Exposes read tools
  *              (wispkey_list, wispkey_get_token, wispkey_proxy_status, wispkey_project_list)
  *              and write tools (wispkey_set, wispkey_delete, wispkey_issue_cert) via JSON-RPC 2.0.
- *              Handles full MCP lifecycle (initialize, ping, tools).
+ *              Handles full MCP lifecycle (initialize, ping, tools). Relay mode
+ *              (`relay` module) replaces all local tools with one remote request tool.
  * Created: 2026-04-07
- * Last Modified: 2026-08-25
+ * Last Modified: 2026-11-28
  */
 
 use std::io::{self, BufRead, Write};
@@ -22,8 +23,28 @@ use crate::env_sideload::EnvSideloadCredential;
 use crate::pki::{IssueCertRequest, LeafKeyType, issue_certificate};
 use crate::proxy::lifecycle;
 
+mod relay;
+
+type ServeResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+/// Selects the tool surface. Relay mode never reaches local vault paths.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Local,
+    Relay,
+}
+
 /// Runs the WispKey MCP server over stdio transport (JSON-RPC 2.0).
-pub async fn run_mcp_server() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn run_mcp_server() -> ServeResult {
+    serve(Mode::Local).await
+}
+
+/// Runs the remote-only MCP server backed by the paired relay requester.
+pub async fn run_relay_mcp_server() -> ServeResult {
+    serve(Mode::Relay).await
+}
+
+async fn serve(mode: Mode) -> ServeResult {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -49,7 +70,7 @@ pub async fn run_mcp_server() -> Result<(), Box<dyn std::error::Error + Send + S
             }
         };
 
-        if let Some(response) = handle_jsonrpc(&request).await {
+        if let Some(response) = handle_jsonrpc(&request, mode).await {
             let response_str = serde_json::to_string(&response)?;
             writeln!(stdout, "{}", response_str)?;
             stdout.flush()?;
@@ -59,7 +80,7 @@ pub async fn run_mcp_server() -> Result<(), Box<dyn std::error::Error + Send + S
     Ok(())
 }
 
-async fn handle_jsonrpc(request: &Value) -> Option<Value> {
+async fn handle_jsonrpc(request: &Value, mode: Mode) -> Option<Value> {
     let method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
     if method.starts_with("notifications/")
@@ -95,6 +116,9 @@ async fn handle_jsonrpc(request: &Value) -> Option<Value> {
         }
         "prompts/list" => {
             json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } })
+        }
+        "tools/list" if mode == Mode::Relay => {
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": relay::tool_definitions() } })
         }
         "tools/list" => {
             json!({
@@ -244,6 +268,7 @@ async fn handle_jsonrpc(request: &Value) -> Option<Value> {
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
 
             let result = match tool_name {
+                _ if mode == Mode::Relay => relay::call_tool(tool_name, &arguments).await,
                 "wispkey_list" => handle_tool_list(&arguments),
                 "wispkey_get_token" => handle_tool_get_token(&arguments),
                 "wispkey_proxy_status" => handle_tool_proxy_status().await,

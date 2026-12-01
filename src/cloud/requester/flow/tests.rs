@@ -1,0 +1,516 @@
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::super::{RequesterSigner, ensure, load};
+use super::*;
+use crate::cloud::relay::{Owner, OwnerPresence};
+use crate::core::Vault;
+use crate::core::access_ring::AccessRing;
+use crate::core::relay::RequesterKeys;
+use crate::core::{AddCredentialRequest, CredentialType};
+
+const CHILD: &str = "WISPKEY_REQUESTER_FLOW_CHILD";
+const ORIGIN: &str = "https://api.example.test";
+const ACCOUNT: &str = "user_requester";
+const MASTER: &str = "synthetic-flow-master";
+const LIFETIME: Duration = Duration::from_secs(60);
+
+/// Runs one test in a child process with an isolated vault and session.
+fn isolated(test: &str) -> bool {
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("cloud::requester::flow::tests::{test}"),
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("WISPKEY_VAULT_PATH", directory.path())
+        .env("WISPKEY_PROTECTOR", "file")
+        .env("WISPKEY_SESSION_TIMEOUT", "30")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+struct Row {
+    request: CloudRequest,
+    requester: [u8; 32],
+    sealed_request: Vec<u8>,
+}
+
+/// In-memory Cloud with the relay create, replay, read and cancel rules.
+struct FakeCloud {
+    owner: Option<Owner>,
+    rows: Mutex<Vec<Row>>,
+    lose_next_create_reply: Mutex<bool>,
+    create_attempts: AtomicUsize,
+}
+
+impl FakeCloud {
+    fn new(owner: Option<Owner>) -> Self {
+        Self {
+            owner,
+            rows: Mutex::new(Vec::new()),
+            lose_next_create_reply: Mutex::new(false),
+            create_attempts: AtomicUsize::new(0),
+        }
+    }
+
+    fn rows(&self) -> std::sync::MutexGuard<'_, Vec<Row>> {
+        self.rows.lock().unwrap()
+    }
+}
+
+fn rejected(status: u16, code: &str) -> RelayError {
+    RelayError::Rejected {
+        status,
+        code: code.into(),
+    }
+}
+
+impl RequesterTransport for FakeCloud {
+    async fn owner(&self) -> Result<OwnerLookup, RelayError> {
+        Ok(OwnerLookup {
+            account: ACCOUNT.into(),
+            owner: self.owner.clone(),
+        })
+    }
+
+    async fn create(
+        &self,
+        client_request_id: &str,
+        owner_generation: u64,
+        expires_at_ms: u64,
+        sealed_request: &[u8],
+        signer: &dyn RelaySigner,
+    ) -> Result<Write<CloudRequest>, RelayError> {
+        self.create_attempts.fetch_add(1, Ordering::Relaxed);
+        let mut rows = self.rows();
+        let write = match rows
+            .iter()
+            .find(|row| row.request.client_request_id == client_request_id)
+        {
+            Some(row)
+                if row.requester == signer.public_key()
+                    && row.request.owner_generation == owner_generation
+                    && row.request.expires_at == expires_at_ms as i64
+                    && row.sealed_request == sealed_request =>
+            {
+                Write::Replayed(row.request.clone())
+            }
+            Some(_) => return Err(rejected(409, "request_conflict")),
+            None => {
+                let request = CloudRequest {
+                    id: uuid::Uuid::new_v4(),
+                    client_request_id: client_request_id.into(),
+                    owner_generation,
+                    state: RequestState::Pending,
+                    revision: 1,
+                    created_at: now_ms() as i64,
+                    expires_at: expires_at_ms as i64,
+                    delivered_at: None,
+                    sealed_result: None,
+                };
+                rows.push(Row {
+                    request: request.clone(),
+                    requester: signer.public_key(),
+                    sealed_request: sealed_request.to_vec(),
+                });
+                Write::Created(request)
+            }
+        };
+        if std::mem::take(&mut *self.lose_next_create_reply.lock().unwrap()) {
+            return Err(RelayError::Unconfirmed);
+        }
+        Ok(write)
+    }
+
+    async fn status(
+        &self,
+        id: uuid::Uuid,
+        signer: &dyn RelaySigner,
+    ) -> Result<CloudRequest, RelayError> {
+        self.rows()
+            .iter()
+            .find(|row| row.request.id == id && row.requester == signer.public_key())
+            .map(|row| row.request.clone())
+            .ok_or_else(|| rejected(404, "request_not_found"))
+    }
+
+    async fn cancel(
+        &self,
+        id: uuid::Uuid,
+        signer: &dyn RelaySigner,
+    ) -> Result<CloudRequest, RelayError> {
+        let mut rows = self.rows();
+        let row = rows
+            .iter_mut()
+            .find(|row| row.request.id == id && row.requester == signer.public_key())
+            .ok_or_else(|| rejected(404, "request_not_found"))?;
+        if row.request.state != RequestState::Pending {
+            return Err(rejected(409, "request_in_flight"));
+        }
+        row.request.state = RequestState::Cancelled;
+        Ok(row.request.clone())
+    }
+}
+
+fn key(b64: &str) -> [u8; 32] {
+    URL_SAFE_NO_PAD.decode(b64).unwrap().try_into().unwrap()
+}
+
+fn signer(keys: RequesterKeys) -> RequesterSigner {
+    let public_key = keys.signing_public_key_bytes().unwrap();
+    RequesterSigner { keys, public_key }
+}
+
+fn owner(signing_public_key: [u8; 32], encryption_public_key: [u8; 32]) -> Owner {
+    Owner {
+        generation: 1,
+        device_id: "device-synthetic".into(),
+        signing_public_key,
+        encryption_public_key,
+        presence: OwnerPresence::Unlocked,
+        claimed_at: 1,
+        last_seen_at: None,
+    }
+}
+
+fn flow(transport: FakeCloud, signer: RequesterSigner) -> RequesterFlow<FakeCloud> {
+    RequesterFlow {
+        transport,
+        signer,
+        api_origin: ORIGIN.into(),
+        account: ACCOUNT.into(),
+    }
+}
+
+fn relay_request() -> RelayRequest {
+    RelayRequest {
+        project: "default".into(),
+        credential: "routine-key".into(),
+        action: "http.get".into(),
+        target: "https://api.example.test/v1".into(),
+    }
+}
+
+fn copy(receipt: &RequesterReceipt) -> RequesterReceipt {
+    RequesterReceipt {
+        api_origin: receipt.api_origin.clone(),
+        account: receipt.account.clone(),
+        client_request_id: receipt.client_request_id.clone(),
+        unconfirmed_create: receipt.unconfirmed_create.clone(),
+        pairing: None,
+        ..*receipt
+    }
+}
+
+async fn poll_error<T: RequesterTransport>(
+    flow: &RequesterFlow<T>,
+    receipt: &RequesterReceipt,
+) -> RequesterError {
+    flow.poll(receipt).await.unwrap_err()
+}
+
+#[tokio::test]
+async fn pairing_code_matches_and_terminal_result_binds_the_intent() {
+    if !isolated("pairing_code_matches_and_terminal_result_binds_the_intent") {
+        return;
+    }
+    Vault::init(MASTER).unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    let device = vault.relay_device_ensure().unwrap();
+    let cloud = FakeCloud::new(Some(owner(
+        key(&device.signing_public_key),
+        key(&device.encryption_public_key),
+    )));
+    let flow = flow(cloud, signer(RequesterKeys::generate().unwrap()));
+    let receipt = flow
+        .submit_pairing("default", "Synthetic requester", LIFETIME)
+        .await
+        .unwrap();
+    let code = receipt.comparison_code().unwrap();
+    assert_eq!(code.len(), 16);
+    assert!(matches!(
+        flow.poll(&receipt).await.unwrap(),
+        RequesterPoll::Waiting
+    ));
+    {
+        let mut rows = flow.transport.rows();
+        let row = &mut rows[0];
+        let opened = vault
+            .relay_open_pair_intent(
+                ORIGIN,
+                &receipt.context(),
+                &URL_SAFE_NO_PAD.encode(&row.sealed_request),
+                now_ms(),
+            )
+            .unwrap();
+        assert_eq!(opened.comparison_code(), code);
+        assert_eq!(opened.label(), "Synthetic requester");
+        vault
+            .relay_approve_pairing(&opened, "default", now_ms())
+            .unwrap();
+        let sealed = vault
+            .relay_seal_pair_result(&opened, RelayPairOutcome::Paired, now_ms())
+            .unwrap();
+        row.request.state = RequestState::Released;
+        row.request.sealed_result = Some(URL_SAFE_NO_PAD.decode(sealed).unwrap());
+    }
+    let callback = flow.wait(&receipt, Duration::from_millis(5)).await.unwrap();
+    assert_eq!(callback.outcome(), RequesterOutcome::Released);
+    assert_eq!(callback.http_status(), None);
+    assert_eq!(
+        poll_error(&flow, &copy(&receipt)).await,
+        RequesterError::ResultMismatch
+    );
+    flow.transport.rows()[0].request.state = RequestState::Denied;
+    assert_eq!(
+        poll_error(&flow, &receipt).await,
+        RequesterError::ResultMismatch
+    );
+}
+
+#[tokio::test]
+async fn stable_requester_receives_verified_owner_callback() {
+    if !isolated("stable_requester_receives_verified_owner_callback") {
+        return;
+    }
+    Vault::init(MASTER).unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    let device = vault.relay_device_ensure().unwrap();
+    vault
+        .add_classified_credential(
+            AddCredentialRequest::new(
+                "routine-key",
+                CredentialType::ApiKey,
+                "synthetic-relay-secret",
+            )
+            .project(Some("default")),
+            Some(AccessRing::Routine),
+        )
+        .unwrap();
+    let identity = ensure(ORIGIN, ACCOUNT).unwrap();
+    let (keys, loaded) = load(ORIGIN, ACCOUNT).unwrap().unwrap();
+    assert_eq!(loaded, identity);
+    let owner_key = key(&device.signing_public_key);
+    let cloud = FakeCloud::new(Some(owner(owner_key, key(&device.encryption_public_key))));
+    let flow = flow(cloud, signer(keys));
+
+    let receipt = flow.submit(&relay_request(), LIFETIME).await.unwrap();
+    assert!(receipt.server_id().is_some() && receipt.owner_generation() == 1);
+    assert!(matches!(
+        flow.poll(&receipt).await.unwrap(),
+        RequesterPoll::Waiting
+    ));
+
+    // Owner device: open the delivered envelope, pair, authorize and seal.
+    {
+        let mut rows = flow.transport.rows();
+        let row = &mut rows[0];
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(row.requester),
+            identity.signing_public_key
+        );
+        let context = RelayContext {
+            account: ACCOUNT.into(),
+            owner_generation: row.request.owner_generation,
+            requester_signing_key: URL_SAFE_NO_PAD.encode(row.requester),
+            client_request_id: row.request.client_request_id.clone(),
+            expires_at_ms: row.request.expires_at as u64,
+        };
+        let opened = vault
+            .relay_open_request(
+                &context,
+                &URL_SAFE_NO_PAD.encode(&row.sealed_request),
+                now_ms(),
+            )
+            .unwrap();
+        vault
+            .relay_pair(&opened, "default", "synthetic agent")
+            .unwrap();
+        let decision = vault.relay_authorize(&opened, chrono::Utc::now()).unwrap();
+        assert_eq!(decision.outcome, RelayOutcome::Allowed);
+        let body = RelayHttpReport::Delivered { status: 200 }.to_body();
+        let sealed = vault
+            .relay_seal_result(&opened, RelayOutcome::Allowed, Some(&body), now_ms())
+            .unwrap();
+        row.request.state = RequestState::Released;
+        row.request.sealed_result = Some(URL_SAFE_NO_PAD.decode(sealed).unwrap());
+    }
+
+    assert_eq!(
+        flow.wait(&receipt, Duration::ZERO).await.unwrap_err(),
+        RequesterError::InvalidPollInterval
+    );
+    let callback = flow.wait(&receipt, Duration::from_millis(5)).await.unwrap();
+    assert_eq!(callback.outcome(), RequesterOutcome::Released);
+    assert_eq!(callback.http_status(), Some(200));
+    let printed = format!("{callback:?}{receipt:?}");
+    assert!(!printed.contains("\"ok\"") && !printed.contains(&identity.signing_public_key));
+    assert!(!printed.contains(&device.signing_public_key));
+
+    // A different requester cannot read or open the receipt.
+    let other = RequesterFlow {
+        transport: FakeCloud::new(None),
+        signer: signer(RequesterKeys::generate().unwrap()),
+        api_origin: ORIGIN.into(),
+        account: ACCOUNT.into(),
+    };
+    assert_eq!(
+        poll_error(&other, &receipt).await,
+        RequesterError::BindingChanged
+    );
+
+    // A result signed by another owner key does not verify.
+    let mut wrong_owner = copy(&receipt);
+    wrong_owner.owner.signing_public_key = key(&RequesterKeys::generate()
+        .unwrap()
+        .signing_public_key()
+        .unwrap());
+    assert_eq!(
+        poll_error(&flow, &wrong_owner).await,
+        RequesterError::ResultMismatch
+    );
+
+    type Mutation = fn(&mut CloudRequest);
+    let mutations: [Mutation; 5] = [
+        |request| request.owner_generation = 2,
+        |request| request.sealed_result.as_mut().unwrap()[40] ^= 1,
+        |request| request.state = RequestState::Denied,
+        |request| request.state = RequestState::Cancelled,
+        |request| request.sealed_result = None,
+    ];
+    for mutate in mutations {
+        let original = flow.transport.rows()[0].request.clone();
+        mutate(&mut flow.transport.rows()[0].request);
+        assert_eq!(
+            poll_error(&flow, &receipt).await,
+            RequesterError::ResultMismatch
+        );
+        flow.transport.rows()[0].request = original;
+    }
+    assert!(matches!(
+        flow.poll(&receipt).await.unwrap(),
+        RequesterPoll::Terminal(_)
+    ));
+}
+
+#[tokio::test]
+async fn ambiguous_create_reconciles_without_duplicate() {
+    let owner_keys = RequesterKeys::generate().unwrap();
+    let owner = owner(
+        owner_keys.signing_public_key_bytes().unwrap(),
+        key(&owner_keys.reply_public_key().unwrap()),
+    );
+    let flow = flow(
+        FakeCloud::new(Some(owner)),
+        signer(RequesterKeys::generate().unwrap()),
+    );
+    for lifetime in [
+        Duration::ZERO,
+        Duration::from_nanos(1),
+        MAX_REQUEST_LIFETIME + Duration::from_millis(1),
+    ] {
+        assert_eq!(
+            flow.submit(&relay_request(), lifetime).await.unwrap_err(),
+            RequesterError::InvalidLifetime
+        );
+    }
+    assert!(flow.transport.rows().is_empty());
+
+    *flow.transport.lose_next_create_reply.lock().unwrap() = true;
+    let mut receipt = flow.submit(&relay_request(), LIFETIME).await.unwrap();
+    assert_eq!(receipt.server_id(), None);
+    assert_eq!(
+        poll_error(&flow, &receipt).await,
+        RequesterError::Unconfirmed
+    );
+    assert_eq!(
+        flow.cancel(&receipt).await.unwrap_err(),
+        RequesterError::Unconfirmed
+    );
+    flow.reconcile(&mut receipt).await.unwrap();
+    flow.reconcile(&mut receipt).await.unwrap();
+    {
+        let rows = flow.transport.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(receipt.server_id(), Some(rows[0].request.id));
+        assert_eq!(
+            rows[0].request.client_request_id,
+            receipt.client_request_id()
+        );
+    }
+    let cancelled = flow.cancel(&receipt).await.unwrap();
+    assert_eq!(cancelled.outcome(), RequesterOutcome::Cancelled);
+
+    // After the deadline an unconfirmed create is never replayed.
+    *flow.transport.lose_next_create_reply.lock().unwrap() = true;
+    let mut late = flow
+        .submit(&relay_request(), Duration::from_millis(1))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(
+        flow.reconcile(&mut late).await.unwrap_err(),
+        RequesterError::DeadlinePassed
+    );
+    assert_eq!(flow.transport.rows().len(), 2);
+
+    // If the replay response is lost too, do not send another create.
+    *flow.transport.lose_next_create_reply.lock().unwrap() = true;
+    let mut unknown = flow.submit(&relay_request(), LIFETIME).await.unwrap();
+    *flow.transport.lose_next_create_reply.lock().unwrap() = true;
+    assert_eq!(
+        flow.reconcile(&mut unknown).await.unwrap_err(),
+        RequesterError::Transport(RelayError::Unconfirmed)
+    );
+    let attempts = flow.transport.create_attempts.load(Ordering::Relaxed);
+    assert_eq!(
+        flow.reconcile(&mut unknown).await.unwrap_err(),
+        RequesterError::Unconfirmed
+    );
+    assert_eq!(
+        flow.transport.create_attempts.load(Ordering::Relaxed),
+        attempts
+    );
+    assert_eq!(unknown.server_id(), None);
+    assert_eq!(flow.transport.rows().len(), 3);
+}
+
+#[tokio::test]
+async fn unclaimed_owner_fails_before_create() {
+    let flow = flow(
+        FakeCloud::new(None),
+        signer(RequesterKeys::generate().unwrap()),
+    );
+    let mut invalid = relay_request();
+    invalid.target = "http://api.example.test/v1".into();
+    assert_eq!(
+        flow.submit(&invalid, LIFETIME).await.unwrap_err(),
+        RequesterError::InvalidRequest
+    );
+    invalid.target = relay_request().target;
+    invalid.action = "http.post".into();
+    assert_eq!(
+        flow.submit(&invalid, LIFETIME).await.unwrap_err(),
+        RequesterError::InvalidRequest
+    );
+    assert_eq!(
+        flow.submit(&relay_request(), LIFETIME).await.unwrap_err(),
+        RequesterError::OwnerUnclaimed
+    );
+    assert!(flow.transport.rows().is_empty());
+}

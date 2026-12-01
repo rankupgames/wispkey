@@ -26,6 +26,8 @@ use crate::policy::PolicyEngine;
 
 pub mod lifecycle;
 mod management;
+pub(crate) mod relay;
+mod requester;
 mod target;
 #[cfg(test)]
 mod tests;
@@ -40,6 +42,7 @@ use tokens::{
     revalidate_tokens_before_forward,
 };
 
+pub use requester::{RELAY_HTTP_PATH, RELAY_MODE, start_relay_proxy};
 pub(crate) use tokens::prove_synthetic_token_substitution;
 use transport::{BoundTransport, IdentityRequirement, ListenConfig, ListenSpec, ListenerMetadata};
 

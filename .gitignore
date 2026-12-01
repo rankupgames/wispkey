@@ -17,7 +17,7 @@ _docs/
 # Node (plugin dev tooling)
 node_modules/
 
-# Installed Impeccable platform binaries
+# Downloaded Impeccable binaries
 /.agents/skills/impeccable/scripts/bin/
 /.claude/skills/impeccable/scripts/bin/
 

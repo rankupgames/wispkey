@@ -919,11 +919,7 @@ fn dump_table(db: &Connection, table: &str) -> Result<Vec<Map<String, Value>>> {
         return Err(VaultError::Backup(format!("invalid table name {table}")));
     }
     let mut statement = db.prepare(&format!("SELECT * FROM {table}"))?;
-    let columns: Vec<String> = statement
-        .column_names()
-        .iter()
-        .map(|name| (*name).to_string())
-        .collect();
+    let columns: Vec<String> = statement.column_names().map(str::to_string).collect();
     let mut query = statement.query([])?;
     let mut rows = Vec::new();
     while let Some(row) = query.next()? {

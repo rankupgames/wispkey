@@ -27,6 +27,10 @@ stdin. Policy input is bounded to 1 MiB and the runtime and simulator accept
 at most 1024 policy rules. These limits fail closed and prevent unbounded
 policy evaluation.
 
+Blank or whitespace-only policy input is invalid. Use `policy = []` for an
+explicit empty policy set. When editing an installed policy, save by atomic
+replacement so the tray sees a complete version.
+
 ## Time
 
 `--at` and case `request.at` use RFC3339 timestamps with an explicit offset.
@@ -124,3 +128,9 @@ unchanged.
 Simulation starts with empty rate state for every request. It can prove a
 zero-capacity rule denial, but it cannot report current live capacity. The
 proxy's monotonic rate buckets are not read or mutated by simulation.
+
+Live quota checks can count retained uses in longer windows up to one day.
+If an edit raises the quota and its window still overlaps discarded uses,
+requests are denied until those uses age out of the window.
+Same-named rules have separate quotas. Their counters follow the order of the
+rules with that name in the policy file.

@@ -61,7 +61,14 @@ fn pkce_matches_rfc7636_and_uses_independent_random_state() {
     assert_ne!(a.state.as_str(), a.verifier.as_str());
     assert_ne!(a.state.as_str(), b.state.as_str());
     let d = deployment();
-    let url = authorize_url(&d, &metadata(&d), "http://127.0.0.1:3456/callback", &a).unwrap();
+    let url = authorize_url(
+        &SYNC,
+        &d,
+        &metadata(&d),
+        "http://127.0.0.1:3456/callback",
+        &a,
+    )
+    .unwrap();
     let query: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
     assert_eq!(query["response_type"], "code");
     assert_eq!(query["response_mode"], "query");
@@ -87,7 +94,7 @@ fn configuration_and_discovery_are_https_origin_pinned() {
         assert!(https_origin(value).is_err(), "{value}");
     }
     let d = deployment();
-    d.validate("https://api.example", None).unwrap();
+    d.validate(&SYNC, "https://api.example", None).unwrap();
     metadata(&d).validate(&d).unwrap();
     let mut m = metadata(&d);
     m.token_endpoint = "https://other.example/oauth/token".into();
@@ -103,7 +110,11 @@ fn configuration_and_discovery_are_https_origin_pinned() {
     assert!(m.validate(&d).is_err());
     let mut wrong_format = deployment();
     wrong_format.token_format = "jwt".into();
-    assert!(wrong_format.validate("https://api.example", None).is_err());
+    assert!(
+        wrong_format
+            .validate(&SYNC, "https://api.example", None)
+            .is_err()
+    );
     for scopes in [
         vec![],
         vec!["wispkey:sync"],
@@ -112,11 +123,11 @@ fn configuration_and_discovery_are_https_origin_pinned() {
     ] {
         let mut d = deployment();
         d.scopes = scopes.into_iter().map(str::to_owned).collect();
-        assert!(d.validate("https://api.example", None).is_err());
+        assert!(d.validate(&SYNC, "https://api.example", None).is_err());
     }
     let mut d = deployment();
     d.resource = "https://other.example/api/v1".into();
-    assert!(d.validate("https://api.example", None).is_err());
+    assert!(d.validate(&SYNC, "https://api.example", None).is_err());
 }
 
 #[test]
@@ -206,7 +217,7 @@ fn opaque_tokens_and_verified_context_fail_closed_without_secret_errors() {
     let now = 1_800_000_000;
     let data = account(&d, now);
     let r = response();
-    validate_token_response(&r).unwrap();
+    validate_token_response(&SYNC, &r).unwrap();
     for scope in [
         None,
         Some("openid"),
@@ -215,7 +226,7 @@ fn opaque_tokens_and_verified_context_fail_closed_without_secret_errors() {
     ] {
         let mut granted = response();
         granted.scope = scope.map(str::to_owned);
-        validate_token_response(&granted).unwrap();
+        validate_token_response(&SYNC, &granted).unwrap();
     }
     let session = verified_session(&r, &d, "https://api.example", &data, now, now).unwrap();
     assert_eq!(session.account_id, "user_fixture");
@@ -248,12 +259,14 @@ fn opaque_tokens_and_verified_context_fail_closed_without_secret_errors() {
     ] {
         let mut bad = response();
         bad.access_token = value.into();
-        let error = validate_token_response(&bad).unwrap_err().to_string();
+        let error = validate_token_response(&SYNC, &bad)
+            .unwrap_err()
+            .to_string();
         assert!(!error.contains(OPAQUE));
     }
     let mut bad = response();
     bad.refresh_token = Some(REFRESH_CANARY.into());
-    validate_token_response(&bad).unwrap();
+    validate_token_response(&SYNC, &bad).unwrap();
     for scope in [
         "",
         "wispkey:sync",
@@ -270,14 +283,44 @@ fn opaque_tokens_and_verified_context_fail_closed_without_secret_errors() {
     ] {
         let mut bad = response();
         bad.scope = Some(scope.into());
-        assert!(validate_token_response(&bad).is_err());
+        assert!(validate_token_response(&SYNC, &bad).is_err());
+    }
+    for scope in [
+        None,
+        Some("wispkey:relay"),
+        Some("wispkey:relay offline_access"),
+        Some("offline_access wispkey:relay"),
+    ] {
+        let mut granted = response();
+        granted.scope = scope.map(str::to_owned);
+        granted.refresh_token = Some(REFRESH_CANARY.into());
+        validate_token_response(&RELAY, &granted).unwrap();
+    }
+    for scope in [
+        "",
+        "openid",
+        "offline_access",
+        "openid wispkey:relay",
+        "openid offline_access",
+        "wispkey:relay openid offline_access",
+        "wispkey:relay wispkey:relay",
+        "wispkey:relay offline_access offline_access",
+        "wispkey:relay wispkey:sync",
+        "wispkey:relay offline_access ",
+        "wispkey:relay  offline_access",
+        "wispkey:relay\toffline_access",
+        "WISPKEY:RELAY",
+    ] {
+        let mut bad = response();
+        bad.scope = Some(scope.into());
+        assert!(validate_token_response(&RELAY, &bad).is_err(), "{scope:?}");
     }
     let mut bad = response();
     bad.token_type = "MAC".into();
-    assert!(validate_token_response(&bad).is_err());
+    assert!(validate_token_response(&SYNC, &bad).is_err());
     let mut bad = response();
     bad.expires_in = 86401;
-    assert!(validate_token_response(&bad).is_err());
+    assert!(validate_token_response(&SYNC, &bad).is_err());
     let mut bad = data.clone();
     bad["clerkUserId"] = json!("other");
     assert!(verified_session(&r, &d, "https://api.example", &bad, now, now).is_err());
@@ -320,7 +363,7 @@ fn persisted_bearer_is_pinned_and_debug_is_redacted() {
     changed.client_id = "new-client".into();
     assert!(
         changed
-            .validate("https://api.example", config.oauth_session.as_ref())
+            .validate(&SYNC, "https://api.example", config.oauth_session.as_ref())
             .is_err()
     );
 }
@@ -558,7 +601,7 @@ impl Fixture {
                     issuer: issuer_clone.clone(),
                     client_id: "fixture-client".into(),
                     resource: format!("{api_clone}/api/v1"),
-                    scopes: vec![SCOPE.into()],
+                    scopes: vec![SYNC.scope.into()],
                     token_format: "opaque".into(),
                 };
                 let now = chrono::Utc::now().timestamp();
@@ -567,7 +610,25 @@ impl Fixture {
                 let mut location = String::new();
                 let body = match path {
                     "/api/v1/auth/cli-config" => {
-                        json!({"success":true,"data":{"issuer":d.issuer,"clientId":d.client_id,"resource":d.resource,"scopes":[SCOPE],"tokenFormat":"opaque"}})
+                        json!({"success":true,"data":{"issuer":d.issuer,"clientId":d.client_id,"resource":d.resource,"scopes":[SYNC.scope],"tokenFormat":"opaque"}})
+                    }
+                    "/api/v1/auth/cli-config?scope=wispkey%3Arelay" => {
+                        json!({"success":true,"data":{"issuer":d.issuer,"clientId":d.client_id,"resource":d.resource,"scopes":[RELAY.scope],"tokenFormat":"opaque"}})
+                    }
+                    "/api/v1/owner" => {
+                        assert!(request.contains(&format!("authorization: Bearer {OPAQUE}")));
+                        let mut oauth = data["oauth"].clone();
+                        match mode {
+                            "relay_sync_scope" => oauth["scope"] = json!(SYNC.scope),
+                            "relay_no_scope" => {}
+                            _ => oauth["scope"] = json!(RELAY.scope),
+                        }
+                        let account = if mode == "relay_bad_account" {
+                            "bad account"
+                        } else {
+                            "user_fixture"
+                        };
+                        json!({"success":true,"data":{"account":account,"oauth":oauth,"owner":null}})
                     }
                     "/.well-known/oauth-authorization-server" => {
                         json!({"issuer":d.issuer,"authorization_endpoint":format!("{}/oauth/authorize",d.issuer),"token_endpoint":if mode=="cross_origin"{format!("{api_clone}/oauth/token")}else{format!("{}/oauth/token",d.issuer)},"response_types_supported":["code"],"grant_types_supported":["authorization_code"],"token_endpoint_auth_methods_supported":["none"],"code_challenge_methods_supported":["S256"]})
@@ -594,7 +655,12 @@ impl Fixture {
                             status = "307 Temporary Redirect";
                             location = format!("Location: {api_clone}/stolen\r\n");
                         }
-                        let mut tokens = json!({"access_token":OPAQUE,"token_type":"Bearer","expires_in":3600,"scope":"openid offline_access"});
+                        let scope = if mode.starts_with("relay") {
+                            RELAY.scope
+                        } else {
+                            "openid offline_access"
+                        };
+                        let mut tokens = json!({"access_token":OPAQUE,"token_type":"Bearer","expires_in":3600,"scope":scope});
                         if mode == "unused_tokens" {
                             tokens["refresh_token"] = json!(REFRESH_CANARY);
                             tokens["id_token"] = json!(ID_TOKEN_CANARY);
@@ -614,6 +680,9 @@ impl Fixture {
                         if mode == "wrong_client" {
                             data["oauth"]["clientId"] = json!("other");
                         }
+                        if mode == "sync_relay_binding" {
+                            data["oauth"]["scope"] = json!(RELAY.scope);
+                        }
                         json!({"success":true,"data":data})
                     }
                     "/api/v1/auth/cli-logout" => {
@@ -622,6 +691,10 @@ impl Fixture {
                         assert!(
                             load_config().unwrap().clerk_session_token.is_none(),
                             "local logout precedes remote request"
+                        );
+                        assert!(
+                            relay::load_relay_auth().unwrap().access_token.is_none(),
+                            "local relay logout precedes remote request"
                         );
                         if mode == "revoke_fail" {
                             status = "503 Service Unavailable";
@@ -653,36 +726,46 @@ impl Fixture {
             worker: Some(worker),
         }
     }
-    async fn login(&self) -> CloudResult<CloudConfig> {
-        let client = CloudClient {
+    fn client(&self) -> CloudClient {
+        CloudClient {
             config: CloudConfig {
                 api_url: self.api.clone(),
                 ..CloudConfig::default()
             },
             http_client: self.client.clone(),
-        };
+        }
+    }
+    async fn login(&self) -> CloudResult<CloudConfig> {
+        self.client().login_inner(self.browser(SYNC.scope)).await
+    }
+    async fn relay_login(&self, previous: &relay::RelayAuth) -> CloudResult<relay::RelayAuth> {
+        self.client()
+            .relay_login_inner(previous, self.browser(RELAY.scope))
+            .await
+    }
+    /// Simulated browser: checks the requested scope, then delivers the synthetic code.
+    fn browser(&self, scope: &'static str) -> impl FnOnce(&reqwest::Url) -> CloudResult<()> {
         let proof = self.challenge.clone();
         let callback = self.callback.clone();
-        client
-            .login_inner(|url| {
-                let params: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
-                *proof.lock().unwrap() = params["code_challenge"].clone();
-                let redirect = reqwest::Url::parse(&params["redirect_uri"]).unwrap();
-                let address = format!("127.0.0.1:{}", redirect.port().unwrap())
-                    .parse()
-                    .unwrap();
-                let state = params["state"].clone();
-                *callback.lock().unwrap() = Some((address, state.clone()));
-                tokio::spawn(async move {
-                    send_callback(
-                        address,
-                        &format!("/callback?code=synthetic-code&state={state}"),
-                    )
-                    .await;
-                });
-                Ok(())
-            })
-            .await
+        move |url| {
+            let params: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+            assert_eq!(params["scope"], scope);
+            *proof.lock().unwrap() = params["code_challenge"].clone();
+            let redirect = reqwest::Url::parse(&params["redirect_uri"]).unwrap();
+            let address = format!("127.0.0.1:{}", redirect.port().unwrap())
+                .parse()
+                .unwrap();
+            let state = params["state"].clone();
+            *callback.lock().unwrap() = Some((address, state.clone()));
+            tokio::spawn(async move {
+                send_callback(
+                    address,
+                    &format!("/callback?code=synthetic-code&state={state}"),
+                )
+                .await;
+            });
+            Ok(())
+        }
     }
 }
 impl Drop for Fixture {
@@ -884,4 +967,140 @@ async fn persistence_logout_and_concurrent_changes_use_isolated_storage() {
         symlink(target, config_path()).unwrap();
         assert!(load_config().is_err());
     }
+}
+
+#[tokio::test]
+async fn relay_login_requests_only_the_relay_scope_and_verifies_with_owner_lookup() {
+    let fixture = Fixture::new("relay");
+    let auth = fixture
+        .relay_login(&relay::RelayAuth::default())
+        .await
+        .unwrap();
+    let (token, session) = relay::ensure_relay_session(&auth, &fixture.api).unwrap();
+    assert_eq!(token, OPAQUE);
+    assert_eq!(session.account_id, "user_fixture");
+    assert_ne!(
+        session.binding_sha256,
+        binding_digest_for(&SYNC, session, token),
+        "relay and sync bindings must differ"
+    );
+    // A relay session never authenticates as sync.
+    let crossed = CloudConfig {
+        api_url: fixture.api.clone(),
+        clerk_session_token: Some(OPAQUE.into()),
+        user_id: Some(session.account_id.clone()),
+        oauth_session: Some(session.clone()),
+        ..CloudConfig::default()
+    };
+    assert!(ensure_session(&crossed).is_err());
+    assert!(!format!("{auth:?}").contains(OPAQUE));
+    let requests = fixture.requests.lock().unwrap();
+    assert!(requests[0].starts_with("GET /api/v1/auth/cli-config?scope=wispkey%3Arelay "));
+    assert!(!requests[0].to_lowercase().contains("authorization:"));
+    assert!(requests.iter().any(|r| r.starts_with("GET /api/v1/owner ")));
+    assert!(!requests.iter().any(|r| r.contains("/billing/status")));
+}
+
+#[tokio::test]
+async fn relay_and_sync_grants_reject_each_others_bindings() {
+    for mode in ["relay_sync_scope", "relay_no_scope", "relay_bad_account"] {
+        let fixture = Fixture::new(mode);
+        let error = fixture
+            .relay_login(&relay::RelayAuth::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains(OPAQUE), "{mode}");
+    }
+    let fixture = Fixture::new("sync_relay_binding");
+    assert!(
+        !fixture
+            .login()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains(OPAQUE)
+    );
+
+    let fixture = Fixture::new("relay");
+    let mut previous = fixture
+        .relay_login(&relay::RelayAuth::default())
+        .await
+        .unwrap();
+    previous.session.as_mut().unwrap().account_id = "user_other".into();
+    assert!(
+        fixture
+            .relay_login(&previous)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("cloud_account_changed")
+    );
+}
+
+#[tokio::test]
+async fn relay_grant_persists_separately_from_sync_and_logout_clears_it() {
+    const CHILD: &str = "WISPKEY_RELAY_PERSISTENCE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cloud::oauth::tests::relay_grant_persists_separately_from_sync_and_logout_clears_it",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("WISPKEY_VAULT_PATH", directory.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(OPAQUE));
+        return;
+    }
+    let fixture = Fixture::new("relay");
+    save_config(&CloudConfig {
+        api_url: fixture.api.clone(),
+        ..CloudConfig::default()
+    })
+    .unwrap();
+    let previous = relay::load_relay_auth().unwrap();
+    let candidate = fixture.relay_login(&previous).await.unwrap();
+    relay::persist_relay_login(&previous, &candidate).unwrap();
+    let credential = relay::relay_credential().unwrap();
+    assert_eq!(credential.token.as_str(), OPAQUE);
+    assert_eq!(credential.api_origin, fixture.api);
+    assert!(load_config().unwrap().clerk_session_token.is_none());
+    assert!(!fs::read_to_string(config_path()).unwrap().contains(OPAQUE));
+    assert!(relay::relay_status().unwrap().authenticated);
+    let transport = super::super::relay::RelayClient::load().unwrap();
+    // A concurrent change between snapshot and persist fails closed.
+    assert!(
+        relay::persist_relay_login(&previous, &candidate)
+            .unwrap_err()
+            .to_string()
+            .contains("config_changed")
+    );
+    let report = fixture.client().relay_logout().await.unwrap();
+    assert_eq!(report.remote_revocation, "revoked");
+    assert!(!serde_json::to_string(&report).unwrap().contains(OPAQUE));
+    assert!(!relay::relay_status().unwrap().authenticated);
+    assert!(matches!(
+        transport.owner().await,
+        Err(super::super::relay::RelayError::InvalidInput(
+            "relay_sign_in_required"
+        ))
+    ));
+    assert!(matches!(
+        relay::relay_credential(),
+        Err(CloudError::NotAuthenticated)
+    ));
+    assert!(
+        !fs::read_to_string(relay_auth_path())
+            .unwrap()
+            .contains(OPAQUE)
+    );
 }

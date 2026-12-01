@@ -213,8 +213,8 @@ fn replaces_whole_value_preserving_every_other_column_and_registry_relationship(
     // Compare all columns by their schema name: newly added unrelated columns are covered too.
     let connection = db(dir);
     let stmt = connection.prepare("SELECT * FROM credentials").unwrap();
-    for (i, name) in stmt.column_names().iter().enumerate() {
-        if !["encrypted_value", "updated_at"].contains(name) {
+    for (i, name) in stmt.column_names().enumerate() {
+        if !["encrypted_value", "updated_at"].contains(&name) {
             assert_eq!(before[0][i], after[0][i], "{name}");
         } else {
             assert_ne!(before[0][i], after[0][i], "{name}");

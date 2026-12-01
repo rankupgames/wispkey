@@ -80,16 +80,22 @@ Unsupported profiles or resources fail explicitly.
 
 Run `bash ci/jenkins/check.sh rust|tray|browser|postgres|cross-node` on a prepared
 Linux worker. Local checks in `docs/testing.md` do not require Jenkins admission.
+The `rust` lane uses the GitHub Releases packaging script and verifies the
+extracted Linux binary, version, and commit.
 The browser lane archives `target/jenkins/artifacts/wispkey-browser-extensions.tar`
 and checks its unpacked contents. These checks do not publish packages.
-Release assets, attestations, native test artifacts, and registry publication keep
-their separate workflow gates. Linux results do not establish Windows or macOS coverage.
+Use GitHub Release jobs for Windows and macOS downloads. Release assets,
+attestations, native test artifacts, and registry publication keep their separate
+workflow gates. Linux results do not establish Windows or macOS coverage.
 
 During bootstrap, retain `Jenkinsfile`, `ci/jenkins/request.py`, and automatic
 bootstrap workflows. The additive bootstrap can merge under the existing hosted
 required checks before its first default-branch Jenkins job exists. The ordinary
 default-branch submission creates that job after integration. This bootstrap merge
 does not establish native parity.
+To print a dispatch request, run
+`python3 ci/jenkins/request.py --branch <branch> --source-sha <sha> --lane <lane>`.
+This command only prints the request.
 
 Remove bootstrap checks only after matching lane and native OS coverage is proven
 in Jenkins. Delete the replaced loader and request emitter after ordinary committed

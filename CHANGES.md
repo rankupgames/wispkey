@@ -1,6 +1,29 @@
 # Changes
 
-## Unreleased
+## 0.8.0
+
+### Owner tray and Cloud relay
+
+- Pair a remote installation with one project in the owner tray. On the
+  requester, the CLI, MCP and loopback proxy can submit destination-bound HTTPS
+  GET and HEAD requests without unlocking a local vault. They return a verified
+  HTTP status. The relay requires the matching WispKey Cloud deployment.
+- Routine requests from paired devices need no further approval. Restricted
+  requests can be approved once or for up to 24 hours. Critical requests
+  require the approval passphrase each time.
+- Signed owner transfer requires both installations. A vault backup restores
+  credentials and omits relay ownership keys. See [recovery limits](docs/vault-backup.md#recovery-limits).
+- The tray can change the vault master password while keeping the approval and
+  bundle passphrases. See [vault password changes](docs/master-password-change.md).
+- Cloud sync can download the encrypted snapshot while the vault is locked.
+  Decrypting and applying the snapshot still requires an unlocked vault.
+
+### Policy reload
+
+- The owner relay reads current policy before each credential use and preserves
+  quota history across window changes. Rules with the same name have separate quotas.
+- Blank and whitespace-only policy files now deny credential use. Set
+  `policy = []` for an explicit empty policy set. See [policy testing](docs/policy-testing.md).
 
 ### Local access rings
 
@@ -13,7 +36,7 @@
 - Upgrading changes nonempty partition hashes and can produce a sync conflict.
   Inspect both devices before explicit resolution; see `docs/cloud-sync.md`.
 - Owner-local recovery, encrypted export and Cloud push remain available for all
-  rings. Trusted-device enrollment and critical delegated release remain incomplete.
+  rings.
 
 ### Development environment inheritance across Git worktrees
 
@@ -40,7 +63,7 @@
 - Added in-process biometric-only LocalAuthentication with a fresh context, zero device-unlock reuse, bounded cancellation and no password/button fallback. Missing, unenrolled or locked-out Touch ID fails closed.
 - Added an explicit per-user macOS native-host manifest installer for Chrome, Edge and Firefox; it defaults to a read-only plan and refuses broad IDs, insecure paths and overwrites.
 - Bound approval to unchanged request expiry as well as origin, credential revision and existing request metadata. Added cancellation, mutation, audit-redaction and installer regressions plus a reusable native-host suite.
-- Actual Touch ID and installed-browser acceptance remain user-assisted gates; see `docs/macos-browser-approval.md`. This does not implement signup profiles or Cloud relay.
+- Actual Touch ID and installed-browser acceptance remain user-assisted gates. See `docs/macos-browser-approval.md`.
 
 ### Opt-in auth registry and reusable bundles
 
@@ -53,7 +76,7 @@
 
 - Browser handoff recognizes explicitly declared username/email purposes, including supported section/contact prefixes, and form-associated controls outside the form element.
 - Unrelated profile/OTP fields and consent controls stay untouched. Ambiguous identity mappings and unsupported password purposes are refused; two explicit new-password fields still receive the same saved password.
-- Changed form targets, purposes, and submission destinations during approval require a fresh request. Added Node and browser-engine fixtures; reusable profile storage and Cloud relay remain separate work under #43.
+- Changed form targets, purposes, and submission destinations during approval require a fresh request. Added Node and browser-engine fixtures.
 
 ### Local diagnostics and owner IPC reliability
 

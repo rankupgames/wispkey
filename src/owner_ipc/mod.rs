@@ -20,6 +20,7 @@ use crate::secure_files;
 mod dispatch;
 mod imports;
 mod protocol;
+mod relay;
 mod settings;
 
 #[cfg(any(windows, test))]
@@ -34,9 +35,14 @@ const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 const SECRET_FIELD_NAMES: &[&str] = &[
     "value",
     "password",
+    "current_password",
+    "new_password",
+    "confirm_password",
     "application_key",
     "application_secret",
     "consumer_key",
+    "approval_passphrase",
+    "confirm_approval_passphrase",
 ];
 
 /// Errors from serving or calling the owner IPC endpoint.
@@ -115,11 +121,13 @@ pub async fn serve_at(path: &Path) -> Result<(), OwnerIpcError> {
         loop {
             tick.tick().await;
             imports::expire_imports();
+            relay::expire_relay();
         }
     };
     let result = tokio::select! {
         result = serve_platform(path) => result,
         () = expiry => unreachable!("import expiry runs until the server stops"),
+        () = relay::run_worker() => unreachable!("the relay worker runs until the server stops"),
     };
     cleanup_endpoint(path);
     result
@@ -674,12 +682,14 @@ mod tests {
             "params": {
                 "name": "openai-key",
                 "value": "sk-live-secret",
-                "application_secret": "ovh-secret"
+                "application_secret": "ovh-secret",
+                "new_password": "new-secret"
             }
         }));
         let encoded = redacted.to_string();
         assert!(!encoded.contains("sk-live-secret"));
         assert!(!encoded.contains("ovh-secret"));
+        assert!(!encoded.contains("new-secret"));
         assert_eq!(redacted["params"]["value"], "[redacted]");
         assert_eq!(redacted["params"]["name"], "openai-key");
     }

@@ -48,6 +48,18 @@ rust)
     python3 scripts/verify_personal_offline.py
     cargo publish --dry-run --locked
     cargo build --locked --release
+    version="$(awk '/^\[package\]/{p=1} p&&/^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
+    revision="$(git rev-parse HEAD)"
+    target="$(rustc -vV | sed -n 's/^host: //p')"
+    archive="$(bash scripts/package-release-asset.sh --target "$target" \
+        --binary "$cargo_target/release/wispkey" --version "$version" --commit "$revision" \
+        --license LICENSE --readme README.md --out-dir "$cargo_target/dist")"
+    mkdir "$cargo_target/extracted"
+    tar -xzf "$archive" -C "$cargo_target/extracted"
+    cmp "$cargo_target/release/wispkey" "$cargo_target/extracted/wispkey"
+    grep -Fx "version: $version" "$cargo_target/extracted/VERSION"
+    grep -Fx "commit: $revision" "$cargo_target/extracted/VERSION"
+    test "$("$cargo_target/extracted/wispkey" --version)" = "wispkey $version"
     ;;
 tray)
     need_rust

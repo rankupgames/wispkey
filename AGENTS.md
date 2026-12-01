@@ -182,7 +182,7 @@ wispkey inject -i .env.template -o .env.local
 | `wispkey cloud status/login/logout` | Public OAuth + S256 PKCE; see `docs/cloud-login.md` |
 | `wispkey cloud push/pull/sync` | Conditional encrypted partition sync using a separate bundle passphrase; see `docs/cloud-sync.md` |
 | `wispkey cloud resolve/recover` | Explicit conflict choice with encrypted recovery copies, and atomic local recovery |
-| `wispkey mcp serve` | Start MCP server (stdio) |
+| `wispkey mcp serve [--relay]` | Start MCP over stdio. `--relay` enables the remote request tool. |
 
 ## Credential Types
 
@@ -275,6 +275,8 @@ Available tools:
 - **`wispkey_browser_fill_status`** -- Read request status by `request_id`; metadata only. Completed means fields were filled, not submitted.
 - **`wispkey_delete`** -- Delete a credential by `name` (optional `project` scope)
 - **`wispkey_issue_cert`** -- Issue an X.509 leaf certificate with a CA private key held in the vault (`ca_credential` required). Generates an `ec-p256` keypair by default or signs a PEM `csr`. Returns the leaf certificate and, when generated, the leaf private key. The CA private key never leaves the vault. Optional: `common_name`, `san`, `validity_days` (default 365, max 3650), `key_type` (`ec-p256`, `ec-p384`, `rsa-2048`, `rsa-4096`), `ca_cert` when the credential is key-only, `project`.
+
+Use `wispkey mcp serve --relay` on a signed-in requester with approved project pairing. It exposes **`wispkey_relay_http_request`** with `project`, `credential`, `method` (`GET` or `HEAD`) and a canonical HTTPS `url`. Owner policy determines when the tray asks for approval. The result contains `request_id`, `outcome` and the verified `http_status`, or a fixed error code. See [docs/cloud-login.md](docs/cloud-login.md#remote-requester) for setup.
 
 ## HTTPS Proxy (Reverse Proxy Mode)
 

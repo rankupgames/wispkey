@@ -34,9 +34,9 @@ impl server::Handler for Peer {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        key: &PublicKey,
+        key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
-        if user == "restricted" && key == &self.allowed_key {
+        if user == "restricted" && key.public_key == &self.allowed_key {
             Ok(server::Auth::Accept)
         } else {
             self.counts.lock().unwrap().rejected_keys += 1;

@@ -1069,7 +1069,11 @@ mod tests {
         let seed = vault();
         let p = create(&seed);
         seed.db
-            .backup(rusqlite::DatabaseName::Main, &path, None)
+            .backup(
+                rusqlite::MAIN_DB,
+                &path,
+                None::<fn(rusqlite::backup::Progress)>,
+            )
             .unwrap();
         let open = || Vault {
             db: Connection::open(&path).unwrap(),

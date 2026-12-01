@@ -18,6 +18,7 @@ async function fixture(page, view = "intake", options = {}) {
       window.heldReplies.splice(window.heldReplies.indexOf(reply), 1);
       window.__wispkeyResolve(reply.id, reply.response);
     };
+    window.fixtureRelay = options.relay || {};
     window.fixtureState = {
       initialized: options.initialized !== false,
       session_active: !["unlock"].includes(view),
@@ -51,13 +52,30 @@ async function fixture(page, view = "intake", options = {}) {
       };
       else if (method === "import_commit") result = { imported: 1, reused: 0, skipped: 0, credentials: [], files: [{ path: ".env", status: options.sourceFailure ? "failed" : request.params.rewrite_http ? "updated" : "unchanged", ...(options.sourceFailure ? { message: "Synthetic source is read-only" } : {}) }] };
       else if (method === "copy_token") result = { copied: true };
+      else if (method === "relay_status" && window.fixtureRelay.statusError) error = window.fixtureRelay.statusError;
+      else if (method === "relay_status") result = window.fixtureRelay.status;
+      else if (method === "relay_list_approvals") result = { approvals: window.fixtureRelay.approvals || [], unavailable: window.fixtureRelay.unavailable || [] };
+      else if (method === "relay_owner_sign_in" && window.fixtureRelay.signInError) {
+        window.fixtureRelay.statusError = window.fixtureRelay.signInError;
+        result = { accepted: true };
+      }
+      else if (method.startsWith("relay_")) result = { accepted: true };
+      else if (method === "change_master_password") {
+        if (options.passwordChangeError) error = options.passwordChangeError;
+        else if (options.passwordChangeResult) result = options.passwordChangeResult;
+        else {
+          window.fixtureState.session_active = options.passwordChangeSession !== false;
+          result = { session_active: window.fixtureState.session_active, protector_cleared: true };
+        }
+      }
       const response = error ? { ok: false, error } : { ok: true, result };
       if (options.holdMethods?.includes(method)) window.heldReplies.push({ method, id: request.id, response });
       else queueMicrotask(() => window.__wispkeyResolve(request.id, response));
     } };
   }, { view, options });
-  await page.route("https://tray.test/**", (route) => route.fulfill({ contentType: "text/html", body: html.replaceAll("WISPKEY_INITIAL_VIEW", view) }));
-  await page.goto("https://tray.test/");
+  const origin = options.insecureOrigin ? "http://tray.test" : "https://tray.test";
+  await page.route(`${origin}/**`, (route) => route.fulfill({ contentType: "text/html", body: html.replaceAll("WISPKEY_INITIAL_VIEW", view) }));
+  await page.goto(`${origin}/`);
 }
 
 async function operations(page, method) {
@@ -93,6 +111,15 @@ test("embedded dark popout bootstraps without external assets or account routes"
   await page.keyboard.press("Escape");
   await expect.poll(async () => (await operations(page, "close_window")).length).toBe(1);
   await expect(page.getByRole("button", { name: /Cloud|Sync|Services|Account|Theme/i })).toHaveCount(0);
+});
+
+test("embedded vault unlock works without a secure web origin", async ({ page }) => {
+  await fixture(page, "unlock", { insecureOrigin: true });
+  expect(await page.evaluate(() => window.isSecureContext)).toBe(false);
+  await page.getByLabel("Master password", { exact: true }).fill("synthetic-master-password");
+  await page.getByRole("button", { name: "Unlock", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Lock vault", exact: true })).toBeVisible();
+  expect(await operations(page, "unlock")).toHaveLength(1);
 });
 
 test("dropzone reveals integrated actions for keyboard and hover without changing height", async ({ page }) => {
@@ -496,4 +523,291 @@ test("an import reply after blur retains counts and source warning without priva
   await page.evaluate(() => window.__wispkeyBlur());
   await expect(page.getByRole("heading", { name: "1 credential stored" })).toBeVisible();
   await expect(page.getByText("Credentials were saved. Review the source files before retrying.", { exact: true })).toBeVisible();
+});
+
+async function submitPasswordChange(page, { current = "", next = "synthetic-new-password", confirmation = next } = {}) {
+  await page.getByRole("button", { name: "Change vault password", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Change vault password" })).toBeVisible();
+  for (const label of ["Current password", "New password", "Confirm new password"]) await expect(page.getByLabel(label, { exact: true })).toHaveAttribute("type", "password");
+  await page.getByLabel("Current password", { exact: true }).fill(current);
+  await page.getByLabel("New password", { exact: true }).fill(next);
+  await page.getByLabel("Confirm new password", { exact: true }).fill(confirmation);
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+}
+
+test("vault password change sends a blank legacy current password and refreshes the session", async ({ page }) => {
+  await fixture(page, "settings");
+  await submitPasswordChange(page);
+  await expect(page.getByRole("status")).toHaveText("Vault password changed");
+  await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
+  expect((await operations(page, "change_master_password")).map((call) => call.params)).toEqual([{ current_password: "", new_password: "synthetic-new-password", confirm_password: "synthetic-new-password" }]);
+  await expect.poll(async () => (await operations(page, "status")).length).toBeGreaterThan(1);
+  await page.getByRole("button", { name: "Change vault password", exact: true }).click();
+  for (const label of ["Current password", "New password", "Confirm new password"]) await expect(page.getByLabel(label, { exact: true })).toHaveValue("");
+});
+
+test("committed vault password change without a session opens Unlock", async ({ page }) => {
+  await fixture(page, "settings", { passwordChangeSession: false });
+  await submitPasswordChange(page, { current: "synthetic-old-password" });
+  await expect(page.getByLabel("Master password", { exact: true })).toBeVisible();
+  await expect(page.getByRole("status")).toHaveText("Password changed. Unlock with the new password.");
+});
+
+test("incomplete vault password change reply does not report success", async ({ page }) => {
+  await fixture(page, "settings", { passwordChangeResult: { session_active: false } });
+  await submitPasswordChange(page, { current: "synthetic-old-password" });
+  await expect(page.getByRole("alert")).toHaveText("Check whether the password changed before you retry.");
+  await expect(page.getByRole("status")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Change vault password" })).toBeVisible();
+  expect(await operations(page, "change_master_password")).toHaveLength(1);
+});
+
+test("busy vault password change explains the open processes and clears every field", async ({ page }) => {
+  await fixture(page, "settings", { passwordChangeError: { code: "busy", message: "vault is busy" } });
+  await submitPasswordChange(page, { current: "synthetic-old-password" });
+  await expect(page.getByRole("alert")).toHaveText("Stop the WispKey proxy and MCP server, then try again.");
+  for (const label of ["Current password", "New password", "Confirm new password"]) await expect(page.getByLabel(label, { exact: true })).toHaveValue("");
+});
+
+test("vault password change rejects a mismatch locally and blocks duplicate submission", async ({ page }) => {
+  await fixture(page, "settings", { holdMethods: ["change_master_password"] });
+  await submitPasswordChange(page, { confirmation: "synthetic-other-password" });
+  await expect(page.getByRole("alert")).toHaveText("Passwords must match");
+  expect(await operations(page, "change_master_password")).toHaveLength(0);
+  await page.getByLabel("New password", { exact: true }).fill("synthetic-new-password");
+  await page.getByLabel("Confirm new password", { exact: true }).fill("synthetic-new-password");
+  await page.getByLabel("Confirm new password", { exact: true }).press("Enter");
+  await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+  await page.evaluate(() => document.querySelector("form").requestSubmit());
+  expect(await operations(page, "change_master_password")).toHaveLength(1);
+  await page.evaluate(() => window.releaseReply("change_master_password"));
+  await expect(page.getByRole("status")).toHaveText("Vault password changed");
+});
+
+test("locked settings hide the vault password change", async ({ page }) => {
+  await fixture(page, "settings", { status: { session_active: false } });
+  await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Change vault password", exact: true })).toHaveCount(0);
+});
+
+test("locked Settings opens main build downloads without a vault action", async ({ page }) => {
+  await fixture(page, "settings", { status: { session_active: false } });
+  await page.getByRole("button", { name: "Download main builds" }).click();
+  const requests = await page.evaluate(() =>
+    window.calls.filter(({ method }) => method === "open_update_downloads"));
+  expect(requests).toHaveLength(1);
+  expect(requests[0].params).toEqual({});
+});
+
+const relayCapable = { capabilities: ["relay"] };
+const relayReady = { approval_passphrase_set: true, owner_signed_in: true, transfer: null };
+const relayRequests = {
+  approvals: [
+    { id: "synthetic-device-request", tier: "device", device: "synthetic-laptop", code: "SYN-0001" },
+    { id: "synthetic-restricted-request", tier: "restricted", credential: "synthetic-api-key", agent: "synthetic-agent", device: "synthetic-laptop", action: "Use in request", destination: "api.example.test" },
+    { id: "synthetic-critical-request", tier: "critical", credential: "synthetic-root-key", agent: "synthetic-agent", device: "synthetic-laptop", action: "Use in request", destination: "admin.example.test" },
+  ],
+  unavailable: [{ id: "synthetic-expired-request", credential: "synthetic-old-key", reason: "expired" }],
+};
+
+async function openApprovals(page) {
+  await page.getByRole("button", { name: "Approvals", exact: true }).click();
+}
+
+test("a pending owner decision opens the approvals view", async ({ page }) => {
+  await fixture(page, "intake", {
+    status: { ...relayCapable, relay_pending: true },
+    relay: { status: relayReady, ...relayRequests },
+  });
+  await expect(page.getByRole("region", { name: "Approve device" })).toBeVisible();
+});
+
+test("relay approvals stay hidden without the capability or an unlocked session", async ({ page }) => {
+  await page.clock.install();
+  await fixture(page, "settings");
+  await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Approvals", exact: true })).toHaveCount(0);
+  await page.evaluate(() => { window.fixtureState.capabilities = ["relay"]; window.fixtureState.session_active = false; });
+  await page.clock.runFor(2100);
+  await expect(page.getByRole("button", { name: "Vault locked", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Approvals", exact: true })).toHaveCount(0);
+  expect(await operations(page, "relay_status")).toHaveLength(0);
+});
+
+test("approval passphrase setup rejects a mismatch locally and clears every field", async ({ page }) => {
+  await fixture(page, "settings", { status: relayCapable, relay: { status: { ...relayReady, approval_passphrase_set: false } } });
+  await openApprovals(page);
+  await expect(page.getByRole("heading", { name: "Set approval passphrase" })).toBeVisible();
+  for (const label of ["Approval passphrase", "Confirm approval passphrase"]) await expect(page.getByLabel(label, { exact: true })).toHaveAttribute("type", "password");
+  await page.getByLabel("Approval passphrase", { exact: true }).fill("synthetic-passphrase");
+  await page.getByLabel("Confirm approval passphrase", { exact: true }).fill("synthetic-other");
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect(page.getByRole("alert")).toHaveText("Passphrases must match");
+  expect(await operations(page, "relay_set_approval_passphrase")).toHaveLength(0);
+  await expect(page.getByLabel("Approval passphrase", { exact: true })).toHaveValue("");
+  await page.getByLabel("Approval passphrase", { exact: true }).fill("synthetic-passphrase");
+  await page.getByLabel("Confirm approval passphrase", { exact: true }).fill("synthetic-passphrase");
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect(page.getByRole("status")).toHaveText("Approval passphrase set");
+  expect((await operations(page, "relay_set_approval_passphrase")).map((call) => call.params)).toEqual([{ approval_passphrase: "synthetic-passphrase", confirm_approval_passphrase: "synthetic-passphrase" }]);
+  for (const label of ["Approval passphrase", "Confirm approval passphrase"]) await expect(page.getByLabel(label, { exact: true })).toHaveValue("");
+});
+
+test("owner sign-in is a native request without renderer credentials", async ({ page }) => {
+  await fixture(page, "settings", { status: relayCapable, relay: { status: { ...relayReady, owner_signed_in: false } } });
+  await openApprovals(page);
+  await expect(page.getByText("Sign in to send approvals to this tray.", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Sign in to Cloud", exact: true }).click();
+  await expect.poll(async () => (await operations(page, "relay_owner_sign_in")).length).toBe(1);
+  expect((await operations(page, "relay_owner_sign_in"))[0].params).toEqual({});
+});
+
+test("owner sign-in shows a background failure and permits retry", async ({ page }) => {
+  const message = "Cloud does not support relay sign-in at this address.";
+  await fixture(page, "settings", { status: relayCapable, relay: {
+    status: { ...relayReady, owner_signed_in: false },
+    signInError: { code: "relay_sign_in_failed", message },
+  } });
+  await openApprovals(page);
+  const signIn = page.getByRole("button", { name: "Sign in to Cloud", exact: true });
+  await signIn.click();
+  await expect(page.getByRole("alert")).toHaveText(message);
+  await expect(signIn).toBeEnabled();
+  await page.evaluate(() => {
+    window.fixtureRelay.statusError = null;
+    window.fixtureRelay.signInError = null;
+  });
+  await signIn.click();
+  await expect(page.getByRole("status")).toHaveText("Waiting for Cloud sign-in.");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("approval decisions send exact request IDs and clear the critical passphrase", async ({ page }) => {
+  await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, ...relayRequests } });
+  await openApprovals(page);
+  const device = page.getByRole("region", { name: "Approve device" });
+  const restricted = page.getByRole("region", { name: "Restricted request" });
+  const critical = page.getByRole("region", { name: "Critical request" });
+  await expect(device.getByText("Match this code on the device before approving.", { exact: true })).toBeVisible();
+  await expect(restricted.getByText("synthetic-agent · synthetic-laptop", { exact: true })).toBeVisible();
+  await restricted.getByRole("button", { name: "Allow agent use for 24 hours", exact: true }).click();
+  await expect(page.getByRole("status")).toHaveText("Request allowed");
+  await device.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(2);
+  await critical.getByRole("button", { name: "Allow paired agents for 24 hours", exact: true }).click();
+  await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
+  expect(await operations(page, "relay_decide_approval")).toHaveLength(2);
+  await critical.getByLabel("Approval passphrase", { exact: true }).fill("synthetic-passphrase");
+  await critical.getByRole("button", { name: "Allow paired agents for 24 hours", exact: true }).click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(3);
+  await expect(critical.getByLabel("Approval passphrase", { exact: true })).toHaveValue("");
+  await page.evaluate(() => {
+    window.fixtureRelay.status.approval_day_expires_at = new Date(Date.now() + 86400000).toISOString();
+  });
+  await expect(page.getByText(/^Daily approval ends at /)).toBeVisible();
+  await critical.getByRole("button", { name: "Deny", exact: true }).click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(4);
+  expect((await operations(page, "relay_decide_approval")).map((call) => call.params)).toEqual([
+    { id: "synthetic-restricted-request", decision: "allow_24h" },
+    { id: "synthetic-device-request", decision: "allow" },
+    { id: "synthetic-critical-request", decision: "allow_24h", approval_passphrase: "synthetic-passphrase" },
+    { id: "synthetic-critical-request", decision: "deny" },
+  ]);
+});
+
+test("removing unavailable request metadata never removes a credential", async ({ page }) => {
+  await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, ...relayRequests } });
+  await openApprovals(page);
+  const unavailable = page.getByRole("region", { name: "Unavailable requests" });
+  await expect(unavailable.getByText("Expired", { exact: true })).toBeVisible();
+  await unavailable.getByRole("button", { name: "Remove metadata for synthetic-old-key", exact: true }).click();
+  await expect(page.getByRole("status")).toHaveText("Request metadata removed");
+  expect((await operations(page, "relay_remove_unavailable")).map((call) => call.params)).toEqual([{ id: "synthetic-expired-request" }]);
+  expect(await operations(page, "remove_credential")).toHaveLength(0);
+});
+
+test("ownership transfer prepares with a passphrase and confirms by exact ID", async ({ page }) => {
+  await fixture(page, "settings", { status: relayCapable, relay: { status: { ...relayReady, transfer: { id: "synthetic-transfer", stage: "prepare", device: "synthetic-desktop", code: "SYN-0002" } } } });
+  await openApprovals(page);
+  await expect(page.getByRole("heading", { name: "Prepare this machine to become owner" })).toBeVisible();
+  await page.getByLabel("Approval passphrase", { exact: true }).fill("synthetic-passphrase");
+  await page.evaluate(() => { window.fixtureRelay.status = { ...window.fixtureRelay.status, transfer: { id: "synthetic-transfer", stage: "confirm", from: "synthetic-laptop", to: "synthetic-desktop", code: "SYN-0002" } }; });
+  await page.getByRole("button", { name: "Verify", exact: true }).click();
+  await expect(page.getByRole("status")).toHaveText("Machine verified");
+  expect((await operations(page, "relay_prepare_transfer")).map((call) => call.params)).toEqual([{ id: "synthetic-transfer", approval_passphrase: "synthetic-passphrase" }]);
+  await expect(page.getByRole("heading", { name: "Transfer ownership" })).toBeVisible();
+  await expect(page.getByText("Match this code on the new owner machine. Keep both machines online.", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Transfer", exact: true }).click();
+  await expect(page.getByRole("status")).toHaveText("Transfer approved");
+  expect((await operations(page, "relay_confirm_transfer")).map((call) => call.params)).toEqual([{ id: "synthetic-transfer" }]);
+});
+
+test("a relay reply after blur is ignored and an invalid projection fails closed", async ({ page }) => {
+  await fixture(page, "settings", { status: relayCapable, holdMethods: ["relay_list_approvals"], relay: { status: relayReady, ...relayRequests } });
+  await openApprovals(page);
+  await expect.poll(async () => (await operations(page, "relay_list_approvals")).length).toBe(1);
+  await page.evaluate(() => window.__wispkeyBlur());
+  await page.evaluate(() => window.releaseReply("relay_list_approvals"));
+  await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
+  await expect(page.getByText("synthetic-api-key", { exact: true })).toHaveCount(0);
+  await page.evaluate(() => { window.fixtureRelay.approvals = [{ id: "synthetic-bad-request", tier: "constructor", credential: "synthetic-key", agent: "synthetic-agent", device: "synthetic-laptop", action: "Read", destination: "api.example.test" }]; });
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await openApprovals(page);
+  await expect.poll(async () => (await operations(page, "relay_list_approvals")).length).toBe(2);
+  await page.evaluate(() => window.releaseReply("relay_list_approvals"));
+  await expect(page.getByRole("alert")).toHaveText("Invalid approval list");
+  await expect(page.getByRole("region", { name: "Approve device" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Deny", exact: true })).toHaveCount(0);
+});
+
+test("an approval reply after blur cannot show a notice in Intake", async ({ page }) => {
+  await fixture(page, "settings", { status: relayCapable, holdMethods: ["relay_decide_approval"], relay: { status: relayReady, ...relayRequests } });
+  await openApprovals(page);
+  await page.getByRole("region", { name: "Approve device" }).getByRole("button", { name: "Approve", exact: true }).click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(1);
+  await page.evaluate(() => window.__wispkeyBlur());
+  await page.evaluate(() => window.releaseReply("relay_decide_approval"));
+  await expect(page.getByRole("button", { name: "Choose files to import" })).toBeEnabled();
+  await expect(page.getByText("Request allowed", { exact: true })).toHaveCount(0);
+});
+
+test("duplicate request IDs cannot be rendered as an approval and an unavailable row", async ({ page }) => {
+  const unavailable = [{ id: relayRequests.approvals[0].id, credential: "synthetic-key", reason: "expired" }];
+  await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, approvals: relayRequests.approvals, unavailable } });
+  await openApprovals(page);
+  await expect(page.getByRole("alert")).toHaveText("Invalid approval list");
+  await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
+});
+
+test("a withdrawn relay capability closes the approvals view", async ({ page }) => {
+  await page.clock.install();
+  await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, ...relayRequests } });
+  await openApprovals(page);
+  await expect(page.getByRole("region", { name: "Critical request" })).toBeVisible();
+  await page.evaluate(() => { window.fixtureState.capabilities = []; });
+  await page.clock.runFor(2100);
+  await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Critical request" })).toHaveCount(0);
+});
+
+test("the open relay view refreshes after sign-in and clears input for expired requests", async ({ page }) => {
+  await page.clock.install();
+  await fixture(page, "settings", { status: relayCapable, relay: { status: { ...relayReady, owner_signed_in: false } } });
+  await openApprovals(page);
+  await expect(page.getByRole("button", { name: "Sign in to Cloud" })).toBeVisible();
+  await page.evaluate(({ ready, requests }) => {
+    window.fixtureRelay = { status: ready, ...requests };
+  }, { ready: relayReady, requests: relayRequests });
+  await page.clock.runFor(2100);
+  const critical = page.getByRole("region", { name: "Critical request" });
+  const passphrase = critical.getByLabel("Approval passphrase", { exact: true });
+  await passphrase.fill("synthetic-passphrase");
+  await page.clock.runFor(2100);
+  await expect(passphrase).toHaveValue("synthetic-passphrase");
+  await page.evaluate(() => { window.fixtureRelay.approvals = []; });
+  await page.clock.runFor(2100);
+  await expect(critical).toHaveCount(0);
+  await page.evaluate((requests) => { window.fixtureRelay.approvals = requests.approvals; }, relayRequests);
+  await page.clock.runFor(2100);
+  await expect(passphrase).toHaveValue("");
 });

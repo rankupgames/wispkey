@@ -203,11 +203,18 @@ impl Vault {
     }
 
     pub(crate) fn cloud_snapshot_hash(&self, snapshot: &Snapshot) -> Result<String> {
+        Self::cloud_snapshot_hash_with_key(snapshot, self.ensure_unlocked()?)
+    }
+
+    pub(super) fn cloud_snapshot_hash_with_key(
+        snapshot: &Snapshot,
+        key: &[u8; 32],
+    ) -> Result<String> {
         let bytes = Zeroizing::new(
             serde_json::to_vec(snapshot)
                 .map_err(|_| VaultError::InvalidBundle("invalid snapshot".into()))?,
         );
-        let key = hmac::Key::new(hmac::HMAC_SHA256, self.ensure_unlocked()?);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, key);
         Ok(BASE64.encode(hmac::sign(&key, &bytes).as_ref()))
     }
 
