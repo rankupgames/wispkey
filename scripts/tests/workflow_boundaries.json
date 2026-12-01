@@ -1,7 +1,7 @@
 {
   "release.yml": {
     "events": [
-      "on:\n  push:\n    tags: [\"v*\"]\n  workflow_dispatch:\n    inputs:\n      dry_run:\n        description: \"Build, test, sign, and package without publishing\"\n        type: boolean\n        default: true"
+      "on:\n  push:\n    branches: [\"main\"]\n    tags: [\"v*\"]\n  workflow_dispatch:\n    inputs:\n      dry_run:\n        description: \"Build, test, sign, and package without publishing\"\n        type: boolean\n        default: true"
     ],
     "permissions": [
       "permissions:\n  contents: read",
@@ -27,9 +27,10 @@
     ],
     "job_gates": [
       "    needs: verify",
+      "    if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}",
       "    needs: [verify, build]",
       "    needs: verify",
-      "    if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true }}",
+      "    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == true) }}",
       "    needs: [verify, smoke]",
       "    needs: [verify, smoke, homebrew-local]",
       "    needs: [verify, provenance]",
@@ -156,7 +157,7 @@
   },
   "automation-tests.yml": {
     "events": [
-      "on:\n  workflow_dispatch:"
+      "on:\n  pull_request:\n    branches: [main, development, release]\n  push:\n    branches: [main, development, release]\n  workflow_dispatch:"
     ],
     "permissions": [
       "permissions:\n  contents: read"
@@ -172,7 +173,7 @@
   },
   "owner-ipc-contention.yml": {
     "events": [
-      "on:\n  workflow_dispatch:"
+      "on:\n  workflow_dispatch:\n  pull_request:\n    branches-ignore: ['0.7']\n    paths:\n      - 'src/owner_ipc/**'\n      - 'src/core/**'\n      - 'tests/owner_ipc.rs'\n      - 'tests/owner_ipc_diagnostics.rs'\n      - 'tests/common/**'\n      - 'scripts/test-owner-ipc-contention.ps1'\n      - '.github/workflows/owner-ipc-contention.yml'\n  schedule:\n    - cron: '37 8 * * 1'"
     ],
     "permissions": [
       "permissions:\n  contents: read"
@@ -194,7 +195,7 @@
   },
   "cross-node-acceptance.yml": {
     "events": [
-      "on:\n  workflow_dispatch:"
+      "on:\n  workflow_dispatch:\n  pull_request:\n    branches: [main, development]\n    paths:\n      - 'src/operations/**'\n      - 'tests/support/cross_node_fixture.py'\n      - '.github/workflows/cross-node-acceptance.yml'"
     ],
     "permissions": [
       "permissions:\n  contents: read"
@@ -235,7 +236,7 @@
   },
   "ci.yml": {
     "events": [
-      "on:\n  workflow_dispatch:"
+      "on:\n  push:\n    branches: [development, main]\n  pull_request:\n    branches: [development, main, release]\n  workflow_dispatch:"
     ],
     "permissions": [
       "permissions:\n  contents: read"
