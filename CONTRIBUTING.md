@@ -86,7 +86,7 @@ The browser lane archives `target/jenkins/artifacts/wispkey-browser-extensions.t
 and checks its unpacked contents. These checks do not publish packages.
 Use GitHub Release jobs for Windows and macOS downloads. Release assets,
 attestations, native test artifacts, and registry publication keep their separate
-workflow gates. Linux results do not establish Windows or macOS coverage.
+workflow gates.
 
 During bootstrap, retain `Jenkinsfile`, `ci/jenkins/request.py`, and automatic
 bootstrap workflows. The additive bootstrap can merge under the existing hosted

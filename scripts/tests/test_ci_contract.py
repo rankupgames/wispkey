@@ -1,6 +1,5 @@
 """Keep paused workflows and the Jenkins source/lane contract consistent."""
 
-import json
 import importlib.util
 import json
 from pathlib import Path
