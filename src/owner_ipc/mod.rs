@@ -18,7 +18,6 @@ use crate::core::{Vault, VaultError};
 use crate::secure_files;
 
 mod dispatch;
-pub(crate) mod exec_approval;
 mod imports;
 mod protocol;
 mod relay;
@@ -51,8 +50,6 @@ const SECRET_FIELD_NAMES: &[&str] = &[
     "consumer_key",
     "approval_passphrase",
     "confirm_approval_passphrase",
-    "approval",
-    "exec_approval_capability",
 ];
 
 /// Errors from serving or calling the owner IPC endpoint.
@@ -131,7 +128,6 @@ pub async fn serve_at(path: &Path) -> Result<(), OwnerIpcError> {
         loop {
             tick.tick().await;
             imports::expire_imports();
-            exec_approval::expire();
             relay::expire_relay();
         }
     };

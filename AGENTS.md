@@ -108,7 +108,7 @@ wispkey serve --listen unix:/run/wispkey/proxy.sock
 wispkey serve --listen firecracker-vsock:/run/wispkey/worker.vsock:7700
 ```
 
-Instances authenticate every proxied request with `x-wispkey-instance-id` and `x-wispkey-instance-secret`. Credential selectors and approvals bind to the resolved credential ID, so same-named credentials in other projects remain out of scope. For a routine credential that passes lifecycle checks, out-of-scope vault-token use returns `403 out_of_scope`, queues or reuses an access request, and requires host approval with `wispkey instance approve <request-id>` before retry. Env-sideload credentials have no enrollable credential ID and are denied for instance-authenticated requests.
+Instances authenticate every proxied request with `x-wispkey-instance-id` and `x-wispkey-instance-secret`. Credential selectors and approvals bind to the resolved credential ID, so same-named credentials in other projects remain out of scope. For a noncritical credential that passes lifecycle checks, out-of-scope vault-token use returns `403 out_of_scope`, queues or reuses an access request, and requires host approval with `wispkey instance approve <request-id>` before retry. Env-sideload credentials have no enrollable credential ID and are denied for instance-authenticated requests.
 
 Rotate instance secrets from a protected scheduler path with `wispkey --format json instance rotate-secret <name> --if-older-than 30d --grace 15m`. Treat stdout as a one-time secret channel. The old secret remains valid only for the grace window and is retired early after the new secret first authenticates.
 
@@ -122,7 +122,7 @@ Bootstrap redemption is atomic and race-safe; TTL and max-use limits are enforce
 
 ## Access Rings
 
-Each credential has an owner ring: `routine`, `restricted` or `critical`. Unclassified is `restricted`. The proxy, MCP, webhook verification, auth bundle resolution and `exec`/`run`/`inject` release only `routine`. Browser fill and one-use operation grants also release `restricted`. Delegated execution and fill deny `critical`; owner recovery, encrypted export and Cloud push retain their existing trust boundary for every ring. Existing credentials are unclassified after the schema 17 migration; set them with `wispkey ring <name> --set routine`. See `docs/access-rings.md`.
+Each credential has an owner ring: `routine`, `restricted` or `critical`. Unclassified is `restricted`. Routine and restricted credentials follow existing scope rules while the vault is unlocked. Critical credentials require an approved Cloud relay request to an allowed HTTPS destination. Browser fill and one-use operation grants keep their own approval rules. Owner recovery, encrypted export and Cloud push use separate access rules. See `docs/access-rings.md`.
 
 ## Secret Injection
 

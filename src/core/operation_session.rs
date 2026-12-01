@@ -59,17 +59,6 @@ impl Vault {
         self.operation_session_binding_from_record(session_store().load()?)
     }
 
-    pub(crate) fn bind_issued_operation_session(
-        &self,
-        issued_at: DateTime<Utc>,
-    ) -> Result<OperationSessionBinding> {
-        let record = session_store().load()?;
-        if record.issued_at != issued_at {
-            return Err(VaultError::SessionInvalid);
-        }
-        self.operation_session_binding_from_record(record)
-    }
-
     pub(super) fn operation_session_binding_from_record(
         &self,
         record: super::session_store::SessionRecord,

@@ -37,8 +37,8 @@ pub use transfer::{OpenedRelayTransferIntent, RelayTransferOffer, RequesterTrans
 
 /// Cloud request lifetime plus the accepted clock skew.
 pub const MAX_REQUEST_LIFETIME_MS: u64 = 5 * 60 * 1000 + 60 * 1000;
-/// Upper bound for a restricted per-agent window grant.
-pub const MAX_RESTRICTED_WINDOW_SECONDS: i64 = 24 * 60 * 60;
+/// Lifetime of a critical relay approval day, bounded by the vault session.
+const CRITICAL_APPROVAL_DAY_SECONDS: i64 = 24 * 60 * 60;
 
 fn rejected(reason: &'static str) -> VaultError {
     VaultError::AuthRejected(reason)

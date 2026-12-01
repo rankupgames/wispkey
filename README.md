@@ -136,7 +136,7 @@ wispkey add "service-account-json" --type api_key --value-file ./service-account
 printf '%s' "$BASIC_AUTH_VALUE" | wispkey add "basic-auth-api" --ring routine --type basic_auth --value-file - --hosts "api.example.com"
 ```
 
-The proxy, MCP and `exec`/`run`/`inject` release only credentials in the `routine` access ring. A credential without a ring is `restricted`. Set the ring with `add --ring` or `wispkey ring <name> --set routine`. See [access rings](docs/access-rings.md).
+The proxy, MCP and `exec`/`run`/`inject` can use routine and restricted credentials while the vault is unlocked. Critical credentials require an approved Cloud relay request to an allowed HTTPS destination. Set the ring with `add --ring` or `wispkey ring <name> --set critical`. See [access rings](docs/access-rings.md).
 
 ## Secret Injection (`wispkey exec`, `wispkey run`, `wispkey inject`)
 
@@ -305,7 +305,7 @@ printf '%s' "$BOOTSTRAP_TOKEN" | wispkey instance join --token-file - --name wor
 
 Remote first-contact self-enrollment can use `POST /api/instances/join`; that endpoint is authenticated by the bootstrap token and does not require a management token or existing instance identity.
 
-Unix domain socket, Linux vsock, Firecracker vsock, and non-loopback TCP listeners require instance identity by default. Loopback TCP keeps the original trusted-local behavior unless `--require-identity` is set. For Windows or another server, keep WispKey on loopback and reach it through an SSH tunnel, or use an identity-required host-only TCP network. Credential selectors and approvals bind to the resolved credential ID rather than its project-local display name. For a routine credential that passes lifecycle checks, out-of-scope vault-token use returns `403 out_of_scope`, queues an access request, and can be approved by the host; env-sideload tokens are always out of scope for authenticated instances:
+Unix domain socket, Linux vsock, Firecracker vsock, and non-loopback TCP listeners require instance identity by default. Loopback TCP keeps the original trusted-local behavior unless `--require-identity` is set. For Windows or another server, keep WispKey on loopback and reach it through an SSH tunnel, or use an identity-required host-only TCP network. Credential selectors and approvals bind to the resolved credential ID rather than its project-local display name. For a noncritical credential that passes lifecycle checks, out-of-scope vault-token use returns `403 out_of_scope`, queues an access request, and can be approved by the host; env-sideload tokens are always out of scope for authenticated instances:
 
 ```bash
 wispkey instance requests --pending

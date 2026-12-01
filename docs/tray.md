@@ -77,22 +77,13 @@ days. The confirmed project and partition are created if needed. Use the
 [browser handoff preview](browser-handoff.md) to approve a fill separately; owner
 IPC has no browser-fill or password-reveal endpoint.
 
-## Approve one local command
+## Credential approvals
 
-With the tray open, request one use of a restricted credential through
-`wispkey exec --approve --credential NAME --stdin -- /absolute/path/to/program`.
-Unlock WispKey in the tray with the vault password to open a 24-hour approval
-window. The tray shows the project, credential name, command arguments and working
-directory. Select **Approve once** or **Deny** for each command. The CLI sends
-the saved value to the approved process over standard input. It resolves the
-executable to its canonical path and starts the child with only the platform's
-home and system directories in its environment. Requests expire
-after two minutes or when the vault session ends.
-
-Locking the vault, replacing the session, changing the password, or restarting
-the tray or owner service ends the window. If the tray shows **Unlock approvals**,
-unlock again and retry the command. The tray keeps its approval capability in
-native process memory. CLI unlock and remembered sessions do not open this window.
+Unlocking with a password in the tray starts a 24-hour vault session. Local
+commands can use noncritical credentials while that session is active. Critical
+credentials can be used through the Cloud relay to an allowed HTTPS destination
+after owner approval. The approval shows the credential, paired device,
+action, and destination. Locking the vault ends its session immediately.
 
 ## Local import
 

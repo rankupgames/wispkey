@@ -1020,180 +1020,71 @@ async fn owner_ipc_relay_setup_is_metadata_only_and_unsupported_paths_fail_typed
 
 #[cfg(unix)]
 #[tokio::test]
-async fn tray_unlock_authorizes_multiple_local_decisions_for_one_day() {
+async fn tray_unlock_allows_noncritical_commands_without_queueing_approval() {
     let dir = tempfile::tempdir().unwrap();
     init_vault(dir.path());
-    run_wispkey_json(
-        dir.path(),
-        &[
-            "--format",
-            "json",
-            "add",
-            "--ring",
-            "restricted",
-            "local-exec",
-            "--type",
-            "api_key",
-            "--value",
-            "fixture-restricted-value",
-        ],
-    );
+    for (name, ring) in [("local-exec", "restricted"), ("critical-exec", "critical")] {
+        run_wispkey_json(
+            dir.path(),
+            &[
+                "--format",
+                "json",
+                "add",
+                "--ring",
+                ring,
+                name,
+                "--type",
+                "api_key",
+                "--value",
+                "fixture-noncritical-value",
+            ],
+        );
+    }
     let _server = start_owner_ipc(dir.path());
     let invoke = |method, params| {
         owner_call(
             dir.path(),
-            json!({
-                "id":"local-test", "method":method, "params":params,
-            }),
+            json!({"id":"local-test", "method":method, "params":params}),
         )
     };
-    let unlock = invoke(
-        "unlock",
-        json!({"password":"test-password", "local_approvals":true}),
-    )
-    .await;
-    let approval = unlock["result"]["exec_approval_capability"]
-        .as_str()
-        .expect("desktop unlock did not open an approval window");
-    let status = run_wispkey_json(dir.path(), &["--format", "json", "status"]);
-    assert_eq!(status["session_timeout_minutes"], 24 * 60);
-    assert!(
-        !invoke("status", json!({}))
-            .await
-            .to_string()
-            .contains(approval)
-    );
-    let draft = invoke(
-        "exec_approval_create",
-        json!({
-            "project":"default", "credential":"local-exec",
-            "command":["/bin/sh","-c","exit 1"], "directory":"/",
-        }),
-    )
-    .await;
-    assert_eq!(draft["ok"], true);
-    let bad = invoke(
-        "exec_approval_decide",
-        json!({
-            "id":draft["result"]["id"], "decision":"allow",
-        }),
-    )
-    .await;
-    assert_eq!(bad["error"]["code"], "exec_approval_locked");
-    let allowed = invoke(
-        "exec_approval_decide",
-        json!({
-            "id":draft["result"]["id"], "decision":"allow", "approval":approval,
-        }),
-    )
-    .await;
-    assert_eq!(allowed["ok"], true);
-    let denied = invoke(
-        "exec_approval_take",
-        json!({
-            "id":draft["result"]["id"],"claimant":draft["result"]["claimant"],
-        }),
-    )
-    .await;
-    assert_eq!(denied["result"]["state"], "approved");
-
-    let executable = std::fs::canonicalize("/bin/sh").unwrap();
-    let argument = "IFS= read -r value && [ \"${#value}\" = 24 ] && printf approved";
-    // The child only checks the fixture. It never includes the value in output.
-    let mut command = tokio::process::Command::from(wispkey_bin());
-    let child = command
-        .args([
-            "exec",
-            "--approve",
-            "--stdin",
-            "--credential",
-            "local-exec",
-            "--",
-        ])
-        .arg(&executable)
-        .args(["-c", argument])
-        .env("WISPKEY_VAULT_PATH", dir.path())
-        .env("WISPKEY_PROTECTOR", "file")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let requested = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let response = invoke("exec_approval_list", json!({"approval":approval})).await;
-            if let Some(request) = response["result"]["approvals"].get(0) {
-                assert_eq!(response["result"]["ready"], true);
-                break request.clone();
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("local command approval did not arrive");
-    assert_eq!(requested["credential"], "local-exec");
-    assert_eq!(requested["command"], json!([executable, "-c", argument]));
-    assert!(requested.get("claimant").is_none());
-    let id = requested["id"].clone();
-    let stolen = invoke(
-        "exec_approval_take",
-        json!({
-            "id":id,"claimant":"00000000-0000-0000-0000-000000000000",
-        }),
-    )
-    .await;
-    assert_eq!(stolen["ok"], false);
-    let accepted = invoke(
-        "exec_approval_decide",
-        json!({
-            "id":id, "decision":"allow","approval":approval,
-        }),
-    )
-    .await;
-    assert_eq!(accepted["ok"], true);
-    let replay = invoke(
-        "exec_approval_decide",
-        json!({
-            "id":id, "decision":"allow","approval":approval,
-        }),
-    )
-    .await;
-    assert_eq!(replay["ok"], false);
-    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, b"approved");
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture-restricted-value"));
-
-    let draft = invoke(
-        "exec_approval_create",
-        json!({
-            "project":"default", "credential":"local-exec",
-            "command":["/bin/sh","-c","exit 1"], "directory":"/",
-        }),
-    )
-    .await;
-    assert_eq!(draft["ok"], true);
     assert_eq!(
-        invoke("status", json!({})).await["result"]["exec_approval_pending"],
+        invoke("unlock", json!({"password":"test-password"})).await["ok"],
         true
     );
-    let renewed = invoke("unlock", json!({"password":"test-password"})).await;
-    assert_eq!(renewed["ok"], true);
-    assert!(renewed["result"].get("exec_approval_capability").is_none());
-    let status = invoke("status", json!({})).await;
-    assert_eq!(status["result"]["exec_approval_pending"], false);
-    let list = invoke("exec_approval_list", json!({"approval":approval})).await;
-    assert_eq!(list["result"], json!({"ready":false, "approvals":[]}));
-    assert_eq!(invoke("lock", json!({})).await["ok"], true);
-    assert_eq!(
-        invoke("exec_approval_list", json!({"approval":approval})).await["error"]["code"],
-        "locked"
+    let status = run_wispkey_json(dir.path(), &["--format", "json", "status"]);
+    assert_eq!(status["session_timeout_minutes"], 24 * 60);
+    let args = |credential| {
+        [
+            "exec",
+            "--stdin",
+            "--credential",
+            credential,
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"IFS= read -r value && [ "${#value}" = 25 ] && printf executed"#,
+        ]
+    };
+    for _ in 0..2 {
+        let result = run_wispkey(dir.path(), &args("local-exec"));
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.stdout, b"executed");
+    }
+    let critical = run_wispkey(dir.path(), &args("critical-exec"));
+    assert!(!critical.status.success());
+    assert!(critical.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&critical.stderr).contains("access ring critical"));
+    assert!(
+        invoke("status", json!({})).await["result"]
+            .get("exec_approval_pending")
+            .is_none()
     );
+    assert_eq!(invoke("lock", json!({})).await["ok"], true);
+    let locked = run_wispkey(dir.path(), &args("local-exec"));
+    assert!(!locked.status.success());
+    assert!(locked.stdout.is_empty());
 }

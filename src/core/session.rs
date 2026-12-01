@@ -74,16 +74,6 @@ impl Vault {
         password: &str,
         timeout_minutes: Option<i64>,
     ) -> Result<()> {
-        self.unlock_session_with_timeout(password, timeout_minutes)
-            .map(|_| ())
-    }
-
-    /// Returns the exact session issuance so the desktop can bind approvals to it.
-    pub(crate) fn unlock_session_with_timeout(
-        &mut self,
-        password: &str,
-        timeout_minutes: Option<i64>,
-    ) -> Result<DateTime<Utc>> {
         if let Some(timeout_minutes) = timeout_minutes {
             validate_timeout_minutes(timeout_minutes)?;
         }
@@ -110,10 +100,10 @@ impl Vault {
             .to_string();
         self.master_key = Some(Self::derive_key(password, &salt));
         self.session_timeout_override = timeout_minutes;
-        let issued_at = self.write_session()?;
+        self.write_session()?;
 
         tracing::info!("Vault unlocked");
-        Ok(issued_at)
+        Ok(())
     }
 
     /// Reloads a valid session and optionally refreshes its timeout.

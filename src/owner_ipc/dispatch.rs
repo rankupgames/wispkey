@@ -4,7 +4,7 @@ use super::protocol::{
     PROTOCOL_VERSION, clear_request_values, error_body, optional_string,
     require_destination_confirmation, required_string, vault_error,
 };
-use super::{exec_approval, imports, relay, settings};
+use super::{imports, relay, settings};
 use crate::audit;
 use crate::core::{
     self, AddCredentialRequest, CredentialType, OvhApiTemplate, Vault, VaultError,
@@ -33,15 +33,10 @@ pub(super) fn handle_request(mut request: Value) -> Value {
 
     let result = match method.as_str() {
         "status" => status_response(),
-        "exec_approval_create" => exec_approval::create(params),
-        "exec_approval_list" => exec_approval::list(params),
-        "exec_approval_decide" => exec_approval::decide(params),
-        "exec_approval_take" => exec_approval::take(params),
         "unlock" => unlock_response(params),
         "lock" => {
             imports::clear_imports();
             relay::clear_relay();
-            exec_approval::clear();
             lock_response()
         }
         "change_master_password" => change_master_password_response(params),
@@ -106,12 +101,10 @@ fn status_response() -> Result<Value, Value> {
         }));
     }
     let vault = Vault::open().map_err(vault_error)?;
-    let session = Vault::open_with_session().ok();
-    let session_active = session.is_some();
+    let session_active = Vault::open_with_session().is_ok();
     if !session_active {
         imports::clear_imports();
         relay::clear_relay();
-        exec_approval::clear();
     }
     Ok(json!({
         "initialized": true,
@@ -124,8 +117,7 @@ fn status_response() -> Result<Value, Value> {
         "owner_pid": std::process::id(),
         "protocol_version": PROTOCOL_VERSION,
         "desktop_build": super::DESKTOP_BUILD,
-        "capabilities": ["relay", "exec_approval"],
-        "exec_approval_pending": session.as_ref().is_some_and(exec_approval::pending),
+        "capabilities": ["relay"],
         "relay_pending": session_active && relay::approval_pending()?,
     }))
 }
@@ -142,7 +134,6 @@ fn change_master_password_response(params: &Value) -> Result<Value, Value> {
     let change = Vault::change_master_password(current, &new, &confirm).map_err(vault_error)?;
     imports::clear_imports();
     relay::clear_relay();
-    exec_approval::clear();
     Ok(json!({ "session_active": change.session_active, "protector_cleared": true }))
 }
 
@@ -153,25 +144,11 @@ fn unlock_response(params: &Value) -> Result<Value, Value> {
     {
         return Err(error_body("invalid_input", "remember must be a boolean"));
     }
-    if params
-        .get("local_approvals")
-        .is_some_and(|value| !value.is_boolean())
-    {
-        return Err(error_body(
-            "invalid_input",
-            "local_approvals must be a boolean",
-        ));
-    }
-    let local_approvals = params["local_approvals"] == true;
     let password = zeroize::Zeroizing::new(required_string(params, "password")?);
     let mut vault = Vault::open().map_err(vault_error)?;
-    let issued_at = vault
-        .unlock_session_with_timeout(
-            &password,
-            local_approvals.then_some(exec_approval::WINDOW_MINUTES),
-        )
+    vault
+        .unlock_with_timeout(&password, Some(24 * 60))
         .map_err(vault_error)?;
-    exec_approval::clear();
     if params.get("remember").and_then(Value::as_bool) == Some(true)
         && let Err(error) = vault.remember_protector(None)
     {
@@ -191,14 +168,7 @@ fn unlock_response(params: &Value) -> Result<Value, Value> {
         None,
         None,
     );
-    let mut response = json!({ "session_active": true });
-    if local_approvals {
-        let session = vault
-            .bind_issued_operation_session(issued_at)
-            .map_err(vault_error)?;
-        response["exec_approval_capability"] = exec_approval::start_window(session.revision);
-    }
-    Ok(response)
+    Ok(json!({ "session_active": true }))
 }
 
 fn lock_response() -> Result<Value, Value> {

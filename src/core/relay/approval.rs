@@ -20,8 +20,8 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::envelope::{OpenedRelayRequest, RelayContext, RelayOutcome};
-use super::{MAX_RESTRICTED_WINDOW_SECONDS, create_schema, rejected, valid_text};
-use crate::core::access_ring::{AccessRing, RingRelease};
+use super::{CRITICAL_APPROVAL_DAY_SECONDS, create_schema, rejected, valid_text};
+use crate::core::access_ring::AccessRing;
 use crate::core::operation_grants::credential_revision_at;
 use crate::core::{Result, Vault, VaultError};
 
@@ -98,14 +98,9 @@ pub struct RelayPairing {
 /// passphrase cannot reach logs.
 #[derive(Clone, Copy)]
 pub enum RelayResolution<'a> {
-    /// Restricted only: allows this exact request.
-    AllowOnce,
-    /// Restricted only: allows this request and later requests of this
-    /// pairing for the same credential revision, action and target.
-    AllowWindow { seconds: i64 },
     /// Critical only: allows this exact request.
     AllowCritical { passphrase: &'a str },
-    /// Any tier: denies this exact request.
+    /// Denies this exact request.
     Deny,
 }
 
@@ -193,7 +188,6 @@ pub(super) struct ActivePairing {
     pub(super) id: String,
     pub(super) project_id: String,
     label: String,
-    owner_generation: i64,
 }
 
 struct StoredDecision {
@@ -394,9 +388,9 @@ impl Vault {
         Ok(())
     }
 
-    /// Decides an opened request. Routine requests and requests inside a live
-    /// restricted window are final at once. Other restricted and critical
-    /// requests stay pending until `relay_resolve`. The same pending request
+    /// Decides an opened request. Noncritical requests and requests inside a
+    /// daily approval are final at once. Other critical requests stay pending
+    /// until `relay_resolve`. The same pending request
     /// may be authorized again; a final request id, or the same id with other
     /// signed fields, is rejected as a replay.
     pub fn relay_authorize(
@@ -452,7 +446,7 @@ impl Vault {
             result.outcome == RelayOutcome::Allowed
                 && scope
                     .as_ref()
-                    .is_some_and(|scope| scope.ring != AccessRing::Routine)
+                    .is_some_and(|scope| scope.ring == AccessRing::Critical)
         });
         let changed = if let Some(row) = existing {
             if scope.as_ref().is_some_and(|scope| {
@@ -596,17 +590,6 @@ impl Vault {
         if expired(opened, now) {
             return Err(rejected("relay request expired"));
         }
-        let window = match resolution {
-            RelayResolution::AllowWindow { seconds }
-                if seconds > 0 && seconds <= MAX_RESTRICTED_WINDOW_SECONDS =>
-            {
-                Some(Duration::seconds(seconds))
-            }
-            RelayResolution::AllowWindow { .. } => {
-                return Err(rejected("relay approval window invalid"));
-            }
-            _ => None,
-        };
         // The passphrase check is slow; run it before the write lock.
         let verified_hash = if let RelayResolution::AllowCritical { passphrase } = resolution {
             Some(self.relay_verify_critical_passphrase(passphrase)?)
@@ -614,7 +597,6 @@ impl Vault {
             None
         };
         let context = opened.context();
-        let request = opened.request();
         let digest = request_digest(opened);
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let session = self.pin_current_session()?;
@@ -642,32 +624,6 @@ impl Vault {
                 return Err(rejected("relay credential changed"));
             }
             match (resolution, scope.ring) {
-                (
-                    RelayResolution::AllowOnce | RelayResolution::AllowWindow { .. },
-                    AccessRing::Restricted,
-                ) => {
-                    self.ensure_access_ring(&scope.id, RingRelease::OwnerApproved)?;
-                    if let Some(window) = window {
-                        self.db.execute(
-                            "INSERT INTO relay_approvals (id, pairing_id, credential_id, credential_revision, action, target, owner_generation, expires_at, created_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                            params![
-                                Uuid::new_v4().to_string(),
-                                pairing.id,
-                                scope.id,
-                                scope.revision,
-                                request.action,
-                                request.target,
-                                pairing.owner_generation,
-                                (now + window).to_rfc3339(),
-                                now.to_rfc3339()
-                            ],
-                        )?;
-                        decision(RelayOutcome::Allowed, "restricted window approved")
-                    } else {
-                        decision(RelayOutcome::Allowed, "restricted approved once")
-                    }
-                }
                 (RelayResolution::AllowCritical { .. }, AccessRing::Critical) => {
                     decision(RelayOutcome::Allowed, "critical passphrase verified")
                 }
@@ -681,9 +637,9 @@ impl Vault {
                 account: context.account.clone(),
                 generation: context.owner_generation,
                 session_issued_at: session.issued_at(),
-                expires_at: now + Duration::seconds(MAX_RESTRICTED_WINDOW_SECONDS),
+                expires_at: now + Duration::seconds(CRITICAL_APPROVAL_DAY_SECONDS),
                 deadline: std::time::Instant::now()
-                    + std::time::Duration::from_secs(MAX_RESTRICTED_WINDOW_SECONDS as u64),
+                    + std::time::Duration::from_secs(CRITICAL_APPROVAL_DAY_SECONDS as u64),
                 passphrase_binding: ring::digest::digest(&ring::digest::SHA256, hash.as_bytes()),
             });
         let changed = self.relay_update_pending(
@@ -791,7 +747,7 @@ impl Vault {
         Ok(self
             .db
             .query_row(
-                "SELECT id, project_id, label, owner_generation FROM relay_pairings
+                "SELECT id, project_id, label FROM relay_pairings
                  WHERE requester_signing_key=?1 AND state='active' AND account=?2
                    AND owner_generation=?3 AND reply_key=?4",
                 params![
@@ -805,7 +761,6 @@ impl Vault {
                         id: row.get(0)?,
                         project_id: row.get(1)?,
                         label: row.get(2)?,
-                        owner_generation: row.get(3)?,
                     })
                 },
             )
@@ -967,41 +922,9 @@ impl Vault {
             Ok(scope) => scope,
             Err(reason) => return Ok((decision(RelayOutcome::Denied, reason), None)),
         };
-        let request = opened.request();
         let result = match scope.ring {
-            AccessRing::Routine => {
-                match self.ensure_access_ring(&scope.id, RingRelease::Unattended) {
-                    Ok(()) => decision(RelayOutcome::Allowed, "routine"),
-                    Err(_) => decision(RelayOutcome::Denied, "access ring denied"),
-                }
-            }
-            AccessRing::Restricted => {
-                if self
-                    .ensure_access_ring(&scope.id, RingRelease::OwnerApproved)
-                    .is_err()
-                {
-                    decision(RelayOutcome::Denied, "access ring denied")
-                } else if daily {
-                    decision(RelayOutcome::Allowed, DAILY_APPROVAL_REASON)
-                } else if self.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM relay_approvals
-                     WHERE pairing_id=?1 AND credential_id=?2 AND credential_revision=?3
-                       AND action=?4 AND target=?5 AND owner_generation=?6 AND expires_at > ?7)",
-                    params![
-                        pairing.id,
-                        scope.id,
-                        scope.revision,
-                        request.action,
-                        request.target,
-                        pairing.owner_generation,
-                        now.to_rfc3339()
-                    ],
-                    |row| row.get(0),
-                )? {
-                    decision(RelayOutcome::Allowed, "restricted window")
-                } else {
-                    decision(RelayOutcome::NeedsApproval, "restricted needs approval")
-                }
+            AccessRing::Routine | AccessRing::Restricted => {
+                decision(RelayOutcome::Allowed, "noncritical")
             }
             AccessRing::Critical if daily => decision(RelayOutcome::Allowed, DAILY_APPROVAL_REASON),
             AccessRing::Critical => {

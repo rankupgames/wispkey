@@ -297,8 +297,9 @@ impl Vault {
         }
         let origin = url.origin().ascii_serialization();
         let release = || match scope.ring {
-            AccessRing::Routine => self.ensure_auth_usable(&scope.id, true, Some(&origin)),
-            AccessRing::Restricted => self.ensure_owner_approved_release(&scope.id, Some(&origin)),
+            AccessRing::Routine | AccessRing::Restricted => {
+                self.ensure_auth_usable(&scope.id, true, Some(&origin))
+            }
             // Only the passphrase path can write Allowed for this Critical revision.
             AccessRing::Critical => self.ensure_auth_lifecycle(&scope.id, true, Some(&origin)),
         };

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tao::event_loop::EventLoopProxy;
 use tao::window::WindowId;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use crate::UserEvent;
 
@@ -38,7 +38,6 @@ impl OwnerClient {
         let (jobs, receiver) = mpsc::sync_channel::<OwnerJob>(16);
         std::thread::spawn(move || {
             let mut pending = false;
-            let mut approval = None;
             loop {
                 let job = match receiver.recv_timeout(APPROVAL_POLL) {
                     Ok(job) => job,
@@ -46,11 +45,7 @@ impl OwnerClient {
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         let response = call_owner(json!({"method":"status"}), APPROVAL_TIMEOUT);
                         let result = &response["result"];
-                        if response["ok"] == true && result["session_active"] != true {
-                            approval = None;
-                        }
-                        let next = result["relay_pending"] == true
-                            || result["exec_approval_pending"] == true;
+                        let next = result["relay_pending"] == true;
                         if response["ok"] == true && next != pending {
                             pending = next;
                             if proxy
@@ -64,7 +59,7 @@ impl OwnerClient {
                     }
                 };
                 let id = job.request.get("id").cloned().unwrap_or(Value::Null);
-                let response = dispatch_owner(job.request, job.deadline, &mut approval);
+                let response = dispatch_owner(job.request, job.deadline);
                 let event = match job.destination {
                     ResponseDestination::MenuLock => UserEvent::MenuLock(response),
                     ResponseDestination::Renderer => UserEvent::Response {
@@ -122,11 +117,7 @@ impl OwnerClient {
     }
 }
 
-fn dispatch_owner(
-    mut request: Value,
-    deadline: Instant,
-    approval: &mut Option<Zeroizing<String>>,
-) -> Value {
+fn dispatch_owner(mut request: Value, deadline: Instant) -> Value {
     if Instant::now() >= deadline {
         clear_json(&mut request);
         return failure(
@@ -134,40 +125,7 @@ fn dispatch_owner(
             "operation expired before starting; no request was sent",
         );
     }
-    let method = request["method"].as_str().unwrap_or("");
-    let unlocking = method == "unlock";
-    let local_decision = matches!(method, "exec_approval_list" | "exec_approval_decide");
-    let reset = matches!(method, "lock" | "change_master_password");
-    if unlocking || local_decision {
-        let Some(params) = request["params"].as_object_mut() else {
-            clear_json(&mut request);
-            return failure("invalid_input", "desktop action requires an object");
-        };
-        if unlocking {
-            params.insert("local_approvals".to_owned(), Value::Bool(true));
-        } else {
-            let mut caller_value = params.remove("approval").unwrap_or(Value::Null);
-            clear_json(&mut caller_value);
-            if let Some(capability) = approval {
-                params.insert("approval".to_owned(), json!(capability.as_str()));
-            }
-        }
-    }
-
-    let mut response = call_owner(request, Duration::from_secs(30));
-    if unlocking && response["ok"] == true {
-        // The renderer supplies the password, but never receives this capability.
-        *approval = match response["result"]
-            .as_object_mut()
-            .and_then(|result| result.remove("exec_approval_capability"))
-        {
-            Some(Value::String(capability)) => Some(Zeroizing::new(capability)),
-            _ => None,
-        };
-    } else if reset && response["ok"] == true {
-        *approval = None;
-    }
-    response
+    call_owner(request, Duration::from_secs(30))
 }
 
 fn call_owner(request: Value, timeout: Duration) -> Value {
@@ -237,7 +195,6 @@ mod tests {
         let response = dispatch_owner(
             json!({"method":"synthetic_expired", "params":{"value":"synthetic-secret"}}),
             Instant::now(),
-            &mut None,
         );
         assert_eq!(response["ok"], false);
         assert_eq!(response["error"]["code"], "timeout");

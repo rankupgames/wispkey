@@ -411,10 +411,10 @@ fn decision_rows(vault: &Vault) -> Vec<(String, String, String)> {
         .unwrap()
 }
 
-fn update_restricted(vault: &Vault, value: &str) {
+fn update_critical(vault: &Vault, value: &str) {
     vault
         .update_credential(UpdateCredentialRequest {
-            name: "restricted-key",
+            name: "critical-key",
             credential_type: CredentialType::ApiKey,
             value,
             description: None,
@@ -504,7 +504,7 @@ fn routine_is_allowed_only_after_pairing() {
         "relay requester already paired"
     );
     let (_, decision) = authorize(&vault, &device, &keys, REQUEST_ID, "routine-key");
-    assert_eq!(decision.reason, "routine");
+    assert_eq!(decision.reason, "noncritical");
     let (missing, decision) = authorize(
         &vault,
         &device,
@@ -546,7 +546,7 @@ fn replayed_and_expired_requests_are_rejected() {
         &device,
         &keys,
         "req-synthetic-000002",
-        "restricted-key",
+        "critical-key",
     );
     assert_eq!(decision.outcome, RelayOutcome::NeedsApproval);
     let late = at + Duration::minutes(6);
@@ -559,7 +559,13 @@ fn replayed_and_expired_requests_are_rejected() {
         RelayRequestStatus::Expired
     );
     assert_eq!(
-        rejected_reason(vault.relay_resolve(&pending, RelayResolution::AllowOnce, late)),
+        rejected_reason(vault.relay_resolve(
+            &pending,
+            RelayResolution::AllowCritical {
+                passphrase: CRITICAL
+            },
+            late
+        )),
         "relay request expired"
     );
     assert_eq!(status(&vault, &pending), RelayRequestStatus::Pending);
@@ -571,8 +577,9 @@ fn locked_and_revoked_requests_are_denied() {
         return;
     }
     let (mut vault, device, keys, pairing) = session_paired();
+    vault.relay_set_critical_passphrase(None, CRITICAL).unwrap();
     let at = now();
-    let (pending, _) = authorize(&vault, &device, &keys, REQUEST_ID, "restricted-key");
+    let (pending, _) = authorize(&vault, &device, &keys, REQUEST_ID, "critical-key");
     vault.relay_revoke_pairing(&pairing.id).unwrap();
     assert!(!vault.relay_pairings().unwrap()[0].active);
     let opened = open(
@@ -588,7 +595,13 @@ fn locked_and_revoked_requests_are_denied() {
         "requester not paired"
     );
     assert_eq!(
-        rejected_reason(vault.relay_resolve(&pending, RelayResolution::AllowOnce, at)),
+        rejected_reason(vault.relay_resolve(
+            &pending,
+            RelayResolution::AllowCritical {
+                passphrase: CRITICAL
+            },
+            at
+        )),
         "relay requester not paired"
     );
     vault.master_key = None;
@@ -603,17 +616,18 @@ fn locked_and_revoked_requests_are_denied() {
 }
 
 #[test]
-fn restricted_allow_once_binds_only_the_opened_request() {
-    if !isolated("restricted_allow_once_binds_only_the_opened_request") {
+fn critical_allow_once_binds_only_the_opened_request() {
+    if !isolated("critical_allow_once_binds_only_the_opened_request") {
         return;
     }
     let (vault, device, keys, pairing) = session_paired();
-    let (first, decision) = authorize(&vault, &device, &keys, REQUEST_ID, "restricted-key");
+    vault.relay_set_critical_passphrase(None, CRITICAL).unwrap();
+    let (first, decision) = authorize(&vault, &device, &keys, REQUEST_ID, "critical-key");
     assert_eq!(
         decision,
         RelayDecision {
             outcome: RelayOutcome::NeedsApproval,
-            reason: "restricted needs approval"
+            reason: "critical needs passphrase"
         }
     );
     // A pending request can be authorized again while it waits.
@@ -626,18 +640,18 @@ fn restricted_allow_once_binds_only_the_opened_request() {
         &device,
         &keys,
         "req-synthetic-000002",
-        "restricted-key",
+        "critical-key",
     );
 
     let before = decision_rows(&vault);
     let view = vault.relay_inspect(&first, now()).unwrap();
     assert_eq!(decision_rows(&vault), before);
     assert_eq!(view.status, RelayRequestStatus::Pending);
-    assert_eq!(view.ring, AccessRing::Restricted);
+    assert_eq!(view.ring, AccessRing::Critical);
     assert_eq!(view.pairing_id, pairing.id);
     assert_eq!(view.pairing_label, "synthetic agent");
     assert_eq!(view.project, "default");
-    assert_eq!(view.credential, "restricted-key");
+    assert_eq!(view.credential, "critical-key");
     assert_eq!(view.client_request_id, REQUEST_ID);
     assert_eq!(view.requester_signing_key, pairing.requester_signing_key);
 
@@ -646,19 +660,31 @@ fn restricted_allow_once_binds_only_the_opened_request() {
         &device,
         &keys,
         "req-synthetic-000003",
-        "restricted-key",
+        "critical-key",
         now(),
     );
     assert_eq!(status(&vault, &unopened), RelayRequestStatus::Undecided);
     assert_eq!(
-        rejected_reason(vault.relay_resolve(&unopened, RelayResolution::AllowOnce, now())),
+        rejected_reason(vault.relay_resolve(
+            &unopened,
+            RelayResolution::AllowCritical {
+                passphrase: CRITICAL
+            },
+            now()
+        )),
         "relay request not pending"
     );
 
     let allowed = vault
-        .relay_resolve(&first, RelayResolution::AllowOnce, now())
+        .relay_resolve(
+            &first,
+            RelayResolution::AllowCritical {
+                passphrase: CRITICAL,
+            },
+            now(),
+        )
         .unwrap();
-    assert_eq!(allowed.reason, "restricted approved once");
+    assert_eq!(allowed.reason, "critical passphrase verified");
     vault
         .relay_seal_result(&first, RelayOutcome::Allowed, Some(b"ok"), now_ms(now()))
         .unwrap();
@@ -669,7 +695,12 @@ fn restricted_allow_once_binds_only_the_opened_request() {
         vault.relay_authorize(&second, now()).unwrap().outcome,
         RelayOutcome::NeedsApproval
     );
-    for resolution in [RelayResolution::AllowOnce, RelayResolution::Deny] {
+    for resolution in [
+        RelayResolution::AllowCritical {
+            passphrase: CRITICAL,
+        },
+        RelayResolution::Deny,
+    ] {
         assert_eq!(
             rejected_reason(vault.relay_resolve(&first, resolution, now())),
             "relay request replayed"
@@ -689,116 +720,40 @@ fn restricted_allow_once_binds_only_the_opened_request() {
         .relay_seal_result(&second, RelayOutcome::Denied, None, now_ms(now()))
         .unwrap();
     assert_eq!(
-        rejected_reason(vault.relay_resolve(&second, RelayResolution::AllowOnce, now())),
+        rejected_reason(vault.relay_resolve(
+            &second,
+            RelayResolution::AllowCritical {
+                passphrase: CRITICAL
+            },
+            now()
+        )),
         "relay request replayed"
     );
 }
 
 #[test]
-fn restricted_window_is_bounded_and_bound_to_revision() {
-    if !isolated("restricted_window_is_bounded_and_bound_to_revision") {
+fn restricted_requests_finalize_without_manual_or_daily_approval() {
+    if !isolated("restricted_requests_finalize_without_manual_or_daily_approval") {
         return;
     }
     let (vault, device, keys, _) = session_paired();
-    let (pending, _) = authorize(&vault, &device, &keys, REQUEST_ID, "restricted-key");
-    for seconds in [0, -1, MAX_RESTRICTED_WINDOW_SECONDS + 1] {
-        assert_eq!(
-            rejected_reason(vault.relay_resolve(
-                &pending,
-                RelayResolution::AllowWindow { seconds },
-                now()
-            )),
-            "relay approval window invalid"
-        );
+    for request_id in [REQUEST_ID, "req-synthetic-000002"] {
+        let (request, decision) = authorize(&vault, &device, &keys, request_id, "restricted-key");
+        assert_eq!(decision.outcome, RelayOutcome::Allowed);
+        assert_eq!(decision.reason, "noncritical");
+        assert_eq!(status(&vault, &request), RelayRequestStatus::Allowed);
     }
-    assert_eq!(status(&vault, &pending), RelayRequestStatus::Pending);
-    let window = RelayResolution::AllowWindow {
-        seconds: MAX_RESTRICTED_WINDOW_SECONDS,
-    };
-    assert_eq!(
-        vault.relay_resolve(&pending, window, now()).unwrap().reason,
-        "restricted window approved"
-    );
-    for id in ["req-synthetic-000002", "req-synthetic-000003"] {
-        let (_, decision) = authorize(&vault, &device, &keys, id, "restricted-key");
-        assert_eq!(decision.reason, "restricted window");
-    }
-
-    update_restricted(&vault, "synthetic-relay-secret-2");
-    let (changed, decision) = authorize(
-        &vault,
-        &device,
-        &keys,
-        "req-synthetic-000004",
-        "restricted-key",
-    );
-    assert_eq!(decision.outcome, RelayOutcome::NeedsApproval);
-    update_restricted(&vault, "synthetic-relay-secret-3");
-    assert_eq!(
-        rejected_reason(vault.relay_resolve(&changed, RelayResolution::AllowOnce, now())),
-        "relay credential changed"
-    );
-    assert_eq!(status(&vault, &changed), RelayRequestStatus::Pending);
 }
 
 #[test]
-fn unsupported_tiers_stay_pending() {
-    if !isolated("unsupported_tiers_stay_pending") {
+fn prune_removes_stale_decision_metadata_only() {
+    if !isolated("prune_removes_stale_decision_metadata_only") {
         return;
     }
     let (vault, device, keys, _) = session_paired();
-    vault.relay_set_critical_passphrase(None, CRITICAL).unwrap();
-    let (critical, _) = authorize(&vault, &device, &keys, REQUEST_ID, "critical-key");
-    for resolution in [
-        RelayResolution::AllowOnce,
-        RelayResolution::AllowWindow { seconds: 60 },
-    ] {
-        assert_eq!(
-            rejected_reason(vault.relay_resolve(&critical, resolution, now())),
-            "relay approval tier unsupported"
-        );
-    }
-    assert_eq!(status(&vault, &critical), RelayRequestStatus::Pending);
-    let (restricted, _) = authorize(
-        &vault,
-        &device,
-        &keys,
-        "req-synthetic-000002",
-        "restricted-key",
-    );
-    let critical_phrase = RelayResolution::AllowCritical {
-        passphrase: CRITICAL,
-    };
-    assert_eq!(
-        rejected_reason(vault.relay_resolve(&restricted, critical_phrase, now())),
-        "relay approval tier unsupported"
-    );
-    assert_eq!(status(&vault, &restricted), RelayRequestStatus::Pending);
-    let (routine, _) = authorize(
-        &vault,
-        &device,
-        &keys,
-        "req-synthetic-000003",
-        "routine-key",
-    );
-    assert_eq!(
-        rejected_reason(vault.relay_resolve(&routine, RelayResolution::AllowOnce, now())),
-        "relay request replayed"
-    );
-}
-
-#[test]
-fn prune_removes_stale_approval_metadata_only() {
-    if !isolated("prune_removes_stale_approval_metadata_only") {
-        return;
-    }
-    let (vault, device, keys, pairing) = session_paired();
     let issued = now() - Duration::hours(2);
     let stale = open(&vault, &device, &keys, REQUEST_ID, "restricted-key", issued);
     vault.relay_authorize(&stale, issued).unwrap();
-    vault
-        .relay_resolve(&stale, RelayResolution::AllowWindow { seconds: 60 }, issued)
-        .unwrap();
     let (live, _) = authorize(
         &vault,
         &device,
@@ -806,30 +761,13 @@ fn prune_removes_stale_approval_metadata_only() {
         "req-synthetic-000002",
         "restricted-key",
     );
-    vault
-        .relay_resolve(&live, RelayResolution::AllowWindow { seconds: 3600 }, now())
-        .unwrap();
     let credentials_before = vault.list_credentials().unwrap().len();
-    // The stale window and the expired decision row.
-    assert_eq!(vault.relay_prune_stale(now()).unwrap(), 2);
+    assert_eq!(vault.relay_prune_stale(now()).unwrap(), 1);
     assert_eq!(decision_rows(&vault).len(), 1);
+    assert_eq!(status(&vault, &live), RelayRequestStatus::Allowed);
     assert_eq!(vault.list_credentials().unwrap().len(), credentials_before);
     assert!(vault.relay_pairings().unwrap()[0].active);
-    assert_eq!(vault.relay_device_public().unwrap(), Some(device.clone()));
-    let (_, decision) = authorize(
-        &vault,
-        &device,
-        &keys,
-        "req-synthetic-000003",
-        "restricted-key",
-    );
-    assert_eq!(decision.reason, "restricted window");
-    vault.relay_revoke_pairing(&pairing.id).unwrap();
-    let approvals: i64 = vault
-        .db
-        .query_row("SELECT COUNT(*) FROM relay_approvals", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(approvals, 0);
+    assert_eq!(vault.relay_device_public().unwrap(), Some(device));
 }
 
 #[test]
@@ -858,26 +796,20 @@ fn daily_relay_approval_covers_paired_requests_and_expires() {
         .unwrap();
     let critical = open_request(&vault, &device, &keys, REQUEST_ID, &critical_http, now());
     vault.relay_authorize(&critical, now()).unwrap();
-    let (restricted, _) = authorize(
+    let (next_critical, _) = authorize(
         &vault,
         &device,
         &keys,
-        "req-daily-restricted",
-        "restricted-key",
+        "req-daily-critical-next",
+        "critical-key",
     );
-    let (changed, _) = authorize(
-        &vault,
-        &device,
-        &keys,
-        "req-daily-changed",
-        "restricted-key",
-    );
+    let (changed, _) = authorize(&vault, &device, &keys, "req-daily-changed", "critical-key");
     let (changed_without_day, _) = authorize(
         &vault,
         &device,
         &keys,
         "req-daily-changed-inactive",
-        "restricted-key",
+        "critical-key",
     );
     let at = now();
     let ledger = RelayDeliveryLedger::new(at);
@@ -910,12 +842,12 @@ fn daily_relay_approval_covers_paired_requests_and_expires() {
     );
     assert_eq!(
         vault
-            .relay_authorize_with_day(&restricted, at, Some(&day))
+            .relay_authorize_with_day(&next_critical, at, Some(&day))
             .unwrap()
             .outcome,
         RelayOutcome::Allowed
     );
-    update_restricted(&vault, "changed synthetic credential");
+    update_critical(&vault, "changed synthetic credential");
     assert_eq!(
         vault
             .relay_authorize(&changed_without_day, at)
@@ -925,7 +857,13 @@ fn daily_relay_approval_covers_paired_requests_and_expires() {
     );
     assert!(
         vault
-            .relay_resolve(&changed_without_day, RelayResolution::AllowOnce, at)
+            .relay_resolve(
+                &changed_without_day,
+                RelayResolution::AllowCritical {
+                    passphrase: CRITICAL
+                },
+                at
+            )
             .is_err()
     );
     assert_eq!(

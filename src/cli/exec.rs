@@ -26,7 +26,6 @@ pub struct ExecArgs<'a> {
     pub stdin: bool,
     pub env: &'a [String],
     pub askpass: bool,
-    pub approve: bool,
     pub command: &'a [String],
 }
 
@@ -46,33 +45,16 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
         .map(String::from)
         .unwrap_or_else(core::resolve_active_project);
     let vault = open_unlocked_vault();
-    let mut approved_command = args.command.to_vec();
-    let result = if args.approve {
-        approve_exec(&vault, &project, args.credential, &mut approved_command).await
-    } else {
-        vault
-            .decrypt_credential_for_owner_egress(&project, args.credential)
-            .map(|secret| (Zeroizing::new(secret), None))
-            .map_err(|error| error.to_string())
-    };
-    let (secret, current_directory) = match result {
-        Ok(value) => value,
-        Err(e) => {
-            eprintln!("Error: {}", e);
+    let secret = match vault.decrypt_credential_for_owner_egress(&project, args.credential) {
+        Ok(value) => Zeroizing::new(value),
+        Err(error) => {
+            eprintln!("Error: {error}");
             std::process::exit(1);
         }
     };
 
-    let mut command = Command::new(&approved_command[0]);
-    command.args(&approved_command[1..]);
-    if let Some(directory) = current_directory {
-        command.current_dir(directory).env_clear();
-        for name in ["HOME", "USERPROFILE", "SystemRoot"] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-    }
+    let mut command = Command::new(&args.command[0]);
+    command.args(&args.command[1..]);
 
     if args.stdin {
         command.stdin(Stdio::piped());
@@ -169,41 +151,6 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
         &project,
     );
     std::process::exit(exit_code);
-}
-
-/// Binds the command's actual executable and working directory to its tray decision.
-async fn approve_exec(
-    vault: &Vault,
-    project: &str,
-    credential: &str,
-    command: &mut [String],
-) -> Result<(Zeroizing<String>, Option<PathBuf>), String> {
-    let program = Path::new(&command[0]);
-    if !program.is_absolute() {
-        return Err("Command approval requires an absolute executable path".into());
-    }
-    let program = program
-        .canonicalize()
-        .map_err(|_| "Cannot resolve the executable path")?;
-    let directory = std::env::current_dir()
-        .and_then(|directory| directory.canonicalize())
-        .map_err(|_| "Cannot resolve the command's working directory")?;
-    command[0] = program
-        .to_str()
-        .ok_or("Command approval requires UTF-8 paths")?
-        .to_owned();
-    let display_directory = directory
-        .to_str()
-        .ok_or("Command approval requires UTF-8 paths")?;
-    let secret = crate::owner_ipc::exec_approval::request_secret(
-        vault,
-        project,
-        credential,
-        command,
-        display_directory,
-    )
-    .await?;
-    Ok((secret, Some(directory)))
 }
 
 pub async fn handle_askpass() {
