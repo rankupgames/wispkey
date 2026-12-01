@@ -44,11 +44,14 @@ impl OwnerClient {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         let response = call_owner(json!({"method":"status"}), APPROVAL_TIMEOUT);
-                        if let Some(next) = response["result"]["relay_pending"].as_bool()
-                            && next != pending
-                        {
+                        let result = &response["result"];
+                        let next = result["relay_pending"] == true;
+                        if response["ok"] == true && next != pending {
                             pending = next;
-                            if proxy.send_event(UserEvent::RelayPending(pending)).is_err() {
+                            if proxy
+                                .send_event(UserEvent::ApprovalPending(pending))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -147,7 +150,7 @@ fn call_owner(request: Value, timeout: Duration) -> Value {
         })
 }
 
-pub(super) fn wait_for_owner_endpoint() -> bool {
+pub(super) fn wait_for_owner_endpoint() -> Result<(), &'static str> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -156,10 +159,14 @@ pub(super) fn wait_for_owner_endpoint() -> bool {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if wispkey::owner_ipc::is_live().await {
-                return true;
+                return if wispkey::owner_ipc::desktop_build_matches().await {
+                    Ok(())
+                } else {
+                    Err("Restart WispKey with the CLI and tray from the same build")
+                };
             }
             if tokio::time::Instant::now() >= deadline {
-                return false;
+                return Err("Owner IPC is unavailable. Start it with `wispkey tray`");
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

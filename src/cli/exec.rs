@@ -8,6 +8,7 @@ use crate::core::{self, Vault};
 use crate::secure_files;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 const ASKPASS_HANDOFF_ENV: &str = "WISPKEY_ASKPASS_HANDOFF";
 const ASKPASS_HANDOFF_MAX_BYTES: u64 = 4096;
@@ -45,9 +46,9 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
         .unwrap_or_else(core::resolve_active_project);
     let vault = open_unlocked_vault();
     let secret = match vault.decrypt_credential_for_owner_egress(&project, args.credential) {
-        Ok(value) => value,
-        Err(e) => {
-            eprintln!("Error: {}", e);
+        Ok(value) => Zeroizing::new(value),
+        Err(error) => {
+            eprintln!("Error: {error}");
             std::process::exit(1);
         }
     };
@@ -62,7 +63,7 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
     }
 
     for env_name in args.env {
-        command.env(env_name, &secret);
+        command.env(env_name, secret.as_str());
     }
 
     super::egress::require_attempt(
@@ -97,7 +98,7 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
     if args.stdin {
         match child.stdin.take() {
             Some(mut stdin) => {
-                if let Err(e) = writeln!(stdin, "{}", secret) {
+                if let Err(e) = writeln!(stdin, "{}", secret.as_str()) {
                     let _ = child.kill();
                     let _ = child.wait();
                     cleanup_askpass_handoff(askpass_handoff.as_deref());

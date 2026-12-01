@@ -13,47 +13,35 @@ release.
 
 | Ring | Meaning |
 |------|---------|
-| `routine` | Unattended release is allowed |
-| `restricted` | Release needs owner approval |
-| `critical` | Cloud relay release needs the owner's approval passphrase or an active daily relay approval |
+| `routine` | Release is allowed while the vault is unlocked |
+| `restricted` | Legacy ring with the same release rules as routine |
+| `critical` | Cloud relay release requires owner approval |
 
-A credential without a ring is unclassified. WispKey treats an unclassified or
-unknown stored value as `restricted`. The vault records ring policy version `1`
-in `vault_meta`. A missing or other policy version denies every release.
+Unclassified credentials use the restricted ring. An unknown ring value or
+unsupported ring policy denies release.
 
 ## Release paths
 
 | Release path | Approval held | Allowed rings |
 |--------------|---------------|---------------|
-| Token proxy (forward and reverse mode) | Unattended | `routine` |
-| MCP certificate issuance with a vault CA key | Unattended | `routine` |
-| Webhook signature verification | Unattended | `routine` |
-| Auth bundle resolution | Unattended | `routine` |
-| Owner egress: `exec`, `run`, `inject`, worktree environments | Unattended | `routine` |
+| Token proxy, MCP certificate issuance, webhook verification and auth bundle resolution | Unlocked vault | `routine`, `restricted` |
+| Local `exec`, `run`, `inject` and worktree environments | Unlocked vault | `routine`, `restricted` |
 | Browser fill after Windows Hello or Touch ID | Owner approved | `routine`, `restricted` |
 | One-use operation grant after the owner password | Owner approved | `routine`, `restricted` |
-| Cloud relay to an approved HTTPS destination | Paired device with tier-specific or active daily approval | `routine`, `restricted`, `critical` |
+| Cloud relay to an allowed HTTPS destination | Paired device. Critical requests also require the approval passphrase or an active daily relay approval | `routine`, `restricted`, `critical` |
 
-A cached unlock, a remembered protector or `WISPKEY_PASSWORD` is not a step-up.
-Owner egress uses the session, so it is unattended. An owner approval counts
-only when it binds the credential identity, its revision and a fresh check. A
-ring change updates the credential revision, so earlier browser and operation
-approvals for that credential become stale.
+The tray shows the critical credential, requester, action and destination.
+**Allow once** approves that request. **Allow paired agents for 24 hours**
+starts a daily relay approval after verifying the passphrase. The relay
+checks pairing, project, credential revision and destination policy on every
+request. The window ends when the owner session ends, the approval passphrase
+changes, the owner changes, or the desktop restarts. WispKey audits the window
+and every release.
 
-The proxy returns `403` with the ring reason and records a denial audit event.
-The ring check runs before the project, instance scope and website-login
-checks. Browser fill and operation grants show their existing error and hide
-the ring reason.
+The proxy returns `403` for a denied ring and records a denial audit event.
+Browser fill and one-use operation grants enforce their own approval and
+credential revision checks.
 
-Cloud relay approvals for `restricted` cover one request or up to 24 hours for
-the same pairing, credential revision, action, and destination. On a critical
-request, **Allow paired agents for 24 hours** verifies the approval passphrase
-once for eligible relay requests across the owner's paired devices. The window
-ends when the owner session ends, the approval passphrase changes, the owner
-changes, or the desktop restarts, even if 24 hours have not passed. The relay
-still checks pairing, project, credential revision and destination policy on
-each request. WispKey audits creation of the window and each credential
-release. Browser fill and one-use operation grants stop at `restricted`.
 Owner-local reads,
 encrypted export, Cloud push, backup and value
 replacement retain the existing owner recovery and transfer boundary. Rings do
@@ -84,10 +72,9 @@ wispkey ring "openai-key" --set routine
 
 ## Existing vaults
 
-Schema 17 adds the ring column and the policy row. Migration sets no ring, so
-every existing credential is unclassified (`restricted`). After the upgrade,
-the proxy, MCP, webhook verification, auth bundle resolution and owner egress
-deny these credentials until the owner runs `wispkey ring <name> --set routine`.
+Schema 17 adds the ring column and the policy row. Existing credentials are
+unclassified and use the same release rules as routine credentials. To require
+credential approval, set the ring to critical.
 
 Only `add --ring` classifies a new row. `env attach`, `import`, MCP
 `wispkey_set`, `login generate` and `login add-existing` create unclassified
@@ -122,8 +109,8 @@ are outside ring enforcement.
 
 ## Limits
 
-- Device enrollment, trusted-device presence, signing-key custody and remote
-  grants are not implemented. Critical delegated execution and fill remain denied.
+- Critical credentials are available for approved relay requests. Raw local
+  execution and browser fill cannot release them.
 - Rings apply to one local vault. They are not a cross-device or team policy.
 - Owner recovery and transfer remain possible for every ring, including critical.
 - A process that holds the vault password can create `routine` rows with

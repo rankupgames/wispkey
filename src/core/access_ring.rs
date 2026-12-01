@@ -52,37 +52,10 @@ impl AccessRing {
             _ => None,
         }
     }
-
-    /// Stored values: a missing or unknown classification is restricted.
-    pub(crate) fn from_stored(value: Option<&str>) -> Self {
-        value.and_then(Self::parse).unwrap_or(Self::Restricted)
-    }
 }
 
 fn ring_label(ring: Option<AccessRing>) -> &'static str {
     ring.map_or("unclassified", AccessRing::as_str)
-}
-
-/// The approval a delegated release path holds. Critical execution and fill
-/// remain denied; explicit owner recovery and transfer use a separate boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RingRelease {
-    /// Proxy, MCP, webhook signing, auth resolution and owner egress.
-    /// A cached unlock is not step-up.
-    Unattended,
-    /// Browser fill after OS verification, or a one-use operation grant after
-    /// a fresh interactive owner password. Both bind identity and revision.
-    /// The default-off browser receiver uses the same native approval.
-    OwnerApproved,
-}
-
-impl RingRelease {
-    fn permits(self, ring: AccessRing) -> bool {
-        match self {
-            Self::Unattended => ring == AccessRing::Routine,
-            Self::OwnerApproved => ring <= AccessRing::Restricted,
-        }
-    }
 }
 
 impl Vault {
@@ -114,19 +87,16 @@ impl Vault {
         self.stored_access_ring(credential_id)
     }
 
-    pub(crate) fn ensure_access_ring(
-        &self,
-        credential_id: &str,
-        release: RingRelease,
-    ) -> Result<()> {
+    /// Critical material is released to approved HTTPS destinations through the
+    /// relay. Local and delegated egress cannot release it.
+    pub(crate) fn ensure_noncritical_release(&self, credential_id: &str) -> Result<()> {
         self.ensure_access_ring_policy()?;
-        match self.stored_access_ring(credential_id)? {
-            ring if release.permits(ring) => Ok(()),
-            AccessRing::Critical => Err(rejected(
+        if self.stored_access_ring(credential_id)? == AccessRing::Critical {
+            return Err(rejected(
                 "access ring critical denies release without trusted-device presence",
-            )),
-            _ => Err(rejected("access ring restricted requires owner approval")),
+            ));
         }
+        Ok(())
     }
 
     pub fn access_ring_in_project(&self, project: &str, name: &str) -> Result<AccessRing> {
@@ -302,6 +272,11 @@ impl Vault {
             [credential_id],
             |row| row.get(0),
         )?;
-        Ok(stored.map(|value| AccessRing::from_stored(Some(&value))))
+        stored
+            .as_deref()
+            .map(|value| {
+                AccessRing::parse(value).ok_or(rejected("access ring classification unsupported"))
+            })
+            .transpose()
     }
 }

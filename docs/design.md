@@ -53,8 +53,8 @@ late replies. An invalid projection clears the view and shows an error.
 | `relay_confirm_transfer` | `{ id }` | `{ accepted: true }` after the old owner signs and queues the offer |
 
 - `transfer`: `null`, `{ id, stage: "prepare", device, code }` or `{ id, stage: "confirm", from, to, code }`.
-- `Approval`: `{ id, tier: "device", device, code }`, or `{ id, tier: "restricted" | "critical", credential, agent, device, action, destination }`.
-- `decision`: `deny` or `allow`; `allow_24h` only for `restricted`. Critical `allow` requires `approval_passphrase`.
+- `Approval`: `{ id, tier: "device", device, code }`, or `{ id, tier: "critical", credential, agent, device, action, destination }`.
+- `decision`: `deny` or `allow`. Critical requests also support `allow_24h`. Both critical allow decisions require `approval_passphrase`.
 - `Unavailable`: `{ id, credential, reason: "expired" | "unknown_credential" }`.
 
 All strings are non-empty. If a mutation reply omits `accepted: true`, the renderer reloads status.

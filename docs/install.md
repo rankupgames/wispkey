@@ -48,9 +48,27 @@ Download the archive for your platform from [Releases](https://github.com/rankup
 
 Each archive contains `wispkey` (or `wispkey.exe`), `LICENSE`, `README.md`, and a `VERSION` file with the crate version and source commit.
 
+### Desktop releases
+
+For releases tagged `desktop-v*`, download the `wispkey-with-tray` archive for
+your platform and `SHA256SUMS.txt`. Verify the checksum and the archive's GitHub
+build attestation before extracting it. Keep `wispkey` and `wispkey-tray` together
+in the install directory. Start the desktop with that directory's `wispkey tray`.
+
 ### Desktop builds from main
 
 Each push to `main` builds the CLI and tray together for macOS Intel, macOS Apple Silicon, and Windows x64. In the tray, open **Settings → Download main builds**, select a successful run, and download the `desktop-tray-<platform>-<commit>` artifact for your machine. Sign in to GitHub to download the artifact. Each artifact includes the bundle and its SHA-256 checksum and is available for seven days. Verify the checksum before replacing your installed binaries.
+
+For an update across multiple machines, use the platform bundles from the same
+commit. Replace both executables in each machine's existing install directory.
+Point the shell and MCP clients to that install. Restart the tray and owner
+service together, then reconnect MCP clients so they load the new executable.
+
+Keep each role's data directory and `WISPKEY_VAULT_PATH` setting through updates.
+The requester grant and pairing keys stay in the existing requester directory.
+Run `wispkey cloud relay status` under the same account and data directory before
+and after the update to verify requester identity. An expired OAuth grant needs
+sign-in under that same account and data directory.
 
 ## Verify checksums
 
@@ -81,7 +99,10 @@ Get-FileHash .\wispkey-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 
 ## Verify Sigstore signatures and provenance
 
-Release checksums are signed keylessly with Sigstore. Build provenance and the CycloneDX SBOM are attested with GitHub Artifact Attestations. Both identify this repository, the git commit, and `.github/workflows/release.yml`.
+Desktop releases use a GitHub build attestation for each archive. The standard
+CLI releases also sign the checksum file with Sigstore and attest the CycloneDX
+SBOM. The attestations identify this repository, the git commit, and
+`.github/workflows/release.yml`.
 
 ### GitHub CLI (attestations)
 

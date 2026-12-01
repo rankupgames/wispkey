@@ -63,6 +63,21 @@ impl Popout {
         self.window.set_focus();
     }
 
+    fn show(&self, anchor: Option<Anchor>) {
+        position_popout(&self.window, anchor, MIN_HEIGHT);
+        self.window.set_visible(true);
+        self.focus();
+        #[cfg(target_os = "macos")]
+        self.notify_opened();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn notify_opened(&self) {
+        self.evaluate_script(
+            "window.__wispkeyOpened = true; window.dispatchEvent(new Event('wispkey-open'));",
+        );
+    }
+
     pub(super) fn resize(&self, height: f64, anchor: Option<Anchor>) {
         let height = height.clamp(MIN_HEIGHT, MAX_HEIGHT);
         let height = monitor_height(&self.window).map_or(height, |limit| height.min(limit));
@@ -132,6 +147,16 @@ pub(super) fn open_popout(
     target: &EventLoopWindowTarget<UserEvent>,
     proxy: &EventLoopProxy<UserEvent>,
     anchor: Option<Anchor>,
+    prepared: &mut Option<Popout>,
+) -> Option<Popout> {
+    let dialog = prepared.take().or_else(|| prepare_popout(target, proxy))?;
+    dialog.show(anchor);
+    Some(dialog)
+}
+
+pub(super) fn prepare_popout(
+    target: &EventLoopWindowTarget<UserEvent>,
+    proxy: &EventLoopProxy<UserEvent>,
 ) -> Option<Popout> {
     let window = WindowBuilder::new()
         .with_title("WispKey")
@@ -157,7 +182,19 @@ pub(super) fn open_popout(
     let ipc_proxy = proxy.clone();
     let drop_proxy = proxy.clone();
     let html = UI_HTML.replace("\"WISPKEY_INITIAL_VIEW\"", "\"intake\"");
-    let webview = WebViewBuilder::new()
+    let builder = WebViewBuilder::new();
+    #[cfg(target_os = "macos")]
+    let builder = {
+        let ready_proxy = proxy.clone();
+        builder
+            .with_initialization_script("window.__wispkeyPreload = true;")
+            .with_on_page_load_handler(move |event, _| {
+                if matches!(event, wry::PageLoadEvent::Finished) {
+                    let _ = ready_proxy.send_event(UserEvent::WebviewLoaded(window_id));
+                }
+            })
+    };
+    let webview = builder
         .with_html(&html)
         .with_devtools(false)
         .with_transparent(true)
@@ -199,9 +236,6 @@ pub(super) fn open_popout(
         })
         .build(&window)
         .ok()?;
-    position_popout(&window, anchor, MIN_HEIGHT);
-    window.set_visible(true);
-    window.set_focus();
     Some(Popout {
         webview,
         window,

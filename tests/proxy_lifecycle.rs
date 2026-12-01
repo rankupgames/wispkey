@@ -39,6 +39,14 @@ fn serve_cleans_stale_proxy_metadata_before_starting() {
     )
     .expect("write stale proxy metadata");
 
+    let status = run_wispkey(vault_dir.path(), &["--format", "json", "proxy", "status"]);
+    assert!(status.status.success());
+    assert!(
+        status.stderr.is_empty(),
+        "checking a stale proxy PID printed {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
     let _proxy = spawn_proxy(vault_dir.path(), &["serve", "--random-port"]);
     let deadline = Instant::now() + Duration::from_secs(15);
     let info = loop {

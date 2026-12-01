@@ -185,13 +185,14 @@ impl Vault {
             .unwrap_or(30)
     }
 
-    pub(super) fn write_session(&self) -> Result<()> {
+    pub(super) fn write_session(&self) -> Result<DateTime<Utc>> {
         let key = self.ensure_unlocked()?;
         let timeout = self
             .session_timeout_override
             .unwrap_or_else(Self::session_timeout_minutes);
-        session_store().save(key, Utc::now(), timeout)?;
-        Ok(())
+        let issued_at = Utc::now();
+        session_store().save(key, issued_at, timeout)?;
+        Ok(issued_at)
     }
 
     pub(super) fn load_session(&mut self) -> Result<()> {

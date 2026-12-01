@@ -6,6 +6,12 @@ use crate::owner_ipc;
 /// Starts the owner IPC server, optionally spawning the tray UI binary.
 pub async fn handle_tray(ipc_only: bool) {
     if !ipc_only && owner_ipc::is_live().await {
+        if !owner_ipc::desktop_build_matches().await {
+            eprintln!(
+                "Error: Restart the WispKey owner service with the installed CLI and tray from the same build"
+            );
+            std::process::exit(1);
+        }
         spawn_tray_ui();
         return;
     }

@@ -945,7 +945,12 @@ async fn owner_ipc_relay_setup_is_metadata_only_and_unsupported_paths_fail_typed
     let call = |request| owner_call(dir.path(), request);
 
     let status = call(json!({"id":"1","method":"status"})).await;
-    assert_eq!(status["result"]["capabilities"], json!(["relay"]));
+    assert!(
+        status["result"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("relay"))
+    );
     assert_eq!(status["result"]["relay_pending"], false);
     let relay = call(json!({"id":"2","method":"relay_status"})).await;
     assert_eq!(relay["ok"], true, "{relay}");
@@ -1011,4 +1016,75 @@ async fn owner_ipc_relay_setup_is_metadata_only_and_unsupported_paths_fail_typed
         !stderr.contains(probe),
         "approval passphrase leaked: {stderr}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tray_unlock_allows_noncritical_commands_without_queueing_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    init_vault(dir.path());
+    for (name, ring) in [("local-exec", "restricted"), ("critical-exec", "critical")] {
+        run_wispkey_json(
+            dir.path(),
+            &[
+                "--format",
+                "json",
+                "add",
+                "--ring",
+                ring,
+                name,
+                "--type",
+                "api_key",
+                "--value",
+                "fixture-noncritical-value",
+            ],
+        );
+    }
+    let _server = start_owner_ipc(dir.path());
+    let invoke = |method, params| {
+        owner_call(
+            dir.path(),
+            json!({"id":"local-test", "method":method, "params":params}),
+        )
+    };
+    assert_eq!(
+        invoke("unlock", json!({"password":"test-password"})).await["ok"],
+        true
+    );
+    let status = run_wispkey_json(dir.path(), &["--format", "json", "status"]);
+    assert_eq!(status["session_timeout_minutes"], 24 * 60);
+    let args = |credential| {
+        [
+            "exec",
+            "--stdin",
+            "--credential",
+            credential,
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"IFS= read -r value && [ "${#value}" = 25 ] && printf executed"#,
+        ]
+    };
+    for _ in 0..2 {
+        let result = run_wispkey(dir.path(), &args("local-exec"));
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.stdout, b"executed");
+    }
+    let critical = run_wispkey(dir.path(), &args("critical-exec"));
+    assert!(!critical.status.success());
+    assert!(critical.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&critical.stderr).contains("access ring critical"));
+    assert!(
+        invoke("status", json!({})).await["result"]
+            .get("exec_approval_pending")
+            .is_none()
+    );
+    assert_eq!(invoke("lock", json!({})).await["ok"], true);
+    let locked = run_wispkey(dir.path(), &args("local-exec"));
+    assert!(!locked.status.success());
+    assert!(locked.stdout.is_empty());
 }

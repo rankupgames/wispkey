@@ -2,7 +2,7 @@ import { SvelteMap } from "svelte/reactivity";
 
 // Relay approvals are public metadata. Passphrases stay in this controller only
 // until their request is sent, and every reply is checked against the epoch.
-const tiers = new Map([["device", ["deny", "allow"]], ["restricted", ["deny", "allow_24h", "allow"]], ["critical", ["deny", "allow_24h", "allow"]]]);
+const tiers = new Map([["device", ["deny", "allow"]], ["critical", ["deny", "allow_24h", "allow"]]]);
 const reasons = ["expired", "unknown_credential"];
 const signInNotice = "Waiting for Cloud sign-in.";
 const text = (value) => typeof value === "string" && value.length > 0;

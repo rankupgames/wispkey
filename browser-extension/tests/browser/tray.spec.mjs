@@ -9,6 +9,7 @@ const scope = "synthetic-project";
 async function fixture(page, view = "intake", options = {}) {
   await page.addInitScript(({ view, options }) => {
     window.__WISPKEY_VIEW = view;
+    window.__wispkeyPreload = options.preload === true;
     window.calls = [];
     window.heldReplies = [];
     window.releaseReply = (method, index = 0) => {
@@ -120,6 +121,20 @@ test("embedded vault unlock works without a secure web origin", async ({ page })
   await page.getByRole("button", { name: "Unlock", exact: true }).click();
   await expect(page.getByRole("button", { name: "Lock vault", exact: true })).toBeVisible();
   expect(await operations(page, "unlock")).toHaveLength(1);
+});
+
+test("the preloaded tray waits for its first open before asking for vault state", async ({ page }) => {
+  await fixture(page, "intake", { preload: true });
+  await expect(page.locator("#app")).toBeEmpty();
+  expect(await operations(page, "status")).toHaveLength(0);
+  await page.evaluate(() => {
+    window.__wispkeyOpened = true;
+    window.dispatchEvent(new Event("wispkey-open"));
+    window.dispatchEvent(new Event("wispkey-open"));
+  });
+  await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
+  await expect(page.locator("main")).toHaveCount(1);
+  expect(await operations(page, "status")).toHaveLength(1);
 });
 
 test("dropzone reveals integrated actions for keyboard and hover without changing height", async ({ page }) => {
@@ -604,7 +619,6 @@ const relayReady = { approval_passphrase_set: true, owner_signed_in: true, trans
 const relayRequests = {
   approvals: [
     { id: "synthetic-device-request", tier: "device", device: "synthetic-laptop", code: "SYN-0001" },
-    { id: "synthetic-restricted-request", tier: "restricted", credential: "synthetic-api-key", agent: "synthetic-agent", device: "synthetic-laptop", action: "Use in request", destination: "api.example.test" },
     { id: "synthetic-critical-request", tier: "critical", credential: "synthetic-root-key", agent: "synthetic-agent", device: "synthetic-laptop", action: "Use in request", destination: "admin.example.test" },
   ],
   unavailable: [{ id: "synthetic-expired-request", credential: "synthetic-old-key", reason: "expired" }],
@@ -614,12 +628,15 @@ async function openApprovals(page) {
   await page.getByRole("button", { name: "Approvals", exact: true }).click();
 }
 
-test("a pending owner decision opens the approvals view", async ({ page }) => {
+test("a pending device opens approvals with its actions inline", async ({ page }) => {
   await fixture(page, "intake", {
     status: { ...relayCapable, relay_pending: true },
-    relay: { status: relayReady, ...relayRequests },
+    relay: { status: relayReady, approvals: [relayRequests.approvals[0]] },
   });
-  await expect(page.getByRole("region", { name: "Approve device" })).toBeVisible();
+  const device = page.getByRole("region", { name: "Approve device" });
+  await expect(device.getByRole("button")).toHaveText(["Back", "Deny", "Approve"]);
+  await device.getByRole("button", { name: "Back", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
 });
 
 test("relay approvals stay hidden without the capability or an unlocked session", async ({ page }) => {
@@ -686,29 +703,25 @@ test("approval decisions send exact request IDs and clear the critical passphras
   await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, ...relayRequests } });
   await openApprovals(page);
   const device = page.getByRole("region", { name: "Approve device" });
-  const restricted = page.getByRole("region", { name: "Restricted request" });
   const critical = page.getByRole("region", { name: "Critical request" });
   await expect(device.getByText("Match this code on the device before approving.", { exact: true })).toBeVisible();
-  await expect(restricted.getByText("synthetic-agent · synthetic-laptop", { exact: true })).toBeVisible();
-  await restricted.getByRole("button", { name: "Allow agent use for 24 hours", exact: true }).click();
-  await expect(page.getByRole("status")).toHaveText("Request allowed");
+  await expect(critical.getByText("admin.example.test", { exact: true })).toBeVisible();
   await device.getByRole("button", { name: "Approve", exact: true }).click();
-  await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(2);
+  await expect(page.getByRole("status")).toHaveText("Request allowed");
   await critical.getByRole("button", { name: "Allow paired agents for 24 hours", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
-  expect(await operations(page, "relay_decide_approval")).toHaveLength(2);
+  expect(await operations(page, "relay_decide_approval")).toHaveLength(1);
   await critical.getByLabel("Approval passphrase", { exact: true }).fill("synthetic-passphrase");
   await critical.getByRole("button", { name: "Allow paired agents for 24 hours", exact: true }).click();
-  await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(3);
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(2);
   await expect(critical.getByLabel("Approval passphrase", { exact: true })).toHaveValue("");
   await page.evaluate(() => {
     window.fixtureRelay.status.approval_day_expires_at = new Date(Date.now() + 86400000).toISOString();
   });
   await expect(page.getByText(/^Daily approval ends at /)).toBeVisible();
   await critical.getByRole("button", { name: "Deny", exact: true }).click();
-  await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(4);
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(3);
   expect((await operations(page, "relay_decide_approval")).map((call) => call.params)).toEqual([
-    { id: "synthetic-restricted-request", decision: "allow_24h" },
     { id: "synthetic-device-request", decision: "allow" },
     { id: "synthetic-critical-request", decision: "allow_24h", approval_passphrase: "synthetic-passphrase" },
     { id: "synthetic-critical-request", decision: "deny" },

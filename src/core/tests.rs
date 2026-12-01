@@ -2023,10 +2023,14 @@ fn migration_to_v17_keeps_existing_rows_restricted() {
 }
 
 #[test]
-fn unknown_stored_ring_and_unclassified_rows_are_restricted() {
+fn unclassified_rows_are_noncritical_and_unknown_rings_are_rejected() {
     let vault = test_vault("pw");
     vault.add_credential(ring_request("plain")).unwrap();
     assert_eq!(stored_ring(&vault, "plain"), None);
+    assert_eq!(
+        vault.access_ring_in_project("default", "plain").unwrap(),
+        access_ring::AccessRing::Restricted
+    );
     vault
         .db
         .execute(
@@ -2034,10 +2038,12 @@ fn unknown_stored_ring_and_unclassified_rows_are_restricted() {
             [],
         )
         .unwrap();
-    assert_eq!(
-        vault.access_ring_in_project("default", "plain").unwrap(),
-        access_ring::AccessRing::Restricted
-    );
+    assert!(matches!(
+        vault.access_ring_in_project("default", "plain"),
+        Err(VaultError::AuthRejected(
+            "access ring classification unsupported"
+        ))
+    ));
     assert_eq!(access_ring::AccessRing::parse("Routine"), None);
     assert_eq!(access_ring::AccessRing::parse(""), None);
 }

@@ -1,6 +1,8 @@
 <script>
   let { relay, busy, navigate } = $props();
-  const titles = { device: "Approve device", restricted: "Restricted request", critical: "Critical request" };
+  const titles = { device: "Approve device", critical: "Critical request" };
+  const backInline = $derived(relay.approvals.length === 1 &&
+    relay.approvals[0].tier === "device" && !relay.unavailable.length);
 </script>
 
 {#snippet metadata(rows)}
@@ -60,13 +62,15 @@
         {@render passphrase(`critical-${item.id}`, "Approval passphrase", "current-password", relay.secrets.critical.get(item.id) ?? "", (value) => relay.secrets.critical.set(item.id, value))}
       {/if}
       <div class="actions">
+        {#if backInline}
+          <button class="back-inline" disabled={busy} onclick={() => navigate("settings")}>Back</button>
+        {/if}
         <button disabled={busy} onclick={() => relay.decide(item, "deny")}>Deny</button>
-        {#if item.tier === "restricted"}<button disabled={busy} onclick={() => relay.decide(item, "allow_24h")}>Allow agent use for 24 hours</button>{/if}
         {#if item.tier === "critical"}
           <button disabled={busy} onclick={() => relay.decide(item, "allow")}>Allow once</button>
           <button class="primary" disabled={busy} onclick={() => relay.decide(item, "allow_24h")}>Allow paired agents for 24 hours</button>
         {:else}
-          <button class="primary" disabled={busy} onclick={() => relay.decide(item, "allow")}>{item.tier === "device" ? "Approve" : "Allow"}</button>
+          <button class="primary" disabled={busy} onclick={() => relay.decide(item, "allow")}>Approve</button>
         {/if}
       </div>
     </section>
@@ -85,7 +89,9 @@
     </section>
   {/if}
   {#if !relay.approvals.length && !relay.unavailable.length}<div class="empty"><p class="muted">No pending requests</p></div>{/if}
-  <div class="actions"><button disabled={busy} onclick={() => navigate("settings")}>Back</button></div>
+  {#if !backInline}
+    <div class="actions"><button disabled={busy} onclick={() => navigate("settings")}>Back</button></div>
+  {/if}
 {/if}
 
 <style>
@@ -101,4 +107,5 @@
   .unavailable-row .grow { display: flex; flex-direction: column; gap: 2px; }
   .unavailable-row strong { font-size: 13px; line-height: 18px; font-weight: 400; }
   .actions { flex-wrap: wrap; }
+  .back-inline { margin-right: auto; }
 </style>

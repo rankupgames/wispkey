@@ -32,6 +32,13 @@ const OWNER_SOCK_NAME: &str = "owner.sock";
 const OWNER_META_NAME: &str = "owner.json";
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const DESKTOP_BUILD: &str = match option_env!("WISPKEY_DESKTOP_BUILD_ID") {
+    Some(id) => id,
+    None => match option_env!("GITHUB_SHA") {
+        Some(id) => id,
+        None => env!("CARGO_PKG_VERSION"),
+    },
+};
 const SECRET_FIELD_NAMES: &[&str] = &[
     "value",
     "password",
@@ -147,6 +154,20 @@ async fn serve_platform(path: &Path) -> Result<(), OwnerIpcError> {
 /// Verifies that discovery metadata identifies the server that answers the live endpoint.
 pub async fn is_live() -> bool {
     is_live_at(&socket_path(), &metadata_path()).await
+}
+
+/// Checks whether the running owner and the desktop client came from the same build.
+pub async fn desktop_build_matches() -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        call(&socket_path(), serde_json::json!({"method":"status"})),
+    )
+    .await
+    .is_ok_and(|reply| {
+        reply.is_ok_and(|value| {
+            value["ok"] == true && value["result"]["desktop_build"] == DESKTOP_BUILD
+        })
+    })
 }
 
 /// Verifies an explicit endpoint and metadata path (used by isolated clients and tests).
@@ -346,6 +367,7 @@ where
     let line = lines
         .next_line()
         .await?
+        .map(zeroize::Zeroizing::new)
         .ok_or_else(|| OwnerIpcError::Protocol("empty owner IPC response".into()))?;
     serde_json::from_str(&line).map_err(|error| OwnerIpcError::Protocol(error.to_string()))
 }
@@ -412,6 +434,12 @@ mod unix {
 
     pub(super) async fn call(path: &Path, request: &Value) -> Result<Value, OwnerIpcError> {
         let stream = UnixStream::connect(path).await?;
+        if !authorize_peer_uid(
+            stream.peer_cred().ok().map(|peer| peer.uid()),
+            current_uid(),
+        ) {
+            return Err(OwnerIpcError::Unauthorized);
+        }
         super::call_connected(stream, request).await
     }
 }
@@ -567,7 +595,7 @@ mod windows {
             })??;
         let written_ms = started.elapsed().as_millis();
         let mut reader = BufReader::new(client);
-        let mut line = String::new();
+        let mut line = zeroize::Zeroizing::new(String::new());
         // Password hashing and import commits can outlast connection setup.
         // Match the GUI operation allowance; timing out does not cancel work
         // already admitted by the owner and must never trigger an auto-retry.

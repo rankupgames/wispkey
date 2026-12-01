@@ -39,13 +39,13 @@ impl Vault {
         let binding = self.operation_session_binding_from_record(store.load_locked()?)?;
         if binding.revision != revision {
             return Err(VaultError::AuthRejected(
-                "owner session changed after import review",
+                "owner session changed before credential use",
             ));
         }
         let result = action()?;
         if self.operation_session_binding_from_record(store.load_locked()?)? != binding {
             return Err(VaultError::AuthRejected(
-                "owner session changed during import",
+                "owner session changed during credential use",
             ));
         }
         transaction.commit()?;

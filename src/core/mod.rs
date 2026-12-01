@@ -996,8 +996,7 @@ impl Vault {
         self.decrypt_credential_for_use(project_name, name, true, false)
     }
 
-    /// Owner CLI plaintext egress (exec, run, inject). A cached unlock is not
-    /// step-up, so only routine credentials leave the vault this way.
+    /// Owner CLI plaintext egress (exec, run, inject) permits noncritical credentials.
     pub(crate) fn decrypt_credential_for_owner_egress(
         &self,
         project_name: &str,
@@ -1022,7 +1021,7 @@ impl Vault {
         let ensure_release = || -> Result<()> {
             self.ensure_auth_usable(&credential.id, delegated, None)?;
             if owner_egress {
-                self.ensure_access_ring(&credential.id, access_ring::RingRelease::Unattended)?;
+                self.ensure_noncritical_release(&credential.id)?;
             }
             Ok(())
         };

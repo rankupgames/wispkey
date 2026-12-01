@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import Icon from "./Icon.svelte";
   import brandIcon from "../../../../branding/wispkey-icon.svg?inline";
+  import brandLogo from "../../../../branding/wispkey-logo.svg?inline";
   import Unlock from "./Unlock.svelte";
   import AddCredential from "./AddCredential.svelte";
   import Credentials from "./Credentials.svelte";
@@ -297,9 +298,11 @@
         {/if}
       </div>
     {/if}
-    <span class="logo"><img src={brandIcon} alt="WispKey" width="24" /></span>
+    <span class="logo">{#if unlocked}<img src={brandIcon} alt="WispKey" width="24" />{:else}<img src={brandLogo} alt="WispKey" width="85" />{/if}</span>
     <span class="spacer"></span>
-    <button class="lock-control" class:unlocked disabled={!unlocked || busy} aria-label={unlocked ? "Lock vault" : vault?.initialized === false ? "No vault" : "Vault locked"} onclick={lockVault}><Icon name={unlocked ? "unlock" : "lock"} />{vault?.initialized === false ? "No vault" : unlocked ? "Unlocked" : "Locked"}</button>
+    {#if vault}
+      <button class="lock-control" class:unlocked disabled={!unlocked || busy} aria-label={unlocked ? "Lock vault" : vault.initialized === false ? "No vault" : "Vault locked"} onclick={lockVault}><Icon name={unlocked ? "unlock" : "lock"} />{vault.initialized === false ? "No vault" : unlocked ? "Unlocked" : "Locked"}</button>
+    {/if}
     <button class="icon-button" aria-label="Settings" onclick={() => navigate("settings")}><Icon name="settings" /></button>
   </header>
   <section class="content" aria-busy={busy}>
@@ -313,7 +316,7 @@
       {#if unlocked}<button class="text-button" onclick={() => navigate("password")}>Change vault password</button>{/if}
       {#if relayAvailable}<button class="text-button" onclick={() => navigate("relay")}>Approvals</button>{/if}
       <div class="actions"><button onclick={() => navigate(unlocked ? "intake" : "unlock")}>Back</button><button class="primary" disabled={!autostartSupported} onclick={saveSettings}>Save</button></div>
-    {:else if !unlocked}
+    {:else if !unlocked || view === "unlock"}
       <Unlock {vault} {fields} {message} {busy} {unlockVault} />
     {:else if view === "password"}
       <ChangePassword {passwordChange} {busy} {changePassword} {navigate} />
@@ -326,7 +329,7 @@
     {:else}
       <Intake {intake} {view} {dragging} {busy} {navigate} />
     {/if}
-    {#if message && (unlocked || view === "settings" || !vault)}<p class="error-text feedback" role="alert">{message}</p>{/if}
+    {#if message && ((unlocked && view !== "unlock") || view === "settings" || !vault)}<p class="error-text feedback" role="alert">{message}</p>{/if}
     {#if notice}<p class="feedback" role="status">{notice}</p>{/if}
   </section>
   <datalist id="projects">{#each projects as item}<option value={item.name}></option>{/each}</datalist>

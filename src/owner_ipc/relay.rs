@@ -418,10 +418,6 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
                     error_body("invalid_input", "approval_passphrase is required")
                 })?,
             },
-            ("allow", AccessRing::Restricted) => RelayResolution::AllowOnce,
-            ("allow_24h", AccessRing::Restricted) => {
-                RelayResolution::AllowWindow { seconds: 86_400 }
-            }
             _ => return Err(error_body("invalid_input", "decision is not supported")),
         };
         vault

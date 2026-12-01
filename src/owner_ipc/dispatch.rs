@@ -96,6 +96,7 @@ fn status_response() -> Result<Value, Value> {
             "credential_count": 0,
             "owner_pid": std::process::id(),
             "protocol_version": PROTOCOL_VERSION,
+            "desktop_build": super::DESKTOP_BUILD,
             "relay_pending": false,
         }));
     }
@@ -115,6 +116,7 @@ fn status_response() -> Result<Value, Value> {
         "created_at": vault.vault_created_at().map_err(vault_error)?,
         "owner_pid": std::process::id(),
         "protocol_version": PROTOCOL_VERSION,
+        "desktop_build": super::DESKTOP_BUILD,
         "capabilities": ["relay"],
         "relay_pending": session_active && relay::approval_pending()?,
     }))
@@ -145,7 +147,7 @@ fn unlock_response(params: &Value) -> Result<Value, Value> {
     let password = zeroize::Zeroizing::new(required_string(params, "password")?);
     let mut vault = Vault::open().map_err(vault_error)?;
     vault
-        .unlock_with_timeout(&password, None)
+        .unlock_with_timeout(&password, Some(24 * 60))
         .map_err(vault_error)?;
     if params.get("remember").and_then(Value::as_bool) == Some(true)
         && let Err(error) = vault.remember_protector(None)

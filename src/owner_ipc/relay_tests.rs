@@ -257,17 +257,16 @@ fn delivered_requests_prompt_or_queue_by_tier() {
         fixture.stage(&fixture.delivered("routine-000001", "routine-key")),
         Staging::Release(staged) if staged.ring == AccessRing::Routine
     ));
-    for (request_id, credential, ring) in [
-        ("restricted-0001", "restricted-key", AccessRing::Restricted),
-        ("critical-000001", "critical-key", AccessRing::Critical),
-    ] {
-        match fixture.stage(&fixture.delivered(request_id, credential)) {
-            Staging::Approval(staged) => {
-                assert_eq!(staged.ring, ring);
-                assert_eq!(staged.agent, "synthetic agent");
-            }
-            _ => panic!("expected an owner prompt for {credential}"),
+    assert!(matches!(
+        fixture.stage(&fixture.delivered("restricted-0001", "restricted-key")),
+        Staging::Release(staged) if staged.ring == AccessRing::Restricted
+    ));
+    match fixture.stage(&fixture.delivered("critical-000001", "critical-key")) {
+        Staging::Approval(staged) => {
+            assert_eq!(staged.ring, AccessRing::Critical);
+            assert_eq!(staged.agent, "synthetic agent");
         }
+        _ => panic!("expected an owner prompt for critical credential"),
     }
     match fixture.stage(&fixture.delivered("unknown-0000001", "missing-key")) {
         Staging::Unavailable(entry, completion) => {
@@ -305,11 +304,11 @@ fn daily_approval_admits_pending_relay_requests() {
         .vault
         .relay_set_critical_passphrase(None, CRITICAL)
         .unwrap();
-    let restricted = fixture.delivered("daily-restricted", "restricted-key");
+    let next_critical = fixture.delivered("daily-other-critical", "critical-key");
     let critical = fixture.delivered("daily-critical", "critical-key");
     {
         let mut stage = bound_stage(&fixture);
-        for delivered in [&restricted, &critical] {
+        for delivered in [&next_critical, &critical] {
             let staging = fixture.stage(delivered);
             assert!(matches!(staging, Staging::Approval(_)));
             apply_staging(&mut stage, delivered.request.id, staging);
@@ -347,7 +346,7 @@ fn daily_approval_admits_pending_relay_requests() {
             Staging::Release(_),
         ));
     }
-    let pending = fixture.delivered("daily-session-refresh", "restricted-key");
+    let pending = fixture.delivered("daily-session-refresh", "critical-key");
     let mut vault = Vault::open_with_session().unwrap();
     vault.restore_or_refresh_session(Some(0)).unwrap();
     {
@@ -380,13 +379,13 @@ fn approvals_queue_once_and_deny_seals() {
         .vault
         .relay_set_critical_passphrase(None, CRITICAL)
         .unwrap();
-    let restricted = fixture.delivered("restricted-0001", "restricted-key");
+    let denied = fixture.delivered("critical-denied", "critical-key");
     let critical = fixture.delivered("critical-000001", "critical-key");
-    let restricted_id = restricted.request.id.hyphenated().to_string();
+    let denied_id = denied.request.id.hyphenated().to_string();
     let critical_id = critical.request.id.hyphenated().to_string();
     {
         let mut stage = bound_stage(&fixture);
-        for delivered in [&restricted, &critical] {
+        for delivered in [&denied, &critical] {
             let staging = fixture.stage(delivered);
             apply_staging(&mut stage, delivered.request.id, staging);
         }
@@ -410,7 +409,7 @@ fn approvals_queue_once_and_deny_seals() {
         let stage = stage().unwrap();
         assert_eq!(stage.approvals.len(), 2);
         assert!(stage.completions.is_empty());
-        let staged = &stage.approvals[&restricted_id];
+        let staged = &stage.approvals[&denied_id];
         assert_eq!(
             fixture
                 .vault
@@ -421,11 +420,11 @@ fn approvals_queue_once_and_deny_seals() {
         );
     }
 
-    let accepted = decide_approval(&json!({ "id": restricted_id, "decision": "deny" })).unwrap();
+    let accepted = decide_approval(&json!({ "id": denied_id, "decision": "deny" })).unwrap();
     assert_eq!(accepted["accepted"], true);
     {
         let decided = stage().unwrap();
-        assert!(!decided.approvals.contains_key(&restricted_id));
+        assert!(!decided.approvals.contains_key(&denied_id));
         let completion = decided.completions.front().unwrap();
         assert_eq!(completion.outcome, Outcome::Denied);
         assert_eq!(completion.revision, 2);
@@ -436,7 +435,7 @@ fn approvals_queue_once_and_deny_seals() {
                 .is_some_and(|sealed| !sealed.is_empty())
         );
     }
-    let error = decide_approval(&json!({ "id": restricted_id, "decision": "deny" })).unwrap_err();
+    let error = decide_approval(&json!({ "id": denied_id, "decision": "deny" })).unwrap_err();
     assert_eq!(error["code"], "not_found");
 
     let allow = json!({ "id": critical_id, "decision": "allow", "approval_passphrase": CRITICAL });
@@ -451,7 +450,7 @@ fn changed_binding_lock_and_expiry_drop_staged_requests() {
         return;
     }
     let fixture = fixture();
-    let delivered = fixture.delivered("restricted-0001", "restricted-key");
+    let delivered = fixture.delivered("critical-000001", "critical-key");
     let id = delivered.request.id.hyphenated().to_string();
     {
         let mut stage = bound_stage(&fixture);

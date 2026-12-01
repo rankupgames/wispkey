@@ -391,7 +391,7 @@ impl Vault {
         Ok(())
     }
 
-    /// Delegated release also needs a routine ring. Owner-local use does not.
+    /// Delegated release also requires a noncritical credential.
     pub(crate) fn ensure_auth_usable(
         &self,
         credential_id: &str,
@@ -400,7 +400,7 @@ impl Vault {
     ) -> Result<()> {
         self.ensure_auth_lifecycle(credential_id, delegated, origin)?;
         if delegated {
-            self.ensure_access_ring(credential_id, access_ring::RingRelease::Unattended)?;
+            self.ensure_noncritical_release(credential_id)?;
         }
         Ok(())
     }
@@ -411,8 +411,7 @@ impl Vault {
         credential_id: &str,
         origin: Option<&str>,
     ) -> Result<()> {
-        self.ensure_auth_lifecycle(credential_id, true, origin)?;
-        self.ensure_access_ring(credential_id, access_ring::RingRelease::OwnerApproved)
+        self.ensure_auth_usable(credential_id, true, origin)
     }
 
     pub(super) fn ensure_auth_lifecycle(
@@ -1275,7 +1274,7 @@ mod tests {
     }
 
     #[test]
-    fn delegated_release_requires_routine_ring_and_owner_approval_stops_at_critical() {
+    fn delegated_and_local_egress_permit_only_noncritical_credentials() {
         let vault = vault();
         let credential = add(&vault, "key");
         let set_ring = |ring: Option<&str>| {
@@ -1290,21 +1289,29 @@ mod tests {
         let unattended = || vault.ensure_auth_usable(&credential.id, true, None);
         let approved = || vault.ensure_owner_approved_release(&credential.id, None);
         assert!(unattended().is_ok());
-        for ring in [None, Some("restricted"), Some("superuser")] {
+        for ring in [None, Some("restricted")] {
             set_ring(ring);
-            assert!(matches!(
-                unattended(),
-                Err(VaultError::AuthRejected(
-                    "access ring restricted requires owner approval"
-                ))
-            ));
+            assert!(unattended().is_ok());
             assert!(approved().is_ok());
             assert!(
                 vault
-                    .ensure_auth_usable(&credential.id, false, None)
+                    .lookup_auth_token(&credential.wisp_token, true, None)
+                    .is_ok()
+            );
+            assert!(
+                vault
+                    .decrypt_credential_for_owner_egress("default", "key")
                     .is_ok()
             );
         }
+        set_ring(Some("superuser"));
+        assert!(matches!(
+            unattended(),
+            Err(VaultError::AuthRejected(
+                "access ring classification unsupported"
+            ))
+        ));
+        assert!(approved().is_err());
         set_ring(Some("critical"));
         assert!(matches!(
             unattended(),
