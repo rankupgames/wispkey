@@ -1,5 +1,15 @@
 # Changes
 
+## 0.8.2
+
+- Restricted credentials now follow the routine release rules while the vault
+  is unlocked. `exec --approve` and the per-command tray approval are removed.
+- Critical credentials still require owner approval for each Cloud relay
+  request, or an active 24-hour relay approval. See [access rings](docs/access-rings.md).
+- The tray, icons and logo use the new white, near-black and blue palette.
+- Stopping the proxy handles a process that already exited without printing a
+  stale PID warning.
+
 ## 0.8.1
 
 - Unlock the tray once to allow 24 hours of local command decisions. Each
