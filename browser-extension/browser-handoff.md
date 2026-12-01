@@ -114,7 +114,7 @@ required after denial or unavailable verification. The prompt is bounded by the
 request deadline and at most 110 seconds. The host invalidates its LAContext on
 every exit and reopens the vault session only after successful verification.
 
-For an existing account, use the owner-only [typed existing-login entry/update](existing-website-login.md) commands. They preserve the supplied password; do not generate a replacement for an existing account unless a password change is intended.
+For an existing account, use the owner-only [typed existing-login entry/update](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/existing-website-login.md) commands. They preserve the supplied password; do not generate a replacement for an existing account unless a password change is intended.
 
 ## Generate, request, approve, fill
 
@@ -233,20 +233,20 @@ exercise real DOM/layout and the popup with synthetic data and mocked extension
 transport. They do not verify extension installation or bypass OS verification.
 The browser suite also tests the built tray UI with a mocked owner IPC bridge.
 Build the tray UI first, or use `python scripts/verify.py --suite browser` to run
-the steps in order. See [the feature validation map](testing.md) for all suites.
+the steps in order. See [the feature validation map](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/testing.md) for all suites.
 Before release, smoke-test both actual browser families in a disposable human
 profile with synthetic logins: approve/cancel OS verification, navigate during
 approval, lock the vault during approval, fill a login/signup form, verify no
 submission, and inspect metadata-only request status. The real Windows Hello/Touch ID
 prompt and browser extension installation require a human check. See the
-[macOS trust boundary and acceptance record](macos-browser-approval.md).
+[macOS trust boundary and acceptance record](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/macos-browser-approval.md).
 
 Protocol references: [Chrome native messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging),
 [Firefox native messaging](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging),
 [Windows desktop user verification](https://learn.microsoft.com/en-us/windows/win32/api/userconsentverifierinterop/nf-userconsentverifierinterop-iuserconsentverifierinterop-requestverificationforwindowasync).
 
 Reusable encrypted identities can be selected before generating a login; see
-[signup profile setup and regression suites](signup-profiles.md). Native macOS
+[signup profile setup and regression suites](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/signup-profiles.md). Native macOS
 setup and outstanding human acceptance are documented in
-[macOS browser approval](macos-browser-approval.md). The Cloud metadata relay
+[macOS browser approval](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/macos-browser-approval.md). The Cloud metadata relay
 remains separate work.

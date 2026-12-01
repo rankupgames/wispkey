@@ -394,7 +394,7 @@
   },
   "windows-receiver-test-artifact.yml": {
     "events": [
-      "on:\n  workflow_dispatch:\n  pull_request:\n    branches: [main]\n    paths:\n      - '.github/workflows/windows-receiver-test-artifact.yml'\n      - 'scripts/windows_receiver_artifact.py'\n      - 'scripts/tests/test_windows_receiver_artifact.py'\n      - 'docs/windows-receiver-test-artifact.md'\n  push:\n    branches: [main]\n    paths:\n      - '.github/workflows/windows-receiver-test-artifact.yml'\n      - 'scripts/windows_receiver_artifact.py'\n      - 'scripts/tests/test_windows_receiver_artifact.py'\n      - 'docs/windows-receiver-test-artifact.md'"
+      "on:\n  workflow_dispatch:\n  pull_request:\n    branches: [main]\n    paths:\n      - '.github/workflows/windows-receiver-test-artifact.yml'\n      - 'scripts/windows_receiver_artifact.py'\n      - 'scripts/tests/test_windows_receiver_artifact.py'\n      - 'packaging/browser/windows-receiver-test-artifact.md'\n      - 'browser-extension/browser-handoff.md'\n      - 'browser-extension/browser-receiver.md'\n  push:\n    branches: [main]\n    paths:\n      - '.github/workflows/windows-receiver-test-artifact.yml'\n      - 'scripts/windows_receiver_artifact.py'\n      - 'scripts/tests/test_windows_receiver_artifact.py'\n      - 'packaging/browser/windows-receiver-test-artifact.md'\n      - 'browser-extension/browser-handoff.md'\n      - 'browser-extension/browser-receiver.md'"
     ],
     "permissions": [
       "permissions:\n  contents: read",

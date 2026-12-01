@@ -22,10 +22,10 @@ cargo test
 
 ## Development Workflow
 
-For the feature coverage map and repeatable CLI, browser, tray, and fixture
-commands, see [`docs/testing.md`](docs/testing.md). Run `python scripts/verify.py
---all` for the CLI, browser UI, and automation suites; optional native/destination
-suites and human acceptance boundaries are documented there.
+Run `python3 scripts/verify.py --all` for the CLI, browser UI, and automation suites.
+Use `--help` to list optional native and destination suites. Fixtures use synthetic
+data. Installed browser, native approval, and real destination checks need
+separate acceptance. [Feature coverage and acceptance procedures](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/testing.md)
 
 1. Fork the repo and create a feature branch from `main`
 2. Make your changes
@@ -68,7 +68,7 @@ guest/host connection still requires a VM integration run. The default builds
 test the unsupported-feature error, and Unix tests cover the separate
 Firecracker UDS bridge.
 
-See [`docs/tray.md`](docs/tray.md) for owner IPC and tray usage.
+See [tray usage](USAGE.md#desktop-and-browser-handoff) for owner IPC and tray usage.
 
 `.github/workflows/jenkins.yml` owns the Linux CI contract and status names.
 Each lane calls the local generic `jenkins-submit.yml`, which submits metadata only.
@@ -79,7 +79,7 @@ Worker toolchains, credential references, capacity, and trust policy stay privat
 Unsupported profiles or resources fail explicitly.
 
 Run `bash ci/jenkins/check.sh rust|tray|browser|postgres|cross-node` on a prepared
-Linux worker. Local checks in `docs/testing.md` do not require Jenkins admission.
+Linux worker. Local checks run without Jenkins admission.
 The `rust` lane uses the GitHub Releases packaging script and verifies the
 extracted Linux binary, version, and commit.
 The browser lane archives `target/jenkins/artifacts/wispkey-browser-extensions.tar`
@@ -116,10 +116,10 @@ Unsupported requests remain blocked until the owning runtime policy supports the
 Releases are tag-driven. `.github/workflows/release.yml` fails closed before publication: GitHub Release assets and `cargo publish` do not run unless tests, clippy, `cargo audit`, `cargo publish --dry-run`, native packaging, downloaded-binary smoke tests, Homebrew formula install/test, checksums, Sigstore signatures, provenance, and the Cargo registry token preflight all succeed.
 
 1. Set `version` in the root `Cargo.toml` (and keep `crates/wispkey-tray` in lockstep if it changed).
-2. Update [`CHANGES.md`](CHANGES.md) and [`docs/install.md`](docs/install.md) if the install path changed.
+2. Update [`CHANGES.md`](CHANGES.md) and [`INSTALL.md`](INSTALL.md) if the install path changed.
 3. Push an annotated tag that matches the crate version, for example `v0.4.0`.
 4. Configure the `CARGO_REGISTRY_TOKEN` repository secret before the first crates.io publish. The non-dry-run tag path checks it before any external publication.
-5. After the workflow finishes, verify a downloaded archive with the instructions in [`docs/install.md`](docs/install.md).
+5. After the workflow finishes, verify a downloaded archive with the instructions in [`INSTALL.md`](INSTALL.md).
 
 External publication is sequential rather than atomic. If a post-publication job fails, inspect the existing GitHub Release and crates.io version before using `Re-run failed jobs`; do not republish a version already present on crates.io.
 

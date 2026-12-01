@@ -1,0 +1,56 @@
+# WispKey usage
+
+Start with the [README](README.md) and [security model](SECURITY.md). Run `wispkey <command> --help` for the options in your installed build. The detailed guides below are pinned to the source revision that preceded this consolidation.
+
+## Vault and recovery
+
+Use `wispkey unlock` for a bounded local session. On a trusted headless host, `wispkey unlock --remember --password-file <path>` can save a machine-bound unlock protector. Use `wispkey lock --forget` to revoke the session and remove the protector. [Headless unlock and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/headless-unlock.md)
+
+Use `wispkey replace-value` with the explicit project and partition to replace one credential without changing its identity. Use the tray's master password change to re-encrypt the vault. Verify that you can recover the vault before starting. [Replace a value](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/replace-value.md) · [Change the master password](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/master-password-change.md)
+
+`wispkey backup create` uses a separate backup passphrase. Use `backup verify` and `backup restore --dry-run` before a restore. Keep the master password that was active when you created the backup. Restore to an empty target first. Re-enroll restored instances and recreate relay pairings. [Backup and restore](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/vault-backup.md)
+
+## Policy and lifecycle
+
+| Ring | Release paths |
+| --- | --- |
+| `routine` and `restricted` (default) | Token proxy, credential tools, and local injection while unlocked. Browser fill and one-use operations require their own owner approval. |
+| `critical` | Paired relay releases with the owner approval passphrase or a valid daily approval |
+
+All release paths apply their scope and policy checks. Unknown rings and unsupported policy versions deny release. Broadening a ring requires the owner password at an interactive terminal and a finite session. Owner recovery and encrypted transfer use separate access rules. [Access rings](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/access-rings.md)
+
+Use `wispkey policy check` to test host, path, method, identity, time, and rate rules. Use `wispkey auth register` for provider expiry and local use deadlines, `auth revoke` for local revocation, and `auth bundle` for scoped alternative credential references. [Policy tests](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/policy-testing.md) · [Auth registry and bundles](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/auth-registry.md)
+
+Use `wispkey audit export` for JSON or JSONL, or `audit tail --follow` for a local stream. For old fallback logs, `audit remediate-fallback` sanitizes an offline snapshot into a new owner-only file. Rotate affected capabilities separately. [Legacy audit remediation](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/audit-remediation.md)
+
+## Worktree environments
+
+Use `wispkey env list .` to find `.env*` files. Use `wispkey env attach .env --project P --key OPENAI_API_KEY --hosts api.openai.com` to store a selected value and replace it in the same file. For HTTP clients, use the substitution path in the [README](README.md#get-started). Use `run`, `exec`, or `inject` for non-HTTP consumers.
+
+Bind a Git repository with `wispkey env bind --project P --environment development --manifest wispkey.toml`. Run `wispkey run -- <command>` inside a registered worktree. The repository supplies the credential binding and manifest. Each worktree can override the allowed local runtime settings. [Binding and precedence](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/worktree-environments.md)
+
+## Worker instances and scoped operations
+
+Use an identity-required listener and enroll each worker with the credentials it needs. Protect enrollment output as a secret. For cross-machine TCP, use authenticated encrypted transport. Bootstrap enrollment can limit scope, lifetime, and use count. Rotate instance secrets with a bounded rollout window. [Multi-instance deployment](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/multi-instance-deployment.md)
+
+One-use operations require an owner-reviewed catalog, a finite session, and a fresh grant for the exact request. The supported operation kinds in source cover a fixed SSH helper, a Kubernetes Secret adapter, and a scoped PostgreSQL password change. Check the destination before approval and reconcile an uncertain post-dispatch outcome before retrying. [Runtime and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-runtime.md) · [Catalog preflight](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-preflight.md) · [PostgreSQL issuer](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/postgres-issuer.md)
+
+Webhook verification uses a noncritical credential in the owner vault. The calling receiver owns delivery deduplication. [Webhook verification](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/webhook-verification.md)
+
+## Desktop and browser handoff
+
+Start owner IPC with `wispkey tray`. Use the native tray for credential entry, local imports, and approval prompts. The CLI remains the vault owner. Password unlock in the tray opens a 24-hour session. Locking the vault ends the session. [Tray setup and diagnostics](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/tray.md)
+
+Use `wispkey login generate` for a new login, or owner-only `login add-existing` and `login update-existing` for an account with a known password. Encrypted signup profiles supply reusable identity details when generating credentials. [Store an existing login](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/existing-website-login.md) · [Signup profiles](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/signup-profiles.md)
+
+The [browser handoff preview](browser-extension/browser-handoff.md) binds a one-use fill to the approved HTTPS origin. The owner verifies with Windows Hello or macOS Touch ID in a separate browser profile and submits the form manually.
+
+## Cloud sign-in and encrypted sync
+
+`wispkey cloud login` uses an interactive system browser and a compatible Clerk OAuth deployment. Run `wispkey cloud status --remote` to check server acknowledgment. Push, pull, and sync encrypt the partition on the client with a separate bundle passphrase. On conflict, review both devices before choosing a winner with `cloud resolve`. Use `cloud recover` for a saved encrypted recovery copy. [Cloud sign-in](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-login.md) · [Sync and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-sync.md)
+
+The default build provides manual sync. `experimental-sync` enables a bounded foreground watch with an explicit owner invocation. [Foreground watch](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/foreground-sync-watch.md)
+
+## Paired remote requests
+
+Pair a requester with the owner desktop before starting `wispkey mcp serve --relay`. The requester can ask the owner device to perform an approved HTTPS `GET` or `HEAD` and receives request status only. The owner device checks the active pairing, credential revision, destination, and required approval each time. [Requester setup](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-login.md#remote-requester)

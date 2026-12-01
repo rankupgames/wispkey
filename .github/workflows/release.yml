@@ -603,7 +603,7 @@ jobs:
             gh attestation verify <archive> --repo ${{ github.repository }}
             ```
 
-            Installation and verification steps: https://github.com/${{ github.repository }}/blob/${{ github.sha }}/docs/install.md
+            Installation and verification steps: https://github.com/${{ github.repository }}/blob/${{ github.sha }}/INSTALL.md
 
   homebrew-release:
     name: Homebrew release install

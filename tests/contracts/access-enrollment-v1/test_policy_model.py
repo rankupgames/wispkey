@@ -1,4 +1,4 @@
-"""Run with python3 -B -m unittest discover -s docs/contracts/access-enrollment-v1 -v."""
+"""Run with python3 -B -m unittest discover -s tests/contracts/access-enrollment-v1 -v."""
 import itertools
 import json
 from dataclasses import replace

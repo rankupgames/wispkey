@@ -20,9 +20,9 @@ BINARIES = {"wispkey.exe", "wispkey-browser-host.exe"}
 EXTENSION_FILES = {"background.js", "flow.js", "popup.js", "popup.html", "popup.css", "manifest.json"}
 STATIC = {
     "LICENSE": "LICENSE",
-    "README.md": "docs/windows-receiver-test-artifact.md",
-    "docs/browser-handoff.md": "docs/browser-handoff.md",
-    "docs/browser-receiver.md": "docs/browser-receiver.md",
+    "README.md": "packaging/browser/windows-receiver-test-artifact.md",
+    "docs/browser-handoff.md": "browser-extension/browser-handoff.md",
+    "docs/browser-receiver.md": "browser-extension/browser-receiver.md",
     "scripts/install-browser-host.ps1": "scripts/install-browser-host.ps1",
 }
 PAYLOAD = BINARIES | set(STATIC) | {

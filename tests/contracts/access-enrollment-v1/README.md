@@ -20,11 +20,11 @@ The Cloud checkout also contained separate hosting work; this draft does not edi
 
 | Existing source | Relevant boundary |
 |---|---|
-| [`src/core/crypto.rs`](../../../src/core/crypto.rs), [`docs/cloud-sync.md`](../../cloud-sync.md) | Local AES-GCM encryption and Argon2id/AES-GCM shared-passphrase `WKCS` transport do not provide per-device narrow authority. |
-| [`docs/auth-registry.md`](../../auth-registry.md), [`src/core/auth.rs`](../../../src/core/auth.rs) | Portable auth identity/revision, terminal revocation, finite delegated deadlines, exact origin and authenticated downgrade markers must survive replication. |
+| [`src/core/crypto.rs`](../../../src/core/crypto.rs), [`docs/cloud-sync.md`](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/cloud-sync.md) | Local AES-GCM encryption and Argon2id/AES-GCM shared-passphrase `WKCS` transport do not provide per-device narrow authority. |
+| [`docs/auth-registry.md`](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/auth-registry.md), [`src/core/auth.rs`](../../../src/core/auth.rs) | Portable auth identity/revision, terminal revocation, finite delegated deadlines, exact origin and authenticated downgrade markers must survive replication. |
 | [`src/operations/environment.rs`](../../../src/operations/environment.rs) | Existing Ed25519 verification uses `ring::signature::ED25519`, verifies exact decoded bytes before parsing and bounds inputs. Reuse the library pattern, not its unrelated key or signing purpose. |
 | [`Cargo.lock`](../../../Cargo.lock) | `ring` is pinned to 0.17.14. There is no `age` dependency or device-enrollment protocol to reuse as a finished implementation. |
-| [`docs/realtime-sync-coordinator.md`](../../realtime-sync-coordinator.md), [`docs/foreground-sync-watch.md`](../../foreground-sync-watch.md) | `Admission::Ready` is trusted adapter output, not proof. Watch is manual owner/shared-passphrase sync, not trusted-device enrollment. |
+| [`docs/realtime-sync-coordinator.md`](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/realtime-sync-coordinator.md), [`docs/foreground-sync-watch.md`](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/foreground-sync-watch.md) | `Admission::Ready` is trusted adapter output, not proof. Watch is manual owner/shared-passphrase sync, not trusted-device enrollment. |
 | [Cloud middleware](https://github.com/rankupgames/wispkey-cloud/blob/525203e1263ac4e1df41ff7d8ce7d2135a31cf7c/src/middleware/auth.ts), [routes](https://github.com/rankupgames/wispkey-cloud/blob/525203e1263ac4e1df41ff7d8ce7d2135a31cf7c/src/index.ts) | Clerk account authentication and account-owned project/partition/share routes currently lack this device policy. Account authentication is necessary but insufficient. |
 
 The [age specification v1.1.0](https://c2sp.org/age@v1.1.0) defines X25519
@@ -348,7 +348,7 @@ Presence UI and actual key operations must be bound, not inferred from an OS nam
 From the repository root, with Python 3.10+ and no third-party packages:
 
 ```sh
-python3 -B -m unittest discover -s docs/contracts/access-enrollment-v1 -v
+python3 -B -m unittest discover -s tests/contracts/access-enrollment-v1 -v
 ```
 
 No setup credentials, environment variables, vault initialization, Cargo build,

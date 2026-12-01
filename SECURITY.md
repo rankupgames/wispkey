@@ -2,6 +2,10 @@
 
 WispKey is a credential firewall for AI agents. Its main boundary is between a prompt-injectable agent process and plaintext credentials. Agents receive opaque `wk_*` tokens; WispKey substitutes approved tokens for real credentials at the proxy boundary and keeps plaintext secrets out of normal agent-visible CLI and MCP outputs.
 
+## Report a vulnerability
+
+Email [security@rankupgames.com](mailto:security@rankupgames.com) with the affected version and sanitized evidence. Keep credential material and vulnerability details out of public issues.
+
 ## Defended Cases
 
 - Prompt-injected or compromised agents reading plaintext credentials through normal WispKey CLI or MCP surfaces. `wispkey_get_token` returns wisp tokens, not raw values.
@@ -9,7 +13,7 @@ WispKey is a credential firewall for AI agents. Its main boundary is between a p
 - Credential use outside configured boundaries when host restrictions or TOML policies are configured. Policies can restrict hosts, paths, methods, time windows, and rate limits.
 - Untrusted VM or worker instances using credentials outside their enrolled scope when served over identity-required transports. Instance requests must authenticate with an enrollment secret, scope checks fail closed, and out-of-scope use is denied before forwarding.
 - VM fleet first-contact enrollment. Bootstrap tokens are scoped, optional-TTL-limited, optional-use-limited, revocable bearer tokens stored only as Argon2id hashes. The join endpoint is authenticated only by the bootstrap token and returns a per-instance identity.
-- Silent privilege escalation by enrolled instances. Out-of-scope use of a routine credential that passes lifecycle checks creates a pending access request that requires host approval. Other rings fail before the scope check; see [access rings](access-rings.md).
+- Silent privilege escalation by enrolled instances. Out-of-scope use of a noncritical credential that passes lifecycle checks creates a pending access request that requires host approval. Critical credentials require an approved relay path. See [access rings](USAGE.md#policy-and-lifecycle).
 - Revocation racing an in-flight instance authentication. WispKey conditionally commits successful Argon2 verification only if the instance is still active, so a concurrent revoke fails the request closed.
 - Brittle instance-secret rollout. Due-aware rotation atomically installs a new secret and can retain the previous hash for a bounded grace window. Successful authentication with the new secret clears the previous hash early.
 - Silent vault-backed credential use. WispKey writes use and denial events to the SQLite audit log. Env-sideload-only proxy use without an unlocked vault writes fallback JSONL audit events.
@@ -33,7 +37,7 @@ WispKey is a credential firewall for AI agents. Its main boundary is between a p
 - WispKey does not defend against a same-OS-user local process that can read all local WispKey files, read the device seed, reconstruct machine inputs, call local OS APIs available to that user, attach a debugger, or inspect process memory.
 - Root, Administrator, kernel-level compromise, malware with equivalent local privileges, or a malicious WispKey binary are out of scope.
 - Body substitution is limited to text-like content types such as JSON, text, form-urlencoded, and XML. Binary or opaque body rewriting is intentionally not supported.
-- The [local browser handoff preview](browser-handoff.md) uses a separate human-controlled browser profile, exact HTTPS origin checks, short-lived one-use requests, and per-fill Windows Hello or macOS biometric-only LocalAuthentication verification. MCP and owner IPC never return the login payload; the dedicated native host sends it through the browser's private native-messaging pipe after approval. macOS uses a fresh LAContext, zero unlock reuse and no password/button fallback; unavailable biometrics refuse fills. Linux has no approval backend and refuses fills. The destination page necessarily sees the password. A separate profile is not isolation from code running as the same OS owner, and the existing owner plaintext-egress tools still apply. Generated logins are saved before filling so a failed signup cannot strand an unknown password. Review dates never auto-delete credentials.
+- The [local browser handoff preview](browser-extension/browser-handoff.md) uses a separate human-controlled browser profile, exact HTTPS origin checks, short-lived one-use requests, and per-fill Windows Hello or macOS biometric-only LocalAuthentication verification. MCP and owner IPC never return the login payload; the dedicated native host sends it through the browser's private native-messaging pipe after approval. macOS uses a fresh LAContext, zero unlock reuse and no password/button fallback; unavailable biometrics refuse fills. Linux has no approval backend and refuses fills. The destination page necessarily sees the password. A separate profile is not isolation from code running as the same OS owner, and the existing owner plaintext-egress tools still apply. Generated logins are saved before filling so a failed signup cannot strand an unknown password. Review dates never auto-delete credentials.
 - Secrets are no longer protected by WispKey after they are intentionally sent upstream. The upstream service, SDKs, logs, and process memory are outside WispKey's boundary.
 - `wispkey doctor` verifies owner-only file metadata on Unix. On platforms without metadata inspection support, including the current Windows path, the vault-permissions check is skipped rather than claiming verification; file writes still use the platform protection path available to WispKey.
 - `wispkey exec`, `wispkey run`, and `wispkey inject` are deliberate plaintext-egress paths for owner-run non-HTTP tools, similar in trust level to `op run` or `aws-vault exec`. A compromised owner shell can still run these commands or use the child process or rendered file to misuse the credential.
@@ -51,7 +55,7 @@ The default unlocked session file is machine-bound and encrypted. WispKey derive
 
 This prevents a simple read of `~/.wispkey/session` from recovering the vault key. It is not a same-user security boundary. A same-user process with broad local file access or memory inspection can still recover or use unlocked credentials.
 
-`wispkey unlock --remember` stores the derived vault key (never the master password) in the platform credential store when available: macOS Keychain or Windows Credential Manager. Linux and other hosts fall back to a machine-bound `session-protector` file with its own timeout so WispKey stays free of D-Bus/libsecret build dependencies. `wispkey lock` revokes the short-lived session; `wispkey lock --forget` also deletes the protector. Headless callers should use `--password-file` rather than a CLI password argument. See [`docs/headless-unlock.md`](headless-unlock.md) for recovery and the Boring Computer smoke-test sequence.
+`wispkey unlock --remember` stores the derived vault key (never the master password) in the platform credential store when available: macOS Keychain or Windows Credential Manager. Linux and other hosts fall back to a machine-bound `session-protector` file with its own timeout so WispKey stays free of D-Bus/libsecret build dependencies. `wispkey lock` revokes the short-lived session; `wispkey lock --forget` also deletes the protector. Headless callers should use `--password-file` rather than a CLI password argument. See [Headless unlock and recovery](USAGE.md#vault-and-recovery) for recovery and the Boring Computer smoke-test sequence.
 
 `WISPKEY_SESSION_PLAINTEXT=1` writes the legacy plaintext session format for explicit debugging or rollback. It is not the default and is reported as plaintext protection in `wispkey --format json status`.
 
@@ -89,7 +93,7 @@ The plaintext value must not transit child argv, parent environment variables ot
 
 Instance-authenticated proxy requests use the stable `instance:<UUID>` principal for agent-scoped policy evaluation. The UUID comes from a successfully authenticated enrolled instance, not its mutable display name or caller-supplied requester headers. Missing identity still fails closed for agent-scoped policies on the trusted-local proxy path.
 
-Cross-node operations additionally require a fresh, interactive owner approval and an exact, one-use grant. Instance substitution scopes alone cannot authorize an operation. Operation authentication rejects rotated secrets even during their ordinary proxy grace period, and every release rechecks the current instance, finite session, catalog and credential revision. See the [operation runtime boundary and operating procedure](operation-runtime.md). Agents sharing the vault owner's OS account remain within that trusted owner boundary.
+Cross-node operations additionally require a fresh, interactive owner approval and an exact, one-use grant. Instance substitution scopes alone cannot authorize an operation. Operation authentication rejects rotated secrets even during their ordinary proxy grace period, and every release rechecks the current instance, finite session, catalog and credential revision. See the [operation runtime boundary and operating procedure](USAGE.md#worker-instances-and-scoped-operations). Agents sharing the vault owner's OS account remain within that trusted owner boundary.
 
 ## Instance Boundary
 
@@ -125,7 +129,7 @@ the runtime proof does not establish production readiness or total key custody.
 
 `wispkey backup` writes a versioned, authenticated AES-256-GCM archive (`WKVB`) encrypted with a dedicated backup passphrase, not the vault master password. The archive contains vault tables and selected sidecars. Credential values remain encrypted under the original master key. Inspect, verify, and dry-run output omit plaintext secrets, encrypted blobs, password hashes, instance secret hashes, bootstrap token hashes, wisp tokens, and cloud session tokens.
 
-Session files and remembered protectors are excluded and will not unlock a restored vault on another machine. Instance bearer secrets and bootstrap tokens cannot be restored; workers must receive newly minted secrets. A lost master password or lost backup passphrase is unrecoverable. See [`docs/vault-backup.md`](vault-backup.md).
+Session files and remembered protectors are excluded and will not unlock a restored vault on another machine. Instance bearer secrets and bootstrap tokens cannot be restored; workers must receive newly minted secrets. A lost master password or lost backup passphrase is unrecoverable. See [Vault backup and restore](USAGE.md#vault-and-recovery).
 
 ## Legacy fallback audit remediation
 
@@ -135,4 +139,4 @@ file types, links, broad permissions, malformed records, and existing output
 paths; unsupported private-file verification fails closed. It removes legacy
 token fields and unknown fields and never echoes input diagnostics. Original
 files remain sensitive evidence; this is not erasure or capability revocation.
-See [operator guidance](audit-remediation.md) for retention and rotation steps.
+See [operator guidance](USAGE.md#policy-and-lifecycle) for retention and rotation steps.
