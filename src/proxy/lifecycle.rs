@@ -564,6 +564,9 @@ fn terminate_owned_process(metadata: &ProxyMetadata) -> Result<(), String> {
         return Err("refusing to terminate the current process".to_string());
     }
     if !process_command_looks_wispkey(metadata.pid) {
+        if !process_is_alive(metadata.pid) {
+            return Ok(());
+        }
         return Err(format!(
             "refusing to terminate PID {} because it does not look like WispKey",
             metadata.pid
@@ -576,11 +579,10 @@ fn terminate_owned_process(metadata: &ProxyMetadata) -> Result<(), String> {
 
 #[cfg(unix)]
 fn process_is_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    match signal_process(pid, 0) {
+        Ok(()) => true,
+        Err(error) => error.raw_os_error() == Some(libc::EPERM),
+    }
 }
 
 #[cfg(windows)]
@@ -629,19 +631,39 @@ fn process_command_looks_wispkey(_pid: u32) -> bool {
 }
 
 #[cfg(unix)]
-fn terminate_process(pid: u32) -> Result<(), String> {
-    let _ = Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .status()
-        .map_err(|e| e.to_string())?;
-    std::thread::sleep(Duration::from_millis(300));
-    if process_is_alive(pid) {
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .status()
-            .map_err(|e| e.to_string())?;
+fn signal_process(pid: u32, signal: libc::c_int) -> std::io::Result<()> {
+    let pid = libc::pid_t::try_from(pid)
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid proxy PID")
+        })?;
+    // A validated positive PID targets one process. A zero signal only probes it.
+    if unsafe { libc::kill(pid, signal) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
-    Ok(())
+}
+
+#[cfg(unix)]
+fn terminate_process(pid: u32) -> Result<(), String> {
+    match signal_process(pid, libc::SIGTERM) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    // A stopped child may still have a PID until its parent reaps it.
+    // Only escalate while the PID still belongs to a WispKey process.
+    if !process_is_alive(pid) || !process_command_looks_wispkey(pid) {
+        return Ok(());
+    }
+    match signal_process(pid, libc::SIGKILL) {
+        Ok(()) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[cfg(windows)]
