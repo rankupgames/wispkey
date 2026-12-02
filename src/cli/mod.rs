@@ -55,8 +55,9 @@ pub use backup::{
 pub use cloud::handle_cloud_watch;
 pub use cloud::{
     handle_cloud_download, handle_cloud_login, handle_cloud_logout, handle_cloud_recover,
-    handle_cloud_relay_login, handle_cloud_relay_logout, handle_cloud_relay_pair,
-    handle_cloud_relay_request, handle_cloud_relay_status, handle_cloud_status,
+    handle_cloud_relay_enroll, handle_cloud_relay_invite, handle_cloud_relay_login,
+    handle_cloud_relay_logout, handle_cloud_relay_pair, handle_cloud_relay_request,
+    handle_cloud_relay_revoke_enrollment, handle_cloud_relay_status, handle_cloud_status,
     handle_cloud_transfer,
 };
 pub use credential_sharing::{handle_credential_export, handle_credential_import};

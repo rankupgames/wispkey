@@ -362,6 +362,13 @@ fn read_metadata() -> Option<ProxyMetadata> {
     metadata_from_value(value)
 }
 
+pub(super) fn read_private_metadata() -> Option<ProxyMetadata> {
+    let raw = zeroize::Zeroizing::new(
+        crate::secure_files::read_private_string(&ProxyPaths::new().info, 16 * 1024).ok()?,
+    );
+    metadata_from_value(serde_json::from_str(&raw).ok()?)
+}
+
 fn metadata_from_value(value: Value) -> Option<ProxyMetadata> {
     let pid = u32::try_from(value.get("pid")?.as_u64()?).ok()?;
     let port = u16::try_from(value.get("port")?.as_u64()?).ok()?;

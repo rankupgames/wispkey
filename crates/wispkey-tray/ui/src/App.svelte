@@ -18,6 +18,7 @@
   import "./app.css";
 
   const requestedView = window.__WISPKEY_VIEW;
+  const desktopVersion = window.__WISPKEY_DESKTOP_VERSION;
   const initialView = ({ list: "credentials", add: "add", login: "add", unlock: "unlock", settings: "settings" })[requestedView] || "intake";
   const navigation = $state({ view: initialView });
   const feedback = $state({ message: "", notice: "", mutationNotice: "" });
@@ -332,6 +333,12 @@
     <button class="icon-button" aria-label="Settings" onclick={() => navigate("settings")}><Icon name="settings" /></button>
   </header>
   <section class="content" aria-busy={busy}>
+    {#if view === "settings"}
+      <div class="title-row">
+        <h1>Settings</h1>
+        {#if desktopVersion}<p class="muted">Version {desktopVersion}</p>{/if}
+      </div>
+    {/if}
     {#if view === "update"}
       <h1>Update WispKey {update.version || ""}</h1>
       {#if updateProgress}
@@ -353,7 +360,6 @@
     {:else if !vault}
       <div class="empty"><p>Connecting to vault</p><button onclick={refreshStatus}>Retry</button></div>
     {:else if view === "settings"}
-      <h1>Settings</h1>
       <label class="check"><input type="checkbox" bind:checked={startAtLogin} disabled={!autostartSupported} /><span>Start at login</span></label>
       {#if !autostartSupported}<p class="muted">Start at login is not supported on this platform.</p>{/if}
       {#if unlocked}<button class="text-button" onclick={() => navigate("password")}>Change vault password</button>{/if}

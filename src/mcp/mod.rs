@@ -6,7 +6,7 @@
  *              (wispkey_list, wispkey_get_token, wispkey_proxy_status, wispkey_project_list)
  *              and write tools (wispkey_set, wispkey_delete, wispkey_issue_cert) via JSON-RPC 2.0.
  *              Handles full MCP lifecycle (initialize, ping, tools). Relay mode
- *              (`relay` module) replaces all local tools with one remote request tool.
+ *              (`relay` module) replaces all local tools with remote request tools.
  * Created: 2026-04-07
  * Last Modified: 2026-11-28
  */

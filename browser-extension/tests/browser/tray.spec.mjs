@@ -674,6 +674,20 @@ test("a pending device opens approvals with its actions inline", async ({ page }
   await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
 });
 
+test("the owner can approve a headless device for the displayed project", async ({ page }) => {
+  const enrollment = { ...relayRequests.approvals[0], headless: true, project: "synthetic-project" };
+  await fixture(page, "intake", {
+    status: { ...relayCapable, relay_pending: true },
+    relay: { status: relayReady, approvals: [enrollment] },
+  });
+  const device = page.getByRole("region", { name: "Approve headless device" });
+  await expect(device.getByText("synthetic-project", { exact: true })).toBeVisible();
+  await expect(device.getByText("SYN-0001", { exact: true })).toBeVisible();
+  await device.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).map(call => call.params))
+    .toEqual([{ id: enrollment.id, decision: "allow" }]);
+});
+
 test("relay approvals stay hidden without the capability or an unlocked session", async ({ page }) => {
   await page.clock.install();
   await fixture(page, "settings");

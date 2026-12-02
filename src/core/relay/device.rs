@@ -151,7 +151,17 @@ pub(super) fn requester_proof_message(
     timestamp_ms: u64,
     body: &[u8],
 ) -> Result<String> {
-    if !matches!(action, "create" | "read" | "cancel") {
+    let (verb, enrollment_id) = action
+        .split_once(':')
+        .map_or((action, None), |(verb, id)| (verb, Some(id)));
+    let enrollment_valid = enrollment_id.is_none_or(|id| {
+        uuid::Uuid::parse_str(id).is_ok_and(|uuid| {
+            uuid.get_version_num() == 4
+                && uuid.get_variant() == uuid::Variant::RFC4122
+                && uuid.to_string() == id
+        })
+    });
+    if !matches!(verb, "create" | "read" | "cancel") || !enrollment_valid {
         return Err(rejected("relay proof input invalid"));
     }
     proof_message(

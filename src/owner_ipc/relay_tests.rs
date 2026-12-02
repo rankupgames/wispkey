@@ -19,7 +19,10 @@ fn isolated(name: &str) -> bool {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &format!("owner_ipc::relay::tests::{name}")])
         .env(FLAG, "1")
-        .env("WISPKEY_VAULT_PATH", directory.path())
+        .env(
+            "WISPKEY_VAULT_PATH",
+            directory.path().canonicalize().unwrap(),
+        )
         .env("WISPKEY_PROTECTOR", "file")
         .env("WISPKEY_SESSION_TIMEOUT", "30")
         .output()
@@ -131,6 +134,7 @@ fn delivered_with(keys: &RequesterKeys, request: CloudRequest, sealed: &str) -> 
         request,
         requester_public_key: signing_key,
         sealed_request: URL_SAFE_NO_PAD.decode(sealed).unwrap(),
+        enrollment_project: None,
     }
 }
 
@@ -170,6 +174,104 @@ fn bound_stage(fixture: &Fixture) -> MutexGuard<'static, Stage> {
     let mut stage = stage().unwrap();
     stage.owner = Some(fixture.binding.clone());
     stage
+}
+
+#[test]
+fn named_operation_requires_one_decision_for_the_pinned_target() {
+    if !isolated("named_operation_requires_one_decision_for_the_pinned_target") {
+        return;
+    }
+    let fixture = fixture();
+    let request = cloud_request("operation-000001");
+    let sealed = fixture
+        .keys
+        .seal_request(
+            &fixture.device.encryption_public_key,
+            &context(&fixture.keys, &request),
+            &RelayRequest {
+                project: "default".into(),
+                credential: "restricted-key".into(),
+                action: crate::core::relay::SSH_OPERATION_ACTION.into(),
+                target: "fixture-start".into(),
+            },
+        )
+        .unwrap();
+    let delivered = delivered_with(&fixture.keys, request, &sealed);
+    failed_without_result(fixture.stage(&delivered));
+    let credential = fixture
+        .vault
+        .get_credential_in_project("default", "restricted-key")
+        .unwrap();
+    let catalog = format!(
+        r#"version = 2
+[[operation]]
+id = "fixture-start"
+kind = "ssh-helper"
+project_id = "default"
+credential_id = "{}"
+requester_principal = "relay:{}"
+environment_id = "fixture"
+target_id = "fixture-host"
+expires_at = "2099-01-01T00:00:00Z"
+max_grant_seconds = 60
+max_runtime_seconds = 30
+connect_timeout_seconds = 10
+max_concurrency = 1
+[operation.ssh]
+address = "192.0.2.1"
+port = 22
+account = "fixture"
+host_key_algorithm = "ssh-ed25519"
+host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+helper_path = "/fixture/helper"
+identity_file = "/fixture/identity"
+"#,
+        credential.id,
+        fixture.keys.signing_public_key().unwrap()
+    );
+    let path = crate::operations::runtime::catalog_path();
+    crate::secure_files::write_private(&path, catalog.as_bytes()).unwrap();
+    let opened = fixture
+        .vault
+        .relay_open_request(
+            &context(&fixture.keys, &delivered.request),
+            &sealed,
+            now_ms(),
+        )
+        .unwrap();
+    let view = fixture.vault.relay_inspect(&opened, Utc::now()).unwrap();
+    operation_relay::ApprovedTarget::load(&fixture.vault, &view).unwrap();
+    let Staging::Approval(staged) = fixture.stage(&delivered) else {
+        panic!("the paired operation must require a one-time decision");
+    };
+    let id = staged.request_id.to_string();
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let target = staged.operation.as_ref().unwrap();
+    assert!(
+        fixture
+            .vault
+            .relay_prepare_ssh_operation(&staged.opened, &ledger, target, Utc::now())
+            .is_err()
+    );
+    bound_stage(&fixture).approvals.insert(id.clone(), *staged);
+    assert!(decide_approval(&json!({"id": id, "decision": "allow_24h"})).is_err());
+    std::fs::write(&path, catalog.replace("192.0.2.1", "192.0.2.2")).unwrap();
+    assert!(decide_approval(&json!({"id": id, "decision": "allow"})).is_err());
+    std::fs::write(&path, catalog).unwrap();
+    decide_approval(&json!({"id": id, "decision": "allow"})).unwrap();
+    let staged = stage().unwrap().releases.pop_front().unwrap();
+    let target = staged.operation.as_ref().unwrap();
+    let secret = fixture
+        .vault
+        .relay_prepare_ssh_operation(&staged.opened, &ledger, target, Utc::now())
+        .unwrap();
+    assert!(secret.as_slice() == b"synthetic-relay-secret");
+    assert!(
+        fixture
+            .vault
+            .relay_prepare_ssh_operation(&staged.opened, &ledger, target, Utc::now())
+            .is_err()
+    );
 }
 
 #[test]
@@ -634,7 +736,12 @@ fn device_pairing_stages_code_and_seals_owner_decision() {
                     "synthetic laptop",
                 )
                 .unwrap();
-            let delivered = delivered_with(&keys, request, intent.sealed());
+            let mut delivered = delivered_with(&keys, request, intent.sealed());
+            if client_request_id == "pair-device-0001" {
+                delivered.enrollment_project = Some("different-project".into());
+                failed_without_result(fixture.stage(&delivered));
+                delivered.enrollment_project = Some("default".into());
+            }
             let staging = fixture.stage(&delivered);
             assert!(matches!(staging, Staging::Pairing(_)));
             apply_staging(&mut stage, delivered.request.id, staging);
@@ -658,10 +765,16 @@ fn device_pairing_stages_code_and_seals_owner_decision() {
         .filter(|item| item["tier"] == "device")
         .collect();
     assert_eq!(devices.len(), 2);
-    for (id, (_, intent)) in ids.iter().zip(&intents) {
+    for (index, (id, (_, intent))) in ids.iter().zip(&intents).enumerate() {
         let item = devices.iter().find(|item| item["id"] == *id).unwrap();
         assert_eq!(item["code"], intent.comparison_code());
-        assert_eq!(item["device"], "synthetic laptop · default");
+        assert_eq!(item["headless"], index == 0);
+        if index == 0 {
+            assert_eq!(item["device"], "synthetic laptop");
+            assert_eq!(item["project"], "default");
+        } else {
+            assert_eq!(item["device"], "synthetic laptop · default");
+        }
     }
 
     let error = decide_approval(&json!({ "id": ids[0], "decision": "allow_24h" })).unwrap_err();
@@ -681,6 +794,10 @@ fn device_pairing_stages_code_and_seals_owner_decision() {
         assert!(!stage.pairings.contains_key(&ids[index]));
         let completion = stage.completions.back().unwrap();
         assert_eq!(completion.outcome, outcome);
+        assert_eq!(
+            completion.enrollment_project.as_deref(),
+            (index == 0).then_some("default")
+        );
         let sealed = URL_SAFE_NO_PAD.encode(completion.sealed.as_ref().unwrap());
         let (keys, intent) = &intents[index];
         assert_eq!(keys.open_pair_result(intent, &sealed).unwrap(), result);

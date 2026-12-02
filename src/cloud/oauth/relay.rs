@@ -64,7 +64,7 @@ impl Default for CloudOrigin {
     }
 }
 
-fn relay_api_url() -> CloudResult<String> {
+pub(crate) fn relay_api_url() -> CloudResult<String> {
     let config: CloudOrigin = read_private_json(&config_path(), "cloud_config")?;
     Ok(config.api_url)
 }

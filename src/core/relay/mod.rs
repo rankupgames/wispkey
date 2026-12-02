@@ -32,6 +32,7 @@ pub use envelope::{
 };
 pub(crate) use execute::parse_relay_http_target;
 pub use execute::{PreparedRelayHttp, RelayDeliveryLedger, RelayDestination, RelayHttpMethod};
+pub(crate) const SSH_OPERATION_ACTION: &str = "operation.ssh-helper";
 pub use pairing::{OpenedRelayPairIntent, RelayPairOutcome, RequesterPairIntent};
 pub use transfer::{OpenedRelayTransferIntent, RelayTransferOffer, RequesterTransferIntent};
 

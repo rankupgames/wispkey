@@ -162,6 +162,7 @@ pub(crate) struct RequesterReceipt {
     server_id: Option<uuid::Uuid>,
     unconfirmed_create: Option<Vec<u8>>,
     pairing: Option<RequesterPairIntent>,
+    ssh_operation: bool,
 }
 
 impl std::fmt::Debug for RequesterReceipt {
@@ -252,6 +253,9 @@ pub(crate) struct RequesterFlow<T> {
 impl RequesterFlow<RelayClient> {
     /// Binds the flow to the checked relay sign-in and its requester keys.
     pub(crate) fn load() -> CloudResult<Self> {
+        if let Some((invite, signer)) = super::enrollment::load_enrollment()? {
+            return Ok(Self::for_enrollment(&invite, signer));
+        }
         let credential = relay_credential()?;
         let transport = RelayClient::from_credential(&credential);
         let signer = relay_requester_signer(&credential.api_origin, &credential.account_id)?;
@@ -261,6 +265,18 @@ impl RequesterFlow<RelayClient> {
             api_origin: credential.api_origin,
             account: credential.account_id,
         })
+    }
+
+    pub(super) fn for_enrollment(
+        invite: &super::enrollment::EnrollmentInvite,
+        signer: RequesterSigner,
+    ) -> Self {
+        Self {
+            transport: RelayClient::from_enrollment(invite),
+            signer,
+            api_origin: invite.api_origin.clone(),
+            account: invite.account.clone(),
+        }
     }
 }
 
@@ -273,9 +289,10 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         lifetime: Duration,
     ) -> Result<RequesterReceipt, RequesterError> {
         request
-            .validate_http_input()
+            .validate_delivery_input()
             .map_err(|_| RequesterError::InvalidRequest)?;
-        let (receipt, owner) = self.prepare_receipt(lifetime).await?;
+        let (mut receipt, owner) = self.prepare_receipt(lifetime).await?;
+        receipt.ssh_operation = request.is_ssh_operation();
         let sealed = self
             .signer
             .keys
@@ -342,6 +359,7 @@ impl<T: RequesterTransport> RequesterFlow<T> {
             server_id: None,
             unconfirmed_create: None,
             pairing: None,
+            ssh_operation: false,
         };
         Ok((receipt, owner))
     }
@@ -531,7 +549,12 @@ impl<T: RequesterTransport> RequesterFlow<T> {
                 if opened.outcome() != expected {
                     return Err(RequesterError::ResultMismatch);
                 }
-                if expected == RelayOutcome::Allowed {
+                if expected == RelayOutcome::Allowed && receipt.ssh_operation {
+                    if opened.body() != Some(crate::operations::relay::SUCCESS_BODY) {
+                        return Err(RequesterError::ResultMismatch);
+                    }
+                    None
+                } else if expected == RelayOutcome::Allowed {
                     Some(
                         opened
                             .body()

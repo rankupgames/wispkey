@@ -128,7 +128,7 @@ struct ServeArgs {
     #[arg(long, conflicts_with = "require_identity")]
     no_require_identity: bool,
 
-    /// Remote-only mode: one GET/HEAD HTTPS request API through the paired relay; no local vault
+    /// Remote-only mode: request API through the paired relay; no local vault
     #[arg(long, conflicts_with_all = ["all_projects", "listen", "require_identity", "no_require_identity"])]
     relay: bool,
 }
@@ -1218,6 +1218,25 @@ enum CloudRelayCommands {
     },
     /// Show relay sign-in metadata
     Status,
+    /// Write a private one-use invitation from the owner Mac
+    Invite {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
+    /// Request enrollment from the owner tray without a local browser
+    Enroll {
+        #[arg(long)]
+        invite_file: std::path::PathBuf,
+        #[arg(long)]
+        label: String,
+    },
+    /// Revoke a headless device or unused invite from the owner Mac
+    RevokeEnrollment {
+        #[arg(long)]
+        invite_file: std::path::PathBuf,
+    },
     /// Pair this requester device with the owner tray for one project
     Pair {
         #[arg(long)]
@@ -1342,7 +1361,7 @@ impl From<IntegrateClient> for wispkey::integrate::IntegrateClient {
 enum McpCommands {
     /// Start MCP server (stdio transport)
     Serve {
-        /// Expose only the remote relay request tool through the paired requester
+        /// Expose only remote request tools through the paired relay requester
         #[arg(long)]
         relay: bool,
     },
@@ -2157,6 +2176,15 @@ async fn dispatch_cloud(command: CloudCommands) {
                 cli::handle_cloud_relay_login(requester).await
             }
             CloudRelayCommands::Status => cli::handle_cloud_relay_status(),
+            CloudRelayCommands::Invite { project, output } => {
+                Box::pin(cli::handle_cloud_relay_invite(&project, &output)).await
+            }
+            CloudRelayCommands::Enroll { invite_file, label } => {
+                Box::pin(cli::handle_cloud_relay_enroll(&invite_file, &label)).await
+            }
+            CloudRelayCommands::RevokeEnrollment { invite_file } => {
+                Box::pin(cli::handle_cloud_relay_revoke_enrollment(&invite_file)).await
+            }
             CloudRelayCommands::Pair { project, label } => {
                 cli::handle_cloud_relay_pair(&project, &label).await
             }

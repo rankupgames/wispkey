@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD_NO_PAD;
+use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -136,8 +136,13 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
             .requester_principal
             .strip_prefix("instance:")
             .is_some_and(canonical_uuid);
+        let relay_principal = operation.kind == "ssh-helper"
+            && operation
+                .requester_principal
+                .strip_prefix("relay:")
+                .is_some_and(valid_relay_key);
         if (parsed.version == 1 && !valid_principal(&operation.requester_principal))
-            || (parsed.version == 2 && !instance_principal)
+            || (parsed.version == 2 && !instance_principal && !relay_principal)
         {
             return Err("invalid requester principal");
         }
@@ -265,7 +270,13 @@ fn bounded_ascii(value: &str) -> bool {
         && !value.bytes().any(|byte| byte.is_ascii_control())
 }
 
-fn valid_slug(value: &str) -> bool {
+fn valid_relay_key(value: &str) -> bool {
+    URL_SAFE_NO_PAD
+        .decode(value)
+        .is_ok_and(|key| key.len() == 32 && URL_SAFE_NO_PAD.encode(key) == value)
+}
+
+pub(crate) fn valid_slug(value: &str) -> bool {
     value.len() <= 64
         && value
             .bytes()
@@ -325,13 +336,14 @@ fn valid_account(value: &str) -> bool {
 }
 
 fn valid_helper_path(value: &str) -> bool {
-    valid_absolute_path(value, false)
+    valid_absolute_path(value, false) || (value.ends_with(".exe") && valid_windows_path(value))
 }
 
 fn valid_identity_path(value: &str) -> bool {
-    if valid_absolute_path(value, true) {
-        return true;
-    }
+    valid_absolute_path(value, true) || valid_windows_path(value)
+}
+
+pub(super) fn valid_windows_path(value: &str) -> bool {
     // Windows OpenSSH accepts forward slashes. Reject ambiguous relative,
     // UNC/device, backslash, and alternate-data-stream path forms.
     let bytes = value.as_bytes();

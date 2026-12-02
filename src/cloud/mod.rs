@@ -30,6 +30,10 @@ pub(crate) use requester::{
     RequesterSigner,
 };
 pub use requester::{RequesterIdentity, ensure_relay_requester, relay_requester_identity};
+pub(crate) use requester::{
+    clear_enrollment, create_enrollment_invite, enroll_requester, enrollment_summary,
+    revoke_enrollment,
+};
 pub use sync::{PartitionState, SyncMode, recover_partition};
 
 /// Result alias for cloud operations.

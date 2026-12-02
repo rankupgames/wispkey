@@ -1,11 +1,11 @@
 //! Restricted target-side executor. It is intentionally a separate binary with
 //! fixed production paths and no operation, command, or config CLI arguments.
-#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+#![cfg_attr(not(any(unix, windows)), allow(dead_code, unused_imports))]
 
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -14,12 +14,14 @@ use base64::engine::general_purpose::STANDARD;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use tokio::process::Command;
 use tokio::time::{Instant, timeout_at};
 use zeroize::Zeroizing;
 
+#[cfg(unix)]
 const CONFIG_PATH: &str = "/etc/wispkey/helper.toml";
+#[cfg(unix)]
 const STORE_PATH: &str = "/var/lib/wispkey-helper/attempts.db";
 const MAX_HELLO: usize = 512;
 const MAX_DELIVERY: usize = 96 * 1024;
@@ -86,6 +88,7 @@ fn config_valid(config: &Config) -> bool {
     })
 }
 
+#[cfg(not(windows))]
 fn absolute_program(path: &str) -> bool {
     path.starts_with('/')
         && path.len() <= 255
@@ -97,6 +100,11 @@ fn absolute_program(path: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
         })
+}
+
+#[cfg(windows)]
+fn absolute_program(path: &str) -> bool {
+    path.ends_with(".exe") && super::catalog::valid_windows_path(path)
 }
 
 fn canonical_attempt(id: &str) -> bool {
@@ -215,8 +223,9 @@ async fn emit<W: AsyncWrite + Unpin>(
     .map_err(|_| ())?
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn kill_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
     if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
         // SAFETY: this helper starts the child in its own process group, so -pid is
         // its process group. ESRCH means it has already exited.
@@ -227,7 +236,7 @@ fn kill_group(child: &mut tokio::process::Child) {
     let _ = child.start_kill();
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn run_child<R: AsyncBufRead + Unpin>(
     config: &Config,
     secret: &[u8],
@@ -242,9 +251,22 @@ async fn run_child<R: AsyncBufRead + Unpin>(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .process_group(0);
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    if let Some(directory) = Path::new(&config.program).parent() {
+        command
+            .current_dir(directory)
+            .env("TEMP", directory)
+            .env("TMP", directory);
+    }
+    #[cfg(unix)]
     let Ok(mut child) = command.spawn() else {
+        return ("failed_child", 0, None);
+    };
+    #[cfg(windows)]
+    let Ok((mut child, job)) = windows::Job::spawn(&mut command) else {
         return ("failed_child", 0, None);
     };
     let Some(mut stdin) = child.stdin.take() else {
@@ -268,7 +290,13 @@ async fn run_child<R: AsyncBufRead + Unpin>(
     tokio::select! {
         result = child.wait() => match result {
             Ok(status) => match status.code() {
-                Some(0) => ("succeeded", 1, Some(0)),
+                Some(0) => {
+                    #[cfg(windows)]
+                    if job.keep_running().is_err() {
+                        return ("outcome_unknown", 0, None);
+                    }
+                    ("succeeded", 1, Some(0))
+                }
                 Some(code @ 1..=255) => ("failed_child", 0, Some(code)),
                 _ => ("outcome_unknown", 0, None),
             },
@@ -289,7 +317,7 @@ async fn run_child<R: AsyncBufRead + Unpin>(
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 async fn run_child<R: AsyncBufRead + Unpin>(
     _config: &Config,
     _secret: &[u8],
@@ -485,20 +513,31 @@ pub async fn run() -> i32 {
         )
         .await
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let Ok((config, store)) = windows::production_config() else {
+            return 1;
+        };
+        run_with(&config, &store, tokio::io::stdin(), tokio::io::stdout()).await
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         1
     }
 }
 
+#[cfg(windows)]
+#[path = "helper_windows.rs"]
+mod windows;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     const CHANNEL_CANARY: &str = "synthetic-helper-channel-canary";
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn synthetic_output_representations(input: &[u8]) -> Vec<String> {
         let text = String::from_utf8(input.to_vec()).unwrap();
         vec![
@@ -511,27 +550,62 @@ mod tests {
         ]
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     #[ignore = "launched only by stdin_only_child_keeps_canaries_out_of_output_and_store"]
     fn channel_probe_child() {
         use std::io::{Read, Write};
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::JobObjects::{
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectExtendedLimitInformation, QueryInformationJobObject,
+            };
+
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a null handle queries the calling process's job. The
+            // output buffer is valid for the extended information class.
+            let queried = unsafe {
+                QueryInformationJobObject(
+                    std::ptr::null_mut(),
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::from_mut(&mut limits).cast(),
+                    std::mem::size_of_val(&limits) as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(queried, 0, "the fixed child must start inside a job");
+            assert_ne!(
+                limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                0,
+                "the job must already enforce cleanup before the child reads stdin"
+            );
+        }
         assert!(std::env::args_os().all(|arg| !arg.to_string_lossy().contains(CHANNEL_CANARY)));
         for (key, value) in std::env::vars_os() {
             // CoreFoundation initializes its own encoding metadata on macOS,
             // even when exec receives an empty environment. No inherited
             // application variables or credential bytes are allowed.
             assert!(!value.to_string_lossy().contains(CHANNEL_CANARY));
+            #[cfg(windows)]
             assert!(
-                cfg!(target_os = "macos") && key == "__CF_USER_TEXT_ENCODING",
-                "unexpected child environment entry"
+                ["TEMP", "TMP", "SYSTEMROOT"]
+                    .iter()
+                    .any(|name| key.to_string_lossy().eq_ignore_ascii_case(name))
             );
-            assert!(
-                value
-                    .to_string_lossy()
-                    .chars()
-                    .all(|c| c.is_ascii_hexdigit() || c == 'x' || c == ':')
-            );
+            #[cfg(unix)]
+            {
+                assert!(
+                    cfg!(target_os = "macos") && key == "__CF_USER_TEXT_ENCODING",
+                    "unexpected child environment entry"
+                );
+                assert!(
+                    value
+                        .to_string_lossy()
+                        .chars()
+                        .all(|c| c.is_ascii_hexdigit() || c == 'x' || c == ':')
+                );
+            }
         }
         let mut input = Vec::new();
         std::io::stdin().read_to_end(&mut input).unwrap();
@@ -557,22 +631,31 @@ mod tests {
         std::process::exit(42);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn stdin_only_child_keeps_canaries_out_of_output_and_store() {
-        let (dir, mut config, store) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("attempts.db");
+        Connection::open(&store).unwrap();
         // Jenkins build paths can contain characters the fixed-program policy rejects.
         // Keep the executable's compiled canary separate from the output/store fixture.
         let probe_dir = tempfile::tempdir().unwrap();
-        let probe_program = probe_dir.path().join("channel-probe");
+        let probe_program = probe_dir.path().join(if cfg!(windows) {
+            "channel-probe.exe"
+        } else {
+            "channel-probe"
+        });
         std::fs::copy(std::env::current_exe().unwrap(), &probe_program).unwrap();
-        config.program = probe_program.to_str().unwrap().to_owned();
-        config.args = vec![
-            "--exact".into(),
-            "operations::helper::tests::channel_probe_child".into(),
-            "--ignored".into(),
-            "--nocapture".into(),
-        ];
+        let config = Config {
+            version: 1,
+            program: probe_program.to_str().unwrap().replace('\\', "/"),
+            args: vec![
+                "--exact".into(),
+                "operations::helper::tests::channel_probe_child".into(),
+                "--ignored".into(),
+                "--nocapture".into(),
+            ],
+        };
         assert!(config_valid(&config));
         let id = uuid::Uuid::new_v4().to_string();
         let (caller, helper) = tokio::io::duplex(4096);
@@ -605,6 +688,7 @@ mod tests {
         // argv and environment-isolation assertions actually ran successfully.
         assert_eq!(completion["exit_code"], 42);
         assert_eq!(completion["outcome"], "failed_child");
+        assert!(attempt_exists(&store, &id));
         for forbidden in synthetic_output_representations(CHANNEL_CANARY.as_bytes()) {
             assert!(!ready.contains(&forbidden) && !output.contains(&forbidden));
             for entry in std::fs::read_dir(dir.path()).unwrap() {
@@ -658,7 +742,7 @@ mod tests {
         (dir, config, store)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn hello(id: &str, duration_ms: u64) -> String {
         format!(
             "{{\"version\":1,\"attempt_id\":\"{id}\",\"phase\":\"hello\",\"remaining_ms\":{duration_ms},\"deadline_unix_ms\":{}}}\n",
