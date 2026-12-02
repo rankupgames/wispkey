@@ -1,5 +1,16 @@
 # Changes
 
+## 0.8.4
+
+- The tray shows the installed version in Settings. When a newer desktop release
+  is available, the header update icon downloads and verifies the bundle before
+  you choose **Install and restart**.
+- Headless devices can enroll in one project through Cloud Relay. The owner
+  approves the device in the tray. The requester can enroll without a browser.
+- Paired requesters can submit named SSH helper operations through the loopback
+  proxy. The owner approves each operation once, and the fixed destination
+  process receives the credential on stdin.
+
 ## 0.8.2
 
 - Restricted credentials now follow the routine release rules while the vault
