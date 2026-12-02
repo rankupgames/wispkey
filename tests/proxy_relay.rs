@@ -117,6 +117,21 @@ fn relay_proxy_rejects_invalid_input_and_other_routes() {
         assert_eq!(body["error"], code, "{input}");
     }
 
+    for (input, code) in [
+        (
+            r#"{"project":"p","credential":"c","operation":"a /bin/sh"}"#,
+            "request_invalid",
+        ),
+        (
+            r#"{"project":"p","credential":"c","operation":"start","command":"anything"}"#,
+            "arguments_invalid",
+        ),
+    ] {
+        let (status, body) = send(port, "POST", "/api/relay/operation", &headers, input);
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], code);
+    }
+
     let oversized = format!(r#"{{"project":"{}"}}"#, "a".repeat(4096));
     let (status, body) = send(port, "POST", "/api/relay/http", &headers, &oversized);
     assert_eq!(status, 413);

@@ -20,6 +20,7 @@ async function fixture(page, view = "intake", options = {}) {
       window.__wispkeyResolve(reply.id, reply.response);
     };
     window.fixtureRelay = options.relay || {};
+    window.fixtureUpdate = options.update || { phase: "current", version: null };
     window.fixtureState = {
       initialized: options.initialized !== false,
       session_active: !["unlock"].includes(view),
@@ -35,6 +36,12 @@ async function fixture(page, view = "intake", options = {}) {
       if (method === "clipboard_import" && options.bareClipboard && !request.params.name) error = { code: "clipboard_name_required", message: "Name required" };
       else if (method === options.failMethod) error = { code: "refused", message: "Synthetic owner refusal" };
       else if (method === "status") result = { ...window.fixtureState };
+      else if (method === "update_status") result = { ...window.fixtureUpdate };
+      else if (method === "update_download") {
+        window.fixtureUpdate.phase = "downloading";
+        result = { started: true };
+      }
+      else if (method === "update_install") result = { started: true };
       else if (method === "unlock" || method === "initialize") {
         window.fixtureState.initialized = true;
         window.fixtureState.session_active = true;
@@ -605,13 +612,41 @@ test("locked settings hide the vault password change", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Change vault password", exact: true })).toHaveCount(0);
 });
 
-test("locked Settings opens main build downloads without a vault action", async ({ page }) => {
+test("the header only shows an update for a newer desktop release", async ({ page }) => {
   await fixture(page, "settings", { status: { session_active: false } });
-  await page.getByRole("button", { name: "Download main builds" }).click();
-  const requests = await page.evaluate(() =>
-    window.calls.filter(({ method }) => method === "open_update_downloads"));
-  expect(requests).toHaveLength(1);
-  expect(requests[0].params).toEqual({});
+  await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /WispKey update/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Download main builds" })).toHaveCount(0);
+});
+
+test("a locked tray downloads, verifies and installs a desktop release", async ({ page }) => {
+  await page.clock.install();
+  await fixture(page, "unlock", { update: { phase: "available", version: "0.8.3" } });
+  await page.getByRole("button", { name: "WispKey update 0.8.3" }).click();
+  await expect(page.getByRole("progressbar", { name: "Downloading the desktop bundle" })).toBeVisible();
+  expect((await operations(page, "update_download")).map((call) => call.params)).toEqual([{}]);
+  await page.evaluate(() => { window.fixtureUpdate.phase = "verifying"; });
+  await page.clock.runFor(2100);
+  await expect(page.getByRole("progressbar", { name: "Verifying the published bundle" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Install and restart" })).toHaveCount(0);
+  await page.evaluate(() => { window.fixtureUpdate.phase = "ready"; });
+  await page.clock.runFor(2100);
+  await page.getByRole("button", { name: "Install and restart" }).click();
+  await expect(page.getByRole("progressbar", { name: "Installing and restarting WispKey" })).toBeVisible();
+  expect((await operations(page, "update_install")).map((call) => call.params)).toEqual([{}]);
+  expect(await operations(page, "unlock")).toHaveLength(0);
+});
+
+test("a failed release verification offers a retry without accepting installation", async ({ page }) => {
+  await fixture(page, "unlock", { update: {
+    phase: "failed", version: "0.8.3", error: "Update checksum verification failed",
+  } });
+  await page.getByRole("button", { name: "WispKey update 0.8.3" }).click();
+  await expect(page.getByRole("alert")).toHaveText("Update checksum verification failed");
+  await expect(page.getByRole("button", { name: "Install and restart" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Retry download" }).click();
+  await expect(page.getByRole("progressbar", { name: "Downloading the desktop bundle" })).toBeVisible();
+  expect(await operations(page, "update_install")).toHaveLength(0);
 });
 
 const relayCapable = { capabilities: ["relay"] };
@@ -637,6 +672,20 @@ test("a pending device opens approvals with its actions inline", async ({ page }
   await expect(device.getByRole("button")).toHaveText(["Back", "Deny", "Approve"]);
   await device.getByRole("button", { name: "Back", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
+});
+
+test("the owner can approve a headless device for the displayed project", async ({ page }) => {
+  const enrollment = { ...relayRequests.approvals[0], headless: true, project: "synthetic-project" };
+  await fixture(page, "intake", {
+    status: { ...relayCapable, relay_pending: true },
+    relay: { status: relayReady, approvals: [enrollment] },
+  });
+  const device = page.getByRole("region", { name: "Approve headless device" });
+  await expect(device.getByText("synthetic-project", { exact: true })).toBeVisible();
+  await expect(device.getByText("SYN-0001", { exact: true })).toBeVisible();
+  await device.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).map(call => call.params))
+    .toEqual([{ id: enrollment.id, decision: "allow" }]);
 });
 
 test("relay approvals stay hidden without the capability or an unlocked session", async ({ page }) => {

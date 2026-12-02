@@ -166,6 +166,7 @@ pub(crate) struct DeliveredRequest {
     pub request: RelayRequest,
     pub requester_public_key: [u8; 32],
     pub sealed_request: Vec<u8>,
+    pub enrollment_project: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +217,7 @@ struct DeliveredWire {
     request: RequestWire,
     requester_public_key: String,
     sealed_request: String,
+    enrollment_project: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -270,6 +272,22 @@ struct OutcomeBody {
     expected_revision: u64,
     state: Outcome,
     sealed_result: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enrollment_project: Option<String>,
+}
+
+pub(crate) struct CompletionPayload<'a> {
+    pub sealed: Option<&'a [u8]>,
+    pub enrollment_project: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EnrollmentInviteResponse {
+    pub id: String,
+    pub generation: u64,
+    pub project: String,
+    pub expires_at: u64,
 }
 
 #[derive(Serialize)]
@@ -305,6 +323,10 @@ enum RelayAuthSource {
     Local {
         generation: String,
     },
+    Enrollment {
+        id: String,
+        owner: super::requester::EnrollmentOwner,
+    },
     #[cfg(test)]
     Fixture(Zeroizing<String>),
 }
@@ -315,6 +337,19 @@ pub(crate) static TEST_CLIENT: std::sync::OnceLock<fn() -> RelayClient> =
     std::sync::OnceLock::new();
 
 impl RelayClient {
+    pub(crate) fn from_enrollment(invite: &super::requester::EnrollmentInvite) -> Self {
+        Self {
+            http: CloudClient::new(CloudConfig::default()).http_client,
+            origin: invite.api_origin.clone(),
+            account: invite.account.clone(),
+            auth: RelayAuthSource::Enrollment {
+                id: invite.id.clone(),
+                owner: invite.owner.clone(),
+            },
+            last_inbox_proof: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// Load the relay grant. It fails closed when sign-in is missing, expired or rebound.
     pub(crate) fn load() -> CloudResult<Self> {
         #[cfg(test)]
@@ -375,6 +410,9 @@ impl RelayClient {
                 }
                 Ok(credential.token)
             }
+            RelayAuthSource::Enrollment { .. } => {
+                Err(RelayError::InvalidInput("owner_sign_in_required"))
+            }
             #[cfg(test)]
             RelayAuthSource::Fixture(token) => Ok(token.clone()),
         }
@@ -388,10 +426,67 @@ impl RelayClient {
         if wire.account != self.account {
             return Err(RelayError::InvalidResponse("account_mismatch"));
         }
+        let owner = wire.owner.map(owner_from_wire).transpose()?;
+        if let RelayAuthSource::Enrollment {
+            owner: expected, ..
+        } = &self.auth
+            && owner.as_ref().is_none_or(|owner| !expected.matches(owner))
+        {
+            return Err(RelayError::InvalidResponse("enrollment_owner_changed"));
+        }
         Ok(OwnerLookup {
             account: wire.account,
-            owner: wire.owner.map(owner_from_wire).transpose()?,
+            owner,
         })
+    }
+
+    pub(crate) async fn invite_requester(
+        &self,
+        id: uuid::Uuid,
+        generation: u64,
+        project: &str,
+        signer: &dyn RelaySigner,
+    ) -> Result<EnrollmentInviteResponse, RelayError> {
+        let id = id.hyphenated().to_string();
+        let body = json_bytes(
+            &serde_json::json!({ "id": id, "generation": generation, "project": project }),
+        )?;
+        let proofs = [owner_proof("invite", "Signature", signer)];
+        let (_, response) = self
+            .send(
+                reqwest::Method::POST,
+                "/api/v1/relay/enrollment",
+                Some(body),
+                &proofs,
+                true,
+            )
+            .await?;
+        let invite: EnrollmentInviteResponse = confirmed_write(parse(response))?;
+        if invite.id != id
+            || invite.generation != generation
+            || invite.project != project
+            || invite.expires_at <= now_ms()
+            || invite.expires_at > now_ms() + 660_000
+        {
+            return Err(RelayError::Unconfirmed);
+        }
+        Ok(invite)
+    }
+
+    pub(crate) async fn revoke_enrollment(
+        &self,
+        id: &str,
+        signer: &dyn RelaySigner,
+    ) -> Result<(), RelayError> {
+        let proofs = [owner_proof("revoke-enrollment", "Signature", signer)];
+        let path = format!("/api/v1/relay/enrollment/{id}");
+        let (_, data) = self
+            .send(reqwest::Method::DELETE, &path, None, &proofs, true)
+            .await?;
+        if data.get("revoked").and_then(serde_json::Value::as_bool) != Some(true) {
+            return Err(RelayError::Unconfirmed);
+        }
+        Ok(())
     }
 
     /// First claim. The new key signs; replaying the same claim returns `Replayed`.
@@ -602,6 +697,7 @@ impl RelayClient {
                             &delivered.sealed_request,
                             SEALED_REQUEST_MAX_BYTES,
                         )?,
+                        enrollment_project: delivered.enrollment_project,
                     })
                 })
                 .collect::<Result<_, _>>(),
@@ -619,15 +715,16 @@ impl RelayClient {
         generation: u64,
         expected_revision: u64,
         outcome: Outcome,
-        sealed_result: Option<&[u8]>,
+        payload: CompletionPayload<'_>,
         signer: &dyn RelaySigner,
     ) -> Result<RelayRequest, RelayError> {
         positive(generation)?;
         positive(expected_revision).map_err(|_| RelayError::InvalidInput("expected_revision"))?;
-        if matches!(outcome, Outcome::Released | Outcome::Denied) != sealed_result.is_some() {
+        if matches!(outcome, Outcome::Released | Outcome::Denied) != payload.sealed.is_some() {
             return Err(RelayError::InvalidInput("outcome_result_mismatch"));
         }
-        let wire_result = sealed_result
+        let wire_result = payload
+            .sealed
             .map(|bytes| envelope_to_wire(bytes, SEALED_RESULT_MAX_BYTES))
             .transpose()?;
         let body = json_bytes(&OutcomeBody {
@@ -635,6 +732,7 @@ impl RelayClient {
             expected_revision,
             state: outcome,
             sealed_result: wire_result,
+            enrollment_project: payload.enrollment_project.map(str::to_owned),
         })?;
         let proofs = [owner_proof("outcome", "Signature", signer)];
         let path = format!("/api/v1/relay/requests/{}/outcome", id.hyphenated());
@@ -650,7 +748,7 @@ impl RelayClient {
         if request.owner_generation != generation
             || request.revision != expected_revision + 1
             || request.state != expected_state
-            || request.sealed_result.as_deref() != sealed_result
+            || request.sealed_result.as_deref() != payload.sealed
         {
             return Err(RelayError::Unconfirmed);
         }
@@ -765,16 +863,29 @@ impl RelayClient {
     ) -> Result<(u16, serde_json::Value), RelayError> {
         let raw = body.as_deref().unwrap_or_default();
         let timestamp = timestamp.to_string();
-        let token = self.access_token()?;
-        let mut request = self
+        let request = self
             .http
-            .request(method.clone(), format!("{}{path}", self.origin))
-            .bearer_auth(token.as_str());
+            .request(method.clone(), format!("{}{path}", self.origin));
+        let mut request = match &self.auth {
+            RelayAuthSource::Enrollment { id, .. } => {
+                let mut credential = reqwest::header::HeaderValue::from_str(id)
+                    .map_err(|_| RelayError::InvalidInput("invalid_enrollment"))?;
+                credential.set_sensitive(true);
+                request.header("X-WispKey-Enrollment", credential)
+            }
+            _ => request.bearer_auth(self.access_token()?.as_str()),
+        };
         let mut timestamp_prefix = None;
         for proof in proofs {
+            let action = match &self.auth {
+                RelayAuthSource::Enrollment { id, .. } if proof.version == REQUESTER_PROOF => {
+                    std::borrow::Cow::Owned(format!("{}:{id}", proof.action))
+                }
+                _ => std::borrow::Cow::Borrowed(proof.action),
+            };
             let message = proof_message(
                 proof.version,
-                proof.action,
+                &action,
                 method.as_str(),
                 path,
                 &self.account,
@@ -949,7 +1060,7 @@ fn error_code(code: &str) -> bool {
         && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)

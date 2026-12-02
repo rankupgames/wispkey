@@ -182,7 +182,11 @@ pub(super) fn prepare_popout(
     let ipc_proxy = proxy.clone();
     let drop_proxy = proxy.clone();
     let html = UI_HTML.replace("\"WISPKEY_INITIAL_VIEW\"", "\"intake\"");
-    let builder = WebViewBuilder::new();
+    let version_script = format!(
+        "window.__WISPKEY_DESKTOP_VERSION = {};",
+        json!(env!("CARGO_PKG_VERSION"))
+    );
+    let builder = WebViewBuilder::new().with_initialization_script(&version_script);
     #[cfg(target_os = "macos")]
     let builder = {
         let ready_proxy = proxy.clone();

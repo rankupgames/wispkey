@@ -852,20 +852,41 @@ fn relay_tool_body(response: &Value) -> Value {
 }
 
 #[test]
-fn relay_mode_lists_only_the_relay_request_tool() {
+fn relay_mode_lists_only_remote_request_tools() {
     let dir = tempfile::tempdir().unwrap();
     let response = call_relay_mcp(
         dir.path(),
         serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
     );
     let tools = response["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 1);
+    assert_eq!(tools.len(), 2);
     assert_eq!(tools[0]["name"], "wispkey_relay_http_request");
     let schema = &tools[0]["inputSchema"];
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(
         schema["properties"]["method"]["enum"],
         serde_json::json!(["GET", "HEAD"])
+    );
+    assert_eq!(tools[1]["name"], "wispkey_relay_operation_request");
+    assert_eq!(tools[1]["inputSchema"]["additionalProperties"], false);
+    assert!(!dir.path().join("vault.db").exists());
+}
+
+#[test]
+fn relay_operation_requires_the_running_relay_proxy() {
+    let dir = tempfile::tempdir().unwrap();
+    let response = call_relay_mcp(
+        dir.path(),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "wispkey_relay_operation_request", "arguments": {
+                "project": "fixture", "credential": "fixture-seed", "operation": "fixture-start"
+            }}
+        }),
+    );
+    assert_eq!(
+        relay_tool_body(&response)["error"],
+        "relay_proxy_unavailable"
     );
     assert!(!dir.path().join("vault.db").exists());
 }

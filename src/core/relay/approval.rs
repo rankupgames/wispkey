@@ -1,13 +1,9 @@
 //! Vault-local relay approval records. A pairing binds one requester signing
 //! key to its reply key, the Cloud account, the owner generation and one
-//! project. Decisions follow the credential access ring:
-//!
-//! - Routine: allowed for a paired requester.
-//! - Restricted: pending until the owner allows the exact request once, or
-//!   allows a window of at most 24 h for the same pairing, credential
-//!   revision, action and target. A live window allows later requests.
-//! - The owner can verify the critical passphrase once for a 24-hour window
-//!   for eligible requests during the same unlocked owner session.
+//! project. HTTP reads with a noncritical credential can proceed immediately.
+//! Critical reads require the owner passphrase or a live daily approval for
+//! the same owner session. Named operations require a noncritical credential
+//! and an explicit owner decision for each request.
 //!
 //! A pending decision row binds the request digest. Only a pending row can
 //! change, and only to a final outcome. Unknown, revoked, mismatched, expired
@@ -100,6 +96,8 @@ pub struct RelayPairing {
 pub enum RelayResolution<'a> {
     /// Critical only: allows this exact request.
     AllowCritical { passphrase: &'a str },
+    /// Allows one named operation with a noncritical credential.
+    AllowOperation,
     /// Denies this exact request.
     Deny,
 }
@@ -190,11 +188,12 @@ pub(super) struct ActivePairing {
     label: String,
 }
 
-struct StoredDecision {
-    digest: String,
-    outcome: String,
-    credential_id: Option<String>,
-    revision: Option<String>,
+pub(super) struct StoredDecision {
+    pub(super) digest: String,
+    pub(super) outcome: String,
+    pub(super) credential_id: Option<String>,
+    pub(super) revision: Option<String>,
+    pub(super) decided_at: String,
 }
 
 pub(super) struct CredentialScope {
@@ -388,9 +387,9 @@ impl Vault {
         Ok(())
     }
 
-    /// Decides an opened request. Noncritical requests and requests inside a
-    /// daily approval are final at once. Other critical requests stay pending
-    /// until `relay_resolve`. The same pending request
+    /// Decides an opened request. Eligible HTTP reads are final at once.
+    /// Named operations and critical reads outside a daily approval need an
+    /// explicit decision. The same pending request
     /// may be authorized again; a final request id, or the same id with other
     /// signed fields, is rejected as a replay.
     pub fn relay_authorize(
@@ -624,6 +623,11 @@ impl Vault {
                 return Err(rejected("relay credential changed"));
             }
             match (resolution, scope.ring) {
+                (RelayResolution::AllowOperation, AccessRing::Routine | AccessRing::Restricted)
+                    if opened.request().is_ssh_operation() =>
+                {
+                    decision(RelayOutcome::Allowed, "owner approved operation")
+                }
                 (RelayResolution::AllowCritical { .. }, AccessRing::Critical) => {
                     decision(RelayOutcome::Allowed, "critical passphrase verified")
                 }
@@ -767,7 +771,7 @@ impl Vault {
             .optional()?)
     }
 
-    fn relay_stored_decision(
+    pub(super) fn relay_stored_decision(
         &self,
         pairing_id: &str,
         client_request_id: &str,
@@ -775,7 +779,7 @@ impl Vault {
         Ok(self
             .db
             .query_row(
-                "SELECT request_digest, outcome, credential_id, credential_revision
+                "SELECT request_digest, outcome, credential_id, credential_revision, decided_at
                  FROM relay_decisions WHERE pairing_id=?1 AND client_request_id=?2",
                 params![pairing_id, client_request_id],
                 |row| {
@@ -784,6 +788,7 @@ impl Vault {
                         outcome: row.get(1)?,
                         credential_id: row.get(2)?,
                         revision: row.get(3)?,
+                        decided_at: row.get(4)?,
                     })
                 },
             )
@@ -922,12 +927,19 @@ impl Vault {
             Ok(scope) => scope,
             Err(reason) => return Ok((decision(RelayOutcome::Denied, reason), None)),
         };
-        let result = match scope.ring {
-            AccessRing::Routine | AccessRing::Restricted => {
+        let result = match (opened.request().is_ssh_operation(), scope.ring) {
+            (true, AccessRing::Critical) => decision(
+                RelayOutcome::Denied,
+                "operation requires noncritical credential",
+            ),
+            (true, _) => decision(RelayOutcome::NeedsApproval, "operation needs approval"),
+            (false, AccessRing::Routine | AccessRing::Restricted) => {
                 decision(RelayOutcome::Allowed, "noncritical")
             }
-            AccessRing::Critical if daily => decision(RelayOutcome::Allowed, DAILY_APPROVAL_REASON),
-            AccessRing::Critical => {
+            (false, AccessRing::Critical) if daily => {
+                decision(RelayOutcome::Allowed, DAILY_APPROVAL_REASON)
+            }
+            (false, AccessRing::Critical) => {
                 decision(RelayOutcome::NeedsApproval, "critical needs passphrase")
             }
         };

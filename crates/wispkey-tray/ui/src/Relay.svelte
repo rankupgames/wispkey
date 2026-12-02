@@ -1,6 +1,6 @@
 <script>
   let { relay, busy, navigate } = $props();
-  const titles = { device: "Approve device", critical: "Critical request" };
+  const titles = { device: "Approve device", critical: "Critical request", operation: "Operation request" };
   const backInline = $derived(relay.approvals.length === 1 &&
     relay.approvals[0].tier === "device" && !relay.unavailable.length);
 </script>
@@ -50,11 +50,13 @@
     <p role="status">Daily approval ends at {new Date(relay.approvalDayExpiresAt).toLocaleString()}.</p>
   {/if}
   {#each relay.approvals as item (item.id)}
-    <section class="relay-card" aria-label={titles[item.tier]}>
-      <h1>{titles[item.tier]}</h1>
+    <section class="relay-card" aria-label={item.headless ? "Approve headless device" : titles[item.tier]}>
+      <h1>{item.headless ? "Approve headless device" : titles[item.tier]}</h1>
       {#if item.tier === "device"}
-        {@render metadata([["Device", item.device], ["Device code", item.code, true]])}
-        <p class="muted">Match this code on the device before approving.</p>
+        {@render metadata(item.headless
+          ? [["Device", item.device], ["Project", item.project], ["Device code", item.code, true]]
+          : [["Device", item.device], ["Device code", item.code, true]])}
+        <p class="muted">{item.headless ? "Match this code with the agent before approving." : "Match this code on the device before approving."}</p>
       {:else}
         {@render metadata([["Credential", item.credential], ["Agent", `${item.agent} · ${item.device}`], ["Action", item.action], ["Destination", item.destination, true]])}
       {/if}

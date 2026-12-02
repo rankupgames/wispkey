@@ -58,6 +58,8 @@ header { display: flex; align-items: center; gap: 8px; height: 56px; flex-shrink
 .spacer, .grow { flex: 1; min-width: 0; }
 .icon-button { width: 32px; height: 32px; min-height: 32px; flex-shrink: 0; padding: 0; background: transparent; border-color: transparent; color: var(--muted); }
 .icon-button:hover:not(:disabled) { background: var(--raised); color: var(--ink); }
+.icon-button.update-button { color: var(--accent); }
+.update-progress { width: 100%; height: 6px; accent-color: var(--accent); }
 .lock-control { height: 32px; min-height: 32px; padding: 0 10px 0 8px; color: var(--muted); font-size: 12px; font-weight: 600; border-color: transparent; background: transparent; }
 .lock-control.unlocked { color: var(--ink); }
 .lock-control.unlocked svg { color: var(--focus); }

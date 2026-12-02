@@ -217,7 +217,14 @@ fn relay_requester_signer(api_origin: &str, account_id: &str) -> CloudResult<Req
     RequesterSigner::from_keys(keys).map_err(|_| store_error("relay_requester_key_invalid"))
 }
 
+mod enrollment;
 mod flow;
+
+pub(crate) use enrollment::{EnrollmentInvite, EnrollmentOwner};
+pub(crate) use enrollment::{
+    clear_enrollment, create_enrollment_invite, enroll_requester, enrollment_summary,
+    revoke_enrollment,
+};
 
 pub(crate) use flow::{
     RequesterCallback, RequesterError, RequesterFlow, RequesterOutcome, RequesterReceipt,

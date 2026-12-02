@@ -224,7 +224,47 @@ pub async fn handle_cloud_relay_login(requester: bool) {
 pub fn handle_cloud_relay_status() {
     let status = exit_on_cloud_error(cloud::relay_status());
     let identity = exit_on_cloud_error(cloud::relay_requester_identity());
+    if let Some(project) = exit_on_cloud_error(cloud::enrollment_summary()) {
+        if json_output() {
+            let mut output = serde_json::to_value(&status).expect("relay status serializes");
+            output["requester"] = serde_json::to_value(&identity).expect("identity serializes");
+            output["headless_enrollment_project"] = serde_json::Value::String(project);
+            print_json(output);
+        } else {
+            print_relay_status(&status, identity.as_ref());
+            println!("Headless enrollment saved for project: {project}");
+        }
+        return;
+    }
     print_relay_status(&status, identity.as_ref());
+}
+
+pub async fn handle_cloud_relay_invite(project: &str, output: &std::path::Path) {
+    let expires_at = exit_on_cloud_error(cloud::create_enrollment_invite(project, output).await);
+    if json_output() {
+        print_json(serde_json::json!({ "project": project, "expires_at_ms": expires_at }));
+    } else {
+        println!("Private enrollment invite written. It expires in ten minutes.");
+    }
+}
+
+pub async fn handle_cloud_relay_enroll(invite_file: &std::path::Path, label: &str) {
+    exit_on_cloud_error(cloud::enroll_requester(invite_file, label).await);
+    if json_output() {
+        print_json(serde_json::json!({ "enrolled": true }));
+    } else {
+        println!("The owner approved enrollment for this device.");
+    }
+}
+
+/// Revokes the owner's invite and the requester grant it issued.
+pub async fn handle_cloud_relay_revoke_enrollment(invite_file: &std::path::Path) {
+    exit_on_cloud_error(cloud::revoke_enrollment(invite_file).await);
+    if json_output() {
+        print_json(serde_json::json!({ "revoked": true }));
+    } else {
+        println!("Headless enrollment revoked.");
+    }
 }
 
 /// Requests approval for this requester identity to use one project.
@@ -311,11 +351,19 @@ fn print_requester_outcome(id: uuid::Uuid, callback: &cloud::RequesterCallback, 
 
 /// Clears the local relay grant first; sync sign-in stays unchanged.
 pub async fn handle_cloud_relay_logout() {
+    let removed_enrollment = exit_on_cloud_error(cloud::clear_enrollment());
     match relay_client().relay_logout().await {
         Ok(report) => {
             if json_output() {
-                print_json(serde_json::to_value(&report).expect("logout report serializes"));
+                let mut output = serde_json::to_value(&report).expect("logout report serializes");
+                if removed_enrollment {
+                    output["local_headless_enrollment_removed"] = serde_json::Value::Bool(true);
+                }
+                print_json(output);
             } else {
+                if removed_enrollment {
+                    println!("Local headless enrollment removed.");
+                }
                 println!("{}", report.warning);
                 println!("Remote revocation: {}", report.remote_revocation);
                 if let Some(expires_at) = report.may_remain_valid_until {

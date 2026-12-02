@@ -42,7 +42,8 @@ use tokens::{
     revalidate_tokens_before_forward,
 };
 
-pub use requester::{RELAY_HTTP_PATH, RELAY_MODE, start_relay_proxy};
+pub use requester::{RELAY_HTTP_PATH, RELAY_MODE, RELAY_OPERATION_PATH, start_relay_proxy};
+pub(crate) use requester::{RelayOperationInput, request_operation as request_relay_operation};
 pub(crate) use tokens::prove_synthetic_token_substitution;
 use transport::{BoundTransport, IdentityRequirement, ListenConfig, ListenSpec, ListenerMetadata};
 

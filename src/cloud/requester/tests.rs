@@ -185,7 +185,13 @@ fn signer_signs_only_canonical_requester_proofs() {
     assert_eq!(signer.public_key(), public_key);
 
     let body_hash = sha256_hex(br#"{"x":1}"#);
-    for action in ["create", "read", "cancel"] {
+    let enrollment = "abcdef12-3456-4789-abcd-ef1234567890";
+    let enrolled_actions =
+        ["create", "read", "cancel"].map(|action| format!("{action}:{enrollment}"));
+    for action in ["create", "read", "cancel"]
+        .into_iter()
+        .chain(enrolled_actions.iter().map(String::as_str))
+    {
         let message = proof("wispkey-requester-v1", action, "1700000000000", &body_hash);
         let signature = signer.sign(&message).unwrap();
         ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
@@ -226,6 +232,16 @@ fn signer_signs_only_canonical_requester_proofs() {
         Vec::new(),
     ];
     for message in rejected {
+        assert!(matches!(signer.sign(&message), Err(RelayError::Signer)));
+    }
+    for action in [
+        format!("approve:{enrollment}"),
+        format!("create:{enrollment}:other"),
+        format!("create:{}", enrollment.to_uppercase()),
+        "create:abcdef12-3456-5789-abcd-ef1234567890".to_owned(),
+        "create:abcdef12-3456-4789-7bcd-ef1234567890".to_owned(),
+    ] {
+        let message = proof("wispkey-requester-v1", &action, "1700000000000", &body_hash);
         assert!(matches!(signer.sign(&message), Err(RelayError::Signer)));
     }
 }

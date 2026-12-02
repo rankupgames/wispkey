@@ -7,7 +7,8 @@
 
 use super::protocol::{error_body, required_string, vault_error};
 use crate::cloud::relay::{
-    DeliveredRequest, Outcome, Presence, RelayClient, RelayError, VaultOwnerSigner, Write,
+    CompletionPayload, DeliveredRequest, Outcome, Presence, RelayClient, RelayError,
+    VaultOwnerSigner, Write,
 };
 use crate::cloud::{CloudClient, CloudError};
 use crate::core::access_ring::AccessRing;
@@ -17,6 +18,7 @@ use crate::core::relay::{
     RelayResolution,
 };
 use crate::core::{Vault, VaultError};
+use crate::operations::{relay as operation_relay, ssh::SshOutcome};
 use crate::policy::PolicyEngine;
 use crate::proxy::relay::{
     RelayHttpReport, prepare_relay_http, relay_http_client_builder, send_relay_http,
@@ -63,6 +65,7 @@ struct Staged {
     ring: AccessRing,
     agent: String,
     device: String,
+    operation: Option<operation_relay::ApprovedTarget>,
 }
 
 /// A signed pair intent waiting for the owner to compare the code.
@@ -71,6 +74,7 @@ struct StagedPairing {
     request_id: uuid::Uuid,
     generation: u64,
     revision: u64,
+    enrollment_project: Option<String>,
 }
 
 /// A signed transfer intent waiting for the owner to compare the code.
@@ -96,6 +100,7 @@ struct Completion {
     revision: u64,
     outcome: Outcome,
     sealed: Option<Vec<u8>>,
+    enrollment_project: Option<String>,
 }
 
 #[derive(Default)]
@@ -295,11 +300,18 @@ pub(super) fn list_approvals() -> Result<Value, Value> {
     expire_staged(&mut stage, now_ms());
     let pairings = stage.pairings.iter().map(|(id, staged)| {
         let intent = &staged.intent;
+        let device = if staged.enrollment_project.is_some() {
+            intent.label().to_owned()
+        } else {
+            format!("{} · {}", intent.label(), intent.project())
+        };
         json!({
             "id": id,
             "tier": "device",
-            "device": format!("{} · {}", intent.label(), intent.project()),
+            "device": device,
+            "project": staged.enrollment_project,
             "code": intent.comparison_code(),
+            "headless": staged.enrollment_project.is_some(),
         })
     });
     let approvals: Vec<Value> = pairings
@@ -307,12 +319,14 @@ pub(super) fn list_approvals() -> Result<Value, Value> {
             let request = staged.opened.request();
             json!({
                 "id": id,
-                "tier": staged.ring.as_str(),
+                "tier": if staged.operation.is_some() { "operation" } else { staged.ring.as_str() },
                 "credential": request.credential,
                 "agent": staged.agent,
                 "device": staged.device,
                 "action": request.action,
-                "destination": request.target,
+                "destination": staged.operation.as_ref().map_or_else(|| request.target.clone(), |target| {
+                    format!("{} on {}", request.target, target.destination())
+                }),
             })
         }))
         .collect();
@@ -399,6 +413,20 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
         return Err(error_body("busy", "relay release queue is full"));
     }
     let now = Utc::now();
+    if let Some(operation) = &staged.operation {
+        match decision.as_str() {
+            "allow" => operation
+                .recheck(&vault, &staged.opened)
+                .map_err(|reason| error_body("unavailable", reason))?,
+            "deny" => {}
+            _ => {
+                return Err(error_body(
+                    "invalid_input",
+                    "operation requires a one-time decision",
+                ));
+            }
+        }
+    }
     let mut day = None;
     if decision == "allow_24h" && staged.ring == AccessRing::Critical {
         let passphrase = passphrase
@@ -413,6 +441,7 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
     } else {
         let resolution = match (decision.as_str(), staged.ring) {
             ("deny", _) => RelayResolution::Deny,
+            ("allow", _) if staged.operation.is_some() => RelayResolution::AllowOperation,
             ("allow", AccessRing::Critical) => RelayResolution::AllowCritical {
                 passphrase: passphrase.as_deref().map(String::as_str).ok_or_else(|| {
                     error_body("invalid_input", "approval_passphrase is required")
@@ -429,10 +458,13 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
         stage.approvals.remove(&id);
         push_completion(&mut stage, completion);
     } else {
-        let staged = stage
+        let mut staged = stage
             .approvals
             .remove(&id)
             .expect("approval under stage lock");
+        if let Some(operation) = &mut staged.operation {
+            operation.approve_once(now);
+        }
         push_release(&mut stage, staged);
     }
     if let Some(day) = day {
@@ -473,6 +505,9 @@ fn release_daily_pending(vault: &Vault, stage: &mut Stage, now: DateTime<Utc>) {
         .approvals
         .iter()
         .filter_map(|(id, staged)| {
+            if staged.operation.is_some() {
+                return None;
+            }
             let result = vault
                 .relay_authorize_with_day(&staged.opened, now, Some(day))
                 .ok()?;
@@ -488,8 +523,8 @@ fn release_daily_pending(vault: &Vault, stage: &mut Stage, now: DateTime<Utc>) {
         if outcome == RelayOutcome::Allowed {
             push_release(stage, staged);
         } else {
-            let completion = denied_completion(vault, &staged, now)
-                .unwrap_or_else(|_| failed(&staged.request_id, &staged));
+            let completion =
+                denied_completion(vault, &staged, now).unwrap_or_else(|_| staged.failed());
             push_completion(stage, completion);
         }
     }
@@ -535,6 +570,7 @@ fn decide_pairing(
         revision: staged.revision,
         outcome,
         sealed: Some(sealed),
+        enrollment_project: staged.enrollment_project.clone(),
     };
     stage.pairings.remove(id);
     push_completion(stage, completion);
@@ -632,6 +668,7 @@ pub(super) fn confirm_transfer(params: &Value) -> Result<Value, Value> {
         revision: staged.revision,
         outcome,
         sealed,
+        enrollment_project: None,
     });
     let _ = enqueue(Job::Drain);
     error.map_or_else(|| Ok(json!({ "accepted": true })), Err)
@@ -710,12 +747,13 @@ fn sealed_completion(
         revision: staged.revision,
         outcome,
         sealed: Some(sealed),
+        enrollment_project: None,
     })
 }
 
 fn push_release(stage: &mut Stage, staged: Staged) {
     if stage.releases_fenced() || stage.releases.len() == MAX_STAGED {
-        push_completion(stage, failed(&staged.request_id, &staged));
+        push_completion(stage, staged.failed());
     } else {
         stage.releases.push_back(staged);
         let _ = enqueue(Job::Drain);
@@ -1016,7 +1054,10 @@ async fn drain(
                 completion.generation,
                 completion.revision,
                 completion.outcome,
-                completion.sealed.as_deref(),
+                CompletionPayload {
+                    sealed: completion.sealed.as_deref(),
+                    enrollment_project: completion.enrollment_project.as_deref(),
+                },
                 &signer,
             )
             .await
@@ -1035,8 +1076,32 @@ async fn execute_release(
     http: Option<&reqwest::Client>,
 ) -> Option<Completion> {
     let (issued_at, _) = Vault::session_metadata().ok()?;
+    let session_current = || ensure_current_session(epoch, issued_at);
+    let released = |body: &[u8]| {
+        session_current().ok()?;
+        let vault = Vault::open_with_session().ok()?;
+        sealed_completion(
+            &vault,
+            staged,
+            Outcome::Released,
+            RelayOutcome::Allowed,
+            Some(body),
+            Utc::now(),
+        )
+        .ok()
+    };
+    if let Some(operation) = &staged.operation {
+        return match operation
+            .execute(&staged.opened, &staged.request_id, ledger, session_current)
+            .await
+        {
+            SshOutcome::Succeeded => released(operation_relay::SUCCESS_BODY),
+            SshOutcome::FailedChild => Some(staged.failed()),
+            SshOutcome::TimedOut | SshOutcome::Canceled | SshOutcome::OutcomeUnknown => None,
+        };
+    }
     let Some(http) = http else {
-        return Some(failed(&staged.request_id, staged));
+        return Some(staged.failed());
     };
     policy.reload();
     let day = stage().ok()?.approval_day.clone();
@@ -1052,26 +1117,15 @@ async fn execute_release(
         .ok()
     });
     let Some(prepared) = prepared else {
-        return Some(failed(&staged.request_id, staged));
+        return Some(staged.failed());
     };
-    ensure_current_session(epoch, issued_at).ok()?;
+    session_current().ok()?;
     let report = send_relay_http(prepared, http).await;
     match report {
-        RelayHttpReport::Refused { .. } => return Some(failed(&staged.request_id, staged)),
-        RelayHttpReport::Failed { .. } => return None,
-        RelayHttpReport::Delivered { .. } => {}
+        RelayHttpReport::Refused { .. } => Some(staged.failed()),
+        RelayHttpReport::Failed { .. } => None,
+        RelayHttpReport::Delivered { .. } => released(&report.to_body()),
     }
-    ensure_current_session(epoch, issued_at).ok()?;
-    let vault = Vault::open_with_session().ok()?;
-    sealed_completion(
-        &vault,
-        staged,
-        Outcome::Released,
-        RelayOutcome::Allowed,
-        Some(&report.to_body()),
-        Utc::now(),
-    )
-    .ok()
 }
 
 /// Clears `release_in_flight` when a popped release finishes or is dropped.
@@ -1159,7 +1213,7 @@ fn apply_staging(stage: &mut Stage, request_id: uuid::Uuid, staging: Staging) {
         {
             stage.approvals.insert(id, *staged);
         }
-        Staging::Approval(staged) => push_completion(stage, failed(&staged.request_id, &staged)),
+        Staging::Approval(staged) => push_completion(stage, staged.failed()),
         Staging::Pairing(staged) if stage.pairings.len() < MAX_STAGED => {
             stage.pairings.insert(id, *staged);
         }
@@ -1171,6 +1225,7 @@ fn apply_staging(stage: &mut Stage, request_id: uuid::Uuid, staging: Staging) {
                 revision: staged.revision,
                 outcome: Outcome::Failed,
                 sealed: None,
+                enrollment_project: None,
             },
         ),
         Staging::Transfer(staged) if stage.transfer.is_none() => {
@@ -1184,6 +1239,7 @@ fn apply_staging(stage: &mut Stage, request_id: uuid::Uuid, staging: Staging) {
                 revision: staged.revision,
                 outcome: Outcome::Failed,
                 sealed: None,
+                enrollment_project: None,
             },
         ),
         Staging::Release(staged) => push_release(stage, *staged),
@@ -1198,13 +1254,16 @@ fn apply_staging(stage: &mut Stage, request_id: uuid::Uuid, staging: Staging) {
     }
 }
 
-fn failed(request_id: &uuid::Uuid, staged: &Staged) -> Completion {
-    Completion {
-        request_id: *request_id,
-        generation: staged.generation,
-        revision: staged.revision,
-        outcome: Outcome::Failed,
-        sealed: None,
+impl Staged {
+    fn failed(&self) -> Completion {
+        Completion {
+            request_id: self.request_id,
+            generation: self.generation,
+            revision: self.revision,
+            outcome: Outcome::Failed,
+            sealed: None,
+            enrollment_project: None,
+        }
     }
 }
 
@@ -1225,6 +1284,7 @@ fn stage_delivered(
         revision: request.revision,
         outcome,
         sealed: None,
+        enrollment_project: None,
     };
     if generation != binding.generation || request.owner_generation != binding.generation {
         return Staging::Ignore;
@@ -1243,16 +1303,27 @@ fn stage_delivered(
     if delivered.sealed_request.get(1) == Some(&PAIR_ENVELOPE_KIND) {
         // Only an explicit pair intent can stage a pairing; it never releases.
         return match vault.relay_open_pair_intent(&binding.origin, &context, &sealed, ms(now)) {
-            Ok(intent) => Staging::Pairing(Box::new(StagedPairing {
-                intent,
-                request_id: request.id,
-                generation,
-                revision: request.revision,
-            })),
-            Err(_) => Staging::Complete(failure(Outcome::Failed)),
+            Ok(intent)
+                if delivered
+                    .enrollment_project
+                    .as_deref()
+                    .is_none_or(|project| project == intent.project()) =>
+            {
+                Staging::Pairing(Box::new(StagedPairing {
+                    intent,
+                    request_id: request.id,
+                    generation,
+                    revision: request.revision,
+                    enrollment_project: delivered.enrollment_project.clone(),
+                }))
+            }
+            _ => Staging::Complete(failure(Outcome::Failed)),
         };
     }
     if delivered.sealed_request.get(1) == Some(&TRANSFER_ENVELOPE_KIND) {
+        if delivered.enrollment_project.is_some() {
+            return Staging::Complete(failure(Outcome::Failed));
+        }
         // Only an explicit transfer intent can stage a transfer; the owner
         // still confirms it in the native UI.
         let opened = Vault::session_metadata().and_then(|(issued_at, _)| {
@@ -1274,6 +1345,14 @@ fn stage_delivered(
     let Ok(opened) = vault.relay_open_request(&context, &sealed, ms(now)) else {
         return Staging::Complete(failure(Outcome::Failed));
     };
+    if opened.request().validate_delivery_input().is_err()
+        || delivered
+            .enrollment_project
+            .as_deref()
+            .is_some_and(|project| project != opened.request().project)
+    {
+        return Staging::Complete(failure(Outcome::Failed));
+    }
     let view = match vault.relay_inspect(&opened, now) {
         Ok(view) => view,
         Err(VaultError::AuthRejected("credential unavailable")) => {
@@ -1298,6 +1377,14 @@ fn stage_delivered(
             return Staging::Complete(failure(Outcome::Failed));
         }
     }
+    let operation = if opened.request().is_ssh_operation() {
+        match operation_relay::ApprovedTarget::load(vault, &view) {
+            Ok(target) => Some(target),
+            Err(_) => return Staging::Complete(failure(Outcome::Failed)),
+        }
+    } else {
+        None
+    };
     let staged = Staged {
         request_id: request.id,
         generation,
@@ -1305,6 +1392,7 @@ fn stage_delivered(
         ring: view.ring,
         agent: view.pairing_label,
         device: view.requester_signing_key.chars().take(12).collect(),
+        operation,
         opened,
     };
     match vault.relay_authorize_with_day(&staged.opened, now, day) {

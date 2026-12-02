@@ -528,6 +528,39 @@ async fn inbox_proof_timestamps_increase_strictly_per_generation() {
 }
 
 #[tokio::test]
+async fn enrolled_requester_signs_the_invite_id_without_an_oauth_bearer() {
+    let requester = TestKey::new();
+    let public = requester.public_key();
+    let id = uuid::Uuid::new_v4().to_string();
+    let expected = id.clone();
+    let mut server = Server::new(move |seen| {
+        assert!(seen.header("Authorization").is_none());
+        assert_eq!(seen.header("X-WispKey-Enrollment"), Some(expected.as_str()));
+        seen.verify(
+            REQUESTER_PROOF,
+            &format!("create:{expected}"),
+            REQUESTER_HEADER,
+            "Signature",
+            &public,
+        );
+        ok(201, request_wire("pending", None))
+    });
+    let owner = serde_json::from_value(json!({
+        "generation": 1,
+        "signing_key": vec![1u8; 32],
+        "encryption_key": vec![2u8; 32],
+    }))
+    .unwrap();
+    server.client.auth = RelayAuthSource::Enrollment { id, owner };
+    let result = server
+        .client
+        .create(CLIENT_REQUEST_ID, 1, TEST_DEADLINE, b"sealed", &requester)
+        .await
+        .unwrap();
+    assert!(matches!(result, Write::Created(_)));
+}
+
+#[tokio::test]
 async fn requester_routes_use_requester_proofs_and_bound_envelopes() {
     let requester = TestKey::new();
     let public = requester.public_key();
@@ -594,7 +627,17 @@ async fn owner_outcome_signs_and_checks_the_request_id() {
     });
     let request = server
         .client
-        .complete(request_id(), 1, 2, Outcome::Released, Some(b"result"), &key)
+        .complete(
+            request_id(),
+            1,
+            2,
+            Outcome::Released,
+            CompletionPayload {
+                sealed: Some(b"result"),
+                enrollment_project: None,
+            },
+            &key,
+        )
         .await
         .unwrap();
     assert_eq!(request.state, RequestState::Released);
@@ -606,7 +649,17 @@ async fn owner_outcome_signs_and_checks_the_request_id() {
     ] {
         let error = server
             .client
-            .complete(other, 1, 2, outcome, payload, &key)
+            .complete(
+                other,
+                1,
+                2,
+                outcome,
+                CompletionPayload {
+                    sealed: payload,
+                    enrollment_project: None,
+                },
+                &key,
+            )
             .await
             .unwrap_err();
         assert_eq!(error, RelayError::InvalidInput("outcome_result_mismatch"));
@@ -614,7 +667,17 @@ async fn owner_outcome_signs_and_checks_the_request_id() {
     assert_eq!(
         server
             .client
-            .complete(other, 1, 2, Outcome::Denied, Some(b"denied"), &key)
+            .complete(
+                other,
+                1,
+                2,
+                Outcome::Denied,
+                CompletionPayload {
+                    sealed: Some(b"denied"),
+                    enrollment_project: None
+                },
+                &key
+            )
             .await
             .unwrap_err(),
         RelayError::Unconfirmed
@@ -798,7 +861,10 @@ async fn invalid_inputs_fail_before_any_request() {
                 1,
                 2,
                 Outcome::Released,
-                Some(&vec![1; SEALED_RESULT_MAX_BYTES + 1]),
+                CompletionPayload {
+                    sealed: Some(&vec![1; SEALED_RESULT_MAX_BYTES + 1]),
+                    enrollment_project: None
+                },
                 &key,
             )
             .await

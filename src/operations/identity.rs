@@ -175,6 +175,24 @@ fn verify_file_protection(file: &File, metadata: &fs::Metadata) -> Result<(), &'
     windows_private::verify_acl(file).map_err(|_| INVALID_CATALOG)
 }
 
+#[cfg(windows)]
+pub(super) fn verify_private_path(path: &Path, directory: bool) -> Result<(), &'static str> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    reject_linked_components(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+        .custom_flags(0x0220_0000)
+        .open(path)
+        .map_err(|_| INVALID_CATALOG)?;
+    let metadata = file.metadata().map_err(|_| INVALID_CATALOG)?;
+    if (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
+        return Err(INVALID_CATALOG);
+    }
+    verify_file_protection(&file, &metadata)
+}
+
 #[cfg(not(any(unix, windows)))]
 fn verify_file_protection(_file: &File, _metadata: &fs::Metadata) -> Result<(), &'static str> {
     Err(INVALID_CATALOG)

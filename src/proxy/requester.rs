@@ -3,9 +3,9 @@
  * Company: RankUp Games LLC
  * Project: WispKey
  * Description: Remote-only local request proxy for `wispkey serve --relay`.
- *              Loopback TCP with the management token only. One request-only
- *              GET/HEAD HTTPS operation through the signed-in, paired relay
- *              requester. It never opens the vault, reads sideloads or forwards
+ *              Loopback TCP with the management token only. Requests run
+ *              through the signed-in, paired relay requester. It never opens
+ *              the vault, reads sideloads or forwards
  *              general HTTP traffic.
  * Created: 2026-11-28
  * Last Modified: 2026-11-28
@@ -21,8 +21,8 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, broadcast};
 
@@ -31,10 +31,11 @@ use super::management::json_response;
 use super::transport::ListenerMetadata;
 use super::{StartProxyOutcome, management_request_authorized};
 use crate::cloud::{self, RequesterError};
-use crate::core::relay::RelayRequest;
+use crate::core::relay::{RelayRequest, SSH_OPERATION_ACTION};
 
 pub const RELAY_MODE: &str = "relay";
 pub const RELAY_HTTP_PATH: &str = "/api/relay/http";
+pub const RELAY_OPERATION_PATH: &str = "/api/relay/operation";
 
 /// Stays below the Cloud five-minute admission limit, as in the relay CLI and MCP.
 const RELAY_LIFETIME: Duration = Duration::from_secs(270);
@@ -63,6 +64,98 @@ struct RelayHttpInput {
     credential: String,
     method: String,
     url: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RelayOperationInput {
+    pub project: String,
+    pub credential: String,
+    pub operation: String,
+}
+
+pub(crate) async fn request_operation(input: &RelayOperationInput) -> Result<Value, &'static str> {
+    let metadata = lifecycle::read_private_metadata().ok_or("relay_proxy_unavailable")?;
+    if metadata.mode != RELAY_MODE || metadata.port == 0 || metadata.management_token.is_empty() {
+        return Err("relay_proxy_required");
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(RELAY_DEADLINE)
+        .build()
+        .map_err(|_| "relay_proxy_unavailable")?;
+    let mut response = client
+        .post(format!(
+            "http://127.0.0.1:{}{RELAY_OPERATION_PATH}",
+            metadata.port
+        ))
+        .header(
+            lifecycle::MANAGEMENT_TOKEN_HEADER,
+            metadata.management_token,
+        )
+        .json(input)
+        .send()
+        .await
+        .map_err(|_| "relay_proxy_unconfirmed")?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "relay_proxy_unconfirmed")?
+    {
+        if body.len() + chunk.len() > MAX_RELAY_BODY_BYTES {
+            return Err("relay_proxy_response_invalid");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    operation_response(response.status(), &body)
+}
+
+fn operation_response(status: StatusCode, body: &[u8]) -> Result<Value, &'static str> {
+    let body: Value = serde_json::from_slice(body).map_err(|_| "relay_proxy_response_invalid")?;
+    let request_id = body["request_id"].as_str().and_then(|id| {
+        uuid::Uuid::parse_str(id)
+            .ok()
+            .filter(|parsed| !parsed.is_nil() && parsed.to_string() == id)
+    });
+    if status.is_success() {
+        let id = request_id.ok_or("relay_proxy_response_invalid")?;
+        let outcome = body["outcome"]
+            .as_str()
+            .filter(|outcome| {
+                matches!(
+                    *outcome,
+                    "released" | "denied" | "failed" | "cancelled" | "expired" | "outcome_unknown"
+                )
+            })
+            .ok_or("relay_proxy_response_invalid")?;
+        return Ok(json!({ "request_id": id.to_string(), "outcome": outcome }));
+    }
+    let error = body["error"]
+        .as_str()
+        .filter(|error| {
+            matches!(
+                *error,
+                "relay_not_signed_in"
+                    | "relay_requester_unavailable"
+                    | "relay_owner_unclaimed"
+                    | "relay_binding_changed"
+                    | "relay_busy"
+                    | "relay_unconfirmed"
+                    | "relay_deadline_passed"
+                    | "relay_result_mismatch"
+                    | "relay_rejected"
+                    | "relay_transport_failed"
+            )
+        })
+        .unwrap_or("relay_proxy_operation_unavailable");
+    let mut result = json!({ "error": error });
+    if let Some(id) = request_id {
+        result["request_id"] = json!(id.to_string());
+    }
+    Ok(result)
 }
 
 /// Starts the remote-only relay proxy on loopback TCP. Pass `0` for a random port.
@@ -176,31 +269,58 @@ async fn handle_relay_request(
             let _ = runtime.shutdown_tx.send("management API shutdown".into());
             json_response(StatusCode::OK, &json!({ "stopping": true }))
         }
-        (&Method::POST, RELAY_HTTP_PATH) => relay_http(req.into_body(), &runtime).await,
+        (&Method::POST, RELAY_HTTP_PATH) => {
+            relay_request(req.into_body(), &runtime, parse_relay_input).await
+        }
+        (&Method::POST, RELAY_OPERATION_PATH) => {
+            relay_request(req.into_body(), &runtime, parse_operation_input).await
+        }
         _ => relay_error(StatusCode::NOT_FOUND, "unavailable_in_relay_mode", None),
     };
     Ok(response)
 }
 
-async fn relay_http(body: Incoming, runtime: &RelayRuntime) -> Response<Full<Bytes>> {
+async fn relay_request(
+    body: Incoming,
+    runtime: &RelayRuntime,
+    parse: fn(&[u8]) -> Result<RelayRequest, &'static str>,
+) -> Response<Full<Bytes>> {
     let Ok(_permit) = runtime.permits.clone().try_acquire_owned() else {
         return relay_error(StatusCode::TOO_MANY_REQUESTS, "relay_busy", None);
     };
-    match tokio::time::timeout(RELAY_DEADLINE, relay_http_within_deadline(body)).await {
+    match tokio::time::timeout(RELAY_DEADLINE, relay_within_deadline(body, parse)).await {
         Ok(response) => response,
         Err(_) => relay_error(StatusCode::GATEWAY_TIMEOUT, "relay_deadline_passed", None),
     }
 }
 
-async fn relay_http_within_deadline(body: Incoming) -> Response<Full<Bytes>> {
+async fn relay_within_deadline(
+    body: Incoming,
+    parse: fn(&[u8]) -> Result<RelayRequest, &'static str>,
+) -> Response<Full<Bytes>> {
     let Ok(collected) = Limited::new(body, MAX_RELAY_BODY_BYTES).collect().await else {
         return relay_error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", None);
     };
-    let request = match parse_relay_input(&collected.to_bytes()) {
+    let request = match parse(&collected.to_bytes()) {
         Ok(request) => request,
         Err(code) => return relay_error(StatusCode::BAD_REQUEST, code, None),
     };
     send_once(&request).await
+}
+
+fn parse_operation_input(body: &[u8]) -> Result<RelayRequest, &'static str> {
+    let input: RelayOperationInput =
+        serde_json::from_slice(body).map_err(|_| "arguments_invalid")?;
+    let request = RelayRequest {
+        project: input.project,
+        credential: input.credential,
+        action: SSH_OPERATION_ACTION.into(),
+        target: input.operation,
+    };
+    request
+        .validate_delivery_input()
+        .map_err(|_| "request_invalid")?;
+    Ok(request)
 }
 
 fn parse_relay_input(body: &[u8]) -> Result<RelayRequest, &'static str> {
@@ -243,6 +363,10 @@ async fn send_once(request: &RelayRequest) -> Response<Full<Bytes>> {
         return requester_failure(&RequesterError::Unconfirmed, None);
     };
     match flow.wait(&receipt, RELAY_POLL).await {
+        Ok(callback) if request.is_ssh_operation() => json_response(
+            StatusCode::OK,
+            &json!({ "request_id": request_id.to_string(), "outcome": callback.outcome() }),
+        ),
         Ok(callback) => json_response(
             StatusCode::OK,
             &json!({
