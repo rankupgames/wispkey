@@ -6100,12 +6100,15 @@ name = "wispkey-tray"
 version = "0.8.2"
 dependencies = [
  "arboard",
- "open",
+ "fs2",
  "png",
+ "reqwest",
  "rfd",
+ "ring",
  "rustls",
  "serde_json",
  "tao",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

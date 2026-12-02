@@ -34,6 +34,8 @@
   let projects = $state([]);
   let startAtLogin = $state(false);
   let autostartSupported = $state(false);
+  let update = $state({ phase: "current", version: null });
+  let sendingUpdate = $state(false);
   let root;
   let scopeInitialized = false;
   const view = $derived(navigation.view);
@@ -42,6 +44,11 @@
   const notice = $derived(feedback.notice);
   const unlocked = $derived(vault?.initialized === true && vault?.session_active === true);
   const relayAvailable = $derived(unlocked && Array.isArray(vault?.capabilities) && vault.capabilities.includes("relay"));
+  const updateProgress = $derived({
+    downloading: "Downloading the desktop bundle",
+    verifying: "Verifying the published bundle",
+    installing: "Installing and restarting WispKey",
+  }[update.phase]);
 
   function clearSecrets() {
     fields.password = "";
@@ -84,6 +91,7 @@
   }
 
   async function refreshStatus() {
+    void refreshUpdate();
     const response = await request("status");
     if (!response.ok) { failure(response); return; }
     const next = response.result;
@@ -97,7 +105,7 @@
     vault = next;
     if (!next.initialized || !next.session_active) {
       if (wasUnlocked) clearPrivateState();
-      if (view !== "settings") navigation.view = "unlock";
+      if (view !== "settings" && view !== "update") navigation.view = "unlock";
     }
     if (view === "relay" && !relayAvailable) {
       session.invalidate();
@@ -216,10 +224,25 @@
     await refreshStatus();
   }
 
-  async function openUpdateDownloads() {
+  async function refreshUpdate() {
+    const response = await request("update_status");
+    if (response.ok && typeof response.result.phase === "string") update = response.result;
+  }
+
+  async function runUpdate(method) {
+    if (sendingUpdate) return;
+    sendingUpdate = true;
     feedback.message = "";
-    const response = await request("open_update_downloads");
-    if (!response.ok && view === "settings") failure(response);
+    const response = await request(method);
+    if (!response.ok) failure(response);
+    else if (method === "update_install") update = { ...update, phase: "installing" };
+    else await refreshUpdate();
+    sendingUpdate = false;
+  }
+
+  async function showUpdate() {
+    await navigate("update");
+    if (update.phase === "available") await runUpdate("update_download");
   }
 
   async function loadSettings() {
@@ -303,16 +326,36 @@
     {#if vault}
       <button class="lock-control" class:unlocked disabled={!unlocked || busy} aria-label={unlocked ? "Lock vault" : vault.initialized === false ? "No vault" : "Vault locked"} onclick={lockVault}><Icon name={unlocked ? "unlock" : "lock"} />{vault.initialized === false ? "No vault" : unlocked ? "Unlocked" : "Locked"}</button>
     {/if}
+    {#if update.version}
+      <button class="icon-button update-button" aria-label={`WispKey update ${update.version}`} title={`WispKey update ${update.version}`} disabled={busy} onclick={showUpdate}><Icon name="download" /></button>
+    {/if}
     <button class="icon-button" aria-label="Settings" onclick={() => navigate("settings")}><Icon name="settings" /></button>
   </header>
   <section class="content" aria-busy={busy}>
-    {#if !vault}
+    {#if view === "update"}
+      <h1>Update WispKey {update.version || ""}</h1>
+      {#if updateProgress}
+        <p role="status">{updateProgress}</p>
+        <progress class="update-progress" aria-label={updateProgress} max="100" value={update.progress ?? undefined}></progress>
+      {:else if update.phase === "ready"}
+        <p role="status">Download verified. Ready to install.</p>
+      {:else if update.phase === "failed"}
+        <p class="error-text" role="alert">{update.error}</p>
+      {/if}
+      <div class="actions">
+        <button disabled={update.phase === "installing"} onclick={() => navigate(unlocked ? "intake" : "unlock")}>Back</button>
+        {#if update.phase === "ready"}
+          <button class="primary" disabled={sendingUpdate} onclick={() => runUpdate("update_install")}>Install and restart</button>
+        {:else if update.phase === "failed" || update.phase === "available"}
+          <button class="primary" disabled={sendingUpdate} onclick={() => runUpdate("update_download")}>{update.phase === "failed" ? "Retry download" : "Download"}</button>
+        {/if}
+      </div>
+    {:else if !vault}
       <div class="empty"><p>Connecting to vault</p><button onclick={refreshStatus}>Retry</button></div>
     {:else if view === "settings"}
       <h1>Settings</h1>
       <label class="check"><input type="checkbox" bind:checked={startAtLogin} disabled={!autostartSupported} /><span>Start at login</span></label>
       {#if !autostartSupported}<p class="muted">Start at login is not supported on this platform.</p>{/if}
-      <button class="text-button" onclick={openUpdateDownloads}>Download main builds</button>
       {#if unlocked}<button class="text-button" onclick={() => navigate("password")}>Change vault password</button>{/if}
       {#if relayAvailable}<button class="text-button" onclick={() => navigate("relay")}>Approvals</button>{/if}
       <div class="actions"><button onclick={() => navigate(unlocked ? "intake" : "unlock")}>Back</button><button class="primary" disabled={!autostartSupported} onclick={saveSettings}>Save</button></div>
@@ -329,7 +372,8 @@
     {:else}
       <Intake {intake} {view} {dragging} {busy} {navigate} />
     {/if}
-    {#if message && ((unlocked && view !== "unlock") || view === "settings" || !vault)}<p class="error-text feedback" role="alert">{message}</p>{/if}
+    {#if message && ((unlocked && view !== "unlock") || view === "settings" || view === "update" || !vault)}<p class="error-text feedback" role="alert">{message}</p>{/if}
+    {#if update.notice && view !== "update"}<p class:error-text={update.installFailed} class="feedback" role="status">{update.notice}</p>{/if}
     {#if notice}<p class="feedback" role="status">{notice}</p>{/if}
   </section>
   <datalist id="projects">{#each projects as item}<option value={item.name}></option>{/each}</datalist>

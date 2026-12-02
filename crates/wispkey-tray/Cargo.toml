@@ -19,6 +19,9 @@ tray-icon = "0.25.1"
 png = "0.18"
 wry = "0.53"
 arboard = { version = "=3.6.1", default-features = false }
-open = "5.3.3"
 rfd = { version = "=0.15.4", default-features = false, features = ["gtk3"] }
 zeroize = "1"
+fs2 = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+ring = "0.17"
+tempfile = "3"

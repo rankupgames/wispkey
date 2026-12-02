@@ -5,19 +5,22 @@ use zeroize::Zeroizing;
 
 use crate::owner_client::{OwnerClient, clear_json, failure};
 use crate::popout::{Anchor, Popout};
+use crate::update::Updater;
 
 const MAX_RENDERER_BYTES: usize = 1024 * 1024;
-const MAIN_BUILD_DOWNLOADS: &str = "https://github.com/rankupgames/wispkey/actions/workflows/release.yml?query=branch%3Amain+event%3Apush";
 
 #[derive(Default)]
 pub(super) struct RendererBridge {
     clipboard: Option<arboard::Clipboard>,
+    update: Updater,
 }
 
 // This type is private to the native bridge; it is not an owner IPC contract.
 enum HostCommand {
     CloseWindow,
-    OpenUpdateDownloads,
+    UpdateStatus,
+    UpdateDownload,
+    UpdateInstall,
     ResizeWindow(Option<f64>),
     ChooseImportFiles,
     ChooseImportDirectory,
@@ -28,6 +31,10 @@ enum HostCommand {
 }
 
 impl RendererBridge {
+    pub(super) fn restarting(&self) -> bool {
+        self.update.restarting()
+    }
+
     pub(super) fn release_clipboard(&mut self) {
         self.clipboard.take();
     }
@@ -45,17 +52,9 @@ impl RendererBridge {
         };
         match command {
             HostCommand::CloseWindow => return true,
-            HostCommand::OpenUpdateDownloads => {
-                let response = if open::that_detached(MAIN_BUILD_DOWNLOADS).is_ok() {
-                    json!({"ok":true,"result":{"opened":true}})
-                } else {
-                    failure(
-                        "browser_unavailable",
-                        "Could not open WispKey build downloads",
-                    )
-                };
-                deliver(dialog, &id, &response);
-            }
+            HostCommand::UpdateStatus => deliver(dialog, &id, &self.update.status()),
+            HostCommand::UpdateDownload => deliver(dialog, &id, &self.update.download()),
+            HostCommand::UpdateInstall => deliver(dialog, &id, &self.update.install()),
             HostCommand::ResizeWindow(height) => {
                 match height.filter(|height| height.is_finite() && *height > 0.0) {
                     Some(height) => {
@@ -142,12 +141,16 @@ fn decode(body: &str) -> Option<(Value, HostCommand)> {
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let command = match method {
         "close_window" => HostCommand::CloseWindow,
-        "open_update_downloads"
+        "update_status" | "update_download" | "update_install"
             if request["params"]
                 .as_object()
                 .is_some_and(|params| params.is_empty()) =>
         {
-            HostCommand::OpenUpdateDownloads
+            match method {
+                "update_status" => HostCommand::UpdateStatus,
+                "update_download" => HostCommand::UpdateDownload,
+                _ => HostCommand::UpdateInstall,
+            }
         }
         "resize_window" => HostCommand::ResizeWindow(request["params"]["height"].as_f64()),
         "choose_import_files" => HostCommand::ChooseImportFiles,
@@ -365,12 +368,19 @@ mod tests {
     }
 
     #[test]
-    fn update_downloads_use_a_fixed_native_destination() {
-        let (_, command) = decode(r#"{"method":"open_update_downloads","params":{}}"#).unwrap();
-        assert!(matches!(command, HostCommand::OpenUpdateDownloads));
-        let (_, command) =
-            decode(r#"{"method":"open_update_downloads","params":{"url":"https://example.com/"}}"#)
-                .unwrap();
-        assert!(matches!(command, HostCommand::Unavailable));
+    fn updater_accepts_no_renderer_urls_or_paths() {
+        for method in ["update_status", "update_download", "update_install"] {
+            let (_, command) = decode(&json!({"method":method,"params":{}}).to_string()).unwrap();
+            assert!(matches!(
+                command,
+                HostCommand::UpdateStatus
+                    | HostCommand::UpdateDownload
+                    | HostCommand::UpdateInstall
+            ));
+            let (_, command) =
+                decode(&json!({"method":method,"params":{"path":"synthetic"}}).to_string())
+                    .unwrap();
+            assert!(matches!(command, HostCommand::Unavailable));
+        }
     }
 }

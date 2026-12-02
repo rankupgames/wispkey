@@ -55,14 +55,23 @@ your platform and `SHA256SUMS.txt`. Verify the checksum and the archive's GitHub
 build attestation before extracting it. Keep `wispkey` and `wispkey-tray` together
 in the install directory. Start the desktop with that directory's `wispkey tray`.
 
-### Desktop builds from main
+### Update the desktop
 
-Each push to `main` builds the CLI and tray together for macOS Intel, macOS Apple Silicon, and Windows x64. In the tray, open **Settings → Download main builds**, select a successful run, and download the `desktop-tray-<platform>-<commit>` artifact for your machine. Sign in to GitHub to download the artifact. Each artifact includes the bundle and its SHA-256 checksum and is available for seven days. Verify the checksum before replacing your installed binaries.
+The tray shows a download icon beside the vault status when a newer stable
+desktop release is published. Click it to see download and verification
+progress. **Install and restart** replaces the verified CLI and tray together
+and restarts the owner service and any standard loopback proxy in use.
+Keep the two executables and the release's `VERSION`, `README.md` and
+`LICENSE` files in a dedicated, writable install folder. The tray uses the
+authenticated GitHub CLI to verify the build attestation before installation.
 
-For an update across multiple machines, use the platform bundles from the same
-commit. Replace both executables in each machine's existing install directory.
-Point the shell and MCP clients to that install. Restart the tray and owner
-service together, then reconnect MCP clients so they load the new executable.
+Update the owner computer first, then update each other machine using the
+platform bundle from the same release. Reconnect any running MCP clients,
+including T3 sessions, so they launch the updated executable. Install manually
+on headless machines and on machines with binaries copied onto `PATH`.
+If another process holds the Windows executables open, close or reconnect
+that client and retry. Stop custom proxy configurations before installing,
+then restart them with their original arguments.
 
 Keep each role's data directory and `WISPKEY_VAULT_PATH` setting through updates.
 The requester grant and pairing keys stay in the existing requester directory.

@@ -10,6 +10,7 @@
 mod bridge;
 mod owner_client;
 mod popout;
+mod update;
 
 use std::path::PathBuf;
 
@@ -56,6 +57,9 @@ enum UserEvent {
 }
 
 fn main() {
+    if let Some(code) = update::run_helper() {
+        std::process::exit(code);
+    }
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("install rustls ring provider");
@@ -128,6 +132,12 @@ fn main() {
                         .build(target)
                         .expect("keepalive window"),
                 );
+                if matches!(
+                    std::env::var(update::RESULT_ENV).as_deref(),
+                    Ok("installed" | "failed")
+                ) {
+                    let _ = proxy.send_event(UserEvent::Menu(open_id.clone()));
+                }
             }
             Event::MainEventsCleared
                 if cfg!(target_os = "macos") && popout.is_none() && prepare_on_idle =>
@@ -180,6 +190,11 @@ fn main() {
                 };
                 if bridge.handle_request(dialog, &owner, &body, anchor) {
                     dismiss(&mut popout, &owner);
+                }
+                if bridge.restarting() {
+                    dismiss(&mut popout, &owner);
+                    bridge.release_clipboard();
+                    *control = ControlFlow::Exit;
                 }
             }
             Event::UserEvent(UserEvent::MenuLock(response)) => {
