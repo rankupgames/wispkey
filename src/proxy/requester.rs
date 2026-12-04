@@ -141,6 +141,7 @@ fn operation_response(status: StatusCode, body: &[u8]) -> Result<Value, &'static
                 "relay_not_signed_in"
                     | "relay_requester_unavailable"
                     | "relay_owner_unclaimed"
+                    | "relay_owner_unavailable"
                     | "relay_binding_changed"
                     | "relay_busy"
                     | "relay_unconfirmed"

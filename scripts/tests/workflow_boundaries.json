@@ -1,12 +1,14 @@
 {
   "release.yml": {
     "events": [
-      "on:\n  push:\n    branches: [\"main\"]\n    tags: [\"v*\"]\n  workflow_dispatch:\n    inputs:\n      dry_run:\n        description: \"Build, test, sign, and package without publishing\"\n        type: boolean\n        default: true"
+      "on:\n  push:\n    branches: [\"main\", \"publish\"]\n    tags: [\"v*\"]\n  workflow_dispatch:\n    inputs:\n      dry_run:\n        description: \"Build, test, sign, and package without publishing\"\n        type: boolean\n        default: true"
     ],
     "permissions": [
       "permissions:\n  contents: read",
       "permissions:\n  contents: read",
       "permissions:\n  contents: read\n  id-token: write\n  attestations: write",
+      "permissions:\n  contents: write\n  pull-requests: write",
+      "permissions:\n  actions: read\n  contents: write",
       "permissions:\n  contents: read\n  id-token: write\n  attestations: write",
       "permissions:\n  contents: read",
       "permissions:\n  contents: write",
@@ -18,6 +20,10 @@
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  TARGET: ${{ matrix.target }}\n  BINARY: wispkey${{ matrix.suffix }}\n  TRAY: wispkey-tray${{ matrix.suffix }}\n  ARCHIVE: wispkey-with-tray-${{ matrix.target }}.${{ matrix.extension }}\n  VERSION: ${{ needs.verify.outputs.version }}",
+      "env:\n  GH_TOKEN: ${{ github.token }}",
+      "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
+      "env:\n  GH_TOKEN: ${{ github.token }}",
+      "env:\n  GH_TOKEN: ${{ github.token }}\n  RELEASE_ID: ${{ steps.draft.outputs.id }}\n  RELEASE_TAG: ${{ steps.plan.outputs.tag }}",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}",
@@ -30,7 +36,11 @@
       "    if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}",
       "    needs: [verify, build]",
       "    needs: verify",
-      "    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == true) }}",
+      "    if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/publish')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == true) }}",
+      "    needs: [verify, desktop-tray]",
+      "    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
+      "    needs: [verify, desktop-tray]",
+      "    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/publish' }}",
       "    needs: [verify, smoke]",
       "    needs: [verify, smoke, homebrew-local]",
       "    needs: [verify, provenance]",
@@ -99,6 +109,24 @@
         "actions/upload-artifact",
         [
           "with:\n  name: desktop-tray-${{ matrix.target }}-${{ github.sha }}\n  path: |\n    dist/${{ env.ARCHIVE }}\n    dist/SHA256SUMS.txt\n  retention-days: 7\n  if-no-files-found: error"
+        ]
+      ],
+      [
+        "actions/checkout",
+        [
+          "with:\n  fetch-depth: 0"
+        ]
+      ],
+      [
+        "actions/checkout",
+        [
+          "with:\n  fetch-depth: 0\n  persist-credentials: false"
+        ]
+      ],
+      [
+        "actions/download-artifact",
+        [
+          "with:\n  pattern: desktop-tray-*-${{ github.sha }}\n  path: artifacts"
         ]
       ],
       [
@@ -218,7 +246,7 @@
   },
   "promote.yml": {
     "events": [
-      "on:\n  schedule:\n    - cron: '0 4 * * 5'\n  workflow_dispatch:\n    inputs:\n      dry_run:\n        description: 'Compare branches without creating pull requests'\n        required: true\n        default: true\n        type: boolean"
+      "on:\n  workflow_dispatch:\n    inputs:\n      dry_run:\n        description: 'Compare branches without creating pull requests'\n        required: true\n        default: true\n        type: boolean"
     ],
     "permissions": [
       "permissions:\n  contents: read\n  pull-requests: write"
