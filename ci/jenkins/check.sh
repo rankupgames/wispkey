@@ -16,13 +16,38 @@ need_rust() {
 need_node() {
     node --version
     npm --version
-    test "$(npm config get min-release-age)" = '7'
+    # The platform helper installs the lockfile with npm's seven-day release-age gate.
+    command -v homelab-npm-ci >/dev/null || { echo 'homelab-npm-ci is required' >&2; exit 1; }
+    test -z "$(npm config get min-release-age-exclude)" \
+        || { echo 'npm min-release-age-exclude must be empty' >&2; exit 1; }
     test -f browser-extension/package-lock.json
     test -f crates/wispkey-tray/ui/package-lock.json
 }
 
 build_tray_ui() {
-    (cd crates/wispkey-tray/ui && npm ci && npm run build)
+    (cd crates/wispkey-tray/ui && homelab-npm-ci && npm run build)
+}
+
+# InstaBox source archives have no .git; the runner supplies the revision it verified.
+source_revision() {
+    local provided="${HOMELAB_RECIPE_REVISION:-}" checkout
+    if [[ -n "$provided" && ! "$provided" =~ ^[0-9a-f]{40}$ ]]; then
+        echo 'HOMELAB_RECIPE_REVISION is invalid' >&2
+        return 1
+    fi
+    if [[ -e .git ]]; then
+        checkout="$(git rev-parse --verify HEAD)" || return 1
+        if [[ -n "$provided" && "$provided" != "$checkout" ]]; then
+            echo 'HOMELAB_RECIPE_REVISION does not match the checkout' >&2
+            return 1
+        fi
+        printf '%s\n' "$checkout"
+    elif [[ -n "$provided" ]]; then
+        printf '%s\n' "$provided"
+    else
+        echo 'source revision requires a Git checkout or HOMELAB_RECIPE_REVISION' >&2
+        return 1
+    fi
 }
 
 case "$lane" in
@@ -49,7 +74,7 @@ rust)
     cargo publish --dry-run --locked
     cargo build --locked --release
     version="$(awk '/^\[package\]/{p=1} p&&/^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
-    revision="$(git rev-parse HEAD)"
+    revision="$(source_revision)"
     target="$(rustc -vV | sed -n 's/^host: //p')"
     archive="$(bash scripts/package-release-asset.sh --target "$target" \
         --binary "$cargo_target/release/wispkey" --version "$version" --commit "$revision" \
@@ -97,9 +122,10 @@ browser)
     need_node
     python3 --version
     export PLAYWRIGHT_BROWSERS_PATH="$lane_root/ms-playwright"
-    (cd browser-extension && npm ci && npm test && npm run build)
+    (cd browser-extension && homelab-npm-ci && npm test && npm run build)
     build_tray_ui
-    (cd browser-extension && npx playwright install chromium firefox && npm run test:browser)
+    # --no-install keeps npx on the locked local Playwright package.
+    (cd browser-extension && npx --no-install playwright install chromium firefox && npm run test:browser)
     python3 -m unittest discover -s scripts/tests -v
     # Pack the extensions as the lane artifact, unpack them as a consumer, and require identical trees.
     artifact="$lane_root/artifacts"
