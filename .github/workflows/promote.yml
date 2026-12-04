@@ -1,8 +1,6 @@
 name: Promote & Backmerge
 
 on:
-  schedule:
-    - cron: '0 4 * * 5'
   workflow_dispatch:
     inputs:
       dry_run:
