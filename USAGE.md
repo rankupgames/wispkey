@@ -55,10 +55,12 @@ The default build provides manual sync. `experimental-sync` enables a bounded fo
 
 Use `wispkey mcp serve` on the vault owner device for local vault and proxy tools. Use `wispkey mcp serve --relay` on a paired Cloud requester, including Windows and WSL. `Session: locked` describes the requester's local vault only.
 
-1. On the requester, run `wispkey cloud relay status` to check local sign-in and requester identity or saved headless enrollment. Headless enrollment can work with relay sign-in inactive.
+1. Run `wispkey cloud relay status` with the `WISPKEY_VAULT_PATH` configured for the relay MCP server. Check requester identity and saved enrollment. Headless enrollment can work with relay sign-in inactive.
 2. Confirm active project pairing and the exact capability with the owner. Check the credential and allowed HTTPS method and destination, or the named operation and its bindings. Local status and the MCP tool list cannot prove that the owner allows a specific request.
 3. For a named operation, run `wispkey proxy status` on the requester. Check that the proxy is running in `relay` mode.
 4. Submit the supported request. When policy requires approval, ask the owner to approve that request in the tray.
+
+If the tool returns `relay_unconfirmed`, check the owner tray or destination before retrying. When neither confirms the request, check the Cloud relay transport.
 
 `wispkey_relay_http_request` sends an HTTPS `GET` or `HEAD` and returns a request ID, outcome, and HTTP status. The owner checks the active pairing, credential revision, destination, and required approval each time. To read a native Jenkins console, use an approved owner-side route unless a scoped response-body capability is available. An HTTP 200 from the relay confirms the status only. [Requester setup](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-login.md#remote-requester)
 
