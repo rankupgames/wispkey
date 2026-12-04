@@ -196,6 +196,9 @@ fn relay_hint(code: &str) -> Option<&'static str> {
         "relay_not_signed_in" | "relay_requester_unavailable" | "relay_binding_changed" => Some(
             "check requester sign-in or saved enrollment with `wispkey cloud relay status` and confirm active project pairing with the owner",
         ),
+        "relay_owner_unavailable" => {
+            Some("ask the owner to unlock the vault and reconnect Cloud Relay")
+        }
         "relay_proxy_unavailable"
         | "relay_proxy_required"
         | "relay_proxy_operation_unavailable" => Some(
