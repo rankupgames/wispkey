@@ -19,8 +19,8 @@ use super::{RequesterSigner, relay_requester_signer};
 use crate::cloud::CloudResult;
 use crate::cloud::oauth::relay::relay_credential;
 use crate::cloud::relay::{
-    Owner, OwnerLookup, RelayClient, RelayError, RelayRequest as CloudRequest, RelaySigner,
-    RequestState, Write,
+    Owner, OwnerLookup, OwnerPresence, RelayClient, RelayError, RelayRequest as CloudRequest,
+    RelaySigner, RequestState, Write,
 };
 use crate::core::relay::{
     RelayContext, RelayDevicePublic, RelayOutcome, RelayPairOutcome, RelayRequest,
@@ -100,6 +100,8 @@ impl RequesterTransport for RelayClient {
 pub(crate) enum RequesterError {
     #[error("relay owner is not claimed")]
     OwnerUnclaimed,
+    #[error("relay owner is offline. Unlock the owner vault and reconnect Cloud Relay")]
+    OwnerUnavailable,
     #[error("relay sign-in changed during the request")]
     BindingChanged,
     #[error("relay request lifetime must be 1 ms to 5 minutes")]
@@ -130,6 +132,7 @@ impl RequesterError {
     pub(crate) fn public_code(&self) -> &'static str {
         match self {
             Self::OwnerUnclaimed => "relay_owner_unclaimed",
+            Self::OwnerUnavailable => "relay_owner_unavailable",
             Self::BindingChanged => "relay_binding_changed",
             Self::InvalidLifetime | Self::InvalidPollInterval | Self::InvalidRequest => {
                 "relay_request_invalid"
@@ -346,6 +349,9 @@ impl<T: RequesterTransport> RequesterFlow<T> {
             return Err(RequesterError::BindingChanged);
         }
         let owner = lookup.owner.ok_or(RequesterError::OwnerUnclaimed)?;
+        if owner.presence == OwnerPresence::Unavailable {
+            return Err(RequesterError::OwnerUnavailable);
+        }
         let receipt = RequesterReceipt {
             api_origin: self.api_origin.clone(),
             account: self.account.clone(),

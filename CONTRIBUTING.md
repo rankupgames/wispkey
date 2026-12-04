@@ -113,7 +113,7 @@ Unsupported requests remain blocked until the owning runtime policy supports the
 
 ## Cutting a Release
 
-Releases are tag-driven. `.github/workflows/release.yml` fails closed before publication: GitHub Release assets and `cargo publish` do not run unless tests, clippy, `cargo audit`, `cargo publish --dry-run`, native packaging, downloaded-binary smoke tests, Homebrew formula install/test, checksums, Sigstore signatures, provenance, and the Cargo registry token preflight all succeed.
+Standalone CLI releases use `v*` tags. `.github/workflows/release.yml` requires tests, clippy, `cargo audit`, `cargo publish --dry-run`, native packaging, downloaded-binary smoke tests, Homebrew formula install/test, checksums, Sigstore signatures, provenance, and the Cargo registry token preflight before publication.
 
 1. Set `version` in the root `Cargo.toml` (and keep `crates/wispkey-tray` in lockstep if it changed).
 2. Update [`CHANGES.md`](CHANGES.md) and [`INSTALL.md`](INSTALL.md) if the install path changed.
@@ -122,6 +122,20 @@ Releases are tag-driven. `.github/workflows/release.yml` fails closed before pub
 5. After the workflow finishes, verify a downloaded archive with the instructions in [`INSTALL.md`](INSTALL.md).
 
 External publication is sequential rather than atomic. If a post-publication job fails, inspect the existing GitHub Release and crates.io version before using `Re-run failed jobs`; do not republish a version already present on crates.io.
+
+### Desktop releases from `publish`
+
+Desktop releases go through the `publish` branch. The workflow creates the tag.
+
+1. After the `main` package checks pass, Release opens or updates one PR from `publish-candidate` to `publish`. The candidate uses the checked `main` tree and records its source commit in `.github/release.json`. It takes a higher version from `main` or increments the patch of the highest release version. A run skips a superseded or already promoted `main` commit.
+2. Review and merge the release PR when ready to publish. Keep the generated release tree intact.
+3. Release checks the candidate tree and exact successful `main` run. It builds and attests the macOS and Windows bundles from the `publish` commit. The job publishes `desktop-vX.Y.Z` after it verifies all draft assets against those bundles and their checksums.
+
+Before enabling the flow, create `publish` at `desktop-v0.8.4` and require pull requests on `publish`. Enable **Allow GitHub Actions to create and approve pull requests** for the repository. A maintainer reviews and merges each release PR. GitHub may require a maintainer to start PR checks when `GITHUB_TOKEN` creates or updates the PR.
+
+Run **Promote & Backmerge** manually when you need to reconcile `development`, `release`, and `main`.
+
+If an upload fails, the assets remain on the draft. Rerun the failed publish job for the same commit to finish the draft.
 
 Third-party GitHub Actions in CI and release workflows are pinned to commit SHAs. When bumping an Action, update the pin and the version comment on the same line.
 
