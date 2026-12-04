@@ -93,6 +93,12 @@ async fn handle_jsonrpc(request: &Value, mode: Mode) -> Option<Value> {
 
     let response = match method {
         "initialize" => {
+            let instructions = match mode {
+                Mode::Local => {
+                    "Use this MCP server on the vault owner device for local vault and token proxy tools. Check the local vault session and proxy with wispkey_proxy_status. For a paired Cloud relay requester, use wispkey mcp serve --relay."
+                }
+                Mode::Relay => relay::INSTRUCTIONS,
+            };
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -104,7 +110,8 @@ async fn handle_jsonrpc(request: &Value, mode: Mode) -> Option<Value> {
                     "serverInfo": {
                         "name": "wispkey",
                         "version": env!("CARGO_PKG_VERSION")
-                    }
+                    },
+                    "instructions": instructions
                 }
             })
         }
@@ -150,7 +157,7 @@ async fn handle_jsonrpc(request: &Value, mode: Mode) -> Option<Value> {
                         },
                         {
                             "name": "wispkey_proxy_status",
-                            "description": "Check if the WispKey proxy is running and accepting connections. Returns vault state, session state, proxy address, and port.",
+                            "description": "Check the local vault session and proxy state on this device. The vault lock state applies only to the local vault. For requester enrollment metadata, use `wispkey cloud relay status`.",
                             "inputSchema": { "type": "object", "properties": {} }
                         },
                         {

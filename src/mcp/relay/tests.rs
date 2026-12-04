@@ -87,14 +87,16 @@ fn requester_errors_map_to_fixed_codes() {
         )),
         "relay_requester_unavailable"
     );
-    let unconfirmed = relay_error("relay_unconfirmed", None, None);
-    assert_eq!(unconfirmed["isError"], true);
-    assert!(
-        body(&unconfirmed)["hint"]
-            .as_str()
-            .unwrap()
-            .contains("do not retry")
-    );
+    for code in ["relay_unconfirmed", "relay_proxy_unconfirmed"] {
+        let unconfirmed = relay_error(code, None);
+        assert_eq!(unconfirmed["isError"], true);
+        assert!(
+            body(&unconfirmed)["hint"]
+                .as_str()
+                .unwrap()
+                .contains("check the request with the owner or destination before retrying")
+        );
+    }
 }
 
 #[tokio::test]

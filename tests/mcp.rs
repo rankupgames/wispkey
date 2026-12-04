@@ -289,6 +289,7 @@ fn tools_list_includes_issue_cert() {
         names.contains(&"wispkey_issue_cert".to_string()),
         "expected wispkey_issue_cert in {names:?}"
     );
+    assert!(names.iter().all(|name| !name.starts_with("wispkey_relay_")));
 }
 
 #[test]
@@ -852,6 +853,37 @@ fn relay_tool_body(response: &Value) -> Value {
 }
 
 #[test]
+fn initialize_guides_each_mcp_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "test-client", "version": "1"}
+        }
+    });
+    let local = call_mcp_tool_without_password(dir.path(), request.clone());
+    let instructions = local["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("vault owner device"));
+    assert!(instructions.contains("wispkey_proxy_status"));
+
+    let relay = call_relay_mcp(dir.path(), request);
+    let instructions = relay["result"]["instructions"].as_str().unwrap();
+    for expected in [
+        "wispkey cloud relay status",
+        "Local vault lock state applies only to the local vault",
+        "active project pairing and the exact request capability",
+        "owner tray",
+        "HTTP status only",
+        "an outcome only",
+        "scoped response-body capability",
+    ] {
+        assert!(instructions.contains(expected), "{instructions}");
+    }
+    assert!(!dir.path().join("vault.db").exists());
+}
+
+#[test]
 fn relay_mode_lists_only_remote_request_tools() {
     let dir = tempfile::tempdir().unwrap();
     let response = call_relay_mcp(
@@ -869,24 +901,57 @@ fn relay_mode_lists_only_remote_request_tools() {
     );
     assert_eq!(tools[1]["name"], "wispkey_relay_operation_request");
     assert_eq!(tools[1]["inputSchema"]["additionalProperties"], false);
+    assert!(
+        tools[0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP status only")
+    );
+    assert!(
+        tools[1]["description"]
+            .as_str()
+            .unwrap()
+            .contains("request ID and outcome")
+    );
     assert!(!dir.path().join("vault.db").exists());
 }
 
 #[test]
 fn relay_operation_requires_the_running_relay_proxy() {
     let dir = tempfile::tempdir().unwrap();
-    let response = call_relay_mcp(
-        dir.path(),
-        serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": { "name": "wispkey_relay_operation_request", "arguments": {
-                "project": "fixture", "credential": "fixture-seed", "operation": "fixture-start"
-            }}
-        }),
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "wispkey_relay_operation_request", "arguments": {
+            "project": "fixture", "credential": "fixture-seed", "operation": "fixture-start"
+        }}
+    });
+    let body = relay_tool_body(&call_relay_mcp(dir.path(), request.clone()));
+    assert_eq!(body["error"], "relay_proxy_unavailable");
+    assert!(
+        body["hint"]
+            .as_str()
+            .unwrap()
+            .contains("wispkey proxy status")
     );
-    assert_eq!(
-        relay_tool_body(&response)["error"],
-        "relay_proxy_unavailable"
+
+    let _proxy = ChildGuard(
+        wispkey_bin()
+            .args(["serve", "--relay", "--random-port"])
+            .env("WISPKEY_VAULT_PATH", dir.path())
+            .env_remove("WISPKEY_PASSWORD")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn requester proxy"),
+    );
+    let proxy = wait_for_proxy_info(dir.path());
+    assert_eq!(proxy["mode"], "relay");
+    let body = relay_tool_body(&call_relay_mcp(dir.path(), request));
+    assert_relay_enrollment_error(&body);
+    assert!(
+        !body
+            .to_string()
+            .contains(proxy["management_token"].as_str().unwrap())
     );
     assert!(!dir.path().join("vault.db").exists());
 }
@@ -918,7 +983,11 @@ fn relay_request_fails_closed_without_relay_sign_in() {
                 "project": "default", "credential": "service-api",
                 "method": "GET", "url": "https://api.example.com/status"}}}),
     );
-    let body = relay_tool_body(&response);
+    assert_relay_enrollment_error(&relay_tool_body(&response));
+    assert!(!dir.path().join("vault.db").exists());
+}
+
+fn assert_relay_enrollment_error(body: &Value) {
     assert!(
         matches!(
             body["error"].as_str(),
@@ -927,7 +996,12 @@ fn relay_request_fails_closed_without_relay_sign_in() {
         "{body}"
     );
     assert!(body.get("request_id").is_none());
-    assert!(!dir.path().join("vault.db").exists());
+    assert!(
+        body["hint"]
+            .as_str()
+            .unwrap()
+            .contains("wispkey cloud relay status")
+    );
 }
 
 #[test]
