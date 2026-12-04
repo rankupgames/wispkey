@@ -68,4 +68,6 @@ For a headless requester, use `wispkey cloud relay invite --project PROJECT --ou
 
 For a named SSH helper operation, run `wispkey serve --relay` on the requester. The relay MCP tool `wispkey_relay_operation_request` uses that loopback proxy and returns only the request ID and outcome. The owner adds an `ssh-helper` entry to the private version 2 operation catalog with `requester_principal = "relay:<requester signing public key>"`. The catalog binds the operation ID, project ID, noncritical API-key ID and pinned SSH helper. Approve each request once in the owner tray. Only the fixed destination process receives the credential on stdin.
 
+The SSH destination must offer hybrid key exchange with `mlkem768x25519-sha256`, which OpenSSH supports from version 9.9. WispKey rejects a server without this algorithm before authentication. The host key pin uses `ssh-ed25519`.
+
 On Windows, install the helper, fixed consumer, `helper.toml` and an empty `attempts.db` in the same private directory. Configure the existing SSH identity to force the helper. Use a drive-qualified path with forward slashes for `program` and `helper_path`. The helper keeps its child processes running only when startup succeeds.
