@@ -1,7 +1,7 @@
 """Prepare and verify reviewed desktop releases on the publish branch.
 
-candidate: after package checks pass on a main push, write one versioned commit
-to publish-candidate and open or update its pull request to publish.
+candidate: run from the Jenkins promotion job on an accepted main commit.
+Wait for the package checks, then prepare its pull request to publish.
 verify: on a publish push, prove the commit is the accepted main tree plus the
 version bump, then print the tag and notes for the desktop GitHub Release.
 """
@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 SOURCE_FILE = ".github/release.json"
@@ -133,7 +134,7 @@ def release_tree(repo, source, version):
         return git("write-tree", repo=repo, env=env)
 
 
-def candidate(repo, source, api, repository, dry_run=False):
+def candidate(repo, source, api, repository):
     if resolve(repo, "origin/main") != source:
         return f"skip: {source[:12]} is no longer the main head"
     publish = resolve(repo, f"origin/{PUBLISH}")
@@ -150,8 +151,6 @@ def candidate(repo, source, api, repository, dry_run=False):
     title = f"Release WispKey Desktop {version}"
     current = resolve(repo, f"origin/{CANDIDATE}")
     unchanged = current and git("rev-parse", f"{current}^{{tree}}", f"{current}^1", repo=repo).split() == [tree, publish]
-    if dry_run:
-        return f"dry run: {title} from {source[:12]}{' (unchanged)' if unchanged else ''}"
     if not unchanged:
         message = f"{title}\n\nSource: {source}\n"
         commit = git("commit-tree", tree, "-p", publish, "-p", source, "-m", message, repo=repo, env=BOT)
@@ -202,18 +201,39 @@ def verify(repo, head, version):
     return tag, release_notes(show(repo, source, "CHANGES.md") or "", recorded), source
 
 
-def require_main_release_checks(api, repository, source):
+def main_release_checks_passed(api, repository, source):
     path = f"repos/{repository}/actions/workflows/release.yml/runs"
     runs = api(f"{path}?branch=main&event=push&status=success&head_sha={source}&per_page=1")
-    if not any(
+    return any(
         run["head_sha"] == source
         and run["head_repository"]["full_name"] == repository
         and run["head_branch"] == "main"
         and run["event"] == "push"
         and run["conclusion"] == "success"
         for run in runs["workflow_runs"]
-    ):
-        raise ReleaseError(f"source {source[:12]} needs a successful Release run on main")
+    )
+
+
+def require_main_release_checks(api, repository, source, wait_seconds=0):
+    deadline = time.monotonic() + wait_seconds
+    while not main_release_checks_passed(api, repository, source):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ReleaseError(f"source {source[:12]} needs a successful Release run on main")
+        time.sleep(min(15, remaining))
+
+
+def promote_accepted_source(repo, source, source_repository, api, wait_seconds):
+    match = re.fullmatch(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\.git", source_repository)
+    if not match or git("remote", "get-url", "origin", repo=repo) != source_repository:
+        raise ReleaseError("checkout does not match the Jenkins source repository")
+    repository = match[1]
+    if api(f"repos/{repository}/git/ref/heads/main")["object"]["sha"] != source:
+        return f"skip: {source[:12]} is no longer the main head"
+    require_main_release_checks(api, repository, source, wait_seconds=wait_seconds)
+    git("fetch", "--tags", "origin", "+refs/heads/main:refs/remotes/origin/main",
+        "+refs/heads/publish*:refs/remotes/origin/publish*", repo=repo)
+    return candidate(repo, source, api, repository)
 
 
 def gh_api(path, payload=None, method="GET"):
@@ -235,18 +255,18 @@ def gh_api(path, payload=None, method="GET"):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
-    make = sub.add_parser("candidate")
-    make.add_argument("--dry-run", action="store_true")
+    sub.add_parser("candidate")
     check = sub.add_parser("verify")
     check.add_argument("--version", required=True)
     check.add_argument("--notes", type=Path, required=True)
     args = parser.parse_args(argv)
-    head = os.environ["GITHUB_SHA"]
     try:
-        if resolve(".", "HEAD") != head:
+        head = os.environ.get("SOURCE_SHA" if args.mode == "candidate" else "GITHUB_SHA", "")
+        if not re.fullmatch(r"[0-9a-f]{40}", head) or resolve(".", "HEAD") != head:
             raise ReleaseError("checkout is not the triggering commit")
         if args.mode == "candidate":
-            print(candidate(".", head, gh_api, os.environ["GITHUB_REPOSITORY"], args.dry_run))
+            print(promote_accepted_source(".", head, os.environ.get("RELEASE_SOURCE_REPOSITORY", ""),
+                                          gh_api, wait_seconds=600))
             return 0
         plan = verify(".", head, args.version)
         outputs = {"publish": "false"}

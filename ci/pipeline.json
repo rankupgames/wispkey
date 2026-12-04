@@ -1,0 +1,6 @@
+{
+  "release": {
+    "repository": "https://github.com/rankupgames/wispkey.git",
+    "promoteCommand": "python3 scripts/release_candidate.py candidate"
+  }
+}
