@@ -23,6 +23,25 @@ const MAX_LINE: usize = 1024;
 const MAX_OUTPUT: usize = 2048;
 const MAX_SECRET: usize = 64 * 1024;
 
+// Hybrid ML-KEM-768 + X25519 is the only offered key exchange; a classical-only
+// peer fails negotiation before authentication. The client extension markers
+// keep ext-info and OpenSSH strict-KEX enabled as in russh's default list.
+const KEX_ALLOWLIST: &[russh::kex::Name] = &[
+    russh::kex::MLKEM768X25519_SHA256,
+    russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+];
+
+fn transport_config() -> client::Config {
+    client::Config {
+        preferred: russh::Preferred {
+            kex: std::borrow::Cow::Borrowed(KEX_ALLOWLIST),
+            ..russh::Preferred::DEFAULT
+        },
+        ..client::Config::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SshOutcome {
     Succeeded,
@@ -210,7 +229,7 @@ where
     let deadline = deadline.min(Instant::now() + Duration::from_secs(60));
     let connect_deadline = deadline.min(Instant::now() + connect_timeout);
     let address = SocketAddr::new(target.address, target.port);
-    let config = Arc::new(client::Config::default());
+    let config = Arc::new(transport_config());
     let host = PinnedHost(target.host_key_sha256.clone());
     let mut session = match guarded(
         client::connect(config, address, host),
@@ -487,14 +506,28 @@ pub(crate) mod tests {
         _directory: tempfile::TempDir,
     }
 
+    const HYBRID_SERVER_KEX: &[russh::kex::Name] = &[
+        russh::kex::MLKEM768X25519_SHA256,
+        russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+        russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+    ];
+    const CLASSICAL_SERVER_KEX: &[russh::kex::Name] = &[
+        russh::kex::CURVE25519,
+        russh::kex::CURVE25519_PRE_RFC_8731,
+        russh::kex::DH_G14_SHA256,
+        russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+        russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+    ];
+
     pub(crate) async fn spawn_success_fixture(expected_secret: Vec<u8>) -> SuccessFixture {
-        spawn_fixture(expected_secret, "succeeded", Some(0)).await
+        spawn_fixture(expected_secret, "succeeded", Some(0), HYBRID_SERVER_KEX).await
     }
 
     async fn spawn_fixture(
         expected_secret: Vec<u8>,
         child_outcome: &'static str,
         child_exit_code: Option<i32>,
+        server_kex: &'static [russh::kex::Name],
     ) -> SuccessFixture {
         let host_key =
             PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).unwrap();
@@ -523,6 +556,7 @@ pub(crate) mod tests {
         private_test_file(&identity);
         let mut server_config = server::Config::default();
         server_config.keys.push(host_key);
+        server_config.preferred.kex = std::borrow::Cow::Borrowed(server_kex);
         // Force receive-window adjustments during the hello/ready exchange,
         // matching the control messages sent by an actual OpenSSH destination.
         server_config.window_size = 128;
@@ -841,8 +875,13 @@ pub(crate) mod tests {
                 },
             ),
         ] {
-            let fixture =
-                spawn_fixture(b"synthetic-secret-canary".to_vec(), outcome, child_code).await;
+            let fixture = spawn_fixture(
+                b"synthetic-secret-canary".to_vec(),
+                outcome,
+                child_code,
+                HYBRID_SERVER_KEX,
+            )
+            .await;
             let (_cancel_tx, cancel_rx) = watch::channel(false);
             let result = execute(
                 &fixture.target,
@@ -857,6 +896,36 @@ pub(crate) mod tests {
             assert!(fixture.saw_secret.load(Ordering::SeqCst));
             fixture.server_task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn classical_only_peer_is_rejected_before_authentication() {
+        let fixture = spawn_fixture(
+            b"synthetic-secret-canary".to_vec(),
+            "succeeded",
+            Some(0),
+            CLASSICAL_SERVER_KEX,
+        )
+        .await;
+        let called = AtomicBool::new(false);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let result = execute(
+            &fixture.target,
+            "5af05c13-1c0a-4394-a7a3-7f457ff74a40",
+            Instant::now() + Duration::from_secs(10),
+            Duration::from_secs(5),
+            cancel_rx,
+            || {
+                called.store(true, Ordering::SeqCst);
+                Ok(b"synthetic-secret-canary".to_vec())
+            },
+        )
+        .await;
+        assert_eq!(result, SshResult::new(SshOutcome::FailedChild));
+        assert!(!called.load(Ordering::SeqCst));
+        let _ = tokio::time::timeout(Duration::from_secs(3), fixture.server_task).await;
+        assert_eq!(fixture.received.load(Ordering::SeqCst), 0);
+        assert!(!fixture.saw_secret.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

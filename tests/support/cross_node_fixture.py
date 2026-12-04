@@ -19,7 +19,8 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
-UBUNTU = "ubuntu@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3"
+# Ubuntu 26.04 (OpenSSH 10.2): the SSH transport requires mlkem768x25519-sha256 (OpenSSH >= 9.9).
+UBUNTU = "ubuntu@sha256:b07ec31cd46a4745587d36604848317f140c496021be57db04360ed4835804a8"
 SECRET = b"synthetic-cross-node-canary-v1"
 
 
