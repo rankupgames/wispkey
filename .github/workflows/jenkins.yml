@@ -21,7 +21,7 @@ env:
             "os": "linux",
             "profile": "small-web"
           },
-          "execution": "local-first",
+          "execution": "instabox-only",
           "resources": {
             "vcpus": 8,
             "memoryMiB": 16384,
@@ -39,7 +39,7 @@ env:
             "os": "linux",
             "profile": "small-web"
           },
-          "execution": "local-first",
+          "execution": "instabox-only",
           "resources": {
             "vcpus": 8,
             "memoryMiB": 16384,
@@ -57,7 +57,7 @@ env:
             "os": "linux",
             "profile": "small-web"
           },
-          "execution": "local-first",
+          "execution": "instabox-only",
           "resources": {
             "vcpus": 8,
             "memoryMiB": 16384,
