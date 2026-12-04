@@ -403,27 +403,6 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # A passing main push refreshes one publish-candidate pull request to publish.
-  release-candidate:
-    name: Desktop release candidate
-    needs: [verify, desktop-tray]
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Write candidate and open or update its pull request
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release_candidate.py candidate
-
   # A merged candidate publishes the bundles built from this exact publish commit.
   publish-desktop:
     name: Desktop GitHub Release

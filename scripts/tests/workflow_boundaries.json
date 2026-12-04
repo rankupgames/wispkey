@@ -7,7 +7,6 @@
       "permissions:\n  contents: read",
       "permissions:\n  contents: read",
       "permissions:\n  contents: read\n  id-token: write\n  attestations: write",
-      "permissions:\n  contents: write\n  pull-requests: write",
       "permissions:\n  actions: read\n  contents: write",
       "permissions:\n  contents: read\n  id-token: write\n  attestations: write",
       "permissions:\n  contents: read",
@@ -20,7 +19,6 @@
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  TARGET: ${{ matrix.target }}\n  BINARY: wispkey${{ matrix.suffix }}\n  TRAY: wispkey-tray${{ matrix.suffix }}\n  ARCHIVE: wispkey-with-tray-${{ matrix.target }}.${{ matrix.extension }}\n  VERSION: ${{ needs.verify.outputs.version }}",
-      "env:\n  GH_TOKEN: ${{ github.token }}",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  GH_TOKEN: ${{ github.token }}",
       "env:\n  GH_TOKEN: ${{ github.token }}\n  RELEASE_ID: ${{ steps.draft.outputs.id }}\n  RELEASE_TAG: ${{ steps.plan.outputs.tag }}",
@@ -37,8 +35,6 @@
       "    needs: [verify, build]",
       "    needs: verify",
       "    if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/publish')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == true) }}",
-      "    needs: [verify, desktop-tray]",
-      "    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
       "    needs: [verify, desktop-tray]",
       "    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/publish' }}",
       "    needs: [verify, smoke]",
@@ -109,12 +105,6 @@
         "actions/upload-artifact",
         [
           "with:\n  name: desktop-tray-${{ matrix.target }}-${{ github.sha }}\n  path: |\n    dist/${{ env.ARCHIVE }}\n    dist/SHA256SUMS.txt\n  retention-days: 7\n  if-no-files-found: error"
-        ]
-      ],
-      [
-        "actions/checkout",
-        [
-          "with:\n  fetch-depth: 0"
         ]
       ],
       [

@@ -127,11 +127,11 @@ External publication is sequential rather than atomic. If a post-publication job
 
 Desktop releases go through the `publish` branch. The workflow creates the tag.
 
-1. After the `main` package checks pass, Release opens or updates one PR from `publish-candidate` to `publish`. The candidate uses the checked `main` tree and records its source commit in `.github/release.json`. It takes a higher version from `main` or increments the patch of the highest release version. A run skips a superseded or already promoted `main` commit.
+1. After Jenkins accepts `main`, the promotion job runs `release.promoteCommand` from `ci/pipeline.json`. It waits up to ten minutes for the exact successful Release run, then opens or updates one PR from `publish-candidate` to `publish`. The candidate records the accepted source in `.github/release.json` and takes a higher version from `main` or increments the highest published patch.
 2. Review and merge the release PR when ready to publish. Keep the generated release tree intact.
 3. Release checks the candidate tree and exact successful `main` run. It builds and attests the macOS and Windows bundles from the `publish` commit. The job publishes `desktop-vX.Y.Z` after it verifies all draft assets against those bundles and their checksums.
 
-Before enabling the flow, create `publish` at `desktop-v0.8.4` and require pull requests on `publish`. Enable **Allow GitHub Actions to create and approve pull requests** for the repository. A maintainer reviews and merges each release PR. GitHub may require a maintainer to start PR checks when `GITHUB_TOKEN` creates or updates the PR.
+Protect `publish` with required pull requests. Bind the existing Jenkins release caller in its `promote` phase to WispKey's trusted main check and a WispKey-scoped release writer. Keep that writer separate from the check runner. If packaging exceeds the timeout, rerun promotion for the same current `main` SHA after Release passes.
 
 Run **Promote & Backmerge** manually when you need to reconcile `development`, `release`, and `main`.
 

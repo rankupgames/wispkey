@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import release_candidate as rc  # noqa: E402
@@ -109,6 +110,39 @@ class VersionTests(unittest.TestCase):
 
 
 class CandidateTests(ReleaseFixture):
+    def test_jenkins_waits_for_packaging_before_updating_candidate(self):
+        repository = "owner/wispkey"
+        source_repository = f"https://github.com/{repository}.git"
+        github = FakeApi()
+        release_runs = []
+
+        def api(path, payload=None, method="GET"):
+            if path == f"repos/{repository}/git/ref/heads/main":
+                return {"object": {"sha": self.main}}
+            if path.startswith(f"repos/{repository}/actions/workflows/release.yml/runs?"):
+                return {"workflow_runs": release_runs}
+            return github(path, payload, method)
+
+        real_git = rc.git
+
+        def git(*args, **kwargs):
+            if args == ("remote", "get-url", "origin"):
+                return source_repository
+            return real_git(*args, **kwargs)
+
+        with patch.object(rc, "git", side_effect=git):
+            with self.assertRaisesRegex(rc.ReleaseError, "needs a successful Release run"):
+                rc.promote_accepted_source(str(self.repo), self.main, source_repository, api, wait_seconds=0)
+            self.assertEqual(github.calls, [])
+            self.assertEqual(run(self.repo, "ls-remote", "--heads", "origin", rc.CANDIDATE), "")
+
+            release_runs.append({"head_sha": self.main, "head_repository": {"full_name": repository},
+                                 "head_branch": "main", "event": "push", "conclusion": "success"})
+            result = rc.promote_accepted_source(str(self.repo), self.main, source_repository, api, wait_seconds=0)
+        self.assertEqual(result, "opened #7: Release WispKey Desktop 0.8.5")
+        self.assertEqual(github.calls[-1][2]["base"], rc.PUBLISH)
+        self.assertEqual(run(self.repo, "rev-parse", "origin/publish"), self.released)
+
     def test_opens_one_versioned_candidate_from_the_accepted_main_commit(self):
         api = FakeApi()
         self.assertEqual(self.make_candidate(api), "opened #7: Release WispKey Desktop 0.8.5")
