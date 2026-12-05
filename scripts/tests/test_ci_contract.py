@@ -10,6 +10,7 @@ from test_workflow_boundaries import blocks
 
 
 ROOT = Path(__file__).resolve().parents[2]
+LANE_COMMANDS = {"rust": "rust", "linux-tray": "tray", "browser": "browser", "postgres": "postgres"}
 spec = importlib.util.spec_from_file_location('jenkins_request', ROOT / 'ci/jenkins/request.py')
 request = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(request)
@@ -37,11 +38,15 @@ class CiContractTests(unittest.TestCase):
     def test_dispatch_lanes_match_jenkins_jobs_and_check_arms(self):
         pipeline = (ROOT / 'Jenkinsfile').read_text()
         checks = (ROOT / 'ci/jenkins/check.sh').read_text()
-        configured = re.findall(r"checkCommand: 'bash ci/jenkins/check.sh ([\w-]+)'", pipeline)
+        configured = re.findall(
+            r"(?m)^        '?([\w-]+)'?: \[os:[^\n]*checkCommand: 'bash ci/jenkins/check.sh ([\w-]+)'",
+            pipeline,
+        )
         arms = re.findall(r'(?m)^([\w-]+)\)$', checks)
         self.assertEqual(len(configured), len(request.LANES))
-        self.assertEqual(set(configured), set(request.LANES))
-        self.assertEqual(set(arms), set(request.LANES))
+        self.assertEqual(dict(configured), LANE_COMMANDS)
+        self.assertEqual(set(LANE_COMMANDS), set(request.LANES))
+        self.assertEqual(set(arms), set(LANE_COMMANDS.values()))
         timeouts = re.search(r'def laneTimeoutMinutes = \[([^\]]+)\]', pipeline)
         self.assertIsNotNone(timeouts)
         self.assertEqual(set(re.findall(r"'?([\w-]+)'?: \d+", timeouts[1])), set(request.LANES))
@@ -57,8 +62,8 @@ class CiContractTests(unittest.TestCase):
         self.assertEqual(set(re.findall(r'(?m)^  ([a-z-]+):$', jobs)), set(request.LANES))
         for name, lane in config['lanes'].items():
             with self.subTest(lane=name):
-                self.assertEqual(lane['status'], 'jenkins/wispkey/' + name)
-                self.assertEqual(lane['command'], 'bash ci/jenkins/check.sh ' + name)
+                self.assertEqual(lane['status'], 'jenkins/wispkey/' + LANE_COMMANDS[name])
+                self.assertEqual(lane['command'], 'bash ci/jenkins/check.sh ' + LANE_COMMANDS[name])
                 self.assertEqual(lane['pullRequests'], 'same-repository')
                 vm = name in ('rust', 'browser')
                 profile = 'default-4' if name == 'postgres' else 'small-web'
@@ -95,7 +100,7 @@ class CiContractTests(unittest.TestCase):
         jobs = workflow.split('\njobs:\n', 1)[1]
         self.assertEqual(set(re.findall(r'(?m)^  ([a-z-]+):$', jobs)), set(request.LANES))
         for name, lane in manifest['lanes'].items():
-            self.assertEqual(lane['command'], 'bash ci/jenkins/check.sh ' + name)
+            self.assertEqual(lane['command'], 'bash ci/jenkins/check.sh ' + LANE_COMMANDS[name])
             self.assertEqual(lane['pullRequests'], 'same-repository')
         condition = "if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
         self.assertEqual(jobs.count(condition), len(request.LANES))
