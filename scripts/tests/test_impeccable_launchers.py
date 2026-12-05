@@ -16,14 +16,21 @@ LAUNCHERS = [
 
 
 class ImpeccableLauncherTests(unittest.TestCase):
-    def test_posix_launchers_have_executable_git_mode(self):
-        paths = [path.relative_to(ROOT).as_posix() for path in LAUNCHERS]
-        modes = subprocess.check_output(
-            ["git", "ls-files", "--stage", "--", *paths], cwd=ROOT, text=True
-        )
-        self.assertEqual(
-            [line.split()[0] for line in modes.splitlines()], ["100755"] * len(paths)
-        )
+    def test_posix_launchers_have_executable_source_mode(self):
+        if (ROOT / ".git").exists():
+            paths = [path.relative_to(ROOT).as_posix() for path in LAUNCHERS]
+            modes = subprocess.check_output(
+                ["git", "ls-files", "--stage", "--", *paths], cwd=ROOT, text=True
+            )
+            self.assertEqual(
+                [line.split()[0] for line in modes.splitlines()], ["100755"] * len(paths)
+            )
+        else:
+            if os.name == "nt":
+                self.skipTest("Windows archives do not expose POSIX executable modes")
+            for launcher in LAUNCHERS:
+                with self.subTest(launcher=launcher):
+                    self.assertEqual(launcher.stat().st_mode & 0o111, 0o111)
 
     @unittest.skipIf(os.name == "nt", "Requires POSIX file permissions")
     def test_posix_launchers_run_directly(self):
