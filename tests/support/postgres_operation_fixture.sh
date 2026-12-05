@@ -20,11 +20,20 @@ if [[ -n "${CI_BUDGET_CGROUP+set}" ]]; then
     fi
     placement=(--cgroup-parent "${CI_BUDGET_CGROUP#/}")
 fi
-scratch="$(mktemp -d)"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/wispkey-postgres.XXXXXXXX")"
+setup_complete=0
+trap 'echo "PostgreSQL fixture command failed at line $LINENO" >&2' ERR
 cleanup() {
     local status=$? container
     if [[ -f "$scratch/container.cid" ]]; then
         container="$(cat "$scratch/container.cid")"
+        if [[ "$status" != 0 && "$setup_complete" == 0 && "$container" =~ ^[a-f0-9]{64}$ ]]; then
+            # Setup output is silenced; report the container state and recent server log once.
+            "$engine" inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' \
+                "$container" >&2 || true
+            "$engine" logs --tail 40 "$container" 2>&1 \
+                | sed -E 's/(fail_synthetic_canary|synthetic_(admin|issuer|old|new)_password)_9214/[redacted]/g' >&2 || true
+        fi
         if [[ ! "$container" =~ ^[a-f0-9]{64}$ ]] || ! "$engine" rm -f -v "$container" >/dev/null 2>&1; then
             echo "PostgreSQL fixture cleanup failed; owned resource evidence remains in $scratch" >&2
             if [[ "$status" == 0 ]]; then status=1; fi
@@ -49,13 +58,14 @@ fi
 "$engine" start "$container" >/dev/null
 # Use the recorded ID for all later commands, including cleanup.
 name="$container"
+# The image's init server listens only on the Unix socket; TCP readiness means the final server.
 for _ in $(seq 1 60); do
-    if "$engine" exec -u postgres "$name" pg_isready -U postgres >/dev/null 2>&1; then
+    if "$engine" exec -u postgres "$name" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then
         break
     fi
     sleep 1
 done
-"$engine" exec -u postgres "$name" pg_isready -U postgres >/dev/null
+"$engine" exec -u postgres "$name" pg_isready -h 127.0.0.1 -U postgres >/dev/null
 
 "$engine" exec -u postgres "$name" openssl req -x509 -newkey rsa:2048 -sha256 -nodes \
     -days 1 -subj /CN=WispKeySyntheticCA \
@@ -117,6 +127,7 @@ if [[ "$port" != 127.0.0.1:* ]]; then
     exit 1
 fi
 "$engine" cp "$name:/tmp/wk-ca.crt" "$scratch/ca.pem" >/dev/null
+setup_complete=1
 
 if [[ "${1:-}" == --hold ]]; then
     # Windows Cargo can run against the WSL Docker daemon while this waits.
