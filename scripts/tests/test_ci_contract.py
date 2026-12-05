@@ -23,7 +23,7 @@ class CiContractTests(unittest.TestCase):
                 events = blocks(text, 'on')[0]
                 self.assertIn('  pull_request:', events)
                 self.assertIn('  workflow_dispatch:', events)
-                if name in ('ci', 'automation-tests'):
+                if name in ('ci', 'automation-tests', 'cross-node-acceptance'):
                     self.assertIn('  push:', events)
                 if name == 'owner-ipc-contention':
                     self.assertIn('  schedule:', events)
@@ -61,7 +61,7 @@ class CiContractTests(unittest.TestCase):
                 self.assertEqual(lane['command'], 'bash ci/jenkins/check.sh ' + name)
                 self.assertEqual(lane['pullRequests'], 'same-repository')
                 vm = name in ('rust', 'browser')
-                profile = 'default-4' if name in ('postgres', 'cross-node') else 'small-web'
+                profile = 'default-4' if name == 'postgres' else 'small-web'
                 self.assertEqual(lane['execution'], 'instabox-only' if vm else 'jenkins-only')
                 self.assertEqual(lane['runner'], {'os': 'linux', 'profile': profile})
                 self.assertEqual(lane.get('resources'), {'vcpus': 8, 'memoryMiB': 16384, 'diskGiB': 40} if vm else None)

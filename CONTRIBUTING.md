@@ -75,13 +75,15 @@ Each lane calls the local generic `jenkins-submit.yml`, which submits metadata o
 Jenkins reads the exact committed workflow and source before execution.
 Rust and browser use the existing Jenkins VM runner and request 40 GiB of disk.
 Tray uses the existing local small-web worker with the Linux GUI development
-packages. PostgreSQL and cross-node wait for the existing local worker.
+packages. PostgreSQL waits for the local worker. The cross-node acceptance
+workflow uses a disposable GitHub Actions runner for kind.
 A started failure never moves to another runner.
 Worker toolchains, credential references, capacity, and trust policy stay private.
 Unsupported profiles or resources fail explicitly.
 
-Run `bash ci/jenkins/check.sh rust|tray|browser|postgres|cross-node` on a prepared
-Linux worker. Local checks run without Jenkins admission.
+Run `bash ci/jenkins/check.sh rust|tray|browser|postgres` on a prepared Linux
+worker. Run `python3 scripts/verify.py --suite cross-node` for the standalone
+cross-node fixture on a disposable Linux runner with Docker and kind.
 The `rust` lane uses the GitHub Releases packaging script and verifies the
 extracted Linux binary, version, and commit.
 The browser lane archives `target/jenkins/artifacts/wispkey-browser-extensions.tar`
