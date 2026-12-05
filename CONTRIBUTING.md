@@ -132,7 +132,11 @@ Desktop releases go through the `publish` branch. The workflow creates the tag.
 2. Review and merge the release PR when ready to publish. Keep the generated release tree intact.
 3. Release checks the candidate tree and exact successful `main` run. It builds and attests the macOS and Windows bundles from the `publish` commit. The job publishes `desktop-vX.Y.Z` after it verifies all draft assets against those bundles and their checksums.
 
-Protect `publish` with required pull requests. Bind the existing Jenkins release caller in its `promote` phase to WispKey's trusted main check and a WispKey-scoped release writer. Keep that writer separate from the check runner. If packaging exceeds the timeout, rerun promotion for the same current `main` SHA after Release passes.
+Before changing or enabling promotion, read the site file named by the live Jenkins ingress binding. Check the shared reporter for unresolved attempts. Validate WispKey's committed workflow against the site's branch policy, runner routes, and resource bounds. A submission acknowledgement tells you that Jenkins queued the request. Check the native build and its trusted commit status for the acceptance result.
+
+Protect `publish` with required pull requests. Bind the existing Jenkins release caller in its `promote` phase to WispKey's trusted `main` check and a release writer with verified WispKey access. Keep that writer separate from the check runner. Check its access to read Actions runs and write contents and pull requests before enabling the job.
+
+Verify promotion on the same `main` SHA that passed Jenkins and the Release workflow. Confirm that the candidate PR is open and `publish` still points to the last released commit. If packaging exceeds the wait, rerun promotion for the same current SHA after Release passes.
 
 Run **Promote & Backmerge** manually when you need to reconcile `development`, `release`, and `main`.
 

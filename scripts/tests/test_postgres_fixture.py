@@ -36,7 +36,9 @@ rm)
     ;;
 port) echo 127.0.0.1:54321 ;;
 cp) touch "${@: -1}" ;;
+inspect) echo state=running exit=0 oom=false ;;
 exec)
+    if [[ "$STUB_MODE" == not-ready && "$*" == *pg_isready* ]]; then exit 2; fi
     if [[ "$*" == *'SHOW ssl'* ]]; then echo on
     elif [[ "$*" == *'pg_get_functiondef'* ]]; then echo 123,synthetic-definition
     elif [[ "$*" == *'-U appuser'* ]]; then
@@ -52,7 +54,8 @@ logs)
         echo synthetic_new_password_9214
         # More than a pipe buffer: grep -q must not turn this leak into SIGPIPE success.
         for ((i=0; i<5000; i++)); do echo synthetic-log-padding; done
-    elif [[ "$STUB_MODE" == failure-canary ]]; then echo fail_synthetic_canary_9214; fi
+    elif [[ "$STUB_MODE" == failure-canary ]]; then echo fail_synthetic_canary_9214
+    elif [[ "$STUB_MODE" == not-ready ]]; then echo 'server setup diagnostic synthetic_admin_password_9214'; fi
     ;;
 esac
 '''
@@ -65,7 +68,8 @@ class PostgresFixtureTests(unittest.TestCase):
             temp = Path(directory)
             tools = temp / 'bin'
             tools.mkdir()
-            for name in ('engine', 'cargo'):
+            # The readiness loop sleeps between probes; the stub sleep keeps the test fast.
+            for name in ('engine', 'cargo', 'sleep'):
                 (tools / name).write_text(STUB, encoding='utf-8', newline='\n')
                 (tools / name).chmod(0o755)
             log = temp / 'calls.tsv'
@@ -119,6 +123,19 @@ class PostgresFixtureTests(unittest.TestCase):
         result, calls = self.run_fixture('zero-tests')
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(any('appuser' in call for call in calls))
+
+    def test_readiness_failure_reports_container_state_and_removes_it(self):
+        result, calls = self.run_fixture('not-ready')
+        self.assertNotEqual(result.returncode, 0)
+        probes = [call for call in calls if 'pg_isready' in call]
+        self.assertEqual(len(probes), 61)
+        self.assertTrue(all(call[-5:] == ['pg_isready', '-h', '127.0.0.1', '-U', 'postgres'] for call in probes))
+        self.assertIn('state=running exit=0 oom=false', result.stderr)
+        self.assertIn('server setup diagnostic [redacted]', result.stderr)
+        self.assertNotIn('synthetic_admin_password_9214', result.stderr)
+        self.assertEqual([call for call in calls if call[1] == 'logs'],
+                         [['engine', 'logs', '--tail', '40', CONTAINER_ID]])
+        self.assertEqual([call for call in calls if call[1] == 'rm'], [['engine', 'rm', '-f', '-v', CONTAINER_ID]])
 
     def test_failed_log_collection_and_both_canaries_fail(self):
         for mode in ('log-failure', 'canary', 'failure-canary'):

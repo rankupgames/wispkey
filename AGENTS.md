@@ -342,6 +342,10 @@ When the proxy is running (`wispkey serve`):
 - Projects: team/project isolation (e.g. `client-alpha`, `internal-tools`)
 - Values starting with `-`: use `--value='-1abc...'` (equals syntax), though `--value-file` is preferred for secret material
 
+## Release setup
+
+Read the [desktop release checks](CONTRIBUTING.md#desktop-releases-from-publish) before changing CI or promotion. Verify the active Jenkins policy and the identity that writes the candidate PR before choosing a release setup.
+
 ## Cursor Cloud specific instructions
 
 Workspace crate with an optional `wispkey-tray` GUI member. Default `cargo test` / `cargo clippy` build the CLI only (`default-members = ["."]`). SQLite is bundled via `rusqlite`. Standard dev commands live in `CONTRIBUTING.md` (`cargo build`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`) and the CI matrix in `.github/workflows/ci.yml`.
