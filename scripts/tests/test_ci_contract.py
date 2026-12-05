@@ -76,6 +76,10 @@ class CiContractTests(unittest.TestCase):
         self.assertEqual(jobs.count("if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"), len(request.LANES))
         self.assertNotIn('secrets: inherit', jobs)
         self.assertNotIn('machine:', jobs)
+        postgres = jobs.split('  postgres:\n', 1)[1]
+        self.assertIn('    needs: linux-tray\n', postgres)
+        self.assertEqual(jobs.count('      statuses: read\n'), 1)
+        self.assertIn('      statuses: read\n', postgres)
 
     def test_registered_pipeline_requires_exact_source_pin(self):
         pipeline = (ROOT / 'Jenkinsfile').read_text()
