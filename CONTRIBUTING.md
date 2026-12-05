@@ -73,8 +73,9 @@ See [tray usage](USAGE.md#desktop-and-browser-handoff) for owner IPC and tray us
 `.github/workflows/jenkins.yml` owns the Linux CI contract and status names.
 Each lane calls the local generic `jenkins-submit.yml`, which submits metadata only.
 Jenkins reads the exact committed workflow and source before execution.
-Rust, tray, and browser use the existing Jenkins VM runner. These lanes request
-40 GiB of disk. PostgreSQL and cross-node wait for the existing local worker.
+Rust and browser use the existing Jenkins VM runner and request 40 GiB of disk.
+Tray uses the existing local small-web worker with the Linux GUI development
+packages. PostgreSQL and cross-node wait for the existing local worker.
 A started failure never moves to another runner.
 Worker toolchains, credential references, capacity, and trust policy stay private.
 Unsupported profiles or resources fail explicitly.

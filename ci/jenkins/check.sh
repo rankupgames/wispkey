@@ -89,6 +89,7 @@ rust)
 tray)
     need_rust
     need_node
+    export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
     pkg-config --exists gtk+-3.0 webkit2gtk-4.1 ayatana-appindicator3-0.1 \
         || { echo 'GTK, WebKitGTK and AppIndicator development packages are required' >&2; exit 1; }
     test -f /usr/include/xdo.h || { echo 'libxdo development package is required' >&2; exit 1; }
