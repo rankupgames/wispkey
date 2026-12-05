@@ -13,17 +13,12 @@ on:
       JENKINS_TRIGGER_TOKEN: {required: true}
       CF_ACCESS_CLIENT_ID: {required: true}
       CF_ACCESS_CLIENT_SECRET: {required: true}
-permissions: {}
 jobs:
   submit:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: ${{ inputs.check-type == 'postgres' && 70 || 2 }}
     env:
       JENKINS_URL: ${{ vars.HOMELAB_JENKINS_URL }}
-      JENKINS_USER: ${{ secrets.JENKINS_TRIGGER_USER }}
-      JENKINS_TOKEN: ${{ secrets.JENKINS_TRIGGER_TOKEN }}
-      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
-      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
       REPOSITORY: ${{ github.repository }}
       SOURCE_SHA: ${{ inputs.source-sha }}
       SOURCE_BRANCH: ${{ inputs.branch }}
@@ -31,7 +26,50 @@ jobs:
       MACHINE_CONFIG: ${{ inputs.machine }}
       PULL_REQUEST: ${{ inputs.pr-number }}
     steps:
+      - name: Wait for the Linux tray worker
+        if: inputs.check-type == 'postgres'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+
+          source = os.environ['SOURCE_SHA']
+          if not re.fullmatch('[a-f0-9]{40}', source):
+              raise SystemExit('Exact source revision is invalid.')
+          endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/commits/{source}/status"
+          terminal = {
+              'success': 'Native Jenkins SUCCESS, source trust and cleanup verified',
+              'failure': 'Native Jenkins acceptance failed or was canceled',
+          }
+          deadline = time.monotonic() + 65 * 60
+          while time.monotonic() < deadline:
+              response = json.loads(subprocess.check_output(
+                  ['gh', 'api', '--hostname', 'github.com', endpoint], timeout=20))
+              if response.get('sha') != source:
+                  raise SystemExit('Tray status belongs to a different source revision.')
+              status = next((row for row in response['statuses'] if row['context'] == 'jenkins/wispkey/tray'), {})
+              state = status.get('state')
+              if state in terminal and status.get('description') == terminal[state]:
+                  print('The native tray check finished and released the worker.')
+                  break
+              if state in {'success', 'failure', 'error'}:
+                  raise SystemExit('The tray check did not confirm cleanup.')
+              time.sleep(15)
+          else:
+              raise SystemExit('Timed out waiting for the native tray check.')
+          PY
       - name: Submit typed request
+        env:
+          JENKINS_USER: ${{ secrets.JENKINS_TRIGGER_USER }}
+          JENKINS_TOKEN: ${{ secrets.JENKINS_TRIGGER_TOKEN }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         shell: bash
         run: |
           python3 - <<'PY'

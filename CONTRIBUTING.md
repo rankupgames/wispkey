@@ -75,9 +75,10 @@ Each lane calls the local generic `jenkins-submit.yml`, which submits metadata o
 Jenkins reads the exact committed workflow and source before execution.
 Rust and browser use the existing Jenkins VM runner and request 40 GiB of disk.
 The `linux-tray` lane uses the existing local small-web worker with Linux GUI
-development packages. Its status is `jenkins/wispkey/tray`. PostgreSQL waits
-for the local worker. The cross-node acceptance workflow uses a disposable
-GitHub Actions runner for kind.
+development packages. Its status is `jenkins/wispkey/tray`. The workflow
+submits PostgreSQL after the tray check reports cleanup for that commit, so
+the two jobs can share the local worker. The cross-node acceptance workflow
+uses a disposable GitHub Actions runner for kind.
 A started failure never moves to another runner.
 Worker toolchains, credential references, capacity, and trust policy stay private.
 Unsupported profiles or resources fail explicitly.
