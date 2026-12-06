@@ -60,7 +60,7 @@ Use `wispkey mcp serve` on the vault owner device for local vault and proxy tool
 3. For a named operation, run `wispkey proxy status` on the requester. Check that the proxy is running in `relay` mode.
 4. Submit the supported request. When policy requires approval, ask the owner to approve that request in the tray.
 
-If the tool returns `relay_owner_unavailable`, Cloud reported the owner offline before the requester sent the request. Ask the owner to unlock the vault and reconnect Cloud Relay. If the tool returns `relay_unconfirmed`, check the owner tray or destination before retrying. When neither confirms the request, check the Cloud relay transport.
+If the tool returns `relay_owner_session_expired`, sign in to Cloud Relay from the owner tray. If it returns `relay_owner_unavailable`, check whether the owner tray is signed out or offline. Cloud did not queue a request in either case. If the tool returns `relay_unconfirmed`, check the owner tray or destination before retrying. When neither confirms the request, check the Cloud relay transport.
 
 `wispkey_relay_http_request` sends an HTTPS `GET` or `HEAD` and returns a request ID, outcome, and HTTP status. The owner checks the active pairing, credential revision, destination, and required approval each time. To read a native Jenkins console, use an approved owner-side route unless a scoped response-body capability is available. An HTTP 200 from the relay confirms the status only. [Requester setup](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-login.md#remote-requester)
 

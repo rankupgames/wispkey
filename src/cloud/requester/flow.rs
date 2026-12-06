@@ -100,8 +100,12 @@ impl RequesterTransport for RelayClient {
 pub(crate) enum RequesterError {
     #[error("relay owner is not claimed")]
     OwnerUnclaimed,
-    #[error("relay owner is offline. Unlock the owner vault and reconnect Cloud Relay")]
+    #[error(
+        "Cloud Relay owner is unavailable. Check whether the owner tray is signed out or offline"
+    )]
     OwnerUnavailable,
+    #[error("Cloud Relay owner sign-in expired. Sign in again from the owner tray")]
+    OwnerSessionExpired,
     #[error("relay sign-in changed during the request")]
     BindingChanged,
     #[error("relay request lifetime must be 1 ms to 5 minutes")]
@@ -117,7 +121,21 @@ pub(crate) enum RequesterError {
     #[error("relay result does not match the request")]
     ResultMismatch,
     #[error(transparent)]
-    Transport(#[from] RelayError),
+    Transport(RelayError),
+}
+
+impl From<RelayError> for RequesterError {
+    fn from(error: RelayError) -> Self {
+        match &error {
+            RelayError::Rejected { status: 503, code } if code == "owner_unavailable" => {
+                Self::OwnerUnavailable
+            }
+            RelayError::Rejected { status: 409, code } if code == "owner_session_expired" => {
+                Self::OwnerSessionExpired
+            }
+            _ => Self::Transport(error),
+        }
+    }
 }
 
 impl RequesterError {
@@ -133,6 +151,7 @@ impl RequesterError {
         match self {
             Self::OwnerUnclaimed => "relay_owner_unclaimed",
             Self::OwnerUnavailable => "relay_owner_unavailable",
+            Self::OwnerSessionExpired => "relay_owner_session_expired",
             Self::BindingChanged => "relay_binding_changed",
             Self::InvalidLifetime | Self::InvalidPollInterval | Self::InvalidRequest => {
                 "relay_request_invalid"
@@ -349,8 +368,10 @@ impl<T: RequesterTransport> RequesterFlow<T> {
             return Err(RequesterError::BindingChanged);
         }
         let owner = lookup.owner.ok_or(RequesterError::OwnerUnclaimed)?;
-        if owner.presence == OwnerPresence::Unavailable {
-            return Err(RequesterError::OwnerUnavailable);
+        match owner.presence {
+            OwnerPresence::Unavailable => return Err(RequesterError::OwnerUnavailable),
+            OwnerPresence::SessionExpired => return Err(RequesterError::OwnerSessionExpired),
+            _ => {}
         }
         let receipt = RequesterReceipt {
             api_origin: self.api_origin.clone(),

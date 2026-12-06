@@ -719,10 +719,12 @@ test("approval passphrase setup rejects a mismatch locally and clears every fiel
   for (const label of ["Approval passphrase", "Confirm approval passphrase"]) await expect(page.getByLabel(label, { exact: true })).toHaveValue("");
 });
 
-test("owner sign-in is a native request without renderer credentials", async ({ page }) => {
-  await fixture(page, "settings", { status: relayCapable, relay: { status: { ...relayReady, owner_signed_in: false } } });
+test("the tray shows owner sign-out and starts native sign-in", async ({ page }) => {
+  await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady } });
   await openApprovals(page);
-  await expect(page.getByText("Sign in to send approvals to this tray.", { exact: true })).toBeVisible();
+  await expect(page.getByText("No pending requests", { exact: true })).toBeVisible();
+  await page.evaluate(() => { window.fixtureRelay.status.owner_signed_in = false; });
+  await expect(page.getByRole("heading", { name: "Cloud Relay signed out", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Sign in to Cloud", exact: true }).click();
   await expect.poll(async () => (await operations(page, "relay_owner_sign_in")).length).toBe(1);
   expect((await operations(page, "relay_owner_sign_in"))[0].params).toEqual({});
