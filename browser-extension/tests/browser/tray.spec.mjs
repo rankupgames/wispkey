@@ -20,6 +20,7 @@ async function fixture(page, view = "intake", options = {}) {
       window.__wispkeyResolve(reply.id, reply.response);
     };
     window.fixtureRelay = options.relay || {};
+    window.fixtureSettings = { start_at_login: false, start_at_login_supported: options.autostartSupported === true };
     window.fixtureUpdate = options.update || { phase: "current", version: null };
     window.fixtureState = {
       initialized: options.initialized !== false,
@@ -52,7 +53,12 @@ async function fixture(page, view = "intake", options = {}) {
       } else if (method === "list_projects") result = { projects: options.projects || [{ name: "synthetic-project", active: true }] };
       else if (method === "list_partitions") result = { partitions: [{ name: "default" }] };
       else if (method === "list_credentials") result = { credentials: (options.credentials || []).filter((credential) => request.params.all_projects || credential.project === request.params.project) };
-      else if (method === "get_settings") result = { start_at_login: false, start_at_login_supported: false };
+      else if (method === "get_settings") result = { ...window.fixtureSettings };
+      else if (method === "set_settings") {
+        window.fixtureSettings.start_at_login = request.params.start_at_login;
+        result = { start_at_login: request.params.start_at_login };
+      }
+      else if (method === "resize_window" && options.fitWindow) void window.fitFixtureWindow(request.params.height);
       else if (method === "choose_import_files") result = { paths: ["/synthetic/project/.env"], cancelled: false };
       else if (method === "choose_import_directory") result = { paths: ["/synthetic/project"], cancelled: options.cancelPicker === true };
       else if (method === "clipboard_import" || method === "import_preview") result = {
@@ -110,15 +116,61 @@ test("embedded dark popout bootstraps without external assets or account routes"
   expect(requests).toEqual(["https://tray.test/"]);
   expect(errors).toEqual([]);
   await expect(page.locator("main")).toHaveCSS("width", "460px");
-  await page.getByRole("button", { name: "Navigation", exact: true }).focus();
-  await expect(page.getByRole("navigation")).toBeVisible();
-  await expect(page.getByRole("navigation").getByRole("button")).toHaveText(["Intake", "Credentials", "Add credential"]);
-  await page.keyboard.press("Escape");
-  await expect(page.getByRole("navigation")).toHaveCount(0);
-  expect(await operations(page, "close_window")).toHaveLength(0);
+  await expect(page.getByRole("button", { name: "Navigation", exact: true })).toHaveCount(0);
+  await expect(page.locator("header").getByRole("button", { name: "Add credential", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Credentials", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Credentials" })).toBeVisible();
+  await page.getByRole("button", { name: "Intake", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect.poll(async () => (await operations(page, "close_window")).length).toBe(1);
   await expect(page.getByRole("button", { name: /Cloud|Sync|Services|Account|Theme/i })).toHaveCount(0);
+});
+
+test("the fitted tray resizes to the visible frame and grows back from Settings", async ({ page }) => {
+  await page.setViewportSize({ width: 460, height: 300 });
+  await page.exposeFunction("fitFixtureWindow", (height) => page.setViewportSize({ width: 460, height }));
+  await fixture(page, "intake", { fitWindow: true });
+  const aligned = () => page.evaluate(() => {
+    const content = document.querySelector(".content");
+    return [document.querySelector("main").getBoundingClientRect().bottom - window.innerHeight,
+      content.scrollHeight - content.clientHeight];
+  });
+  await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
+  await expect.poll(aligned).toEqual([0, 0]);
+  const intakeHeight = page.viewportSize().height;
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
+  await expect.poll(aligned).toEqual([0, 0]);
+  expect(page.viewportSize().height).toBeLessThan(intakeHeight);
+  await page.getByRole("button", { name: "Intake", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
+  await expect.poll(() => page.viewportSize().height).toBe(intakeHeight);
+  await expect.poll(aligned).toEqual([0, 0]);
+});
+
+test("changing Start at login saves once and shows the owner setting when reopened", async ({ page }) => {
+  await fixture(page, "settings", { autostartSupported: true, holdMethods: ["set_settings"] });
+  const setting = page.getByRole("checkbox", { name: "Start at login" });
+  await setting.check();
+  await expect.poll(async () => (await operations(page, "set_settings")).map((call) => call.params)).toEqual([{ start_at_login: true }]);
+  await expect(setting).toBeDisabled();
+  await page.getByRole("button", { name: "Intake", exact: true }).click();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(setting).toBeDisabled();
+  await page.evaluate(() => window.releaseReply("set_settings"));
+  await expect(setting).toBeChecked();
+  await expect(setting).toBeEnabled();
+  await expect(page.getByRole("button", { name: /^(Back|Save)$/ })).toHaveCount(0);
+});
+
+test("a refused Start at login change restores the checkbox and reports the error", async ({ page }) => {
+  await fixture(page, "settings", { autostartSupported: true, failMethod: "set_settings" });
+  const setting = page.getByRole("checkbox", { name: "Start at login" });
+  await setting.click();
+  await expect(page.getByRole("alert")).toHaveText("Synthetic owner refusal");
+  await expect(setting).not.toBeChecked();
+  await expect(setting).toBeEnabled();
 });
 
 test("embedded vault unlock works without a secure web origin", async ({ page }) => {
@@ -313,15 +365,15 @@ test("native blur and external vault lock clear private forms without list acces
   await completeManual(page);
   await page.evaluate(() => window.__wispkeyBlur());
   await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
-  await page.getByRole("button", { name: "Navigation", exact: true }).focus();
-  await page.getByRole("navigation").getByRole("button", { name: "Add credential", exact: true }).click();
+  await page.getByRole("button", { name: "Choose files to import" }).focus();
+  await page.getByRole("button", { name: "Add credential", exact: true }).click();
   await expect(page.getByLabel("Secret", { exact: true })).toHaveValue("");
   await completeManual(page);
   await page.evaluate(() => { window.fixtureState.session_active = false; });
   await page.clock.runFor(2100);
   await expect(page.getByLabel("Master password", { exact: true })).toHaveValue("");
   await expect(page.getByLabel("Secret", { exact: true })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Navigation", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Credentials", exact: true })).toHaveCount(0);
   expect(await operations(page, "list_credentials")).toHaveLength(0);
 });
 
@@ -361,8 +413,9 @@ test("inventory project selection preserves the add and import destinations", as
   await expect(page.getByRole("button", { name: "Copy token for synthetic-primary-key", exact: true })).toHaveCount(0);
   expect((await operations(page, "list_credentials")).at(-1).params).toEqual({ project: otherProject });
 
-  await page.getByRole("button", { name: "Navigation", exact: true }).focus();
-  await page.getByRole("navigation").getByRole("button", { name: "Add credential", exact: true }).click();
+  await page.getByRole("button", { name: "Intake", exact: true }).click();
+  await page.getByRole("button", { name: "Choose files to import" }).focus();
+  await page.getByRole("button", { name: "Add credential", exact: true }).click();
   await expect(page.getByLabel("Project", { exact: true })).toHaveValue(scope);
   await completeManual(page);
   await page.getByRole("checkbox", { name: /^Save to/ }).check();
@@ -370,8 +423,7 @@ test("inventory project selection preserves the add and import destinations", as
   await expect(page.getByRole("status")).toHaveText("Saved");
   expect((await operations(page, "add_credential"))[0].params).toMatchObject({ project: scope, partition: "default", destination_confirmed: true });
 
-  await page.getByRole("button", { name: "Navigation", exact: true }).focus();
-  await page.getByRole("navigation").getByRole("button", { name: "Intake", exact: true }).click();
+  await page.getByRole("button", { name: "Intake", exact: true }).click();
   await page.getByRole("button", { name: "Choose files to import" }).click();
   await expect(page.getByLabel("Project", { exact: true })).toHaveValue(scope);
   expect((await operations(page, "import_preview"))[0].params.project).toBe(scope);
@@ -499,31 +551,27 @@ test("abandoned preview cancels its late plan without replacing navigation", asy
   expect((await operations(page, "import_cancel"))[0].params).toEqual({ plan_id: "synthetic-plan" });
 });
 
-test("a save stays busy across blur and preserves newly entered fields", async ({ page }) => {
+test("a save stays busy across blur and releases Intake when it settles", async ({ page }) => {
   await fixture(page, "add", { holdMethods: ["add_credential"] });
   await completeManual(page);
   await page.getByRole("checkbox", { name: /^Save to/ }).check();
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect.poll(async () => (await operations(page, "add_credential")).length).toBe(1);
   await page.evaluate(() => window.__wispkeyBlur());
-  await expect(page.getByRole("button", { name: "Choose files to import" })).toBeDisabled();
-  await page.getByRole("button", { name: "Navigation", exact: true }).focus();
-  await page.getByRole("navigation").getByRole("button", { name: "Add credential", exact: true }).click();
-  await completeManual(page);
-  await page.getByRole("checkbox", { name: /^Save to/ }).check();
-  await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
-  expect(await operations(page, "add_credential")).toHaveLength(1);
+  const dropTarget = page.getByRole("button", { name: "Choose files to import" });
+  await expect(dropTarget).toBeDisabled();
+  await expect(page.getByLabel("Secret", { exact: true })).toHaveCount(0);
+  await page.locator(".dropzone").hover();
+  await expect(page.getByRole("button", { name: "Add credential", exact: true })).toBeDisabled();
   await page.evaluate(() => window.releaseReply("add_credential"));
   await expect(page.getByRole("status")).toHaveText("Saved");
-  await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
-  await expect(page.getByLabel("Secret", { exact: true })).toHaveValue("synthetic-secret");
-  await page.getByRole("button", { name: "Save", exact: true }).click();
-  await expect.poll(async () => (await operations(page, "add_credential")).length).toBe(2);
-  await page.evaluate(() => window.releaseReply("add_credential"));
-  await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
-  await expect(page.getByLabel("Secret", { exact: true })).toHaveValue("");
+  await expect(dropTarget).toBeEnabled();
   await page.evaluate(() => window.__wispkeyBlur());
   await expect(page.getByRole("status")).toHaveText("Saved");
+  await dropTarget.focus();
+  await page.getByRole("button", { name: "Add credential", exact: true }).click();
+  await expect(page.getByLabel("Secret", { exact: true })).toHaveValue("");
+  expect(await operations(page, "add_credential")).toHaveLength(1);
 });
 
 test("an import reply after blur retains counts and source warning without private metadata", async ({ page }) => {
