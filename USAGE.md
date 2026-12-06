@@ -66,6 +66,42 @@ If the tool returns `relay_owner_unavailable`, Cloud reported the owner offline 
 
 For a headless requester, use `wispkey cloud relay invite --project PROJECT --output INVITE` on the signed-in, unlocked owner. Deliver the private invite file through your trusted provisioning channel to the requester. The requester runs `wispkey cloud relay enroll --invite-file INVITE --label DEVICE`. Compare the code printed by the requester with the code in the owner tray, then approve there. The requester keeps its own private key and can start the relay proxy without a browser. An invite lasts ten minutes and admits one pairing. An approved device grant lasts seven days. Use `wispkey cloud relay revoke-enrollment --invite-file INVITE` on the owner to revoke it. The requester can clear its saved enrollment with `wispkey cloud relay logout`.
 
+### Devin Agent Vault pilot
+
+1. Create a fresh headless enrollment for the test project. Select **Approve as connector** after matching the code in the Mac tray.
+2. Run `wispkey cloud relay status` in Devin's requester profile. Use its public requester key in the Mac's private `operations.toml`, inside the vault directory. Use the project's ID from `wispkey --format json project list` and the credential's ID from `wispkey --format json get NAME` in the active project.
+3. Configure Devin's custom STDIO MCP server to run `wispkey mcp serve --relay --connector` with the enrolled requester's `WISPKEY_VAULT_PATH`. Give Devin the action ID.
+
+Add a version 2 catalog entry on the Mac. Replace the ID, key, destination, and expiry placeholders before use. The credential must restrict the destination host and use a Bearer, Basic, or supported custom header.
+
+```toml
+version = 2
+
+[[operation]]
+id = "service-health"
+kind = "https-health-check"
+project_id = "default"
+credential_id = "<credential-uuid>"
+requester_principal = "relay:<requester-public-key>"
+environment_id = "development"
+target_id = "example-service"
+expires_at = "<UTC-expiry>"
+max_grant_seconds = 60
+max_runtime_seconds = 10
+connect_timeout_seconds = 10
+max_concurrency = 1
+
+[operation.health_check]
+method = "HEAD"
+url = "https://api.example.test/health"
+```
+
+`wispkey_request_health_check` takes `action_id` and returns a pending request ID. Use `wispkey_health_check_status` with that ID in the same MCP session. The Mac must be online and unlocked. The tray shows the enrolled connection, action, credential, and destination and requires approval for each use. Critical credentials also need the approval passphrase. The result contains the outcome and, when available, the HTTP status. Check the Mac or destination before trying again after `relay_unconfirmed` or `outcome_unknown`.
+
+To revoke access, run `wispkey cloud relay revoke-connector --requester-key KEY` on the Mac first. This blocks further owner release, including requests the tray already received. Then run `wispkey cloud relay revoke-enrollment --invite-file INVITE` to cancel queued requests and revoke the Cloud grant.
+
+### Named SSH operations
+
 For a named SSH helper operation, run `wispkey serve --relay` on the requester. The relay MCP tool `wispkey_relay_operation_request` uses that loopback proxy and returns only the request ID and outcome. The owner adds an `ssh-helper` entry to the private version 2 operation catalog with `requester_principal = "relay:<requester signing public key>"`. The catalog binds the operation ID, project ID, noncritical API-key ID and pinned SSH helper. Approve each request once in the owner tray. Only the fixed destination process receives the credential on stdin.
 
 On Windows, install the helper, fixed consumer, `helper.toml` and an empty `attempts.db` in the same private directory. Configure the existing SSH identity to force the helper. Use a drive-qualified path with forward slashes for `program` and `helper_path`. The helper keeps its child processes running only when startup succeeds.

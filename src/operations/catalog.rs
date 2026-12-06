@@ -41,6 +41,14 @@ pub enum OperationKind {
     SshHelper(SshTarget),
     KubernetesSecret(super::environment::KubernetesTarget),
     PostgresPassword(super::postgres::PostgresTarget),
+    HttpsHealthCheck(HealthCheckTarget),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthCheckTarget {
+    pub method: crate::core::relay::RelayHttpMethod,
+    pub url: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -79,6 +87,7 @@ struct RawOperation {
     ssh: Option<RawSshTarget>,
     kubernetes: Option<super::environment::KubernetesTarget>,
     postgres: Option<super::postgres::PostgresTarget>,
+    health_check: Option<HealthCheckTarget>,
 }
 
 #[derive(Deserialize)]
@@ -121,7 +130,7 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
             && !(parsed.version == 2
                 && matches!(
                     operation.kind.as_str(),
-                    "kubernetes-secret" | "postgres-password"
+                    "kubernetes-secret" | "postgres-password" | "https-health-check"
                 ))
         {
             return Err("unsupported operation kind");
@@ -136,13 +145,15 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
             .requester_principal
             .strip_prefix("instance:")
             .is_some_and(canonical_uuid);
-        let relay_principal = operation.kind == "ssh-helper"
-            && operation
-                .requester_principal
-                .strip_prefix("relay:")
-                .is_some_and(valid_relay_key);
+        let relay_principal =
+            matches!(operation.kind.as_str(), "ssh-helper" | "https-health-check")
+                && operation
+                    .requester_principal
+                    .strip_prefix("relay:")
+                    .is_some_and(valid_relay_key);
         if (parsed.version == 1 && !valid_principal(&operation.requester_principal))
             || (parsed.version == 2 && !instance_principal && !relay_principal)
+            || (operation.kind == "https-health-check" && !relay_principal)
         {
             return Err("invalid requester principal");
         }
@@ -170,11 +181,12 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
             operation.ssh,
             operation.kubernetes,
             operation.postgres,
+            operation.health_check,
         ) {
-            ("ssh-helper", Some(ssh), None, None) => {
+            ("ssh-helper", Some(ssh), None, None, None) => {
                 OperationKind::SshHelper(parse_ssh_target(ssh)?)
             }
-            ("kubernetes-secret", None, Some(target), None) if parsed.version == 2 => {
+            ("kubernetes-secret", None, Some(target), None, None) if parsed.version == 2 => {
                 target.validate()?;
                 if target.environment_id != operation.environment_id
                     || target.provider_credential_id == operation.credential_id
@@ -183,7 +195,7 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
                 }
                 OperationKind::KubernetesSecret(target)
             }
-            ("postgres-password", None, None, Some(target)) if parsed.version == 2 => {
+            ("postgres-password", None, None, Some(target), None) if parsed.version == 2 => {
                 target.validate()?;
                 if target.environment_id != operation.environment_id
                     || target.provider_credential_id == operation.credential_id
@@ -192,6 +204,14 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
                     return Err("invalid database credential scope");
                 }
                 OperationKind::PostgresPassword(target)
+            }
+            ("https-health-check", None, None, None, Some(target)) => {
+                let url = crate::core::relay::parse_relay_http_target(&target.url)
+                    .map_err(|_| "invalid health check URL")?;
+                if url.query().is_some() || target.url.len() > 512 {
+                    return Err("invalid health check URL");
+                }
+                OperationKind::HttpsHealthCheck(target)
             }
             _ => return Err("invalid operation target"),
         };

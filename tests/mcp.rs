@@ -822,8 +822,13 @@ fn call_mcp_tool_with_password(
 }
 
 fn call_relay_mcp(vault_dir: &std::path::Path, request: Value) -> Value {
+    call_remote_mcp(vault_dir, &["--relay"], request)
+}
+
+fn call_remote_mcp(vault_dir: &std::path::Path, flags: &[&str], request: Value) -> Value {
     let mut child = wispkey_bin()
-        .args(["mcp", "serve", "--relay"])
+        .args(["mcp", "serve"])
+        .args(flags)
         .env("WISPKEY_VAULT_PATH", vault_dir)
         .env("WISPKEY_PASSWORD", "test-password")
         .env("WISPKEY_SIDELOAD_OPENAI", "synthetic-sideload-value")
@@ -913,6 +918,54 @@ fn relay_mode_lists_only_remote_request_tools() {
             .unwrap()
             .contains("request ID and outcome")
     );
+    assert!(!dir.path().join("vault.db").exists());
+}
+
+#[test]
+fn connector_mode_exposes_only_named_health_checks_and_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let flags = ["--relay", "--connector"];
+    let response = call_remote_mcp(
+        dir.path(),
+        &flags,
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    );
+    let tools = response["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["name"], "wispkey_request_health_check");
+    assert_eq!(
+        tools[0]["inputSchema"]["required"],
+        serde_json::json!(["action_id"])
+    );
+    assert_eq!(tools[1]["name"], "wispkey_health_check_status");
+    assert_eq!(
+        tools[1]["inputSchema"]["required"],
+        serde_json::json!(["request_id"])
+    );
+    for (name, args, code) in [
+        (
+            "wispkey_relay_http_request",
+            serde_json::json!({}),
+            "tool_unavailable_in_connector_mode",
+        ),
+        (
+            "wispkey_request_health_check",
+            serde_json::json!({"action_id":"health","url":"https://example.test/"}),
+            "argument_unsupported",
+        ),
+        (
+            "wispkey_request_health_check",
+            serde_json::json!({"action_id":"health"}),
+            "relay_requester_unavailable",
+        ),
+    ] {
+        let response = call_remote_mcp(
+            dir.path(),
+            &flags,
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":args}}),
+        );
+        assert_eq!(relay_tool_body(&response)["error"], code);
+    }
     assert!(!dir.path().join("vault.db").exists());
 }
 

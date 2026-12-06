@@ -13,12 +13,16 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
-use crate::cloud::{self, RequesterError, RequesterOutcome};
-use crate::core::relay::{RelayRequest, parse_relay_http_target, valid_text};
+use crate::cloud::{self, RequesterError, RequesterOutcome, RequesterPoll, RequesterReceipt};
+use crate::core::relay::{
+    HEALTH_CHECK_ACTION, HEALTH_CHECK_CREDENTIAL, RelayRequest, parse_relay_http_target, valid_text,
+};
 use crate::proxy::{RelayOperationInput, request_relay_operation};
 
 pub(super) const RELAY_TOOL: &str = "wispkey_relay_http_request";
 const OPERATION_TOOL: &str = "wispkey_relay_operation_request";
+const HEALTH_CHECK_TOOL: &str = "wispkey_request_health_check";
+const HEALTH_CHECK_STATUS_TOOL: &str = "wispkey_health_check_status";
 
 pub(super) const INSTRUCTIONS: &str = concat!(
     "This server uses Cloud relay. Local vault lock state applies only to the local vault. ",
@@ -35,6 +39,137 @@ const RELAY_LIFETIME: Duration = Duration::from_secs(270);
 const RELAY_POLL: Duration = Duration::from_secs(2);
 const ARGUMENT_KEYS: [&str; 4] = ["project", "credential", "method", "url"];
 const OPERATION_KEYS: [&str; 3] = ["project", "credential", "operation"];
+
+#[derive(Default)]
+pub(super) struct Connector {
+    requests: Vec<HealthCheckReceipt>,
+}
+
+struct HealthCheckReceipt {
+    action: String,
+    receipt: RequesterReceipt,
+    outcome: Option<RequesterOutcome>,
+}
+
+pub(super) fn connector_tools() -> Value {
+    json!([{
+        "name": HEALTH_CHECK_TOOL,
+        "description": "Request one owner-defined HTTPS health check. The owner must approve each use. Returns a pending request ID.",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "action_id": { "type": "string" } },
+            "required": ["action_id"],
+            "additionalProperties": false
+        }
+    }, {
+        "name": HEALTH_CHECK_STATUS_TOOL,
+        "description": "Check the outcome of an existing health check. An unknown outcome needs owner confirmation before making another request.",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "request_id": { "type": "string" } },
+            "required": ["request_id"],
+            "additionalProperties": false
+        }
+    }])
+}
+
+impl Connector {
+    pub(super) async fn call(&mut self, tool_name: &str, arguments: &Value) -> Value {
+        let result = match tool_name {
+            HEALTH_CHECK_TOOL => self.request(arguments).await,
+            HEALTH_CHECK_STATUS_TOOL => self.status(arguments).await,
+            _ => Err("tool_unavailable_in_connector_mode"),
+        };
+        result.unwrap_or_else(|code| relay_error(code, None))
+    }
+
+    async fn request(&mut self, arguments: &Value) -> Result<Value, &'static str> {
+        let fields = argument_fields(arguments, &["action_id"])?;
+        let action = text_field(fields, "action_id", 64)?;
+        if !crate::operations::valid_operation_id(&action) {
+            return Err("operation_invalid");
+        }
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(u64::MAX);
+        self.requests
+            .retain(|item| item.receipt.expires_at_ms().saturating_add(3_600_000) > now);
+        if let Some(prior) = self.requests.iter().find(|item| {
+            item.action == action
+                && (item.outcome == Some(RequesterOutcome::OutcomeUnknown)
+                    || (item.outcome.is_none()
+                        && (item.receipt.server_id().is_some()
+                            || item.receipt.expires_at_ms() > now)))
+        }) {
+            if prior.outcome == Some(RequesterOutcome::OutcomeUnknown) {
+                return Ok(relay_error(
+                    "relay_outcome_unknown",
+                    prior.receipt.server_id(),
+                ));
+            }
+            return pending_result(&prior.receipt);
+        }
+        if self.requests.len() >= 64 {
+            return Err("relay_receipts_full");
+        }
+        let (flow, project) = cloud::RequesterFlow::load_connector()
+            .map_err(|error| RequesterError::load_code(&error))?;
+        let receipt = flow
+            .submit(
+                &RelayRequest {
+                    project,
+                    credential: HEALTH_CHECK_CREDENTIAL.into(),
+                    action: HEALTH_CHECK_ACTION.into(),
+                    target: action.clone(),
+                },
+                RELAY_LIFETIME,
+            )
+            .await
+            .map_err(|error| error.public_code())?;
+        let result = pending_result(&receipt);
+        self.requests.push(HealthCheckReceipt {
+            action,
+            receipt,
+            outcome: None,
+        });
+        result
+    }
+
+    async fn status(&mut self, arguments: &Value) -> Result<Value, &'static str> {
+        let fields = argument_fields(arguments, &["request_id"])?;
+        let id = text_field(fields, "request_id", 36)?;
+        let id = uuid::Uuid::parse_str(&id).map_err(|_| "request_id_invalid")?;
+        let item = self
+            .requests
+            .iter_mut()
+            .find(|item| item.receipt.server_id() == Some(id))
+            .ok_or("request_unavailable")?;
+        let (flow, _) = cloud::RequesterFlow::load_connector()
+            .map_err(|error| RequesterError::load_code(&error))?;
+        match flow
+            .poll(&item.receipt)
+            .await
+            .map_err(|error| error.public_code())?
+        {
+            RequesterPoll::Waiting => pending_result(&item.receipt),
+            RequesterPoll::Terminal(callback) => {
+                item.outcome = Some(callback.outcome());
+                Ok(outcome_result(
+                    id,
+                    callback.outcome(),
+                    callback.http_status(),
+                ))
+            }
+        }
+    }
+}
+
+fn pending_result(receipt: &RequesterReceipt) -> Result<Value, &'static str> {
+    let id = receipt.server_id().ok_or("relay_unconfirmed")?;
+    Ok(tool_text(
+        json!({ "request_id": id.to_string(), "outcome": "pending" }),
+        false,
+    ))
+}
+
 pub(super) fn tool_definitions() -> Value {
     json!([{
         "name": RELAY_TOOL,
@@ -209,6 +344,7 @@ fn relay_hint(code: &str) -> Option<&'static str> {
         | "relay_proxy_response_invalid"
         | "relay_deadline_passed"
         | "relay_result_mismatch"
+        | "relay_outcome_unknown"
         | "outcome_unknown" => {
             Some("check the request with the owner or destination before retrying")
         }

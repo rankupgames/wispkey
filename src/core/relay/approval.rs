@@ -88,6 +88,7 @@ pub struct RelayPairing {
     pub label: String,
     pub active: bool,
     pub created_at: String,
+    pub connector: bool,
 }
 
 /// Owner decision for one pending request. `Debug` is not derived so the
@@ -98,6 +99,11 @@ pub enum RelayResolution<'a> {
     AllowCritical { passphrase: &'a str },
     /// Allows one named operation with a noncritical credential.
     AllowOperation,
+    /// Allows the exact owner-selected HTTPS action shown in the tray.
+    AllowHealthCheck {
+        revision: &'a str,
+        passphrase: Option<&'a str>,
+    },
     /// Denies this exact request.
     Deny,
 }
@@ -128,6 +134,7 @@ pub struct RelayApprovalView {
     pub client_request_id: String,
     pub expires_at_ms: u64,
     pub status: RelayRequestStatus,
+    pub(crate) health_check_revision: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +193,7 @@ pub(super) struct ActivePairing {
     pub(super) id: String,
     pub(super) project_id: String,
     label: String,
+    connector: bool,
 }
 
 pub(super) struct StoredDecision {
@@ -200,6 +208,7 @@ pub(super) struct CredentialScope {
     pub(super) id: String,
     pub(super) revision: String,
     pub(super) ring: AccessRing,
+    pub(super) health_check: Option<crate::operations::Operation>,
 }
 
 impl Vault {
@@ -217,8 +226,13 @@ impl Vault {
         }
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let project_id = self.resolve_project_id(project)?;
-        let pairing =
-            self.relay_insert_pairing(opened.context(), opened.reply_key(), project_id, label)?;
+        let pairing = self.relay_insert_pairing(
+            opened.context(),
+            opened.reply_key(),
+            project_id,
+            label,
+            false,
+        )?;
         tx.commit()?;
         Ok(pairing)
     }
@@ -231,6 +245,7 @@ impl Vault {
         reply_key: &str,
         project_id: String,
         label: &str,
+        connector: bool,
     ) -> Result<RelayPairing> {
         let pairing = RelayPairing {
             id: Uuid::new_v4().to_string(),
@@ -241,6 +256,7 @@ impl Vault {
             label: label.to_string(),
             active: true,
             created_at: Utc::now().to_rfc3339(),
+            connector,
         };
         self.db.execute(
             "DELETE FROM relay_pairings
@@ -254,9 +270,9 @@ impl Vault {
         let inserted = self.db.execute(
             "INSERT INTO relay_pairings (
                  id, account, owner_generation, requester_signing_key,
-                 reply_key, project_id, label, state, created_at
+                 reply_key, project_id, label, state, created_at, connector
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9)
              ON CONFLICT(requester_signing_key) DO NOTHING",
             params![
                 pairing.id,
@@ -266,7 +282,8 @@ impl Vault {
                 reply_key,
                 pairing.project_id,
                 pairing.label,
-                pairing.created_at
+                pairing.created_at,
+                pairing.connector
             ],
         )?;
         if inserted == 0 {
@@ -279,7 +296,7 @@ impl Vault {
         let _ = self.ensure_unlocked()?;
         create_schema(&self.db)?;
         let mut statement = self.db.prepare(
-            "SELECT id, account, owner_generation, requester_signing_key, project_id, label, state, created_at
+            "SELECT id, account, owner_generation, requester_signing_key, project_id, label, state, created_at, connector
              FROM relay_pairings ORDER BY created_at, id",
         )?;
         let pairings = statement
@@ -293,6 +310,7 @@ impl Vault {
                     label: row.get(5)?,
                     active: row.get::<_, String>(6)? == "active",
                     created_at: row.get(7)?,
+                    connector: row.get(8)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -321,6 +339,18 @@ impl Vault {
         session.validate(self)?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn relay_revoke_connector(&self, requester_key: &str) -> Result<()> {
+        let _ = self.ensure_unlocked()?;
+        super::decode_key32(requester_key)?;
+        create_schema(&self.db)?;
+        let pairing_id: String = self.db.query_row(
+            "SELECT id FROM relay_pairings WHERE requester_signing_key=?1 AND connector=1 AND state='active'",
+            [requester_key],
+            |row| row.get(0),
+        ).optional()?.ok_or(rejected("relay connector unavailable"))?;
+        self.relay_revoke_pairing(&pairing_id)
     }
 
     /// Sets the critical approval passphrase in an unlocked session. A first
@@ -529,20 +559,35 @@ impl Vault {
             Some(_) => RelayRequestStatus::Pending,
             None => RelayRequestStatus::Undecided,
         };
+        let health_check_revision = scope.health_check.as_ref().map(|_| scope.revision.clone());
+        let (credential, target) = match scope.health_check {
+            Some(entry) => {
+                let crate::operations::OperationKind::HttpsHealthCheck(target) = entry.kind else {
+                    return Err(rejected("relay health check unavailable"));
+                };
+                let credential = self.relay_credential_metadata(&pairing.project_id, &scope.id)?;
+                (
+                    credential.name,
+                    format!("{} {}", target.method.as_str(), target.url),
+                )
+            }
+            None => (request.credential.clone(), request.target.clone()),
+        };
         Ok(RelayApprovalView {
             pairing_id: pairing.id,
             pairing_label: pairing.label,
             account: context.account.clone(),
             requester_signing_key: context.requester_signing_key.clone(),
             project: request.project.clone(),
-            credential: request.credential.clone(),
+            credential,
             credential_id: scope.id,
             ring: scope.ring,
             action: request.action.clone(),
-            target: request.target.clone(),
+            target,
             client_request_id: context.client_request_id.clone(),
             expires_at_ms: context.expires_at_ms,
             status,
+            health_check_revision,
         })
     }
 
@@ -590,11 +635,14 @@ impl Vault {
             return Err(rejected("relay request expired"));
         }
         // The passphrase check is slow; run it before the write lock.
-        let verified_hash = if let RelayResolution::AllowCritical { passphrase } = resolution {
-            Some(self.relay_verify_critical_passphrase(passphrase)?)
-        } else {
-            None
+        let passphrase = match resolution {
+            RelayResolution::AllowCritical { passphrase } => Some(passphrase),
+            RelayResolution::AllowHealthCheck { passphrase, .. } => passphrase,
+            _ => None,
         };
+        let verified_hash = passphrase
+            .map(|phrase| self.relay_verify_critical_passphrase(phrase))
+            .transpose()?;
         let context = opened.context();
         let digest = request_digest(opened);
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
@@ -623,12 +671,21 @@ impl Vault {
                 return Err(rejected("relay credential changed"));
             }
             match (resolution, scope.ring) {
+                (RelayResolution::AllowHealthCheck { revision, .. }, ring)
+                    if scope.health_check.is_some()
+                        && revision == scope.revision
+                        && (ring != AccessRing::Critical || verified_hash.is_some()) =>
+                {
+                    decision(RelayOutcome::Allowed, "owner approved health check")
+                }
                 (RelayResolution::AllowOperation, AccessRing::Routine | AccessRing::Restricted)
                     if opened.request().is_ssh_operation() =>
                 {
                     decision(RelayOutcome::Allowed, "owner approved operation")
                 }
-                (RelayResolution::AllowCritical { .. }, AccessRing::Critical) => {
+                (RelayResolution::AllowCritical { .. }, AccessRing::Critical)
+                    if scope.health_check.is_none() =>
+                {
                     decision(RelayOutcome::Allowed, "critical passphrase verified")
                 }
                 _ => return Err(rejected("relay approval tier unsupported")),
@@ -751,7 +808,7 @@ impl Vault {
         Ok(self
             .db
             .query_row(
-                "SELECT id, project_id, label FROM relay_pairings
+                "SELECT id, project_id, label, connector FROM relay_pairings
                  WHERE requester_signing_key=?1 AND state='active' AND account=?2
                    AND owner_generation=?3 AND reply_key=?4",
                 params![
@@ -765,6 +822,7 @@ impl Vault {
                         id: row.get(0)?,
                         project_id: row.get(1)?,
                         label: row.get(2)?,
+                        connector: row.get(3)?,
                     })
                 },
             )
@@ -888,19 +946,47 @@ impl Vault {
         now: DateTime<Utc>,
     ) -> Result<std::result::Result<CredentialScope, &'static str>> {
         let request = opened.request();
+        if pairing.connector != request.is_health_check() {
+            return Ok(Err("action out of scope for relay pairing"));
+        }
         let Ok(project_id) = self.resolve_project_id(&request.project) else {
             return Ok(Err("project unavailable"));
         };
         if project_id != pairing.project_id {
             return Ok(Err("project out of scope"));
         }
-        let Ok(id) = self.relay_credential_id(&project_id, &request.credential) else {
+        let (id, health_check, configuration_revision) = if pairing.connector {
+            if request.validate_delivery_input().is_err() {
+                return Ok(Err("relay health check invalid"));
+            }
+            let (entry, revision) = match crate::operations::relay::load_health_check(
+                &request.target,
+                &project_id,
+                &opened.context().requester_signing_key,
+            ) {
+                Ok(value) => value,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            (entry.credential_id.clone(), Some(entry), Some(revision))
+        } else {
+            let Ok(id) = self.relay_credential_id(&project_id, &request.credential) else {
+                return Ok(Err("credential unavailable"));
+            };
+            (id, None, None)
+        };
+        let Ok((ring, mut revision)) = self.relay_scope_revision(&project_id, &id, now) else {
             return Ok(Err("credential unavailable"));
         };
-        let Ok((ring, revision)) = self.relay_scope_revision(&project_id, &id, now) else {
-            return Ok(Err("credential unavailable"));
-        };
-        Ok(Ok(CredentialScope { id, revision, ring }))
+        if let Some(configuration_revision) = configuration_revision {
+            revision.push(':');
+            revision.push_str(&configuration_revision);
+        }
+        Ok(Ok(CredentialScope {
+            id,
+            revision,
+            ring,
+            health_check,
+        }))
     }
 
     fn relay_scope_revision(
@@ -927,6 +1013,12 @@ impl Vault {
             Ok(scope) => scope,
             Err(reason) => return Ok((decision(RelayOutcome::Denied, reason), None)),
         };
+        if scope.health_check.is_some() {
+            return Ok((
+                decision(RelayOutcome::NeedsApproval, "health check needs approval"),
+                Some(scope),
+            ));
+        }
         let result = match (opened.request().is_ssh_operation(), scope.ring) {
             (true, AccessRing::Critical) => decision(
                 RelayOutcome::Denied,

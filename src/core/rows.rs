@@ -75,6 +75,7 @@ pub(super) fn table_has_column(db: &Connection, table: &str, column: &str) -> Re
         "instances" => "PRAGMA table_info(instances)",
         "instance_scopes" => "PRAGMA table_info(instance_scopes)",
         "access_requests" => "PRAGMA table_info(access_requests)",
+        "relay_pairings" => "PRAGMA table_info(relay_pairings)",
         _ => return Err(VaultError::Database(rusqlite::Error::InvalidQuery)),
     };
     let mut stmt = db.prepare(query)?;

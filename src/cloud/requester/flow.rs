@@ -188,6 +188,10 @@ impl RequesterReceipt {
         self.server_id
     }
 
+    pub(crate) fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
+    }
+
     #[cfg(test)]
     pub(crate) fn owner_generation(&self) -> u64 {
         self.owner.generation
@@ -254,6 +258,13 @@ pub(crate) struct RequesterFlow<T> {
 }
 
 impl RequesterFlow<RelayClient> {
+    pub(crate) fn load_connector() -> CloudResult<(Self, String)> {
+        let (invite, signer) = super::enrollment::load_enrollment()?
+            .ok_or_else(|| super::store_error("relay_connector_enrollment_required"))?;
+        let project = invite.project.clone();
+        Ok((Self::for_enrollment(&invite, signer), project))
+    }
+
     /// Binds the flow to the checked relay sign-in and its requester keys.
     pub(crate) fn load() -> CloudResult<Self> {
         if let Some((invite, signer)) = super::enrollment::load_enrollment()? {

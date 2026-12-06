@@ -26,8 +26,8 @@ pub mod watch;
 pub use oauth::relay::{RelayStatus, relay_status};
 pub use oauth::{LogoutReport, OAuthSession};
 pub(crate) use requester::{
-    RequesterCallback, RequesterError, RequesterFlow, RequesterOutcome, RequesterReceipt,
-    RequesterSigner,
+    RequesterCallback, RequesterError, RequesterFlow, RequesterOutcome, RequesterPoll,
+    RequesterReceipt, RequesterSigner,
 };
 pub use requester::{RequesterIdentity, ensure_relay_requester, relay_requester_identity};
 pub(crate) use requester::{

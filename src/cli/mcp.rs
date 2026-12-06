@@ -1,8 +1,13 @@
 use crate::core::Vault;
 use crate::mcp;
 
-pub async fn handle_relay_mcp_serve() {
-    if let Err(e) = mcp::run_relay_mcp_server().await {
+pub async fn handle_relay_mcp_serve(connector: bool) {
+    let result = if connector {
+        mcp::run_connector_mcp_server().await
+    } else {
+        mcp::run_relay_mcp_server().await
+    };
+    if let Err(e) = result {
         eprintln!("MCP server error: {}", e);
         std::process::exit(1);
     }

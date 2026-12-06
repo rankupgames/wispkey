@@ -14,6 +14,7 @@ pub(crate) mod relay;
 pub(crate) mod runtime;
 pub(crate) mod ssh;
 pub(crate) use catalog::valid_slug as valid_operation_id;
+pub(crate) use catalog::{Operation, OperationKind};
 pub(crate) use identity::read_private_catalog as read_private_identity;
 
 use std::path::Path;
