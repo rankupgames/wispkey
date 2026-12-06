@@ -18,7 +18,7 @@
       "env:\n  RUSTC_WRAPPER: ''\n  CARGO_TERM_COLOR: always\n  CARGO_INCREMENTAL: 0",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
-      "env:\n  TARGET: ${{ matrix.target }}\n  BINARY: wispkey${{ matrix.suffix }}\n  TRAY: wispkey-tray${{ matrix.suffix }}\n  ARCHIVE: wispkey-with-tray-${{ matrix.target }}.${{ matrix.extension }}\n  VERSION: ${{ needs.verify.outputs.version }}",
+      "env:\n  TARGET: ${{ matrix.target }}\n  BINARY: wispkey${{ matrix.suffix }}\n  TRAY: wispkey-tray${{ matrix.suffix }}\n  ARCHIVE: ${{ matrix.archive }}\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}",
       "env:\n  GH_TOKEN: ${{ github.token }}",
       "env:\n  GH_TOKEN: ${{ github.token }}\n  RELEASE_ID: ${{ steps.draft.outputs.id }}\n  RELEASE_TAG: ${{ steps.plan.outputs.tag }}",
