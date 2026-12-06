@@ -62,6 +62,7 @@ pub(crate) fn load_operation(
                     Some(target.previous_credential_id.clone()),
                 )
             }
+            catalog::OperationKind::HttpsHealthCheck(_) => return Err("relay connector required"),
         };
     let binding = OperationBinding {
         operation: entry.id.clone(),
@@ -172,6 +173,7 @@ async fn execute(
     };
     let mut transport = Box::pin(async {
         match &entry.kind {
+            catalog::OperationKind::HttpsHealthCheck(_) => (GrantState::FailedChild, None),
             catalog::OperationKind::SshHelper(target) => {
                 let observed = ssh::execute(
                     target,

@@ -66,6 +66,13 @@ struct Staged {
     agent: String,
     device: String,
     operation: Option<operation_relay::ApprovedTarget>,
+    health_check: Option<StagedHealthCheck>,
+}
+
+struct StagedHealthCheck {
+    revision: String,
+    credential: String,
+    destination: String,
 }
 
 /// A signed pair intent waiting for the owner to compare the code.
@@ -317,16 +324,42 @@ pub(super) fn list_approvals() -> Result<Value, Value> {
     let approvals: Vec<Value> = pairings
         .chain(stage.approvals.iter().map(|(id, staged)| {
             let request = staged.opened.request();
+            let (tier, credential, action, destination) = if let Some(check) = &staged.health_check
+            {
+                let tier = if staged.ring == AccessRing::Critical {
+                    "critical_once"
+                } else {
+                    "operation"
+                };
+                (
+                    tier,
+                    check.credential.as_str(),
+                    request.target.as_str(),
+                    check.destination.clone(),
+                )
+            } else {
+                (
+                    if staged.operation.is_some() {
+                        "operation"
+                    } else {
+                        staged.ring.as_str()
+                    },
+                    request.credential.as_str(),
+                    request.action.as_str(),
+                    staged.operation.as_ref().map_or_else(
+                        || request.target.clone(),
+                        |target| format!("{} on {}", request.target, target.destination()),
+                    ),
+                )
+            };
             json!({
                 "id": id,
-                "tier": if staged.operation.is_some() { "operation" } else { staged.ring.as_str() },
-                "credential": request.credential,
+                "tier": tier,
+                "credential": credential,
                 "agent": staged.agent,
                 "device": staged.device,
-                "action": request.action,
-                "destination": staged.operation.as_ref().map_or_else(|| request.target.clone(), |target| {
-                    format!("{} on {}", request.target, target.destination())
-                }),
+                "action": action,
+                "destination": destination,
             })
         }))
         .collect();
@@ -428,7 +461,10 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
         }
     }
     let mut day = None;
-    if decision == "allow_24h" && staged.ring == AccessRing::Critical {
+    if decision == "allow_24h"
+        && staged.ring == AccessRing::Critical
+        && staged.health_check.is_none()
+    {
         let passphrase = passphrase
             .as_deref()
             .map(String::as_str)
@@ -441,6 +477,14 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
     } else {
         let resolution = match (decision.as_str(), staged.ring) {
             ("deny", _) => RelayResolution::Deny,
+            ("allow", _) if staged.health_check.is_some() => RelayResolution::AllowHealthCheck {
+                revision: &staged
+                    .health_check
+                    .as_ref()
+                    .expect("health check is staged")
+                    .revision,
+                passphrase: passphrase.as_deref().map(String::as_str),
+            },
             ("allow", _) if staged.operation.is_some() => RelayResolution::AllowOperation,
             ("allow", AccessRing::Critical) => RelayResolution::AllowCritical {
                 passphrase: passphrase.as_deref().map(String::as_str).ok_or_else(|| {
@@ -505,7 +549,7 @@ fn release_daily_pending(vault: &Vault, stage: &mut Stage, now: DateTime<Utc>) {
         .approvals
         .iter()
         .filter_map(|(id, staged)| {
-            if staged.operation.is_some() {
+            if staged.operation.is_some() || staged.health_check.is_some() {
                 return None;
             }
             let result = vault
@@ -549,9 +593,16 @@ fn decide_pairing(
     }
     let now = now_ms();
     let (outcome, result) = match decision {
-        "allow" => {
+        "allow" | "allow_connector" => {
+            let connector = decision == "allow_connector";
+            if connector && staged.enrollment_project.is_none() {
+                return Err(error_body(
+                    "invalid_input",
+                    "connector requires headless enrollment",
+                ));
+            }
             vault
-                .relay_approve_pairing(intent, intent.project(), now)
+                .relay_approve_pairing_with_kind(intent, intent.project(), now, connector)
                 .map_err(relay_error)?;
             (Outcome::Released, RelayPairOutcome::Paired)
         }
@@ -1393,6 +1444,13 @@ fn stage_delivered(
         agent: view.pairing_label,
         device: view.requester_signing_key.chars().take(12).collect(),
         operation,
+        health_check: view
+            .health_check_revision
+            .map(|revision| StagedHealthCheck {
+                revision,
+                credential: view.credential,
+                destination: view.target,
+            }),
         opened,
     };
     match vault.relay_authorize_with_day(&staged.opened, now, day) {

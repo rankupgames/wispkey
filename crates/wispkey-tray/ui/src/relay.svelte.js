@@ -2,7 +2,12 @@ import { SvelteMap } from "svelte/reactivity";
 
 // Relay approvals are public metadata. Passphrases stay in this controller only
 // until their request is sent, and every reply is checked against the epoch.
-const tiers = new Map([["device", ["deny", "allow"]], ["critical", ["deny", "allow_24h", "allow"]], ["operation", ["deny", "allow"]]]);
+const tiers = new Map([
+  ["device", ["deny", "allow", "allow_connector"]],
+  ["critical", ["deny", "allow_24h", "allow"]],
+  ["critical_once", ["deny", "allow"]],
+  ["operation", ["deny", "allow"]],
+]);
 const reasons = ["expired", "unknown_credential"];
 const signInNotice = "Waiting for Cloud sign-in.";
 const text = (value) => typeof value === "string" && value.length > 0;
@@ -166,7 +171,7 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
     clearSecrets();
     if (!tiers.get(item.tier)?.includes(decision)) { feedback.message = "Invalid decision"; return; }
     const params = { id: item.id, decision };
-    if (item.tier === "critical" && decision !== "deny") {
+    if ((item.tier === "critical" || item.tier === "critical_once") && decision !== "deny") {
       if (!passphrase) { feedback.message = "Enter the approval passphrase"; return; }
       params.approval_passphrase = passphrase;
     }

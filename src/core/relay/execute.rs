@@ -46,7 +46,8 @@ use crate::core::rows::credential_from_row;
 use crate::core::{Credential, CredentialType, Result, Vault};
 
 /// The HTTP read actions a relay request can name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum RelayHttpMethod {
     Get,
     Head,
@@ -85,6 +86,8 @@ pub struct PreparedRelayHttp {
     pub(crate) url: url::Url,
     pub(crate) header_name: String,
     pub(crate) header_value: Zeroizing<String>,
+    pub(crate) timeout: Option<std::time::Duration>,
+    pub(crate) expires_at: Option<DateTime<Utc>>,
 }
 
 impl fmt::Debug for PreparedRelayHttp {
@@ -158,10 +161,16 @@ impl RelayRequest {
         self.action == super::SSH_OPERATION_ACTION
     }
 
+    pub(crate) fn is_health_check(&self) -> bool {
+        self.action == super::HEALTH_CHECK_ACTION
+    }
+
     pub(crate) fn validate_delivery_input(&self) -> Result<()> {
-        if self.is_ssh_operation() {
+        if self.is_ssh_operation() || self.is_health_check() {
             self.validate()?;
-            if !crate::operations::valid_operation_id(&self.target) {
+            if !crate::operations::valid_operation_id(&self.target)
+                || (self.is_health_check() && self.credential != super::HEALTH_CHECK_CREDENTIAL)
+            {
                 return Err(rejected("relay operation name invalid"));
             }
             return Ok(());
@@ -246,9 +255,50 @@ impl Vault {
         day: Option<&RelayApprovalDay>,
     ) -> Result<PreparedRelayHttp> {
         let request = opened.request();
-        let method = RelayHttpMethod::from_action(&request.action)
-            .ok_or(rejected("relay action unsupported"))?;
-        let url = parse_relay_http_target(&request.target)?;
+        let health_check;
+        let (method, url, approval_age, scope_revision, expires_at, timeout) =
+            if request.is_health_check() {
+                let pairing = self
+                    .relay_active_pairing(opened)?
+                    .ok_or(rejected("requester not paired"))?;
+                health_check = self
+                    .relay_credential_scope(opened, &pairing, now)?
+                    .map_err(rejected)?;
+                let entry = health_check
+                    .health_check
+                    .as_ref()
+                    .ok_or(rejected("relay health check unavailable"))?;
+                let crate::operations::OperationKind::HttpsHealthCheck(target) = &entry.kind else {
+                    return Err(rejected("relay health check unavailable"));
+                };
+                let request_expiry = i64::try_from(opened.context().expires_at_ms)
+                    .ok()
+                    .and_then(DateTime::from_timestamp_millis)
+                    .ok_or(rejected("relay request expired"))?;
+                (
+                    target.method,
+                    parse_relay_http_target(&target.url)?,
+                    Some(chrono::Duration::seconds(entry.max_grant_seconds.into())),
+                    Some(health_check.revision.as_str()),
+                    Some(entry.expires_at.min(request_expiry)),
+                    Some(std::time::Duration::from_secs(
+                        entry
+                            .max_runtime_seconds
+                            .min(entry.connect_timeout_seconds)
+                            .into(),
+                    )),
+                )
+            } else {
+                (
+                    RelayHttpMethod::from_action(&request.action)
+                        .ok_or(rejected("relay action unsupported"))?,
+                    parse_relay_http_target(&request.target)?,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
         let origin = url.origin().ascii_serialization();
         let host = url.host_str().ok_or(rejected("relay target invalid"))?;
         let (header_name, header_value) = self.relay_prepare_delivery(
@@ -261,7 +311,8 @@ impl Vault {
                 host,
                 path: url.path(),
                 action: method.as_str(),
-                max_approval_age: None,
+                max_approval_age: approval_age,
+                scope_revision,
             },
             |credential| {
                 let name = credential_header(&credential.credential_type)?;
@@ -289,6 +340,8 @@ impl Vault {
             url,
             header_name,
             header_value,
+            timeout,
+            expires_at,
         })
     }
 
@@ -316,6 +369,7 @@ impl Vault {
                 max_approval_age: Some(chrono::Duration::seconds(
                     operation.max_grant_seconds.into(),
                 )),
+                scope_revision: None,
             },
             |credential| {
                 if credential.id != operation.credential_id
@@ -378,6 +432,12 @@ impl Vault {
         let scope = self
             .relay_credential_scope(opened, &pairing, now)?
             .map_err(rejected)?;
+        if target
+            .scope_revision
+            .is_some_and(|current| current != scope.revision)
+        {
+            return Err(rejected("relay health check changed"));
+        }
         let revision = decision.revision.as_deref();
         let bound_day =
             if revision.is_some_and(|revision| revision.starts_with(DAILY_REVISION_PREFIX)) {
@@ -461,7 +521,7 @@ impl Vault {
         Ok(prepared)
     }
 
-    fn relay_credential_metadata(
+    pub(super) fn relay_credential_metadata(
         &self,
         project_id: &str,
         credential_id: &str,
@@ -487,4 +547,5 @@ struct RelayDeliveryTarget<'a> {
     path: &'a str,
     action: &'a str,
     max_approval_age: Option<chrono::Duration>,
+    scope_revision: Option<&'a str>,
 }

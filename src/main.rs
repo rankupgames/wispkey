@@ -1237,6 +1237,11 @@ enum CloudRelayCommands {
         #[arg(long)]
         invite_file: std::path::PathBuf,
     },
+    /// Revoke an Agent Vault connector pairing on the unlocked owner vault
+    RevokeConnector {
+        #[arg(long)]
+        requester_key: String,
+    },
     /// Pair this requester device with the owner tray for one project
     Pair {
         #[arg(long)]
@@ -1364,6 +1369,9 @@ enum McpCommands {
         /// Expose only remote request tools through the paired relay requester
         #[arg(long)]
         relay: bool,
+        /// Expose only owner-approved health checks from a connector enrollment
+        #[arg(long, requires = "relay")]
+        connector: bool,
     },
 }
 
@@ -2140,8 +2148,11 @@ async fn dispatch(command: Commands) {
         },
         Commands::Cloud { command } => Box::pin(dispatch_cloud(command)).await,
         Commands::Mcp { command } => match command {
-            McpCommands::Serve { relay: true } => cli::handle_relay_mcp_serve().await,
-            McpCommands::Serve { relay: false } => cli::handle_mcp_serve().await,
+            McpCommands::Serve {
+                relay: true,
+                connector,
+            } => cli::handle_relay_mcp_serve(connector).await,
+            McpCommands::Serve { relay: false, .. } => cli::handle_mcp_serve().await,
         },
         Commands::Guard { command } => match command {
             GuardCommands::Shell => cli::handle_guard_shell().await,
@@ -2184,6 +2195,9 @@ async fn dispatch_cloud(command: CloudCommands) {
             }
             CloudRelayCommands::RevokeEnrollment { invite_file } => {
                 Box::pin(cli::handle_cloud_relay_revoke_enrollment(&invite_file)).await
+            }
+            CloudRelayCommands::RevokeConnector { requester_key } => {
+                cli::handle_cloud_relay_revoke_connector(&requester_key);
             }
             CloudRelayCommands::Pair { project, label } => {
                 cli::handle_cloud_relay_pair(&project, &label).await

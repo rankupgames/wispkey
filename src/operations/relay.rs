@@ -12,6 +12,30 @@ use crate::core::{Vault, VaultError};
 
 pub(crate) const SUCCESS_BODY: &[u8] = br#"{"operation_status":"succeeded"}"#;
 
+pub(crate) fn load_health_check(
+    action: &str,
+    project_id: &str,
+    requester_key: &str,
+) -> Result<(catalog::Operation, String), &'static str> {
+    let raw = identity::read_private_catalog(&runtime::catalog_path())?;
+    let catalog = catalog::parse_catalog(&raw)?;
+    let entry = catalog
+        .operations
+        .into_iter()
+        .find(|entry| {
+            matches!(entry.kind, catalog::OperationKind::HttpsHealthCheck(_))
+                && entry.id == action
+                && entry.project_id == project_id
+                && entry.requester_principal.strip_prefix("relay:") == Some(requester_key)
+        })
+        .ok_or("relay health check unavailable")?;
+    let encoded = serde_json::to_vec(&entry).map_err(|_| "relay health check unavailable")?;
+    use base64::Engine;
+    let revision = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(ring::digest::digest(&ring::digest::SHA256, &encoded));
+    Ok((entry, revision))
+}
+
 pub(crate) struct ApprovedTarget {
     revision: ring::digest::Digest,
     pub(crate) ssh: catalog::SshTarget,

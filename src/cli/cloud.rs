@@ -267,6 +267,20 @@ pub async fn handle_cloud_relay_revoke_enrollment(invite_file: &std::path::Path)
     }
 }
 
+pub fn handle_cloud_relay_revoke_connector(requester_key: &str) {
+    if let Err(error) = crate::core::Vault::open_with_session()
+        .and_then(|vault| vault.relay_revoke_connector(requester_key))
+    {
+        eprintln!("Connector revocation failed: {error}");
+        std::process::exit(1);
+    }
+    if json_output() {
+        print_json(serde_json::json!({ "revoked": true }));
+    } else {
+        println!("Owner connector pairing revoked.");
+    }
+}
+
 /// Requests approval for this requester identity to use one project.
 pub async fn handle_cloud_relay_pair(project: &str, label: &str) {
     let flow = exit_on_cloud_error(cloud::RequesterFlow::load());

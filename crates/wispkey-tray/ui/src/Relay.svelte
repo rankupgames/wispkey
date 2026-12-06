@@ -1,6 +1,6 @@
 <script>
   let { relay, busy, navigate } = $props();
-  const titles = { device: "Approve device", critical: "Critical request", operation: "Operation request" };
+  const titles = { device: "Approve device", critical: "Critical request", critical_once: "Critical request", operation: "Operation request" };
   const backInline = $derived(relay.approvals.length === 1 &&
     relay.approvals[0].tier === "device" && !relay.unavailable.length);
 </script>
@@ -60,7 +60,7 @@
       {:else}
         {@render metadata([["Credential", item.credential], ["Agent", `${item.agent} · ${item.device}`], ["Action", item.action], ["Destination", item.destination, true]])}
       {/if}
-      {#if item.tier === "critical"}
+      {#if item.tier === "critical" || item.tier === "critical_once"}
         {@render passphrase(`critical-${item.id}`, "Approval passphrase", "current-password", relay.secrets.critical.get(item.id) ?? "", (value) => relay.secrets.critical.set(item.id, value))}
       {/if}
       <div class="actions">
@@ -71,8 +71,11 @@
         {#if item.tier === "critical"}
           <button disabled={busy} onclick={() => relay.decide(item, "allow")}>Allow once</button>
           <button class="primary" disabled={busy} onclick={() => relay.decide(item, "allow_24h")}>Allow paired agents for 24 hours</button>
-        {:else}
+        {:else if item.tier === "device" && item.headless}
+          <button disabled={busy} onclick={() => relay.decide(item, "allow_connector")}>Approve as connector</button>
           <button class="primary" disabled={busy} onclick={() => relay.decide(item, "allow")}>Approve</button>
+        {:else}
+          <button class="primary" disabled={busy} onclick={() => relay.decide(item, "allow")}>{item.tier === "device" ? "Approve" : "Approve once"}</button>
         {/if}
       </div>
     </section>

@@ -177,6 +177,157 @@ fn bound_stage(fixture: &Fixture) -> MutexGuard<'static, Stage> {
 }
 
 #[test]
+fn connector_health_check_binds_owner_action_and_requires_one_approval() {
+    if !isolated("connector_health_check_binds_owner_action_and_requires_one_approval") {
+        return;
+    }
+    let fixture = fixture();
+    let keys = RequesterKeys::generate().unwrap();
+    let request = cloud_request("connector-pair");
+    let intent = keys
+        .seal_pair_intent(
+            &fixture.device,
+            &fixture.binding.origin,
+            &context(&keys, &request),
+            "default",
+            "synthetic Devin",
+        )
+        .unwrap();
+    let mut delivered = delivered_with(&keys, request, intent.sealed());
+    let id = delivered.request.id;
+    {
+        let mut stage = bound_stage(&fixture);
+        apply_staging(&mut stage, id, fixture.stage(&delivered));
+    }
+    assert!(
+        decide_approval(&json!({"id": id.to_string(), "decision": "allow_connector"})).is_err()
+    );
+    stage().unwrap().pairings.remove(&id.to_string());
+    delivered.enrollment_project = Some("default".into());
+    apply_staging(&mut bound_stage(&fixture), id, fixture.stage(&delivered));
+    decide_approval(&json!({"id": id.to_string(), "decision": "allow_connector"})).unwrap();
+    let key = keys.signing_public_key().unwrap();
+    assert!(
+        fixture
+            .vault
+            .relay_pairings()
+            .unwrap()
+            .iter()
+            .any(|pairing| { pairing.requester_signing_key == key && pairing.connector })
+    );
+    failed_without_result(fixture.stage(&sealed_by(
+        &keys,
+        &fixture.device,
+        "connector-raw-http",
+        "routine-key",
+    )));
+
+    let credential = fixture
+        .vault
+        .add_classified_credential(
+            AddCredentialRequest::new(
+                "health-key",
+                CredentialType::BearerToken,
+                "synthetic-health-secret",
+            )
+            .project(Some("default"))
+            .hosts(Some("api.example.test")),
+            Some(AccessRing::Routine),
+        )
+        .unwrap();
+    let catalog = format!(
+        r#"version = 2
+[[operation]]
+id = "fixture-health"
+kind = "https-health-check"
+project_id = "default"
+credential_id = "{}"
+requester_principal = "relay:{}"
+environment_id = "fixture"
+target_id = "fixture-service"
+expires_at = "2099-01-01T00:00:00Z"
+max_grant_seconds = 60
+max_runtime_seconds = 10
+connect_timeout_seconds = 5
+max_concurrency = 1
+[operation.health_check]
+method = "HEAD"
+url = "https://api.example.test/health"
+"#,
+        credential.id, key
+    );
+    let path = crate::operations::runtime::catalog_path();
+    crate::secure_files::write_private(&path, catalog.as_bytes()).unwrap();
+    let make_check = |request_id: &str, selector: &str| {
+        let request = cloud_request(request_id);
+        let sealed = keys
+            .seal_request(
+                &fixture.device.encryption_public_key,
+                &context(&keys, &request),
+                &RelayRequest {
+                    project: "default".into(),
+                    credential: crate::core::relay::HEALTH_CHECK_CREDENTIAL.into(),
+                    action: crate::core::relay::HEALTH_CHECK_ACTION.into(),
+                    target: selector.into(),
+                },
+            )
+            .unwrap();
+        let mut delivered = delivered_with(&keys, request, &sealed);
+        delivered.enrollment_project = Some("default".into());
+        delivered
+    };
+    failed_without_result(fixture.stage(&make_check("connector-unknown", "other-health")));
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let prepare = |staged: &Staged| {
+        prepare_relay_http(
+            &fixture.vault,
+            &ledger,
+            &PolicyEngine::load(),
+            &staged.opened,
+            Utc::now(),
+            None,
+        )
+    };
+    let health = make_check("connector-health", "fixture-health");
+    let Staging::Approval(staged) = fixture.stage(&health) else {
+        panic!("a routine connector check must require approval");
+    };
+    assert!(prepare(&staged).is_err());
+    let id = staged.request_id.to_string();
+    bound_stage(&fixture).approvals.insert(id.clone(), *staged);
+    let listed = list_approvals().unwrap();
+    assert_eq!(listed["approvals"][0]["action"], "fixture-health");
+    assert_eq!(
+        listed["approvals"][0]["destination"],
+        "HEAD https://api.example.test/health"
+    );
+    assert!(decide_approval(&json!({"id": id, "decision": "allow_24h"})).is_err());
+    std::fs::write(&path, catalog.replace("/health", "/changed")).unwrap();
+    assert!(decide_approval(&json!({"id": id, "decision": "allow"})).is_err());
+    std::fs::write(&path, &catalog).unwrap();
+    decide_approval(&json!({"id": id, "decision": "allow"})).unwrap();
+    let staged = stage().unwrap().releases.pop_front().unwrap();
+    std::fs::write(&path, catalog.replace("HEAD", "GET")).unwrap();
+    assert!(prepare(&staged).is_err());
+    std::fs::write(&path, &catalog).unwrap();
+    let prepared = prepare(&staged).unwrap();
+    assert_eq!(prepared.url.as_str(), "https://api.example.test/health");
+    assert_eq!(prepared.method.as_str(), "HEAD");
+    assert!(prepare(&staged).is_err());
+
+    let revocable = make_check("connector-revoked", "fixture-health");
+    let Staging::Approval(staged) = fixture.stage(&revocable) else {
+        panic!("a new request must require a new approval");
+    };
+    let id = staged.request_id.to_string();
+    bound_stage(&fixture).approvals.insert(id.clone(), *staged);
+    decide_approval(&json!({"id": id, "decision": "allow"})).unwrap();
+    let staged = stage().unwrap().releases.pop_front().unwrap();
+    fixture.vault.relay_revoke_connector(&key).unwrap();
+    assert!(prepare(&staged).is_err());
+}
+
+#[test]
 fn named_operation_requires_one_decision_for_the_pinned_target() {
     if !isolated("named_operation_requires_one_decision_for_the_pinned_target") {
         return;

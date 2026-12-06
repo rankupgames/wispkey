@@ -200,8 +200,22 @@ pub fn ensure_relay_requester() -> CloudResult<RequesterIdentity> {
     ensure(&credential.api_origin, &credential.account_id)
 }
 
-/// Reads the requester identity for the saved relay sign-in. Never creates keys.
+/// Reads public requester identity from the selected relay profile.
 pub fn relay_requester_identity() -> CloudResult<Option<RequesterIdentity>> {
+    if let Some((invite, signer)) = enrollment::load_enrollment()? {
+        return Ok(Some(RequesterIdentity {
+            api_origin: invite.api_origin,
+            account_id: invite.account,
+            signing_public_key: signer
+                .keys()
+                .signing_public_key()
+                .map_err(|_| store_error("relay_enrollment_key_invalid"))?,
+            reply_public_key: signer
+                .keys()
+                .reply_public_key()
+                .map_err(|_| store_error("relay_enrollment_key_invalid"))?,
+        }));
+    }
     let status = relay_status()?;
     match (status.api_origin, status.account_id) {
         (Some(origin), Some(account)) => Ok(load(&origin, &account)?.map(|(_, identity)| identity)),
@@ -227,7 +241,8 @@ pub(crate) use enrollment::{
 };
 
 pub(crate) use flow::{
-    RequesterCallback, RequesterError, RequesterFlow, RequesterOutcome, RequesterReceipt,
+    RequesterCallback, RequesterError, RequesterFlow, RequesterOutcome, RequesterPoll,
+    RequesterReceipt,
 };
 
 #[cfg(test)]

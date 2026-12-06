@@ -28,10 +28,10 @@ mod relay;
 type ServeResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 /// Selects the tool surface. Relay mode never reaches local vault paths.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Local,
     Relay,
+    Connector(relay::Connector),
 }
 
 /// Runs the WispKey MCP server over stdio transport (JSON-RPC 2.0).
@@ -44,7 +44,12 @@ pub async fn run_relay_mcp_server() -> ServeResult {
     serve(Mode::Relay).await
 }
 
-async fn serve(mode: Mode) -> ServeResult {
+/// Runs the enrolled, health-check-only requester over stdio.
+pub async fn run_connector_mcp_server() -> ServeResult {
+    serve(Mode::Connector(relay::Connector::default())).await
+}
+
+async fn serve(mut mode: Mode) -> ServeResult {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -70,7 +75,7 @@ async fn serve(mode: Mode) -> ServeResult {
             }
         };
 
-        if let Some(response) = handle_jsonrpc(&request, mode).await {
+        if let Some(response) = handle_jsonrpc(&request, &mut mode).await {
             let response_str = serde_json::to_string(&response)?;
             writeln!(stdout, "{}", response_str)?;
             stdout.flush()?;
@@ -80,7 +85,7 @@ async fn serve(mode: Mode) -> ServeResult {
     Ok(())
 }
 
-async fn handle_jsonrpc(request: &Value, mode: Mode) -> Option<Value> {
+async fn handle_jsonrpc(request: &Value, mode: &mut Mode) -> Option<Value> {
     let method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
     if method.starts_with("notifications/")
@@ -98,6 +103,9 @@ async fn handle_jsonrpc(request: &Value, mode: Mode) -> Option<Value> {
                     "Use this MCP server on the vault owner device for local vault and token proxy tools. Check the local vault session and proxy with wispkey_proxy_status. For a paired Cloud relay requester, use wispkey mcp serve --relay."
                 }
                 Mode::Relay => relay::INSTRUCTIONS,
+                Mode::Connector(_) => {
+                    "Request an owner-defined HTTPS health check by action ID. Ask the owner to approve it in the tray, then check its status in this MCP session. Check with the owner before retrying an uncertain outcome."
+                }
             };
             json!({
                 "jsonrpc": "2.0",
@@ -124,8 +132,11 @@ async fn handle_jsonrpc(request: &Value, mode: Mode) -> Option<Value> {
         "prompts/list" => {
             json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } })
         }
-        "tools/list" if mode == Mode::Relay => {
+        "tools/list" if matches!(mode, Mode::Relay) => {
             json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": relay::tool_definitions() } })
+        }
+        "tools/list" if matches!(mode, Mode::Connector(_)) => {
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": relay::connector_tools() } })
         }
         "tools/list" => {
             json!({
@@ -274,20 +285,23 @@ async fn handle_jsonrpc(request: &Value, mode: Mode) -> Option<Value> {
             let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
 
-            let result = match tool_name {
-                _ if mode == Mode::Relay => relay::call_tool(tool_name, &arguments).await,
-                "wispkey_list" => handle_tool_list(&arguments),
-                "wispkey_get_token" => handle_tool_get_token(&arguments),
-                "wispkey_proxy_status" => handle_tool_proxy_status().await,
-                "wispkey_project_list" => handle_tool_project_list(),
-                "wispkey_set" => handle_tool_set(&arguments),
-                "wispkey_signup_profile_list" => handle_tool_signup_profile_list(&arguments),
-                "wispkey_generate_login" => handle_tool_generate_login(&arguments),
-                "wispkey_request_browser_fill" => handle_browser_request(&arguments, false),
-                "wispkey_browser_fill_status" => handle_browser_request(&arguments, true),
-                "wispkey_delete" => handle_tool_delete(&arguments),
-                "wispkey_issue_cert" => handle_tool_issue_cert(&arguments),
-                _ => tool_error(&format!("unknown tool: {}", tool_name)),
+            let result = match mode {
+                Mode::Relay => relay::call_tool(tool_name, &arguments).await,
+                Mode::Connector(connector) => connector.call(tool_name, &arguments).await,
+                Mode::Local => match tool_name {
+                    "wispkey_list" => handle_tool_list(&arguments),
+                    "wispkey_get_token" => handle_tool_get_token(&arguments),
+                    "wispkey_proxy_status" => handle_tool_proxy_status().await,
+                    "wispkey_project_list" => handle_tool_project_list(),
+                    "wispkey_set" => handle_tool_set(&arguments),
+                    "wispkey_signup_profile_list" => handle_tool_signup_profile_list(&arguments),
+                    "wispkey_generate_login" => handle_tool_generate_login(&arguments),
+                    "wispkey_request_browser_fill" => handle_browser_request(&arguments, false),
+                    "wispkey_browser_fill_status" => handle_browser_request(&arguments, true),
+                    "wispkey_delete" => handle_tool_delete(&arguments),
+                    "wispkey_issue_cert" => handle_tool_issue_cert(&arguments),
+                    _ => tool_error(&format!("unknown tool: {}", tool_name)),
+                },
             };
 
             json!({ "jsonrpc": "2.0", "id": id, "result": result })

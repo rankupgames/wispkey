@@ -136,9 +136,24 @@ pub(crate) async fn send_relay_http(
         crate::core::relay::RelayHttpMethod::Get => reqwest::Method::GET,
         crate::core::relay::RelayHttpMethod::Head => reqwest::Method::HEAD,
     };
-    let request = client
+    let mut request = client
         .request(method, prepared.url.clone())
         .header(prepared.header_name.as_str(), value);
+    if let Some(expires_at) = prepared.expires_at {
+        let remaining = (expires_at - Utc::now()).to_std().unwrap_or_default();
+        if remaining.is_zero() {
+            return RelayHttpReport::Refused {
+                reason: "relay request expired",
+            };
+        }
+        request = request.timeout(
+            prepared
+                .timeout
+                .unwrap_or(RELAY_HTTP_TIMEOUT)
+                .min(remaining)
+                .min(RELAY_HTTP_TIMEOUT),
+        );
+    }
     drop(prepared);
     match request.send().await {
         Ok(response) => RelayHttpReport::Delivered {

@@ -312,6 +312,16 @@ impl Vault {
         project: &str,
         now_ms: u64,
     ) -> Result<RelayPairing> {
+        self.relay_approve_pairing_with_kind(intent, project, now_ms, false)
+    }
+
+    pub(crate) fn relay_approve_pairing_with_kind(
+        &self,
+        intent: &OpenedRelayPairIntent,
+        project: &str,
+        now_ms: u64,
+        connector: bool,
+    ) -> Result<RelayPairing> {
         let _ = self.ensure_unlocked()?;
         create_schema(&self.db)?;
         if project != intent.project {
@@ -329,6 +339,7 @@ impl Vault {
             &intent.reply_key,
             project_id,
             &intent.label,
+            connector,
         )?;
         session.validate(self)?;
         tx.commit()?;

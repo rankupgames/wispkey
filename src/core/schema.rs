@@ -602,7 +602,9 @@ impl Vault {
             super::signup::create_schema(db)?;
             db.execute("UPDATE vault_meta SET value=?1 WHERE key='version'", ["15"])?;
             migration.commit()?;
-        } else if !matches!(version.as_str(), "15" | "16") && version != CURRENT_SCHEMA_VERSION {
+        } else if !matches!(version.as_str(), "15" | "16" | "17")
+            && version != CURRENT_SCHEMA_VERSION
+        {
             return Err(VaultError::AuthRejected("unsupported vault schema"));
         }
 
@@ -637,6 +639,29 @@ impl Vault {
                 db.execute("ALTER TABLE credentials ADD COLUMN access_ring TEXT", [])?;
             }
             insert_access_ring_policy(db)?;
+            db.execute("UPDATE vault_meta SET value=?1 WHERE key='version'", ["17"])?;
+            migration.commit()?;
+        }
+
+        let version: String = db.query_row(
+            "SELECT value FROM vault_meta WHERE key='version'",
+            [],
+            |row| row.get(0),
+        )?;
+        if version == "17" {
+            let migration = MigrationSavepoint::begin(db)?;
+            let pairings_present: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='relay_pairings')",
+                [],
+                |row| row.get(0),
+            )?;
+            if pairings_present && !table_has_column(db, "relay_pairings", "connector")? {
+                db.execute(
+                    "ALTER TABLE relay_pairings ADD COLUMN connector INTEGER NOT NULL DEFAULT 0
+                     CHECK (connector IN (0, 1))",
+                    [],
+                )?;
+            }
             db.execute(
                 "UPDATE vault_meta SET value=?1 WHERE key='version'",
                 [CURRENT_SCHEMA_VERSION],
@@ -911,6 +936,35 @@ pub(super) fn harden_db_file(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_18_preserves_legacy_relay_pairings_as_ordinary() {
+        let db = Connection::open_in_memory().unwrap();
+        Vault::create_schema(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO vault_meta VALUES ('version', '17');
+             CREATE TABLE relay_pairings (id TEXT PRIMARY KEY);
+             INSERT INTO relay_pairings VALUES ('legacy');",
+        )
+        .unwrap();
+        Vault::migrate_schema(&db).unwrap();
+        let version: String = db
+            .query_row(
+                "SELECT value FROM vault_meta WHERE key='version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        let connector: bool = db
+            .query_row(
+                "SELECT connector FROM relay_pairings WHERE id='legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!connector);
+    }
 
     #[test]
     fn schema_read_errors_never_select_legacy_migrations() {
