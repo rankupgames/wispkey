@@ -20,7 +20,32 @@ try:
     SPEC.loader.exec_module(a)
 finally:
     sys.path.pop(0)
-SHA = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=a.ROOT, text=True).strip()
+FIXTURE_GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "init.templateDir=",
+               "-c", "user.name=Synthetic Fixture", "-c", "user.email=fixture@example.invalid"]
+
+
+def synthetic_commit(root):
+    for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "synthetic source"]):
+        subprocess.run([*FIXTURE_GIT, *args], cwd=root, check=True, capture_output=True)
+    return subprocess.check_output([*FIXTURE_GIT, "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+
+def setUpModule():
+    global SHA
+    if (a.ROOT / ".git").exists():
+        SHA = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=a.ROOT, text=True).strip()
+        return
+
+    # Jenkins archives contain the verified sources but omit Git metadata.
+    fixture = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
+    extension_sources = {f"browser-extension/src/{name}" for name in a.EXTENSION_FILES - {"manifest.json"}}
+    fixture_files = set(a.STATIC.values()) | {"Cargo.lock", "browser-extension/package.json"}
+    for name in fixture_files | extension_sources:
+        dest = fixture / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes((a.ROOT / name).read_bytes())
+    SHA = synthetic_commit(fixture)
+    unittest.enterModuleContext(patch.object(a, "ROOT", fixture))
 
 
 def macho(cpu=0x0100000C, kind=2, platform=1):
@@ -44,8 +69,8 @@ def manifest(family):
     return json.dumps(result).encode()
 
 
-def seal(files, source=SHA):
-    report = {"source_commit": source, "target": a.TARGET, "features": [],
+def seal(files):
+    report = {"source_commit": SHA, "target": a.TARGET, "features": [],
               "cargo_lock_sha256": a.sha((a.ROOT / "Cargo.lock").read_bytes()),
               "activation": "none", "test_artifact": True,
               "files": {name: a.sha(data) for name, data in files.items() if name != "BUILD.json"}}
@@ -199,11 +224,7 @@ class MacosArtifactTests(unittest.TestCase):
                     if name != "manifest.json":
                         src = root / "browser-extension/src" / name
                         src.parent.mkdir(parents=True, exist_ok=True); src.write_bytes(data)
-            git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "init.templateDir=",
-                   "-c", "user.name=Synthetic Fixture", "-c", "user.email=fixture@example.invalid"]
-            for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "synthetic source"]):
-                subprocess.run([*git, *args], cwd=root, check=True, capture_output=True)
-            source = subprocess.check_output([*git, "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            source = synthetic_commit(root)
             rows = []
             for name in sorted(a.BINARIES):
                 binary = Path(tmp) / "target" / a.TARGET / "release" / name

@@ -20,18 +20,25 @@ use crate::proxy::{RelayOperationInput, request_relay_operation};
 pub(super) const RELAY_TOOL: &str = "wispkey_relay_http_request";
 const OPERATION_TOOL: &str = "wispkey_relay_operation_request";
 
+pub(super) const INSTRUCTIONS: &str = concat!(
+    "This server uses Cloud relay. Local vault lock state applies only to the local vault. ",
+    "Check requester sign-in or saved headless enrollment with `wispkey cloud relay status`. ",
+    "Confirm active project pairing and the exact request capability with the owner. ",
+    "Check `wispkey proxy status` for a running proxy in relay mode before using a named operation. ",
+    "When approval is required, ask the owner to approve the exact request in the owner tray. ",
+    "HTTPS relay returns HTTP status only. Named operations return an outcome only. ",
+    "Use an approved owner-side route for response bodies unless a scoped response-body capability is available."
+);
+
 /// Stays below the Cloud five-minute admission limit, as in the relay CLI.
 const RELAY_LIFETIME: Duration = Duration::from_secs(270);
 const RELAY_POLL: Duration = Duration::from_secs(2);
 const ARGUMENT_KEYS: [&str; 4] = ["project", "credential", "method", "url"];
 const OPERATION_KEYS: [&str; 3] = ["project", "credential", "operation"];
-const LOGIN_HINT: &str =
-    "run `wispkey cloud relay login --requester`, then `wispkey cloud relay pair`";
-
 pub(super) fn tool_definitions() -> Value {
     json!([{
         "name": RELAY_TOOL,
-        "description": "Send one GET or HEAD HTTPS request through the paired WispKey relay. Owner policy determines whether tray approval is required. Returns the request ID, terminal outcome and HTTP status. Requires relay sign-in and approved pairing for the project.",
+        "description": "Send one GET or HEAD HTTPS request through Cloud relay. Check requester sign-in or headless enrollment, approved project pairing, and the allowed destination with the owner. Ask for owner tray approval when required by policy. Returns the request ID, terminal outcome and HTTP status only. Use an approved response-body route to read content.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -45,7 +52,7 @@ pub(super) fn tool_definitions() -> Value {
         }
     }, {
         "name": OPERATION_TOOL,
-        "description": "Request one named operation configured by the owner for this paired device. The relay asks the owner for one-time approval and returns status only. A relay error or unknown outcome requires checking the owner or destination before requesting again.",
+        "description": "Request one SSH helper operation from the owner catalog using a running requester proxy in relay mode. Confirm the operation ID and its project, credential, and requester binding with the owner. Ask the owner to approve the request once in the tray. Returns only the request ID and outcome. Check with the owner before retrying an uncertain outcome.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -63,23 +70,22 @@ pub(super) async fn call_tool(tool_name: &str, arguments: &Value) -> Value {
     match tool_name {
         RELAY_TOOL => match parse_arguments(arguments) {
             Ok(request) => request_http(&request).await,
-            Err(code) => relay_error(code, None, None),
+            Err(code) => relay_error(code, None),
         },
         OPERATION_TOOL => {
             let input = match parse_operation_arguments(arguments) {
                 Ok(input) => input,
-                Err(code) => return relay_error(code, None, None),
+                Err(code) => return relay_error(code, None),
             };
             match request_relay_operation(&input).await {
-                Ok(body) => tool_text(&body, body["outcome"] != "released"),
-                Err(code) => relay_error(
-                    code,
-                    None,
-                    Some("check `wispkey proxy status` and the owner before retrying"),
-                ),
+                Ok(body) => {
+                    let is_error = body["outcome"] != "released";
+                    tool_text(body, is_error)
+                }
+                Err(code) => relay_error(code, None),
             }
         }
-        _ => relay_error("tool_unavailable_in_relay_mode", None, None),
+        _ => relay_error("tool_unavailable_in_relay_mode", None),
     }
 }
 
@@ -87,20 +93,20 @@ async fn request_http(request: &RelayRequest) -> Value {
     let flow = match cloud::RequesterFlow::load() {
         Ok(flow) => flow,
         Err(error) => {
-            return relay_error(RequesterError::load_code(&error), None, Some(LOGIN_HINT));
+            return relay_error(RequesterError::load_code(&error), None);
         }
     };
     let receipt = match flow.submit(request, RELAY_LIFETIME).await {
         Ok(receipt) => receipt,
-        Err(error) => return relay_error(error.public_code(), None, None),
+        Err(error) => return relay_error(error.public_code(), None),
     };
     // No reconcile here: an unconfirmed create is reported, never replayed.
     let Some(request_id) = receipt.server_id() else {
-        return relay_error(RequesterError::Unconfirmed.public_code(), None, None);
+        return relay_error(RequesterError::Unconfirmed.public_code(), None);
     };
     match flow.wait(&receipt, RELAY_POLL).await {
         Ok(callback) => outcome_result(request_id, callback.outcome(), callback.http_status()),
-        Err(error) => relay_error(error.public_code(), Some(request_id), None),
+        Err(error) => relay_error(error.public_code(), Some(request_id)),
     }
 }
 
@@ -174,23 +180,51 @@ fn outcome_result(
         "outcome": outcome,
         "http_status": http_status,
     });
-    tool_text(&body, outcome != RequesterOutcome::Released)
+    tool_text(body, outcome != RequesterOutcome::Released)
 }
 
-fn relay_error(code: &str, request_id: Option<uuid::Uuid>, hint: Option<&str>) -> Value {
+fn relay_error(code: &str, request_id: Option<uuid::Uuid>) -> Value {
     let mut body = json!({ "error": code });
     if let Some(id) = request_id {
         body["request_id"] = json!(id.to_string());
     }
-    if code == "relay_unconfirmed" {
-        body["hint"] = json!("creation may have reached Cloud; do not retry blindly");
-    } else if let Some(hint) = hint {
-        body["hint"] = json!(hint);
-    }
-    tool_text(&body, true)
+    tool_text(body, true)
 }
 
-fn tool_text(body: &Value, is_error: bool) -> Value {
+fn relay_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "relay_not_signed_in" | "relay_requester_unavailable" | "relay_binding_changed" => Some(
+            "check requester sign-in or saved enrollment with `wispkey cloud relay status` and confirm active project pairing with the owner",
+        ),
+        "relay_owner_unavailable" => {
+            Some("check whether the Cloud Relay owner tray is signed out or offline")
+        }
+        "relay_owner_session_expired" => Some("sign in to Cloud Relay from the owner tray"),
+        "relay_proxy_unavailable"
+        | "relay_proxy_required"
+        | "relay_proxy_operation_unavailable" => Some(
+            "check `wispkey proxy status` for a running relay proxy that supports named operations",
+        ),
+        "relay_unconfirmed"
+        | "relay_proxy_unconfirmed"
+        | "relay_proxy_response_invalid"
+        | "relay_deadline_passed"
+        | "relay_result_mismatch"
+        | "outcome_unknown" => {
+            Some("check the request with the owner or destination before retrying")
+        }
+        _ => None,
+    }
+}
+
+fn tool_text(mut body: Value, is_error: bool) -> Value {
+    if let Some(hint) = body["error"]
+        .as_str()
+        .or_else(|| body["outcome"].as_str())
+        .and_then(relay_hint)
+    {
+        body["hint"] = json!(hint);
+    }
     json!({
         "content": [{ "type": "text", "text": body.to_string() }],
         "isError": is_error

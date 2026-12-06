@@ -181,7 +181,7 @@ wispkey inject -i .env.template -o .env.local
 | `wispkey cloud status/login/logout` | Public OAuth + S256 PKCE; see [usage guide](USAGE.md#cloud-sign-in-and-encrypted-sync) |
 | `wispkey cloud push/pull/sync` | Conditional encrypted partition sync using a separate bundle passphrase; see [usage guide](USAGE.md#cloud-sign-in-and-encrypted-sync) |
 | `wispkey cloud resolve/recover` | Explicit conflict choice with encrypted recovery copies, and atomic local recovery |
-| `wispkey mcp serve [--relay]` | Start MCP over stdio. `--relay` enables the remote request tool. |
+| `wispkey mcp serve [--relay]` | Start owner-local MCP over stdio. Use `--relay` on a paired Cloud requester. |
 
 ## Credential Types
 
@@ -236,7 +236,7 @@ Use `WISPKEY_BUNDLE_PASSPHRASE` or `--bundle-passphrase-file`. After restore, un
 
 ## MCP Tools (for IDE agents)
 
-Configure in Cursor/Claude Code. Keep `command` as `wispkey` so clients use the normal installed binary from `PATH`; do not hardcode a user-specific absolute path. Prefer an unlocked WispKey session for vault-backed credentials; use `WISPKEY_PASSWORD` only for trusted automation.
+Configure local tools on the vault owner device. Keep `command` as `wispkey` so clients use the installed binary from `PATH`. Prefer an unlocked WispKey session for vault-backed credentials. Use `WISPKEY_PASSWORD` only for trusted automation.
 ```json
 {
   "mcpServers": {
@@ -275,7 +275,12 @@ Available tools:
 - **`wispkey_delete`** -- Delete a credential by `name` (optional `project` scope)
 - **`wispkey_issue_cert`** -- Issue an X.509 leaf certificate with a CA private key held in the vault (`ca_credential` required). Generates an `ec-p256` keypair by default or signs a PEM `csr`. Returns the leaf certificate and, when generated, the leaf private key. The CA private key never leaves the vault. Optional: `common_name`, `san`, `validity_days` (default 365, max 3650), `key_type` (`ec-p256`, `ec-p384`, `rsa-2048`, `rsa-4096`), `ca_cert` when the credential is key-only, `project`.
 
-Use `wispkey mcp serve --relay` on a signed-in requester with approved project pairing. It exposes **`wispkey_relay_http_request`** with `project`, `credential`, `method` (`GET` or `HEAD`) and a canonical HTTPS `url`. Owner policy determines when the tray asks for approval. The result contains `request_id`, `outcome` and the verified `http_status`, or a fixed error code. See [paired remote requests](USAGE.md#paired-remote-requests) for setup.
+On a paired Cloud requester, use `wispkey mcp serve --relay`. A local vault lock applies only to that vault. Check requester sign-in or saved headless enrollment with `wispkey cloud relay status`. Confirm project pairing and the exact capability with the owner. Ask for approval in the owner tray when the request requires it.
+
+- **`wispkey_relay_http_request`** accepts `project`, `credential`, `method` (`GET` or `HEAD`), and a canonical HTTPS `url`. It returns a request ID, outcome, and HTTP status only.
+- **`wispkey_relay_operation_request`** accepts `project`, `credential`, and an owner-cataloged `operation`. Check for a running relay proxy with `wispkey proxy status`. Each request requires one owner approval and returns a request ID and outcome only.
+
+For native Jenkins console reads, use an approved owner-side route unless a scoped response-body capability is available. See [paired remote requests](USAGE.md#paired-remote-requests).
 
 ## HTTPS Proxy (Reverse Proxy Mode)
 

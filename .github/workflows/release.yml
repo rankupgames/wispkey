@@ -2,7 +2,7 @@ name: Release
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "publish"]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
@@ -255,11 +255,11 @@ jobs:
           echo "$output"
           echo "$output" | grep -F "wispkey ${VERSION}"
 
-  # Desktop bundles from main and manual dry runs live in Actions artifacts.
+  # Desktop bundles from main, publish and manual dry runs live in Actions artifacts.
   desktop-tray:
     name: CLI with tray ${{ matrix.target }}
     needs: verify
-    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == true) }}
+    if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/publish')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == true) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:
@@ -402,6 +402,119 @@ jobs:
             dist/SHA256SUMS.txt
           retention-days: 7
           if-no-files-found: error
+
+  # A merged candidate publishes the bundles built from this exact publish commit.
+  publish-desktop:
+    name: Desktop GitHub Release
+    needs: [verify, desktop-tray]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/publish' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require the reviewed main tree and a new version
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_candidate.py verify --version "${VERSION}" --notes release-notes.md
+
+      - name: Download desktop bundles
+        if: ${{ steps.plan.outputs.publish == 'true' }}
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: desktop-tray-*-${{ github.sha }}
+          path: artifacts
+
+      - name: Check bundles and write release checksums
+        if: ${{ steps.plan.outputs.publish == 'true' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import shutil
+          import sys
+          from pathlib import Path
+
+          targets = {
+              "aarch64-apple-darwin": "tar.gz",
+              "x86_64-apple-darwin": "tar.gz",
+              "x86_64-pc-windows-msvc": "zip",
+          }
+          artifacts = Path("artifacts")
+          commit = os.environ["GITHUB_SHA"]
+          expected = {f"desktop-tray-{target}-{commit}" for target in targets}
+          if {folder.name for folder in artifacts.iterdir()} != expected:
+              sys.exit("desktop artifacts do not match the expected platforms and commit")
+          dist = Path("dist")
+          dist.mkdir()
+          for target, extension in targets.items():
+              folder = artifacts / f"desktop-tray-{target}-{commit}"
+              name = f"wispkey-with-tray-{target}.{extension}"
+              archive = folder / name
+              with archive.open("rb") as stream:
+                  digest = hashlib.file_digest(stream, "sha256").hexdigest()
+              if (folder / "SHA256SUMS.txt").read_text().splitlines() != [f"{digest}  {name}"]:
+                  sys.exit(f"{name}: checksum mismatch")
+              shutil.copy2(archive, dist / name)
+          PY
+          bash scripts/sha256sums.sh --dir dist --out dist/SHA256SUMS.txt
+
+      - name: Stage the desktop GitHub Release
+        id: draft
+        if: ${{ steps.plan.outputs.publish == 'true' }}
+        uses: softprops/action-gh-release@c95fe1489396fe8a9eb87c0abf8aa5b2ef267fda # v2.2.1
+        with:
+          tag_name: ${{ steps.plan.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: WispKey Desktop ${{ env.VERSION }}
+          body_path: release-notes.md
+          files: dist/*
+          fail_on_unmatched_files: true
+          draft: true
+          prerelease: false
+
+      - name: Verify uploaded assets and publish the draft
+        if: ${{ steps.plan.outputs.publish == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.draft.outputs.id }}
+          RELEASE_TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          endpoint="repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}"
+          gh api "$endpoint" | python3 -c '
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          release = json.load(sys.stdin)
+          if (not release["draft"] or release["tag_name"] != os.environ["RELEASE_TAG"]
+                  or release["target_commitish"] != os.environ["GITHUB_SHA"]):
+              sys.exit("desktop draft does not match this release")
+          expected = {}
+          for asset in Path("dist").iterdir():
+              with asset.open("rb") as stream:
+                  digest = hashlib.file_digest(stream, "sha256").hexdigest()
+              expected[asset.name] = f"sha256:{digest}"
+          uploaded = {asset["name"]: asset.get("digest") for asset in release["assets"]
+                      if asset["state"] == "uploaded"}
+          if uploaded != expected or len(release["assets"]) != len(expected):
+              sys.exit("desktop draft assets do not match the verified artifacts")
+          '
+          gh api "$endpoint" --method PATCH --field draft=false --raw-field make_latest=true --silent
 
   homebrew-local:
     name: Homebrew formula smoke

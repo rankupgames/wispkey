@@ -349,7 +349,9 @@ async fn owner_lookup_sends_only_the_bearer_and_pins_the_account() {
     });
     let lookup = server.client.owner().await.unwrap();
     assert_eq!(lookup.account, ACCOUNT);
-    assert_eq!(lookup.owner.unwrap().signing_public_key, public);
+    let owner = lookup.owner.unwrap();
+    assert_eq!(owner.signing_public_key, public);
+    assert_eq!(owner.presence, OwnerPresence::Unlocked);
     let seen = &server.seen()[0];
     assert_eq!(
         (seen.method.as_str(), seen.path.as_str()),
@@ -366,6 +368,37 @@ async fn owner_lookup_sends_only_the_bearer_and_pins_the_account() {
         server.client.owner().await.unwrap_err(),
         RelayError::InvalidResponse("account_mismatch")
     );
+}
+
+#[tokio::test]
+async fn owner_lookup_reads_expiry_without_changing_the_wire_presence() {
+    let key = TestKey::new().public_key();
+    for (presence, expiry, expected) in [
+        (
+            "unavailable",
+            json!(1234),
+            Ok(OwnerPresence::SessionExpired),
+        ),
+        ("unavailable", Value::Null, Ok(OwnerPresence::Unavailable)),
+        (
+            "unlocked",
+            json!(1234),
+            Err(RelayError::InvalidResponse("owner_session_expired_at")),
+        ),
+    ] {
+        let mut wire = owner_wire(1, &key);
+        wire["presence"] = json!(presence);
+        wire["sessionExpiredAt"] = expiry;
+        let server = Server::new(move |_| ok(200, json!({"account": ACCOUNT, "owner": wire})));
+        assert_eq!(
+            server
+                .client
+                .owner()
+                .await
+                .map(|lookup| lookup.owner.unwrap().presence),
+            expected
+        );
+    }
 }
 
 #[tokio::test]
@@ -692,7 +725,7 @@ async fn owner_outcome_signs_and_checks_the_request_id() {
 #[tokio::test]
 async fn errors_separate_rejections_from_unconfirmed_mutations_without_retry() {
     let key = TestKey::new();
-    let cases: [ErrorCase; 6] = [
+    let cases: [ErrorCase; 8] = [
         (
             || {
                 Reply::Json(
@@ -713,6 +746,33 @@ async fn errors_separate_rejections_from_unconfirmed_mutations_without_retry() {
             || Reply::Raw(502, "<html>bad gateway</html>"),
             RelayError::Unconfirmed,
             RelayError::InvalidResponse("envelope"),
+        ),
+        (
+            || Reply::Json(503, json!({"success": false, "error": "owner_unavailable"})),
+            RelayError::Rejected {
+                status: 503,
+                code: "owner_unavailable".into(),
+            },
+            RelayError::Rejected {
+                status: 503,
+                code: "owner_unavailable".into(),
+            },
+        ),
+        (
+            || {
+                Reply::Json(
+                    409,
+                    json!({"success": false, "error": "owner_session_expired"}),
+                )
+            },
+            RelayError::Rejected {
+                status: 409,
+                code: "owner_session_expired".into(),
+            },
+            RelayError::Rejected {
+                status: 409,
+                code: "owner_session_expired".into(),
+            },
         ),
         (
             || Reply::Json(500, json!({"success": false, "error": "Bad Code!"})),

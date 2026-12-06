@@ -21,7 +21,7 @@ env:
             "os": "linux",
             "profile": "small-web"
           },
-          "execution": "local-first",
+          "execution": "instabox-only",
           "resources": {
             "vcpus": 8,
             "memoryMiB": 16384,
@@ -33,18 +33,13 @@ env:
           "cleanup": "",
           "artifacts": ""
         },
-        "tray": {
+        "linux-tray": {
           "status": "jenkins/wispkey/tray",
           "runner": {
             "os": "linux",
             "profile": "small-web"
           },
-          "execution": "local-first",
-          "resources": {
-            "vcpus": 8,
-            "memoryMiB": 16384,
-            "diskGiB": 40
-          },
+          "execution": "jenkins-only",
           "pullRequests": "same-repository",
           "timeoutMinutes": 60,
           "command": "bash ci/jenkins/check.sh tray",
@@ -57,7 +52,7 @@ env:
             "os": "linux",
             "profile": "small-web"
           },
-          "execution": "local-first",
+          "execution": "instabox-only",
           "resources": {
             "vcpus": 8,
             "memoryMiB": 16384,
@@ -81,19 +76,6 @@ env:
           "command": "bash ci/jenkins/check.sh postgres",
           "cleanup": "",
           "artifacts": ""
-        },
-        "cross-node": {
-          "status": "jenkins/wispkey/cross-node",
-          "runner": {
-            "os": "linux",
-            "profile": "default-4"
-          },
-          "execution": "jenkins-only",
-          "pullRequests": "same-repository",
-          "timeoutMinutes": 60,
-          "command": "bash ci/jenkins/check.sh cross-node",
-          "cleanup": "",
-          "artifacts": ""
         }
       }
     }
@@ -112,13 +94,13 @@ jobs:
       JENKINS_TRIGGER_TOKEN: ${{ secrets.JENKINS_TRIGGER_TOKEN }}
       CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
       CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
-  tray:
+  linux-tray:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: ./.github/workflows/jenkins-submit.yml
     with:
       source-sha: ${{ github.event.pull_request.head.sha || github.sha }}
       branch: ${{ github.head_ref || github.ref_name }}
-      check-type: tray
+      check-type: linux-tray
       pr-number: ${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || '' }}
     secrets:
       JENKINS_TRIGGER_USER: ${{ secrets.JENKINS_TRIGGER_USER }}
@@ -139,25 +121,15 @@ jobs:
       CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
       CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
   postgres:
+    needs: linux-tray
+    permissions:
+      statuses: read
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: ./.github/workflows/jenkins-submit.yml
     with:
       source-sha: ${{ github.event.pull_request.head.sha || github.sha }}
       branch: ${{ github.head_ref || github.ref_name }}
       check-type: postgres
-      pr-number: ${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || '' }}
-    secrets:
-      JENKINS_TRIGGER_USER: ${{ secrets.JENKINS_TRIGGER_USER }}
-      JENKINS_TRIGGER_TOKEN: ${{ secrets.JENKINS_TRIGGER_TOKEN }}
-      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
-      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
-  cross-node:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    uses: ./.github/workflows/jenkins-submit.yml
-    with:
-      source-sha: ${{ github.event.pull_request.head.sha || github.sha }}
-      branch: ${{ github.head_ref || github.ref_name }}
-      check-type: cross-node
       pr-number: ${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || '' }}
     secrets:
       JENKINS_TRIGGER_USER: ${{ secrets.JENKINS_TRIGGER_USER }}
