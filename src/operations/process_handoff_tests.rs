@@ -13,6 +13,7 @@ use std::{
 
 pub(super) const CANARY: &str = "synthetic-process-handoff-selected-value";
 pub(super) const RUN_TIMEOUT: Duration = Duration::from_secs(180);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const MASTER: &str = "synthetic-process-handoff-master";
 const MARKER: &str = "wispkey-process-handoff-v1";
 
@@ -21,7 +22,7 @@ pub(super) fn write(path: &Path, value: &Value) {
 }
 
 async fn read_when_ready(path: &Path) -> Value {
-    read_within(path, Duration::from_secs(60)).await
+    read_within(path, STARTUP_TIMEOUT).await
 }
 
 async fn read_within(path: &Path, timeout: Duration) -> Value {
@@ -242,12 +243,12 @@ async fn separate_process_handoff_boundaries() {
     assert!(!released.load(Ordering::SeqCst));
     for name in ["bad-pin", "bad-key"] {
         let (code, state) = call(name, worker.into(), secret.into()).await;
-        assert_eq!(code, 200);
+        assert_eq!(code, 200, "{name} must reach the destination handshake");
         assert_eq!(state["state"], "failed_child");
     }
     for name in ["stdout", "stderr", "malformed", "lost-ack"] {
         let (code, state) = call(name, worker.into(), secret.into()).await;
-        assert_eq!(code, 200);
+        assert_eq!(code, 200, "{name} must reach the acknowledgement check");
         assert_eq!(state["state"], "outcome_unknown");
         // A missing/suppressed acknowledgement never makes the grant reusable.
         assert_eq!(call(name, worker.into(), secret.into()).await.0, 403);
@@ -429,6 +430,8 @@ fn executor_child() {
         let revoked = vault.enroll_instance("revoked", "fixture", &[]).unwrap();
         write(&root.join("executor-ready.json"), &json!(true));
         let target = read_when_ready(&root.join("target.json")).await;
+        // Grants are issued before the proxy starts. Keep them valid through readiness and the full request sequence.
+        let grant_seconds = u32::try_from((STARTUP_TIMEOUT + RUN_TIMEOUT).as_secs()).unwrap();
         let names = ["deliver","bad-pin","bad-key","stdout","stderr","malformed","lost-ack","expired","stale","revoked","cancelled"];
         let mut operations = Vec::new();
         for name in names {
@@ -441,13 +444,18 @@ fn executor_child() {
                 "credential_id":if name == "stale" { &stale.id } else { &credential.id },
                 "requester_principal":format!("instance:{}",if name == "revoked" { &revoked.instance.id } else { &worker.instance.id }),
                 "environment_id":"synthetic","target_id":"fixture-destination","expires_at":"2099-01-01T00:00:00Z",
-                "max_grant_seconds":300,"max_runtime_seconds":10,"connect_timeout_seconds":5,"max_concurrency":1,"ssh":peer}));
+                "max_grant_seconds":grant_seconds,"max_runtime_seconds":10,"connect_timeout_seconds":5,"max_concurrency":1,"ssh":peer}));
         }
         let raw = toml::to_string(&json!({"version":2,"operation":operations})).unwrap();
         crate::secure_files::write_private(&runtime::catalog_path(), raw.as_bytes()).unwrap();
         // Test-only seeding: the production CLI still requires fresh human approval.
+        let required_until = chrono::Utc::now() + chrono::Duration::from_std(RUN_TIMEOUT).unwrap();
         let mut issued = serde_json::Map::new();
-        for name in names { issued.insert(name.into(), serde_json::to_value(runtime::authorize(&vault,name,120,None).unwrap()).unwrap()); }
+        for name in names {
+            let grant = runtime::authorize(&vault, name, grant_seconds, None).unwrap();
+            assert!(grant.expires_at >= required_until, "{name} grant expires before the fixture budget");
+            issued.insert(name.into(), serde_json::to_value(grant).unwrap());
+        }
         grants::cancel_grant(&vault, issued["cancelled"]["grant_id"].as_str().unwrap()).unwrap();
         vault.revoke_instance(&revoked.instance.id).unwrap();
         // Seed an already-expired test grant without sleeps or changing the system clock.
