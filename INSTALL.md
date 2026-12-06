@@ -6,7 +6,10 @@ Build from source with the [README](README.md#get-started). The tagged release w
 
 ### Homebrew (macOS and Linux)
 
+Set `WISPKEY_CLI_TAG` to a published CLI release tag (`vX.Y.Z`).
+
 ```bash
+: "${WISPKEY_CLI_TAG:?Set WISPKEY_CLI_TAG to a published CLI release tag}"
 tmp_dir="$(mktemp -d)"
 tap_name="local/wispkey-install-$$"
 cleanup() {
@@ -15,7 +18,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-formula_url="https://github.com/rankupgames/wispkey/releases/latest/download/wispkey.rb"
+formula_url="https://github.com/rankupgames/wispkey/releases/${WISPKEY_CLI_TAG}/download/wispkey.rb"
 brew tap-new --no-git "$tap_name"
 tap_dir="$(brew --repository "$tap_name")"
 curl --fail --location --silent --show-error "$formula_url" --output "$tmp_dir/wispkey.rb"

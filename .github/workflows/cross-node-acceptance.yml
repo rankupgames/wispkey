@@ -2,12 +2,10 @@ name: Disposable cross-node acceptance
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
   pull_request:
     branches: [main, development]
-    paths:
-      - 'src/operations/**'
-      - 'tests/support/cross_node_fixture.py'
-      - '.github/workflows/cross-node-acceptance.yml'
 
 permissions:
   contents: read

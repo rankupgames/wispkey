@@ -514,3 +514,30 @@ async fn unclaimed_owner_fails_before_create() {
     );
     assert!(flow.transport.rows().is_empty());
 }
+
+#[tokio::test]
+async fn unavailable_or_expired_owner_fails_before_create() {
+    let owner_keys = RequesterKeys::generate().unwrap();
+    let mut offline_owner = owner(
+        owner_keys.signing_public_key_bytes().unwrap(),
+        key(&owner_keys.reply_public_key().unwrap()),
+    );
+    for (presence, error) in [
+        (OwnerPresence::Unavailable, RequesterError::OwnerUnavailable),
+        (
+            OwnerPresence::SessionExpired,
+            RequesterError::OwnerSessionExpired,
+        ),
+    ] {
+        offline_owner.presence = presence;
+        let flow = flow(
+            FakeCloud::new(Some(offline_owner.clone())),
+            signer(RequesterKeys::generate().unwrap()),
+        );
+        assert_eq!(
+            flow.submit(&relay_request(), LIFETIME).await.unwrap_err(),
+            error
+        );
+        assert_eq!(flow.transport.create_attempts.load(Ordering::Relaxed), 0);
+    }
+}

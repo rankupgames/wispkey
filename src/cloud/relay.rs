@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 const OWNER_PROOF: &str = "wispkey-owner-v1";
 const REQUESTER_PROOF: &str = "wispkey-requester-v1";
 const OWNER_CLAIM_PATH: &str = "/api/v1/owner/claim";
+const REQUEST_CREATE_PATH: &str = "/api/v1/relay/requests";
 const MAX_TRANSFER_BODY_BYTES: usize = 1024;
 const TRANSFER_PROOF_WINDOW_MS: u64 = 60_000;
 const OWNER_HEADER: &str = "X-WispKey-Owner";
@@ -107,6 +108,8 @@ pub(crate) enum OwnerPresence {
     Unlocked,
     Unknown,
     Unavailable,
+    #[serde(skip_deserializing)]
+    SessionExpired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -187,6 +190,7 @@ struct OwnerWire {
     presence: OwnerPresence,
     claimed_at: i64,
     last_seen_at: Option<i64>,
+    session_expired_at: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -780,7 +784,7 @@ impl RelayClient {
         let (status, data) = self
             .send(
                 reqwest::Method::POST,
-                "/api/v1/relay/requests",
+                REQUEST_CREATE_PATH,
                 Some(body),
                 &proofs,
                 true,
@@ -928,6 +932,15 @@ impl RelayClient {
         let success = envelope.as_ref().and_then(|e| e["success"].as_bool());
         match (status, success, envelope) {
             (200 | 201, Some(true), Some(mut envelope)) => Ok((status, envelope["data"].take())),
+            (503, Some(false), Some(envelope))
+                if path == REQUEST_CREATE_PATH && envelope["error"] == "owner_unavailable" =>
+            {
+                // The Cloud returns this code only when creation did not queue a request.
+                Err(RelayError::Rejected {
+                    status,
+                    code: "owner_unavailable".into(),
+                })
+            }
             (500..=599, _, _) if mutation => Err(RelayError::Unconfirmed),
             (400..=599, Some(false), Some(envelope)) => {
                 match envelope["error"].as_str().filter(|code| error_code(code)) {
@@ -1095,12 +1108,19 @@ fn owner_from_wire(wire: OwnerWire) -> Result<Owner, RelayError> {
     if wire.generation == 0 || !id_text(&wire.device_id, 1, 128) {
         return Err(RelayError::InvalidResponse("owner"));
     }
+    let presence = match wire.session_expired_at {
+        Some(expiry) if expiry > 0 && wire.presence == OwnerPresence::Unavailable => {
+            OwnerPresence::SessionExpired
+        }
+        Some(_) => return Err(RelayError::InvalidResponse("owner_session_expired_at")),
+        None => wire.presence,
+    };
     Ok(Owner {
         generation: wire.generation,
         signing_public_key: key_from_wire(&wire.signing_public_key)?,
         encryption_public_key: key_from_wire(&wire.encryption_public_key)?,
         device_id: wire.device_id,
-        presence: wire.presence,
+        presence,
         claimed_at: wire.claimed_at,
         last_seen_at: wire.last_seen_at,
     })

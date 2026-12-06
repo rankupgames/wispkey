@@ -16,7 +16,7 @@ def emit(*args):
 
 class JenkinsRequestTests(unittest.TestCase):
     def test_valid_request_contains_only_dispatch_fields(self):
-        for lane in ("rust", "tray", "browser", "postgres", "cross-node"):
+        for lane in ("rust", "linux-tray", "browser", "postgres"):
             with self.subTest(lane):
                 result = emit("--lane", lane, "--branch", "0.7", "--source-sha", SHA)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -29,6 +29,7 @@ class JenkinsRequestTests(unittest.TestCase):
         cases = {
             "missing lane": ("--branch", "0.7", "--source-sha", SHA),
             "unknown lane": ("--branch", "0.7", "--source-sha", SHA, "--lane", "windows"),
+            "hosted lane": ("--branch", "main", "--source-sha", SHA, "--lane", "cross-node"),
             "short sha": ("--branch", "0.7", "--source-sha", SHA[:39], "--lane", "rust"),
             "uppercase sha": ("--branch", "0.7", "--source-sha", SHA.upper(), "--lane", "rust"),
             "dot segment": ("--branch", "a/../b", "--source-sha", SHA, "--lane", "rust"),

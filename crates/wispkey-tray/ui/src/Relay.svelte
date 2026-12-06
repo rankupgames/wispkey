@@ -27,8 +27,7 @@
   </form>
 {:else if relay.stage === "owner"}
   <div class="relay-card">
-    <h1>Set this machine as owner</h1>
-    <p class="muted">Sign in to send approvals to this tray.</p>
+    <h1>Cloud Relay signed out</h1>
     <div class="actions"><button disabled={busy} onclick={() => navigate("settings")}>Back</button><button class="primary" disabled={busy} onclick={relay.signIn}>Sign in to Cloud</button></div>
   </div>
 {:else if relay.stage === "prepare"}
