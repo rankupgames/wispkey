@@ -555,12 +555,12 @@
   },
   "jenkins-submit.yml": {
     "events": [
-      "on:\n  workflow_call:\n    inputs:\n      source-sha: {required: true, type: string}\n      branch: {required: true, type: string}\n      check-type: {required: true, type: string}\n      machine: {required: false, type: string, default: ''}\n      pr-number: {required: false, type: string, default: ''}\n    secrets:\n      JENKINS_TRIGGER_USER: {required: true}\n      JENKINS_TRIGGER_TOKEN: {required: true}\n      CF_ACCESS_CLIENT_ID: {required: true}\n      CF_ACCESS_CLIENT_SECRET: {required: true}"
+      "on:\n  workflow_call:\n    inputs:\n      source-sha: {required: true, type: string}\n      branch: {required: true, type: string}\n      check-type: {required: true, type: string}\n      cleanup-status: {required: false, type: string, default: ''}\n      machine: {required: false, type: string, default: ''}\n      pr-number: {required: false, type: string, default: ''}\n    secrets:\n      JENKINS_TRIGGER_USER: {required: true}\n      JENKINS_TRIGGER_TOKEN: {required: true}\n      CF_ACCESS_CLIENT_ID: {required: true}\n      CF_ACCESS_CLIENT_SECRET: {required: true}"
     ],
     "permissions": [],
     "environment": [
       "env:\n  JENKINS_URL: ${{ vars.HOMELAB_JENKINS_URL }}\n  REPOSITORY: ${{ github.repository }}\n  SOURCE_SHA: ${{ inputs.source-sha }}\n  SOURCE_BRANCH: ${{ inputs.branch }}\n  CHECK_TYPE: ${{ inputs.check-type }}\n  MACHINE_CONFIG: ${{ inputs.machine }}\n  PULL_REQUEST: ${{ inputs.pr-number }}",
-      "env:\n  GH_TOKEN: ${{ github.token }}",
+      "env:\n  GH_TOKEN: ${{ github.token }}\n  CLEANUP_STATUS: ${{ inputs.cleanup-status }}",
       "env:\n  JENKINS_USER: ${{ secrets.JENKINS_TRIGGER_USER }}\n  JENKINS_TOKEN: ${{ secrets.JENKINS_TRIGGER_TOKEN }}\n  CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}\n  CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}"
     ],
     "job_gates": [],

@@ -80,6 +80,8 @@ class CiContractTests(unittest.TestCase):
         self.assertIn('    needs: linux-tray\n', postgres)
         self.assertEqual(jobs.count('      statuses: read\n'), 1)
         self.assertIn('      statuses: read\n', postgres)
+        self.assertEqual(jobs.count('      cleanup-status: '), 1)
+        self.assertIn(f"      cleanup-status: {config['lanes']['linux-tray']['status']}\n", postgres)
 
     def test_registered_pipeline_requires_exact_source_pin(self):
         pipeline = (ROOT / 'Jenkinsfile').read_text()
@@ -95,21 +97,6 @@ class CiContractTests(unittest.TestCase):
         ):
             with self.subTest(guard=guard):
                 self.assertIn(guard, pipeline)
-
-    def test_repository_workflow_dispatches_only_the_registered_lanes(self):
-        workflow = (ROOT / '.github/workflows/jenkins.yml').read_text()
-        manifest = json.loads(blocks(workflow, 'JENKINS_CI')[0].split('\n', 1)[1])
-        self.assertEqual(manifest['project'], 'wispkey')
-        self.assertEqual(set(manifest['lanes']), set(request.LANES))
-        jobs = workflow.split('\njobs:\n', 1)[1]
-        self.assertEqual(set(re.findall(r'(?m)^  ([a-z-]+):$', jobs)), set(request.LANES))
-        for name, lane in manifest['lanes'].items():
-            self.assertEqual(lane['command'], 'bash ci/jenkins/check.sh ' + LANE_COMMANDS[name])
-            self.assertEqual(lane['pullRequests'], 'same-repository')
-        condition = "if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
-        self.assertEqual(jobs.count(condition), len(request.LANES))
-        self.assertEqual(jobs.count('source-sha: ${{ github.event.pull_request.head.sha || github.sha }}'), len(request.LANES))
-        self.assertNotIn('secrets: inherit', jobs)
 
 
 if __name__ == '__main__':

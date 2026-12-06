@@ -130,6 +130,7 @@ jobs:
       source-sha: ${{ github.event.pull_request.head.sha || github.sha }}
       branch: ${{ github.head_ref || github.ref_name }}
       check-type: postgres
+      cleanup-status: jenkins/wispkey/tray
       pr-number: ${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || '' }}
     secrets:
       JENKINS_TRIGGER_USER: ${{ secrets.JENKINS_TRIGGER_USER }}
