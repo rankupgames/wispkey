@@ -72,6 +72,24 @@ fn outcome_result_exposes_only_terminal_metadata() {
 
 #[test]
 fn requester_errors_map_to_fixed_codes() {
+    let unavailable = RequesterError::from(RelayError::Rejected {
+        status: 503,
+        code: "owner_unavailable".into(),
+    });
+    assert_eq!(unavailable.public_code(), "relay_owner_unavailable");
+    assert!(unavailable.to_string().contains("signed out"));
+
+    let expired = RequesterError::from(RelayError::Rejected {
+        status: 409,
+        code: "owner_session_expired".into(),
+    });
+    assert_eq!(expired, RequesterError::OwnerSessionExpired);
+    let result = relay_error(expired.public_code(), None);
+    assert_eq!(
+        body(&result),
+        json!({"error": "relay_owner_session_expired", "hint": "sign in to Cloud Relay from the owner tray"})
+    );
+
     let rejected = RequesterError::Transport(RelayError::Rejected {
         status: 403,
         code: "secret-bearing detail".into(),

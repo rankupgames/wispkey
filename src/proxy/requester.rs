@@ -142,6 +142,7 @@ fn operation_response(status: StatusCode, body: &[u8]) -> Result<Value, &'static
                     | "relay_requester_unavailable"
                     | "relay_owner_unclaimed"
                     | "relay_owner_unavailable"
+                    | "relay_owner_session_expired"
                     | "relay_binding_changed"
                     | "relay_busy"
                     | "relay_unconfirmed"
@@ -389,6 +390,7 @@ fn requester_failure(
         | RequesterError::InvalidPollInterval
         | RequesterError::InvalidRequest => StatusCode::BAD_REQUEST,
         RequesterError::DeadlinePassed => StatusCode::GATEWAY_TIMEOUT,
+        RequesterError::OwnerSessionExpired => StatusCode::CONFLICT,
         _ => StatusCode::BAD_GATEWAY,
     };
     relay_error(status, error.public_code(), request_id)
@@ -409,6 +411,13 @@ fn relay_error(
         }
         "relay_not_signed_in" | "relay_requester_unavailable" => {
             body["hint"] = json!(LOGIN_HINT);
+        }
+        "relay_owner_unavailable" => {
+            body["hint"] =
+                json!("check whether the Cloud Relay owner tray is signed out or offline");
+        }
+        "relay_owner_session_expired" => {
+            body["hint"] = json!("sign in to Cloud Relay from the owner tray");
         }
         _ => {}
     }
