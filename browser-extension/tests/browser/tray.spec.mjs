@@ -902,12 +902,18 @@ test("a withdrawn relay capability closes the approvals view", async ({ page }) 
   await expect(page.getByRole("region", { name: "Critical request" })).toHaveCount(0);
 });
 
-test("the open relay view refreshes after sign-in and clears input for expired requests", async ({ page }) => {
+test("the expired owner session opens sign-in and the relay view refreshes after renewal", async ({ page }) => {
   await page.clock.install();
-  await fixture(page, "settings", { status: relayCapable, relay: { status: { ...relayReady, owner_signed_in: false } } });
-  await openApprovals(page);
-  await expect(page.getByRole("button", { name: "Sign in to Cloud" })).toBeVisible();
+  await fixture(page, "intake", {
+    status: { ...relayCapable, relay_pending: false, relay_session_expired: true },
+    relay: { status: { ...relayReady, owner_signed_in: false, relay_session_expired: true } },
+  });
+  await expect(page.getByRole("heading", { name: "Cloud Relay sign-in expired" })).toBeVisible();
+  expect(await operations(page, "relay_list_approvals")).toHaveLength(0);
+  await page.getByRole("button", { name: "Sign in to Cloud" }).click();
+  await expect.poll(async () => (await operations(page, "relay_owner_sign_in")).length).toBe(1);
   await page.evaluate(({ ready, requests }) => {
+    window.fixtureState.relay_session_expired = false;
     window.fixtureRelay = { status: ready, ...requests };
   }, { ready: relayReady, requests: relayRequests });
   await page.clock.runFor(2100);

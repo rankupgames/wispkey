@@ -2,6 +2,8 @@
 //! reads, sends or replaces the sync token.
 use super::*;
 
+const EXPIRED_SESSION: &str = "cloud_relay_session_expired; run `wispkey cloud relay login` again";
+
 /// Persisted relay grant. The bearer is redacted from Debug and zeroized on drop.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct RelayAuth {
@@ -83,11 +85,6 @@ pub(super) fn ensure_relay_session<'a>(
         .filter(|s| !s.is_empty())
         .ok_or(CloudError::NotAuthenticated)?;
     let session = auth.session.as_ref().ok_or(CloudError::NotAuthenticated)?;
-    if session.expires_at <= chrono::Utc::now().timestamp() {
-        return Err(invalid(
-            "cloud_relay_session_expired; run `wispkey cloud relay login` again",
-        ));
-    }
     if session.api_origin != api_url.trim_end_matches('/')
         || session.resource != format!("{}/api/v1", session.api_origin)
         || session.binding_sha256 != binding_digest_for(&RELAY, session, token)
@@ -103,6 +100,9 @@ pub(super) fn ensure_relay_session<'a>(
         return Err(invalid(
             "cloud_relay_session_binding_changed; run `wispkey cloud relay login` again",
         ));
+    }
+    if session.expires_at <= chrono::Utc::now().timestamp() {
+        return Err(invalid(EXPIRED_SESSION));
     }
     Ok((token, session))
 }
@@ -124,31 +124,42 @@ pub(crate) fn relay_credential() -> CloudResult<RelayCredential> {
 }
 
 pub fn relay_status() -> CloudResult<RelayStatus> {
+    relay_status_with_expiry().map(|(status, _)| status)
+}
+
+pub(crate) fn relay_status_with_expiry() -> CloudResult<(RelayStatus, bool)> {
     #[cfg(test)]
     if let Some(make) = crate::cloud::relay::TEST_CLIENT.get() {
         let client = make();
-        return Ok(RelayStatus {
-            authenticated: true,
-            account_id: Some(client.account().to_owned()),
-            api_origin: Some(client.origin().to_owned()),
-            expires_at: None,
-        });
+        return Ok((
+            RelayStatus {
+                authenticated: true,
+                account_id: Some(client.account().to_owned()),
+                api_origin: Some(client.origin().to_owned()),
+                expires_at: None,
+            },
+            false,
+        ));
     }
     let api_url = relay_api_url()?;
     let auth = load_relay_auth()?;
-    let authenticated = match ensure_relay_session(&auth, &api_url) {
-        Ok(_) => auth.auth_generation.is_some(),
-        Err(CloudError::NotAuthenticated) => false,
-        Err(CloudError::ApiError(_)) => false,
+    let has_generation = auth.auth_generation.is_some();
+    let (authenticated, expired) = match ensure_relay_session(&auth, &api_url) {
+        Ok(_) => (has_generation, false),
+        Err(CloudError::ApiError(message)) => (false, has_generation && message == EXPIRED_SESSION),
+        Err(CloudError::NotAuthenticated) => (false, false),
         Err(error) => return Err(error),
     };
     let session = auth.session.as_ref();
-    Ok(RelayStatus {
-        authenticated,
-        account_id: session.map(|s| s.account_id.clone()),
-        api_origin: session.map(|s| s.api_origin.clone()),
-        expires_at: session.map(|s| s.expires_at),
-    })
+    Ok((
+        RelayStatus {
+            authenticated,
+            account_id: session.map(|s| s.account_id.clone()),
+            api_origin: session.map(|s| s.api_origin.clone()),
+            expires_at: session.map(|s| s.expires_at),
+        },
+        expired,
+    ))
 }
 
 fn relay_session(

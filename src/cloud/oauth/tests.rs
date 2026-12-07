@@ -1051,6 +1051,7 @@ async fn relay_grant_persists_separately_from_sync_and_logout_clears_it() {
             ])
             .env(CHILD, "1")
             .env("WISPKEY_VAULT_PATH", directory.path())
+            .env("WISPKEY_PROTECTOR", "file")
             .output()
             .unwrap();
         assert!(
@@ -1068,8 +1069,50 @@ async fn relay_grant_persists_separately_from_sync_and_logout_clears_it() {
     })
     .unwrap();
     let previous = relay::load_relay_auth().unwrap();
-    let candidate = fixture.relay_login(&previous).await.unwrap();
-    relay::persist_relay_login(&previous, &candidate).unwrap();
+    let mut expired = fixture.relay_login(&previous).await.unwrap();
+    let session = expired.session.as_mut().unwrap();
+    session.expires_at = chrono::Utc::now().timestamp() - 1;
+    session.issued_at = session.expires_at - 60;
+    session.binding_sha256 = binding_digest_for(&RELAY, session, OPAQUE);
+    relay::persist_relay_login(&previous, &expired).unwrap();
+
+    const MASTER: &str = "synthetic-owner-password";
+    Vault::init(MASTER).unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    vault
+        .relay_set_critical_passphrase(None, "synthetic approval passphrase")
+        .unwrap();
+    let server = tokio::spawn(crate::owner_ipc::serve());
+    let endpoint = crate::owner_ipc::socket_path();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !crate::owner_ipc::is_live().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("owner IPC did not start");
+    let owner_call = |method| {
+        crate::owner_ipc::call(
+            &endpoint,
+            serde_json::json!({ "id": method, "method": method }),
+        )
+    };
+    let status = owner_call("status").await.unwrap();
+    assert_eq!(status["result"]["session_active"], true);
+    assert_eq!(status["result"]["relay_pending"], false);
+    assert_eq!(status["result"]["relay_session_expired"], true);
+    let status = owner_call("relay_status").await.unwrap();
+    assert_eq!(status["result"]["relay_session_expired"], true);
+    assert_eq!(status["result"]["owner_signed_in"], false);
+    assert!(relay::relay_credential().is_err());
+
+    let candidate = fixture.relay_login(&expired).await.unwrap();
+    relay::persist_relay_login(&expired, &candidate).unwrap();
+    let status = owner_call("status").await.unwrap();
+    assert_eq!(status["result"]["relay_session_expired"], false);
+    assert_eq!(owner_call("shutdown").await.unwrap()["ok"], true);
+    server.await.unwrap().unwrap();
     let credential = relay::relay_credential().unwrap();
     assert_eq!(credential.token.as_str(), OPAQUE);
     assert_eq!(credential.api_origin, fixture.api);

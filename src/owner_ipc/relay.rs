@@ -160,6 +160,12 @@ pub(super) fn approval_pending() -> Result<bool, Value> {
     Ok(!stage.approvals.is_empty() || !stage.pairings.is_empty() || stage.transfer.is_some())
 }
 
+/// Shows an expiry prompt only for a vault that has set up owner approvals.
+pub(super) fn owner_session_expired(vault: &Vault) -> bool {
+    crate::cloud::relay_status_with_expiry().is_ok_and(|(_, expired)| expired)
+        && vault.relay_critical_passphrase_set().is_ok_and(|set| set)
+}
+
 /// Drops staged requests, pending outcomes and the owner binding.
 pub(super) fn clear_relay() {
     if let Ok(mut stage) = stage() {
@@ -249,7 +255,7 @@ fn expire_staged(stage: &mut Stage, now_ms: u64) {
 pub(super) fn status() -> Result<Value, Value> {
     let vault = Vault::open_with_session().map_err(vault_error)?;
     let approval_passphrase_set = vault.relay_critical_passphrase_set().map_err(vault_error)?;
-    let session = crate::cloud::relay_status()
+    let (session, expired) = crate::cloud::relay_status_with_expiry()
         .map_err(|_| error_body("unavailable", "relay sign-in state is unavailable"))?;
     let mut stage = stage()?;
     expire_staged(&mut stage, now_ms());
@@ -289,6 +295,7 @@ pub(super) fn status() -> Result<Value, Value> {
     Ok(json!({
         "approval_passphrase_set": approval_passphrase_set,
         "owner_signed_in": owner_signed_in,
+        "relay_session_expired": expired,
         "approval_day_expires_at": approval_day_expires_at,
         "transfer": transfer,
     }))

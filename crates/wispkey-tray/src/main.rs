@@ -23,7 +23,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use zeroize::Zeroizing;
 
 use bridge::RendererBridge;
-use owner_client::{OwnerClient, wait_for_owner_endpoint};
+use owner_client::{OwnerClient, RelayAttention, wait_for_owner_endpoint};
 #[cfg(target_os = "macos")]
 use popout::macos_application_menu;
 use popout::{Anchor, Popout, dismiss, open_popout, prepare_popout, tray_icon_image};
@@ -43,7 +43,7 @@ enum UserEvent {
         activity: u64,
     },
     MenuLock(Value),
-    ApprovalPending(bool),
+    RelayAttention(RelayAttention),
     #[cfg(target_os = "macos")]
     WebviewLoaded(WindowId),
     Files {
@@ -211,13 +211,13 @@ fn main() {
                     "WispKey: lock failed; check the vault and retry"
                 }));
             }
-            Event::UserEvent(UserEvent::ApprovalPending(pending)) => {
-                open.set_text(if pending {
-                    "Review WispKey approvals"
-                } else {
-                    "Open WispKey"
+            Event::UserEvent(UserEvent::RelayAttention(attention)) => {
+                open.set_text(match attention {
+                    RelayAttention::None => "Open WispKey",
+                    RelayAttention::Approvals => "Review WispKey approvals",
+                    RelayAttention::SessionExpired => "Sign in to WispKey Cloud Relay",
                 });
-                if pending && popout.is_none() {
+                if attention != RelayAttention::None && popout.is_none() {
                     anchor = tray.rect().map(Anchor::from).or(anchor);
                     popout = open_popout(target, &proxy, anchor, &mut prepared);
                 }

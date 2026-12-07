@@ -299,7 +299,8 @@
       if (!isAlive()) return;
       if (view === "settings") await loadSettings();
       if (!isAlive() || !unlocked) return;
-      if (requestedView === "intake" && relayAvailable && vault.relay_pending === true) {
+      if (requestedView === "intake" && relayAvailable &&
+        (vault.relay_pending === true || vault.relay_session_expired === true)) {
         await navigate("relay");
         return;
       }

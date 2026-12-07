@@ -12,8 +12,27 @@ use crate::UserEvent;
 
 // Reject unstarted work before the renderer's 30-second response deadline.
 const OWNER_QUEUE_TTL: Duration = Duration::from_secs(29);
-const APPROVAL_POLL: Duration = Duration::from_secs(5);
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(1);
+const RELAY_STATUS_POLL: Duration = Duration::from_secs(5);
+const RELAY_STATUS_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RelayAttention {
+    None,
+    Approvals,
+    SessionExpired,
+}
+
+impl RelayAttention {
+    fn from_status(status: &Value) -> Self {
+        if status["relay_session_expired"] == true {
+            Self::SessionExpired
+        } else if status["relay_pending"] == true {
+            Self::Approvals
+        } else {
+            Self::None
+        }
+    }
+}
 
 pub(super) struct OwnerClient {
     jobs: SyncSender<OwnerJob>,
@@ -37,19 +56,18 @@ impl OwnerClient {
     pub(super) fn start(proxy: EventLoopProxy<UserEvent>) -> Self {
         let (jobs, receiver) = mpsc::sync_channel::<OwnerJob>(16);
         std::thread::spawn(move || {
-            let mut pending = false;
+            let mut attention = RelayAttention::None;
             loop {
-                let job = match receiver.recv_timeout(APPROVAL_POLL) {
+                let job = match receiver.recv_timeout(RELAY_STATUS_POLL) {
                     Ok(job) => job,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let response = call_owner(json!({"method":"status"}), APPROVAL_TIMEOUT);
-                        let result = &response["result"];
-                        let next = result["relay_pending"] == true;
-                        if response["ok"] == true && next != pending {
-                            pending = next;
+                        let response = call_owner(json!({"method":"status"}), RELAY_STATUS_TIMEOUT);
+                        let next = RelayAttention::from_status(&response["result"]);
+                        if response["ok"] == true && next != attention {
+                            attention = next;
                             if proxy
-                                .send_event(UserEvent::ApprovalPending(pending))
+                                .send_event(UserEvent::RelayAttention(attention))
                                 .is_err()
                             {
                                 break;

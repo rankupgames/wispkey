@@ -98,10 +98,12 @@ fn status_response() -> Result<Value, Value> {
             "protocol_version": PROTOCOL_VERSION,
             "desktop_build": super::DESKTOP_BUILD,
             "relay_pending": false,
+            "relay_session_expired": false,
         }));
     }
     let vault = Vault::open().map_err(vault_error)?;
-    let session_active = Vault::open_with_session().is_ok();
+    let unlocked_vault = Vault::open_with_session().ok();
+    let session_active = unlocked_vault.is_some();
     if !session_active {
         imports::clear_imports();
         relay::clear_relay();
@@ -119,6 +121,7 @@ fn status_response() -> Result<Value, Value> {
         "desktop_build": super::DESKTOP_BUILD,
         "capabilities": ["relay"],
         "relay_pending": session_active && relay::approval_pending()?,
+        "relay_session_expired": unlocked_vault.as_ref().is_some_and(relay::owner_session_expired),
     }))
 }
 
