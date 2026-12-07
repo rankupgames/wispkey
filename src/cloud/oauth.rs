@@ -118,11 +118,17 @@ struct TokenResponse {
 }
 
 impl TokenResponse {
+    /// Zeroizes the OIDC ID token. No WispKey grant uses it.
+    fn discard_id_token(&mut self) {
+        if let Some(mut token) = self.id_token.take() {
+            token.zeroize();
+        }
+    }
+
     fn discard_unused_tokens(&mut self) {
-        for token in [&mut self.refresh_token, &mut self.id_token] {
-            if let Some(mut token) = token.take() {
-                token.zeroize();
-            }
+        self.discard_id_token();
+        if let Some(mut token) = self.refresh_token.take() {
+            token.zeroize();
         }
     }
 }
@@ -690,9 +696,7 @@ impl CloudClient {
         // OIDC may return an ID token, and Clerk may include a refresh token.
         // Only the relay grant keeps the refresh token, and only sealed.
         if grant.keeps_refresh_token {
-            if let Some(mut token) = response.id_token.take() {
-                token.zeroize();
-            }
+            response.discard_id_token();
         } else {
             response.discard_unused_tokens();
         }

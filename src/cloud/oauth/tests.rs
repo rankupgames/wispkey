@@ -1428,4 +1428,40 @@ async fn relay_refresh_rotates_sealed_token_and_fails_closed() {
         relay::ensure_relay_session(&kept, &fixture.api).unwrap().0,
         OPAQUE
     );
+    drop(fixture);
+
+    // A master-password change reseals the token under the new key and keeps
+    // the generation; the old key no longer opens it.
+    let fixture = Fixture::new("relay_refresh_password_change");
+    let sealed = fixture.fresh_relay(Some(&key)).await;
+    drop(vault);
+    const NEW_MASTER: &str = "synthetic-owner-password-next";
+    let change = Vault::change_master_password(MASTER, NEW_MASTER, NEW_MASTER).unwrap();
+    assert!(change.session_active);
+    let keys = &change.relay_seal_keys;
+    crate::cloud::reseal_owner_relay_refresh(&keys.previous, &keys.next).unwrap();
+    let resealed = relay::load_relay_auth().unwrap();
+    assert_eq!(resealed.auth_generation, sealed.auth_generation);
+    assert_ne!(resealed.refresh_sealed, sealed.refresh_sealed);
+    assert_no_plaintext(&stored());
+    assert!(
+        fixture
+            .client()
+            .refresh_relay(&key)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("cloud_relay_refresh_unusable")
+    );
+    let new_key = relay::owner_seal_key().unwrap();
+    fixture.client().refresh_relay(&new_key).await.unwrap();
+    assert_eq!(fixture.refresh_grants(), 1);
+
+    // A token the previous key cannot open is dropped; the access token stays.
+    let before = relay::load_relay_auth().unwrap();
+    assert!(crate::cloud::reseal_owner_relay_refresh(&key, &new_key).is_err());
+    let dropped = relay::load_relay_auth().unwrap();
+    assert!(dropped.refresh_sealed.is_none());
+    assert_eq!(dropped.access_token, before.access_token);
+    assert_eq!(dropped.auth_generation, before.auth_generation);
 }

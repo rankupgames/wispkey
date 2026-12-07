@@ -862,19 +862,11 @@ async fn refresh_sign_in_if_due() {
     {
         return;
     }
-    if let Err(error) = refresh_saved_sign_in().await
+    if let Err(error) = refresh_owner_relay_session().await
         && !matches!(error, CloudError::NotAuthenticated)
     {
         tracing::warn!("could not renew Cloud Relay sign-in");
     }
-}
-
-async fn refresh_saved_sign_in() -> Result<(), CloudError> {
-    let key = Vault::open_with_session()
-        .and_then(|vault| vault.cloud_relay_seal_key())
-        .map_err(|_| CloudError::NotAuthenticated)?;
-    refresh_owner_relay_session(&key).await?;
-    Ok(())
 }
 
 enum SignInOutcome {

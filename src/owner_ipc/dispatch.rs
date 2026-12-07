@@ -143,6 +143,10 @@ fn change_master_password_response(params: &Value) -> Result<Value, Value> {
     let new = zeroize::Zeroizing::new(required_string(params, "new_password")?);
     let confirm = zeroize::Zeroizing::new(required_string(params, "confirm_password")?);
     let change = Vault::change_master_password(current, &new, &confirm).map_err(vault_error)?;
+    let keys = &change.relay_seal_keys;
+    if let Err(error) = crate::cloud::reseal_owner_relay_refresh(&keys.previous, &keys.next) {
+        tracing::warn!(%error, "Cloud Relay renewal ended after the master password change");
+    }
     imports::clear_imports();
     relay::clear_relay();
     Ok(json!({ "session_active": change.session_active, "protector_cleared": true }))

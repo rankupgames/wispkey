@@ -4,9 +4,6 @@ use super::*;
 use crate::core::CloudRelaySealKey;
 use base64::engine::general_purpose::STANDARD;
 
-pub(super) const EXPIRED_SESSION: &str =
-    "cloud_relay_session_expired; run `wispkey cloud relay login` again";
-
 /// Persisted relay grant. The bearer is redacted from Debug and zeroized on drop.
 /// The refresh token is stored only sealed with a vault-derived key and bound
 /// to this grant's pins and generation.
@@ -86,7 +83,8 @@ pub(crate) fn load_relay_auth() -> CloudResult<RelayAuth> {
     read_private_json(&relay_auth_path(), "cloud_relay_auth")
 }
 
-pub(super) fn ensure_relay_session<'a>(
+/// Checks every relay pin except access-token expiry.
+pub(super) fn pinned_relay_session<'a>(
     auth: &'a RelayAuth,
     api_url: &str,
 ) -> CloudResult<(&'a str, &'a OAuthSession)> {
@@ -112,8 +110,22 @@ pub(super) fn ensure_relay_session<'a>(
             "cloud_relay_session_binding_changed; run `wispkey cloud relay login` again",
         ));
     }
-    if session.expires_at <= chrono::Utc::now().timestamp() {
-        return Err(invalid(EXPIRED_SESSION));
+    Ok((token, session))
+}
+
+fn session_expired(session: &OAuthSession) -> bool {
+    session.expires_at <= chrono::Utc::now().timestamp()
+}
+
+pub(super) fn ensure_relay_session<'a>(
+    auth: &'a RelayAuth,
+    api_url: &str,
+) -> CloudResult<(&'a str, &'a OAuthSession)> {
+    let (token, session) = pinned_relay_session(auth, api_url)?;
+    if session_expired(session) {
+        return Err(invalid(
+            "cloud_relay_session_expired; run `wispkey cloud relay login` again",
+        ));
     }
     Ok((token, session))
 }
@@ -155,10 +167,12 @@ pub(crate) fn relay_status_with_expiry() -> CloudResult<(RelayStatus, bool)> {
     let api_url = relay_api_url()?;
     let auth = load_relay_auth()?;
     let has_generation = auth.auth_generation.is_some();
-    let (authenticated, expired) = match ensure_relay_session(&auth, &api_url) {
-        Ok(_) => (has_generation, false),
-        Err(CloudError::ApiError(message)) => (false, has_generation && message == EXPIRED_SESSION),
-        Err(CloudError::NotAuthenticated) => (false, false),
+    let (authenticated, expired) = match pinned_relay_session(&auth, &api_url) {
+        Ok((_, session)) => {
+            let expired = session_expired(session);
+            (has_generation && !expired, has_generation && expired)
+        }
+        Err(CloudError::ApiError(_) | CloudError::NotAuthenticated) => (false, false),
         Err(error) => return Err(error),
     };
     let session = auth.session.as_ref();

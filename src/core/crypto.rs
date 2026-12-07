@@ -111,10 +111,17 @@ impl CloudRelaySealKey {
 impl Vault {
     /// Derive the refresh-token key. A locked vault fails closed with no fallback.
     pub(crate) fn cloud_relay_seal_key(&self) -> Result<CloudRelaySealKey> {
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(self.ensure_unlocked()?);
+        CloudRelaySealKey::derive(self.ensure_unlocked()?)
+    }
+}
+
+impl CloudRelaySealKey {
+    /// HKDF-SHA256 from a master key. Password rotation uses it for both keys.
+    pub(super) fn derive(master_key: &[u8; 32]) -> Result<Self> {
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(master_key);
         let okm = prk
             .expand(&[b"wispkey-cloud-relay-refresh-v1"], &AES_256_GCM)
             .map_err(|_| VaultError::Encryption("key derivation failed".into()))?;
-        Ok(CloudRelaySealKey(LessSafeKey::new(UnboundKey::from(okm))))
+        Ok(Self(LessSafeKey::new(UnboundKey::from(okm))))
     }
 }
