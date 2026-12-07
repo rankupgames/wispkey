@@ -115,8 +115,9 @@ impl CloudClient {
             Some(token) => Zeroizing::new(token),
             None => refresh_token,
         };
-        let next_generation = uuid::Uuid::new_v4().to_string();
-        let refresh_sealed = seal_refresh(seal_key, &refreshed, &next_generation, &next_refresh)?;
+        // Same account and origin: keep the generation so pinned relay clients,
+        // such as a staged owner transfer, stay valid across the refresh.
+        let refresh_sealed = seal_refresh(seal_key, &refreshed, generation, &next_refresh)?;
         if load_relay_auth()? != consumed {
             return Err(invalid("cloud_relay_config_changed_during_refresh; retry"));
         }
@@ -125,7 +126,7 @@ impl CloudClient {
             &RelayAuth {
                 access_token: Some(std::mem::take(&mut response.access_token)),
                 session: Some(refreshed),
-                auth_generation: Some(next_generation),
+                auth_generation: previous.auth_generation.clone(),
                 refresh_sealed: Some(refresh_sealed),
             },
         )

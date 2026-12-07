@@ -1285,13 +1285,14 @@ async fn relay_refresh_rotates_sealed_token_and_fails_closed() {
     ));
     assert_eq!(fixture.refresh_grants(), 0);
 
-    // Rotation: each refresh consumes the latest token and writes a new generation.
+    // Rotation: each refresh consumes the latest token. The generation that
+    // pinned relay clients (a staged transfer) compare stays the same.
     let sealed = fixture.fresh_relay(Some(&key)).await;
     assert!(sealed.refresh_sealed.is_some());
     assert_no_plaintext(&stored());
     client.refresh_relay(&key).await.unwrap();
     let first = relay::load_relay_auth().unwrap();
-    assert_ne!(first.auth_generation, sealed.auth_generation);
+    assert_eq!(first.auth_generation, sealed.auth_generation);
     assert_ne!(first.refresh_sealed, sealed.refresh_sealed);
     let (token, session) = relay::ensure_relay_session(&first, &fixture.api).unwrap();
     assert_eq!(token, format!("{ROTATED_ACCESS}1"));
