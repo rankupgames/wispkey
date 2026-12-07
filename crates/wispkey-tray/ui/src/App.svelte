@@ -40,12 +40,14 @@
   let sendingUpdate = $state(false);
   let root;
   let scopeInitialized = false;
+  let openedRelayAttention;
   const view = $derived(navigation.view);
   const busy = $derived(session.busy);
   const message = $derived(feedback.message);
   const notice = $derived(feedback.notice);
   const unlocked = $derived(vault?.initialized === true && vault?.session_active === true);
-  const relayAvailable = $derived(unlocked && Array.isArray(vault?.capabilities) && vault.capabilities.includes("relay"));
+  const relaySupported = $derived(Array.isArray(vault?.capabilities) && vault.capabilities.includes("relay"));
+  const relayAvailable = $derived(unlocked && relaySupported);
   const updateProgress = $derived({
     downloading: "Downloading the desktop bundle",
     verifying: "Verifying the published bundle",
@@ -106,12 +108,16 @@
     vault = next;
     if (!next.initialized || !next.session_active) {
       if (wasUnlocked) clearPrivateState();
-      if (view !== "settings" && view !== "update") navigation.view = "unlock";
+      if (view !== "settings" && view !== "update" && view !== "relay") navigation.view = "unlock";
     }
-    if (view === "relay" && !relayAvailable) {
+    if (view === "relay" && !relaySupported) {
       session.invalidate();
       relay.clearPrivate();
-      if (unlocked) navigation.view = "settings";
+      navigation.view = unlocked ? "settings" : "unlock";
+    }
+    if (view === "unlock" && relaySupported && !unlocked &&
+      (next.relay_pairing_waiting === true || next.relay_session_expired === true)) {
+      navigation.view = "relay";
     }
     if (!scopeInitialized && typeof next.active_project === "string") {
       entry.form.project = next.active_project;
@@ -120,7 +126,19 @@
       scopeInitialized = true;
     }
     if (!wasUnlocked && unlocked && view === "unlock") await enterUnlocked();
-    if (view === "relay" && relayAvailable && !busy) await relay.load();
+    const attention = next.relay_session_expired === true ? "session-expired"
+      : next.relay_pending === true ? next.relay_attention_id : undefined;
+    if (attention == null) openedRelayAttention = undefined;
+    if (view === "intake" && relayAvailable && !busy &&
+      typeof attention === "string" && attention !== openedRelayAttention) {
+      openedRelayAttention = attention;
+      await navigate("relay");
+      return;
+    }
+    if (view === "relay" && relayAvailable && !busy) {
+      openedRelayAttention = attention;
+      await relay.load();
+    }
   }
 
   async function loadProjects() {
@@ -299,7 +317,7 @@
       if (!isAlive()) return;
       if (view === "settings") await loadSettings();
       if (!isAlive() || !unlocked) return;
-      if (requestedView === "intake" && relayAvailable &&
+      if (view === "intake" && requestedView === "intake" && relayAvailable &&
         (vault.relay_pending === true || vault.relay_session_expired === true)) {
         await navigate("relay");
         return;
@@ -375,13 +393,18 @@
         <label class="check"><input type="checkbox" checked={startAtLogin} disabled={autostartSupported !== true || settingsReadPending || settingsWritePending} onchange={saveSettings} /><span>Start at login</span></label>
         {#if autostartSupported === false}<p class="muted">Start at login is not supported on this platform.</p>{/if}
         {#if unlocked}<button class="text-button" onclick={() => navigate("password")}>Change vault password</button>{/if}
-        {#if relayAvailable}<button class="text-button" onclick={() => navigate("relay")}>Approvals</button>{/if}
+        {#if relaySupported}<button class="text-button" onclick={() => navigate("relay")}>Cloud Relay</button>{/if}
+      {:else if view === "relay" && relaySupported}
+        {#if unlocked}
+          <Relay {relay} {busy} {navigate} />
+        {:else}
+          <h1>Unlock for Cloud Relay</h1>
+          <Unlock {vault} {fields} {message} {busy} {unlockVault} />
+        {/if}
       {:else if !unlocked || view === "unlock"}
         <Unlock {vault} {fields} {message} {busy} {unlockVault} />
       {:else if view === "password"}
         <ChangePassword {passwordChange} {busy} {changePassword} {navigate} />
-      {:else if view === "relay" && relayAvailable}
-        <Relay {relay} {busy} {navigate} />
       {:else if view === "add"}
         <AddCredential {entry} {projects} {busy} {feedback} {navigate} />
       {:else if view === "credentials"}

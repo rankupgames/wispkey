@@ -708,7 +708,7 @@ const relayRequests = {
 };
 
 async function openApprovals(page) {
-  await page.getByRole("button", { name: "Approvals", exact: true }).click();
+  await page.getByRole("button", { name: "Cloud Relay", exact: true }).click();
 }
 
 test("a pending device opens approvals with its actions inline", async ({ page }) => {
@@ -736,16 +736,81 @@ test("the owner can approve a headless device for the displayed project", async 
     .toEqual([{ id: enrollment.id, decision: "allow" }]);
 });
 
-test("relay approvals stay hidden without the capability or an unlocked session", async ({ page }) => {
+test("an offline owner can open Cloud Relay and unlock before accessing approvals", async ({ page }) => {
   await page.clock.install();
   await fixture(page, "settings");
   await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Approvals", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Cloud Relay", exact: true })).toHaveCount(0);
   await page.evaluate(() => { window.fixtureState.capabilities = ["relay"]; window.fixtureState.session_active = false; });
   await page.clock.runFor(2100);
   await expect(page.getByRole("button", { name: "Vault locked", exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Approvals", exact: true })).toHaveCount(0);
+  await openApprovals(page);
+  await expect(page.getByRole("heading", { name: "Unlock for Cloud Relay" })).toBeVisible();
   expect(await operations(page, "relay_status")).toHaveLength(0);
+  await page.evaluate((ready) => {
+    window.fixtureRelay = { status: { ...ready, owner_signed_in: false } };
+  }, relayReady);
+  await page.getByLabel("Master password", { exact: true }).fill("synthetic-master-password");
+  await page.getByRole("button", { name: "Unlock", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Sign in to Cloud" })).toBeVisible();
+});
+
+test("a queued pairing prompts for unlock and waits for explicit approval", async ({ page }) => {
+  await page.clock.install();
+  const pairing = relayRequests.approvals[0];
+  await fixture(page, "unlock", {
+    status: { ...relayCapable, session_active: false },
+    relay: { status: relayReady, approvals: [pairing] },
+  });
+  await expect(page.getByLabel("Master password", { exact: true })).toBeVisible();
+  await page.evaluate(() => { window.fixtureState.relay_pairing_waiting = true; });
+  await page.clock.runFor(2100);
+  await expect(page.getByRole("heading", { name: "Unlock for Cloud Relay" })).toBeVisible();
+  await expect(page.getByText(pairing.code, { exact: true })).toHaveCount(0);
+  expect(await operations(page, "relay_list_approvals")).toHaveLength(0);
+
+  await page.getByLabel("Master password", { exact: true }).fill("synthetic-master-password");
+  await page.getByRole("button", { name: "Unlock", exact: true }).click();
+  const approval = page.getByRole("region", { name: "Approve device" });
+  await expect(approval.getByText(pairing.code, { exact: true })).toBeVisible();
+  expect(await operations(page, "relay_decide_approval")).toHaveLength(0);
+  await approval.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).map(call => call.params))
+    .toEqual([{ id: pairing.id, decision: "allow" }]);
+});
+
+test("an expired owner session prompts for unlock and Cloud sign-in", async ({ page }) => {
+  await fixture(page, "unlock", {
+    status: { ...relayCapable, session_active: false, relay_session_expired: true },
+    relay: { status: { ...relayReady, owner_signed_in: false, relay_session_expired: true } },
+  });
+  await expect(page.getByRole("heading", { name: "Unlock for Cloud Relay" })).toBeVisible();
+  expect(await operations(page, "relay_status")).toHaveLength(0);
+  await page.getByLabel("Master password", { exact: true }).fill("synthetic-master-password");
+  await page.getByRole("button", { name: "Unlock", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Cloud Relay sign-in expired" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign in to Cloud" })).toBeVisible();
+});
+
+test("a second pairing reopens the approval view while the first pairing still waits", async ({ page }) => {
+  await page.clock.install();
+  const first = relayRequests.approvals[0];
+  const second = { ...first, id: "second-pairing", code: "SYN-0002" };
+  await fixture(page, "intake", {
+    status: { ...relayCapable, relay_pending: true, relay_attention_id: first.id },
+    relay: { status: relayReady, approvals: [first] },
+  });
+  await expect(page.getByText(first.code, { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Intake", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
+  await page.evaluate((request) => {
+    window.fixtureState.relay_attention_id = request.id;
+    window.fixtureRelay.approvals.push(request);
+  }, second);
+  await page.clock.runFor(2100);
+  await expect(page.getByText(first.code, { exact: true })).toBeVisible();
+  await expect(page.getByText(second.code, { exact: true })).toBeVisible();
+  expect(await operations(page, "relay_decide_approval")).toHaveLength(0);
 });
 
 test("approval passphrase setup rejects a mismatch locally and clears every field", async ({ page }) => {
@@ -905,9 +970,16 @@ test("a withdrawn relay capability closes the approvals view", async ({ page }) 
 test("the expired owner session opens sign-in and the relay view refreshes after renewal", async ({ page }) => {
   await page.clock.install();
   await fixture(page, "intake", {
-    status: { ...relayCapable, relay_pending: false, relay_session_expired: true },
-    relay: { status: { ...relayReady, owner_signed_in: false, relay_session_expired: true } },
+    status: { ...relayCapable, relay_pending: false },
+    relay: { status: relayReady },
   });
+  await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
+  await page.evaluate(() => {
+    window.fixtureState.relay_session_expired = true;
+    window.fixtureRelay.status.owner_signed_in = false;
+    window.fixtureRelay.status.relay_session_expired = true;
+  });
+  await page.clock.runFor(2100);
   await expect(page.getByRole("heading", { name: "Cloud Relay sign-in expired" })).toBeVisible();
   expect(await operations(page, "relay_list_approvals")).toHaveLength(0);
   await page.getByRole("button", { name: "Sign in to Cloud" }).click();

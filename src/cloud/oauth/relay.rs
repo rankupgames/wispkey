@@ -1,10 +1,15 @@
 //! Separate `wispkey:relay` grant. It lives in its own owner-only file and never
 //! reads, sends or replaces the sync token.
 use super::*;
+use crate::core::CloudRelaySealKey;
+use base64::engine::general_purpose::STANDARD;
 
-const EXPIRED_SESSION: &str = "cloud_relay_session_expired; run `wispkey cloud relay login` again";
+pub(super) const EXPIRED_SESSION: &str =
+    "cloud_relay_session_expired; run `wispkey cloud relay login` again";
 
 /// Persisted relay grant. The bearer is redacted from Debug and zeroized on drop.
+/// The refresh token is stored only sealed with a vault-derived key and bound
+/// to this grant's pins and generation.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct RelayAuth {
     #[serde(default)]
@@ -13,6 +18,8 @@ pub(crate) struct RelayAuth {
     pub(super) session: Option<OAuthSession>,
     #[serde(default)]
     pub(super) auth_generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) refresh_sealed: Option<String>,
 }
 
 impl std::fmt::Debug for RelayAuth {
@@ -24,6 +31,10 @@ impl std::fmt::Debug for RelayAuth {
             )
             .field("session", &self.session)
             .field("auth_generation", &self.auth_generation)
+            .field(
+                "refresh_sealed",
+                &self.refresh_sealed.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -162,7 +173,71 @@ pub(crate) fn relay_status_with_expiry() -> CloudResult<(RelayStatus, bool)> {
     ))
 }
 
-fn relay_session(
+/// Associated data that binds a sealed refresh token to one grant generation.
+fn refresh_aad(session: &OAuthSession, generation: &str) -> Vec<u8> {
+    let mut aad = RELAY.binding_context.to_vec();
+    for field in [
+        session.issuer.as_str(),
+        session.client_id.as_str(),
+        session.api_origin.as_str(),
+        session.resource.as_str(),
+        session.account_id.as_str(),
+        generation,
+    ] {
+        aad.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        aad.extend_from_slice(field.as_bytes());
+    }
+    aad
+}
+
+fn valid_refresh_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= MAX_TOKEN_BYTES
+        && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
+pub(super) fn seal_refresh(
+    key: &CloudRelaySealKey,
+    session: &OAuthSession,
+    generation: &str,
+    token: &str,
+) -> CloudResult<String> {
+    if !valid_refresh_token(token) {
+        return Err(invalid(
+            "invalid_oauth_token_response; invalid refresh token",
+        ));
+    }
+    Ok(STANDARD.encode(key.seal(&refresh_aad(session, generation), token.as_bytes())?))
+}
+
+pub(super) fn open_refresh(
+    key: &CloudRelaySealKey,
+    session: &OAuthSession,
+    generation: &str,
+    sealed: &str,
+) -> CloudResult<Zeroizing<String>> {
+    let unusable =
+        || invalid("cloud_relay_refresh_unusable; run `wispkey cloud relay login` again");
+    let bytes = STANDARD.decode(sealed).map_err(|_| unusable())?;
+    let plain = key
+        .open(&refresh_aad(session, generation), &bytes)
+        .map_err(|_| unusable())?;
+    let token = Zeroizing::new(String::from_utf8(plain.to_vec()).map_err(|_| unusable())?);
+    if !valid_refresh_token(&token) {
+        return Err(unusable());
+    }
+    Ok(token)
+}
+
+/// The owner seal key, if this process can read an unlocked vault session.
+/// The vault handle is dropped before any network await.
+pub(super) fn owner_seal_key() -> Option<CloudRelaySealKey> {
+    Vault::open_with_session()
+        .ok()
+        .and_then(|vault| vault.cloud_relay_seal_key().ok())
+}
+
+pub(super) fn relay_session(
     response: &TokenResponse,
     deployment: &Deployment,
     api_origin: &str,
@@ -208,6 +283,7 @@ impl CloudClient {
     pub(super) async fn relay_login_inner(
         &self,
         previous: &RelayAuth,
+        seal_key: Option<&CloudRelaySealKey>,
         open_browser: impl FnOnce(&reqwest::Url) -> CloudResult<()>,
     ) -> CloudResult<RelayAuth> {
         let Exchange {
@@ -246,18 +322,26 @@ impl CloudClient {
                 "cloud_account_changed; run `wispkey cloud relay logout` before signing in to a different account",
             ));
         }
+        let generation = uuid::Uuid::new_v4().to_string();
+        // Without an unlocked vault the refresh token is discarded, never stored in plaintext.
+        let refresh_sealed = match (response.refresh_token.take().map(Zeroizing::new), seal_key) {
+            (Some(token), Some(key)) => Some(seal_refresh(key, &session, &generation, &token)?),
+            _ => None,
+        };
         Ok(RelayAuth {
             access_token: Some(std::mem::take(&mut response.access_token)),
             session: Some(session),
-            auth_generation: Some(uuid::Uuid::new_v4().to_string()),
+            auth_generation: Some(generation),
+            refresh_sealed,
         })
     }
 
     /// Browser public OAuth code+S256 login for the relay scope only.
     pub async fn relay_login(&self) -> CloudResult<RelayStatus> {
         let previous = load_relay_auth()?;
+        let seal_key = owner_seal_key();
         let candidate = cancellable(
-            self.relay_login_inner(&previous, |url| {
+            self.relay_login_inner(&previous, seal_key.as_ref(), |url| {
                 eprintln!(
                     "Opening your system browser for WispKey relay sign-in. Press Ctrl-C to cancel."
                 );
@@ -276,6 +360,7 @@ impl CloudClient {
 
     /// Clear the relay grant before remote revocation; network failure never restores it.
     pub async fn relay_logout(&self) -> CloudResult<LogoutReport> {
+        let seal_key = owner_seal_key();
         let previous = {
             let _lock = ConfigLock::acquire()?;
             let previous = load_relay_auth()?;
@@ -285,20 +370,29 @@ impl CloudClient {
                     access_token: None,
                     session: None,
                     auth_generation: Some(uuid::Uuid::new_v4().to_string()),
+                    refresh_sealed: None,
                 },
             )?;
             previous
         };
         let mut outcome = "not_attempted";
         let mut until = None;
+        let mut refresh_revoked = true;
         if let (Some(session), Some(token)) = (&previous.session, &previous.access_token) {
             until = Some(session.expires_at);
-            if https_origin(&session.api_origin).is_ok_and(|origin| origin == session.api_origin)
+            let pinned = https_origin(&session.api_origin)
+                .is_ok_and(|origin| origin == session.api_origin)
                 && session.api_origin == self.config.api_url.trim_end_matches('/')
                 && session.resource == format!("{}/api/v1", session.api_origin)
                 && session.token_format == "opaque"
-                && session.binding_sha256 == binding_digest_for(&RELAY, session, token)
-            {
+                && session.binding_sha256 == binding_digest_for(&RELAY, session, token);
+            if let Some(sealed) = &previous.refresh_sealed {
+                refresh_revoked = pinned
+                    && self
+                        .revoke_refresh(session, &previous, sealed, seal_key.as_ref())
+                        .await;
+            }
+            if pinned {
                 let response: CloudResult<Envelope<serde_json::Value>> = self
                     .oauth_json(
                         self.http_client
@@ -313,6 +407,15 @@ impl CloudClient {
                 };
             }
         }
+        if outcome == "revoked" && !refresh_revoked {
+            return Ok(LogoutReport {
+                ok: true,
+                authenticated: false,
+                remote_revocation: "unconfirmed",
+                may_remain_valid_until: None,
+                warning: "Local relay credentials cleared. Refresh-token revocation was not confirmed; the relay grant may remain valid until the provider expires it. Sync sign-in and your browser session are separate.",
+            });
+        }
         Ok(LogoutReport {
             ok: true,
             authenticated: false,
@@ -324,6 +427,49 @@ impl CloudClient {
                 "Local relay credentials cleared. Remote revocation was not confirmed; a copied token may remain valid until expiry. Sync sign-in and your browser session are separate."
             },
         })
+    }
+
+    /// RFC 7009 revocation at the pinned issuer's advertised endpoint.
+    async fn revoke_refresh(
+        &self,
+        session: &OAuthSession,
+        previous: &RelayAuth,
+        sealed: &str,
+        seal_key: Option<&CloudRelaySealKey>,
+    ) -> bool {
+        let (Some(key), Some(generation)) = (seal_key, previous.auth_generation.as_deref()) else {
+            return false;
+        };
+        let Ok(token) = open_refresh(key, session, generation, sealed) else {
+            return false;
+        };
+        let Ok(metadata) = self
+            .oauth_json::<Metadata>(self.http_client.get(format!(
+                "{}/.well-known/oauth-authorization-server",
+                session.issuer
+            )))
+            .await
+        else {
+            return false;
+        };
+        let Some(Ok(revocation)) = metadata
+            .revocation_endpoint
+            .as_deref()
+            .filter(|_| metadata.issuer == session.issuer)
+            .map(|value| endpoint(&session.issuer, value, "/oauth/token/revoke"))
+        else {
+            return false;
+        };
+        self.http_client
+            .post(revocation)
+            .form(&[
+                ("token", token.as_str()),
+                ("token_type_hint", "refresh_token"),
+                ("client_id", session.client_id.as_str()),
+            ])
+            .send()
+            .await
+            .is_ok_and(|response| response.status() == 200)
     }
 }
 

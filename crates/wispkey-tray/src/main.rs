@@ -214,12 +214,17 @@ fn main() {
             Event::UserEvent(UserEvent::RelayAttention(attention)) => {
                 open.set_text(match attention {
                     RelayAttention::None => "Open WispKey",
-                    RelayAttention::Approvals => "Review WispKey approvals",
+                    RelayAttention::Approvals(_) => "Review WispKey approvals",
+                    RelayAttention::UnlockForPairing => "Unlock WispKey for pairing",
                     RelayAttention::SessionExpired => "Sign in to WispKey Cloud Relay",
                 });
-                if attention != RelayAttention::None && popout.is_none() {
-                    anchor = tray.rect().map(Anchor::from).or(anchor);
-                    popout = open_popout(target, &proxy, anchor, &mut prepared);
+                if attention != RelayAttention::None {
+                    if let Some(dialog) = popout.as_ref() {
+                        dialog.focus();
+                    } else {
+                        anchor = tray.rect().map(Anchor::from).or(anchor);
+                        popout = open_popout(target, &proxy, anchor, &mut prepared);
+                    }
                 }
             }
             #[cfg(target_os = "macos")]

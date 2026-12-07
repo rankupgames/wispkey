@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::CloudRelaySealKey;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{
@@ -24,11 +25,15 @@ fn metadata(d: &Deployment) -> Metadata {
         grant_types_supported: vec!["authorization_code".into()],
         token_endpoint_auth_methods_supported: vec!["none".into()],
         code_challenge_methods_supported: vec!["S256".into()],
+        revocation_endpoint: None,
     }
 }
 const OPAQUE: &str = "oat_synthetic_access_canary";
 const REFRESH_CANARY: &str = "synthetic_refresh_never_saved_or_sent";
 const ID_TOKEN_CANARY: &str = "synthetic_id_token_never_saved_or_sent";
+const REFRESH_SEED: &str = "synthetic_refresh_seed_canary";
+const ROTATED_REFRESH: &str = "synthetic_refresh_rotated_canary_";
+const ROTATED_ACCESS: &str = "oat_synthetic_rotated_canary_";
 fn account(d: &Deployment, now: i64) -> Value {
     json!({"clerkUserId":"user_fixture","sessionClaims":{"sub":"user_fixture","plan":"cloud","features":["cloud_sync"]},
         "oauth":{"issuer":d.issuer,"clientId":d.client_id,"resource":d.resource,"issuedAt":now,"expiresAt":now+3600,"tokenFormat":"opaque"}})
@@ -544,6 +549,10 @@ impl Fixture {
             issuer.clone(),
         );
         let worker = std::thread::spawn(move || {
+            // Refresh-mode provider state: only the latest refresh token is accepted.
+            let mut current_refresh = String::new();
+            let mut rotation = 0;
+            let refresh_mode = mode.starts_with("relay_refresh");
             while !done.load(Ordering::Relaxed) {
                 let (stream, _) = match listener.accept() {
                     Ok(s) => s,
@@ -616,7 +625,14 @@ impl Fixture {
                         json!({"success":true,"data":{"issuer":d.issuer,"clientId":d.client_id,"resource":d.resource,"scopes":[RELAY.scope],"tokenFormat":"opaque"}})
                     }
                     "/api/v1/owner" => {
-                        assert!(request.contains(&format!("authorization: Bearer {OPAQUE}")));
+                        let bearer = request
+                            .lines()
+                            .find_map(|l| l.strip_prefix("authorization: Bearer "))
+                            .unwrap();
+                        assert!(
+                            bearer == OPAQUE
+                                || (refresh_mode && bearer.starts_with(ROTATED_ACCESS))
+                        );
                         let mut oauth = data["oauth"].clone();
                         match mode {
                             "relay_sync_scope" => oauth["scope"] = json!(SYNC.scope),
@@ -625,47 +641,76 @@ impl Fixture {
                         }
                         let account = if mode == "relay_bad_account" {
                             "bad account"
+                        } else if mode == "relay_refresh_other_account" && bearer != OPAQUE {
+                            "user_other"
                         } else {
                             "user_fixture"
                         };
                         json!({"success":true,"data":{"account":account,"oauth":oauth,"owner":null}})
                     }
                     "/.well-known/oauth-authorization-server" => {
-                        json!({"issuer":d.issuer,"authorization_endpoint":format!("{}/oauth/authorize",d.issuer),"token_endpoint":if mode=="cross_origin"{format!("{api_clone}/oauth/token")}else{format!("{}/oauth/token",d.issuer)},"response_types_supported":["code"],"grant_types_supported":["authorization_code"],"token_endpoint_auth_methods_supported":["none"],"code_challenge_methods_supported":["S256"]})
+                        json!({"issuer":d.issuer,"authorization_endpoint":format!("{}/oauth/authorize",d.issuer),"token_endpoint":if mode=="cross_origin"{format!("{api_clone}/oauth/token")}else{format!("{}/oauth/token",d.issuer)},"response_types_supported":["code"],"grant_types_supported":if refresh_mode && mode != "relay_refresh_unsupported"{json!(["authorization_code","refresh_token"])}else{json!(["authorization_code"])},"revocation_endpoint":if refresh_mode{json!(format!("{}/oauth/token/revoke",d.issuer))}else{Value::Null},"token_endpoint_auth_methods_supported":["none"],"code_challenge_methods_supported":["S256"]})
                     }
                     "/oauth/token" => {
                         let form: BTreeMap<_, _> =
                             url::form_urlencoded::parse(&bytes[header_end.unwrap()..])
                                 .into_owned()
                                 .collect();
-                        assert_eq!(form["grant_type"], "authorization_code");
                         assert_eq!(form["client_id"], "fixture-client");
-                        assert_eq!(form["code"], "synthetic-code");
                         assert_eq!(form["resource"], d.resource);
-                        assert_eq!(
-                            URL_SAFE_NO_PAD.encode(digest::digest(
-                                &digest::SHA256,
-                                form["code_verifier"].as_bytes()
-                            )),
-                            *proof.lock().unwrap()
-                        );
                         assert!(!form.contains_key("client_secret"));
-                        assert!(form["redirect_uri"].starts_with("http://127.0.0.1:"));
-                        if mode == "redirect" {
-                            status = "307 Temporary Redirect";
-                            location = format!("Location: {api_clone}/stolen\r\n");
-                        }
-                        let scope = if mode.starts_with("relay") {
-                            RELAY.scope
+                        if form["grant_type"] == "refresh_token" {
+                            assert!(refresh_mode);
+                            if form["refresh_token"] != current_refresh {
+                                status = "400 Bad Request";
+                                json!({"error":"invalid_grant"})
+                            } else {
+                                rotation += 1;
+                                current_refresh = format!("{ROTATED_REFRESH}{rotation}");
+                                json!({"access_token":format!("{ROTATED_ACCESS}{rotation}"),"token_type":"Bearer","expires_in":3600,"scope":RELAY.scope,"refresh_token":current_refresh,"id_token":ID_TOKEN_CANARY})
+                            }
                         } else {
-                            "openid offline_access"
-                        };
-                        let mut tokens = json!({"access_token":OPAQUE,"token_type":"Bearer","expires_in":3600,"scope":scope});
-                        if mode == "unused_tokens" {
-                            tokens["refresh_token"] = json!(REFRESH_CANARY);
-                            tokens["id_token"] = json!(ID_TOKEN_CANARY);
+                            assert_eq!(form["grant_type"], "authorization_code");
+                            assert_eq!(form["code"], "synthetic-code");
+                            assert_eq!(
+                                URL_SAFE_NO_PAD.encode(digest::digest(
+                                    &digest::SHA256,
+                                    form["code_verifier"].as_bytes()
+                                )),
+                                *proof.lock().unwrap()
+                            );
+                            assert!(form["redirect_uri"].starts_with("http://127.0.0.1:"));
+                            if mode == "redirect" {
+                                status = "307 Temporary Redirect";
+                                location = format!("Location: {api_clone}/stolen\r\n");
+                            }
+                            let scope = if mode.starts_with("relay") {
+                                RELAY.scope
+                            } else {
+                                "openid offline_access"
+                            };
+                            let mut tokens = json!({"access_token":OPAQUE,"token_type":"Bearer","expires_in":3600,"scope":scope});
+                            if mode == "unused_tokens" {
+                                tokens["refresh_token"] = json!(REFRESH_CANARY);
+                                tokens["id_token"] = json!(ID_TOKEN_CANARY);
+                            }
+                            if refresh_mode {
+                                current_refresh = REFRESH_SEED.into();
+                                tokens["refresh_token"] = json!(REFRESH_SEED);
+                            }
+                            tokens
                         }
-                        tokens
+                    }
+                    "/oauth/token/revoke" => {
+                        let form: BTreeMap<_, _> =
+                            url::form_urlencoded::parse(&bytes[header_end.unwrap()..])
+                                .into_owned()
+                                .collect();
+                        assert!(refresh_mode);
+                        assert_eq!(form["token"], current_refresh);
+                        assert_eq!(form["token_type_hint"], "refresh_token");
+                        assert_eq!(form["client_id"], "fixture-client");
+                        json!({})
                     }
                     "/api/v1/billing/status" => {
                         let bearer = request
@@ -687,7 +732,13 @@ impl Fixture {
                     }
                     "/api/v1/auth/cli-logout" => {
                         assert_eq!(&bytes[header_end.unwrap()..], b"");
-                        assert!(request.contains(&format!("authorization: Bearer {OPAQUE}")));
+                        assert!(
+                            request.contains(&format!("authorization: Bearer {OPAQUE}"))
+                                || (refresh_mode
+                                    && request.contains(&format!(
+                                        "authorization: Bearer {ROTATED_ACCESS}"
+                                    )))
+                        );
                         assert!(
                             load_config().unwrap().clerk_session_token.is_none(),
                             "local logout precedes remote request"
@@ -740,8 +791,28 @@ impl Fixture {
     }
     async fn relay_login(&self, previous: &relay::RelayAuth) -> CloudResult<relay::RelayAuth> {
         self.client()
-            .relay_login_inner(previous, self.browser(RELAY.scope))
+            .relay_login_inner(previous, None, self.browser(RELAY.scope))
             .await
+    }
+    /// Replace the stored relay grant with a fresh login sealed by `seal_key`.
+    async fn fresh_relay(&self, seal_key: Option<&CloudRelaySealKey>) -> relay::RelayAuth {
+        let empty = relay::RelayAuth::default();
+        write_private_json(&relay_auth_path(), &empty).unwrap();
+        let candidate = self
+            .client()
+            .relay_login_inner(&empty, seal_key, self.browser(RELAY.scope))
+            .await
+            .unwrap();
+        relay::persist_relay_login(&empty, &candidate).unwrap();
+        candidate
+    }
+    fn refresh_grants(&self) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains("grant_type=refresh_token"))
+            .count()
     }
     /// Simulated browser: checks the requested scope, then delivers the synthetic code.
     fn browser(&self, scope: &'static str) -> impl FnOnce(&reqwest::Url) -> CloudResult<()> {
@@ -1107,6 +1178,14 @@ async fn relay_grant_persists_separately_from_sync_and_logout_clears_it() {
     assert_eq!(status["result"]["owner_signed_in"], false);
     assert!(relay::relay_credential().is_err());
 
+    vault.relay_device_ensure().unwrap();
+    vault.lock().unwrap();
+    let status = owner_call("status").await.unwrap();
+    assert_eq!(status["result"]["session_active"], false);
+    assert_eq!(status["result"]["relay_session_expired"], true);
+    assert_eq!(status["result"]["relay_pairing_waiting"], false);
+    vault.unlock(MASTER).unwrap();
+
     let candidate = fixture.relay_login(&expired).await.unwrap();
     relay::persist_relay_login(&expired, &candidate).unwrap();
     let status = owner_call("status").await.unwrap();
@@ -1145,5 +1224,208 @@ async fn relay_grant_persists_separately_from_sync_and_logout_clears_it() {
         !fs::read_to_string(relay_auth_path())
             .unwrap()
             .contains(OPAQUE)
+    );
+}
+
+#[tokio::test]
+async fn relay_refresh_rotates_sealed_token_and_fails_closed() {
+    const CHILD: &str = "WISPKEY_RELAY_REFRESH_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cloud::oauth::tests::relay_refresh_rotates_sealed_token_and_fails_closed",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("WISPKEY_VAULT_PATH", directory.path())
+            .env("WISPKEY_PROTECTOR", "file")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for stream in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            for canary in [REFRESH_SEED, ROTATED_REFRESH, ROTATED_ACCESS, OPAQUE] {
+                assert!(!text.contains(canary));
+            }
+        }
+        return;
+    }
+    const MASTER: &str = "synthetic-owner-password";
+    Vault::init(MASTER).unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    let key = vault.cloud_relay_seal_key().unwrap();
+    let stored = || fs::read_to_string(relay_auth_path()).unwrap();
+    let assert_no_plaintext = |text: &str| {
+        for canary in [
+            REFRESH_SEED,
+            ROTATED_REFRESH,
+            ID_TOKEN_CANARY,
+            "refresh_token",
+        ] {
+            assert!(!text.contains(canary));
+        }
+    };
+    let fixture = Fixture::new("relay_refresh");
+    let client = fixture.client();
+
+    // Old grants and logins without an unlocked vault hold no refresh data.
+    let unsealed = fixture.fresh_relay(None).await;
+    assert!(unsealed.refresh_sealed.is_none());
+    assert!(!stored().contains("refresh_sealed"));
+    assert!(matches!(
+        client.refresh_relay(&key).await,
+        Err(CloudError::NotAuthenticated)
+    ));
+    assert_eq!(fixture.refresh_grants(), 0);
+
+    // Rotation: each refresh consumes the latest token and writes a new generation.
+    let sealed = fixture.fresh_relay(Some(&key)).await;
+    assert!(sealed.refresh_sealed.is_some());
+    assert_no_plaintext(&stored());
+    client.refresh_relay(&key).await.unwrap();
+    let first = relay::load_relay_auth().unwrap();
+    assert_ne!(first.auth_generation, sealed.auth_generation);
+    assert_ne!(first.refresh_sealed, sealed.refresh_sealed);
+    let (token, session) = relay::ensure_relay_session(&first, &fixture.api).unwrap();
+    assert_eq!(token, format!("{ROTATED_ACCESS}1"));
+    assert_eq!(session.account_id, "user_fixture");
+    assert_no_plaintext(&stored());
+    client.refresh_relay(&key).await.unwrap();
+    let second = relay::load_relay_auth().unwrap();
+    assert_eq!(
+        relay::ensure_relay_session(&second, &fixture.api)
+            .unwrap()
+            .0,
+        format!("{ROTATED_ACCESS}2")
+    );
+    assert_eq!(fixture.refresh_grants(), 2);
+    assert_eq!(
+        fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains(REFRESH_SEED) && r.contains("grant_type=refresh_token"))
+            .count(),
+        1,
+        "the seed refresh token is sent once"
+    );
+
+    // A replayed, already-rotated token is rejected; refresh data is consumed, access kept.
+    write_private_json(&relay_auth_path(), &first).unwrap();
+    assert!(client.refresh_relay(&key).await.is_err());
+    let replayed = relay::load_relay_auth().unwrap();
+    assert!(replayed.refresh_sealed.is_none());
+    assert_eq!(replayed.auth_generation, first.auth_generation);
+    assert_eq!(
+        relay::ensure_relay_session(&replayed, &fixture.api)
+            .unwrap()
+            .0,
+        format!("{ROTATED_ACCESS}1")
+    );
+
+    // A key from another vault cannot open the token; nothing changes or is sent.
+    fixture.fresh_relay(Some(&key)).await;
+    let before = stored();
+    let grants = fixture.refresh_grants();
+    let other = CloudRelaySealKey::from_test_bytes(&[7; 32]);
+    assert!(
+        client
+            .refresh_relay(&other)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("cloud_relay_refresh_unusable")
+    );
+    assert_eq!(stored(), before);
+
+    // An unmatched binding cannot open the token, even with a valid session digest.
+    let mut moved = relay::load_relay_auth().unwrap();
+    let session = moved.session.as_mut().unwrap();
+    session.account_id = "user_moved".into();
+    session.binding_sha256 = binding_digest_for(&RELAY, session, OPAQUE);
+    write_private_json(&relay_auth_path(), &moved).unwrap();
+    let before = stored();
+    assert!(
+        client
+            .refresh_relay(&key)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("cloud_relay_refresh_unusable")
+    );
+    assert_eq!(stored(), before);
+    assert_eq!(fixture.refresh_grants(), grants);
+
+    // A locked vault has no key and no fallback.
+    vault.lock().unwrap();
+    assert!(vault.cloud_relay_seal_key().is_err());
+    assert!(relay::owner_seal_key().is_none());
+    vault.unlock(MASTER).unwrap();
+
+    // Logout revokes the latest refresh token at the advertised endpoint.
+    fixture.fresh_relay(Some(&key)).await;
+    client.refresh_relay(&key).await.unwrap();
+    let report = client.relay_logout().await.unwrap();
+    assert_eq!(report.remote_revocation, "revoked");
+    assert!(
+        fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("POST /oauth/token/revoke ")
+                && r.contains("token_type_hint=refresh_token"))
+    );
+    let cleared = relay::load_relay_auth().unwrap();
+    assert!(cleared.access_token.is_none() && cleared.refresh_sealed.is_none());
+    assert!(matches!(
+        client.refresh_relay(&key).await,
+        Err(CloudError::NotAuthenticated)
+    ));
+    drop(fixture);
+
+    // A provider without the refresh grant is declined before anything changes.
+    let fixture = Fixture::new("relay_refresh_unsupported");
+    fixture.fresh_relay(Some(&key)).await;
+    let before = stored();
+    assert!(
+        fixture
+            .client()
+            .refresh_relay(&key)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("cloud_relay_refresh_not_supported")
+    );
+    assert_eq!(stored(), before);
+    assert_eq!(fixture.refresh_grants(), 0);
+    drop(fixture);
+
+    // A refreshed grant for another account fails; the prior access stays until expiry.
+    let fixture = Fixture::new("relay_refresh_other_account");
+    let original = fixture.fresh_relay(Some(&key)).await;
+    assert!(
+        fixture
+            .client()
+            .refresh_relay(&key)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("cloud_account_changed")
+    );
+    let kept = relay::load_relay_auth().unwrap();
+    assert!(kept.refresh_sealed.is_none());
+    assert_eq!(kept.auth_generation, original.auth_generation);
+    assert_eq!(
+        relay::ensure_relay_session(&kept, &fixture.api).unwrap().0,
+        OPAQUE
     );
 }

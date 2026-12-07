@@ -7,10 +7,10 @@
 
 use super::protocol::{error_body, required_string, vault_error};
 use crate::cloud::relay::{
-    CompletionPayload, DeliveredRequest, Outcome, Presence, RelayClient, RelayError,
+    CompletionPayload, DeliveredRequest, Outcome, Owner, Presence, RelayClient, RelayError,
     VaultOwnerSigner, Write,
 };
-use crate::cloud::{CloudClient, CloudError};
+use crate::cloud::{CloudClient, CloudError, refresh_owner_relay_session};
 use crate::core::access_ring::AccessRing;
 use crate::core::relay::{
     OpenedRelayPairIntent, OpenedRelayRequest, OpenedRelayTransferIntent, RelayApprovalDay,
@@ -44,6 +44,8 @@ const PAIR_ENVELOPE_KIND: u8 = 3;
 /// Envelope kind byte of a sealed transfer intent; see `core::relay::transfer`.
 const TRANSFER_ENVELOPE_KIND: u8 = 5;
 const INBOX_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+const SIGN_IN_REFRESH_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
+const SIGN_IN_REFRESH_LEAD_SECONDS: i64 = 5 * 60;
 
 static STAGE: OnceLock<Mutex<Stage>> = OnceLock::new();
 static JOBS: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
@@ -110,6 +112,8 @@ struct Stage {
     owner: Option<OwnerBinding>,
     sign_in_running: bool,
     sign_in_failure: Option<&'static str>,
+    attention_id: Option<uuid::Uuid>,
+    pairing_wake: Option<PairingWake>,
     approvals: BTreeMap<String, Staged>,
     approval_day: Option<Arc<RelayApprovalDay>>,
     pairings: BTreeMap<String, StagedPairing>,
@@ -125,6 +129,12 @@ struct Stage {
     /// The owner signed a transfer offer for this binding. A lock does not
     /// withdraw a proof the replacement may already have received.
     transfer_fence: Option<OwnerBinding>,
+}
+
+struct PairingWake {
+    origin: String,
+    account: String,
+    observed_at: std::time::Instant,
 }
 
 impl Stage {
@@ -154,16 +164,33 @@ fn stage() -> Result<MutexGuard<'static, Stage>, Value> {
 }
 
 /// Reports whether the owner tray has a decision to show.
-pub(super) fn approval_pending() -> Result<bool, Value> {
+pub(super) fn approval_attention() -> Result<Option<uuid::Uuid>, Value> {
     let mut stage = stage()?;
     expire_staged(&mut stage, now_ms());
-    Ok(!stage.approvals.is_empty() || !stage.pairings.is_empty() || stage.transfer.is_some())
+    if stage.approvals.is_empty() && stage.pairings.is_empty() && stage.transfer.is_none() {
+        return Ok(None);
+    }
+    Ok(stage.attention_id)
 }
 
-/// Shows an expiry prompt only for a vault that has set up owner approvals.
+pub(super) fn pairing_waiting() -> bool {
+    let Ok(status) = crate::cloud::relay_status() else {
+        return false;
+    };
+    status.authenticated
+        && stage().is_ok_and(|stage| {
+            stage.pairing_wake.as_ref().is_some_and(|wake| {
+                wake.observed_at.elapsed() <= INBOX_POLL * 3
+                    && status.api_origin.as_deref() == Some(wake.origin.as_str())
+                    && status.account_id.as_deref() == Some(wake.account.as_str())
+            })
+        })
+}
+
+/// Shows an expiry prompt for a device that has set up Cloud Relay.
 pub(super) fn owner_session_expired(vault: &Vault) -> bool {
     crate::cloud::relay_status_with_expiry().is_ok_and(|(_, expired)| expired)
-        && vault.relay_critical_passphrase_set().is_ok_and(|set| set)
+        && (vault.has_relay_device() || vault.relay_critical_passphrase_set().is_ok_and(|set| set))
 }
 
 /// Drops staged requests, pending outcomes and the owner binding.
@@ -173,11 +200,13 @@ pub(super) fn clear_relay() {
         let sign_in_running = stage.sign_in_running;
         let release_in_flight = stage.release_in_flight;
         let transfer_fence = stage.transfer_fence.take();
+        let pairing_wake = stage.pairing_wake.take();
         *stage = Stage {
             epoch,
             sign_in_running,
             release_in_flight,
             transfer_fence,
+            pairing_wake,
             ..Stage::default()
         };
     }
@@ -803,6 +832,7 @@ pub(super) async fn run_worker() {
         *slot = Some(sender);
     }
     let mut poll = tokio::time::interval(INBOX_POLL);
+    let mut refresh = tokio::time::interval(SIGN_IN_REFRESH_CHECK);
     loop {
         tokio::select! {
             job = jobs.recv() => match job {
@@ -816,8 +846,35 @@ pub(super) async fn run_worker() {
                 None => std::future::pending().await,
             },
             _ = poll.tick() => poll_inbox().await,
+            _ = refresh.tick() => refresh_sign_in_if_due().await,
         }
     }
+}
+
+async fn refresh_sign_in_if_due() {
+    let Ok((status, expired)) = crate::cloud::relay_status_with_expiry() else {
+        return;
+    };
+    if !(status.authenticated || expired)
+        || status.expires_at.is_none_or(|expires_at| {
+            expires_at > Utc::now().timestamp() + SIGN_IN_REFRESH_LEAD_SECONDS
+        })
+    {
+        return;
+    }
+    if let Err(error) = refresh_saved_sign_in().await
+        && !matches!(error, CloudError::NotAuthenticated)
+    {
+        tracing::warn!("could not renew Cloud Relay sign-in");
+    }
+}
+
+async fn refresh_saved_sign_in() -> Result<(), CloudError> {
+    let key = Vault::open_with_session()
+        .and_then(|vault| vault.cloud_relay_seal_key())
+        .map_err(|_| CloudError::NotAuthenticated)?;
+    refresh_owner_relay_session(&key).await?;
+    Ok(())
 }
 
 enum SignInOutcome {
@@ -936,10 +993,7 @@ async fn sign_in(
             Write::Created(owner) | Write::Replayed(owner) => owner,
         },
     };
-    if owner.device_id != signer.device_id
-        || owner.signing_public_key != signer.signing_public_key
-        || owner.encryption_public_key != signer.encryption_public_key
-    {
+    if !local_owner(&owner, &signer) {
         let replacement =
             ReplacementTransfer::stage(client, lookup.account, owner, session_issued_at)?;
         ensure_current_session(epoch, session_issued_at)?;
@@ -982,6 +1036,12 @@ fn network_code(error: RelayError) -> &'static str {
     }
 }
 
+fn local_owner(owner: &Owner, signer: &VaultOwnerSigner) -> bool {
+    owner.device_id == signer.device_id
+        && owner.signing_public_key == signer.signing_public_key
+        && owner.encryption_public_key == signer.encryption_public_key
+}
+
 /// Loads a client and signer that still match the verified owner binding.
 async fn verified_owner(
     binding: &OwnerBinding,
@@ -995,9 +1055,7 @@ async fn verified_owner(
     let owner = lookup.owner.ok_or("owner_missing")?;
     if lookup.account != binding.account
         || owner.generation != binding.generation
-        || owner.device_id != signer.device_id
-        || owner.signing_public_key != signer.signing_public_key
-        || owner.encryption_public_key != signer.encryption_public_key
+        || !local_owner(&owner, &signer)
     {
         return Err("owner_changed");
     }
@@ -1151,25 +1209,72 @@ fn current_binding() -> Option<(u64, OwnerBinding)> {
     stage.owner.clone().map(|owner| (stage.epoch, owner))
 }
 
-async fn poll_inbox() {
-    let Some((epoch, binding)) = current_binding() else {
-        return;
-    };
-    let (client, signer) = match verified_owner(&binding).await {
-        Ok(verified) => verified,
-        Err("owner_changed" | "owner_missing") => {
-            if let Ok(mut stage) = stage()
-                && stage.epoch == epoch
-            {
-                *stage = Stage {
-                    epoch: epoch.wrapping_add(1),
-                    transfer_fence: stage.transfer_fence.take(),
-                    ..Stage::default()
-                };
-            }
-            return;
+/// Restores a previously claimed owner after a restart or unlock. A saved
+/// Cloud grant can never claim or replace a device without interactive setup.
+async fn resume_saved_owner() -> Option<(u64, OwnerBinding, RelayClient, VaultOwnerSigner)> {
+    let epoch = {
+        let stage = stage().ok()?;
+        if stage.sign_in_running || stage.sign_in_failure.is_some() || stage.replacement.is_some() {
+            return None;
         }
-        Err(_) => return,
+        stage.epoch
+    };
+    let (issued_at, _) = Vault::session_metadata().ok()?;
+    let client = RelayClient::load().ok()?;
+    let signer = VaultOwnerSigner::load().ok()?;
+    let lookup = client.owner().await.ok()?;
+    let owner = lookup.owner?;
+    if !local_owner(&owner, &signer) {
+        return None;
+    }
+    let vault = Vault::open_with_session().ok()?;
+    if !vault.relay_critical_passphrase_set().ok()? {
+        return None;
+    }
+    let releases_paused = vault
+        .relay_release_paused_for_transfer(&lookup.account, owner.generation)
+        .ok()?;
+    ensure_current_session(epoch, issued_at).ok()?;
+    let binding = OwnerBinding {
+        origin: client.origin().to_owned(),
+        account: lookup.account,
+        generation: owner.generation,
+    };
+    let mut stage = stage().ok()?;
+    if stage.epoch != epoch || stage.sign_in_running {
+        return None;
+    }
+    if releases_paused {
+        stage.transfer_fence = Some(binding.clone());
+    }
+    stage.owner = Some(binding.clone());
+    Some((epoch, binding, client, signer))
+}
+
+async fn poll_inbox() {
+    if Vault::session_metadata().is_err() {
+        let notice = poll_pairing_wake().await;
+        if let Ok(mut stage) = stage() {
+            stage.pairing_wake = notice;
+        }
+        return;
+    }
+    if let Ok(mut stage) = stage() {
+        stage.pairing_wake = None;
+    }
+    let (epoch, binding, client, signer) = match current_binding() {
+        Some((epoch, binding)) => {
+            let Some((client, signer)) = verified_poll_owner(epoch, &binding).await else {
+                return;
+            };
+            (epoch, binding, client, signer)
+        }
+        None => {
+            let Some(resumed) = resume_saved_owner().await else {
+                return;
+            };
+            resumed
+        }
     };
     let Ok(inbox) = client
         .inbox(binding.generation, Presence::Unlocked, &signer)
@@ -1200,6 +1305,52 @@ async fn poll_inbox() {
     }
 }
 
+async fn poll_pairing_wake() -> Option<PairingWake> {
+    if !Vault::exists() {
+        return None;
+    }
+    let client = RelayClient::load().ok()?;
+    let lookup = client.owner().await.ok()?;
+    if !lookup.pairing_pending {
+        return None;
+    }
+    let owner = lookup.owner?;
+    if !Vault::open()
+        .ok()?
+        .relay_device_matches_public(&owner.device_public())
+        .ok()?
+    {
+        return None;
+    }
+    Some(PairingWake {
+        origin: client.origin().to_owned(),
+        account: lookup.account,
+        observed_at: std::time::Instant::now(),
+    })
+}
+
+async fn verified_poll_owner(
+    epoch: u64,
+    binding: &OwnerBinding,
+) -> Option<(RelayClient, VaultOwnerSigner)> {
+    match verified_owner(binding).await {
+        Ok(verified) => Some(verified),
+        Err("owner_changed" | "owner_missing") => {
+            if let Ok(mut stage) = stage()
+                && stage.epoch == epoch
+            {
+                *stage = Stage {
+                    epoch: epoch.wrapping_add(1),
+                    transfer_fence: stage.transfer_fence.take(),
+                    ..Stage::default()
+                };
+            }
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 /// What to do with one delivered request.
 enum Staging {
     Approval(Box<Staged>),
@@ -1218,11 +1369,15 @@ fn apply_staging(stage: &mut Stage, request_id: uuid::Uuid, staging: Staging) {
         Staging::Approval(staged)
             if !stage.releases_fenced() && stage.approvals.len() < MAX_STAGED =>
         {
-            stage.approvals.insert(id, *staged);
+            if stage.approvals.insert(id, *staged).is_none() {
+                stage.attention_id = Some(request_id);
+            }
         }
         Staging::Approval(staged) => push_completion(stage, staged.failed()),
         Staging::Pairing(staged) if stage.pairings.len() < MAX_STAGED => {
-            stage.pairings.insert(id, *staged);
+            if stage.pairings.insert(id, *staged).is_none() {
+                stage.attention_id = Some(request_id);
+            }
         }
         Staging::Pairing(staged) => push_completion(
             stage,
@@ -1237,6 +1392,7 @@ fn apply_staging(stage: &mut Stage, request_id: uuid::Uuid, staging: Staging) {
         ),
         Staging::Transfer(staged) if stage.transfer.is_none() => {
             stage.transfer = Some((id, *staged));
+            stage.attention_id = Some(request_id);
         }
         Staging::Transfer(staged) => push_completion(
             stage,

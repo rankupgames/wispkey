@@ -23,8 +23,7 @@ use crate::cloud::relay::{
     RelaySigner, RequestState, Write,
 };
 use crate::core::relay::{
-    RelayContext, RelayDevicePublic, RelayOutcome, RelayPairOutcome, RelayRequest,
-    RequesterPairIntent,
+    RelayContext, RelayOutcome, RelayPairOutcome, RelayRequest, RequesterPairIntent,
 };
 use crate::proxy::relay::RelayHttpReport;
 
@@ -314,6 +313,11 @@ impl<T: RequesterTransport> RequesterFlow<T> {
             .validate_delivery_input()
             .map_err(|_| RequesterError::InvalidRequest)?;
         let (mut receipt, owner) = self.prepare_receipt(lifetime).await?;
+        match owner.presence {
+            OwnerPresence::Unavailable => return Err(RequesterError::OwnerUnavailable),
+            OwnerPresence::SessionExpired => return Err(RequesterError::OwnerSessionExpired),
+            _ => {}
+        }
         receipt.ssh_operation = request.is_ssh_operation();
         let sealed = self
             .signer
@@ -335,11 +339,7 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         lifetime: Duration,
     ) -> Result<RequesterReceipt, RequesterError> {
         let (mut receipt, owner) = self.prepare_receipt(lifetime).await?;
-        let device = RelayDevicePublic {
-            device_id: owner.device_id,
-            signing_public_key: URL_SAFE_NO_PAD.encode(owner.signing_public_key),
-            encryption_public_key: URL_SAFE_NO_PAD.encode(owner.encryption_public_key),
-        };
+        let device = owner.device_public();
         let pairing = self
             .signer
             .keys
@@ -368,11 +368,6 @@ impl<T: RequesterTransport> RequesterFlow<T> {
             return Err(RequesterError::BindingChanged);
         }
         let owner = lookup.owner.ok_or(RequesterError::OwnerUnclaimed)?;
-        match owner.presence {
-            OwnerPresence::Unavailable => return Err(RequesterError::OwnerUnavailable),
-            OwnerPresence::SessionExpired => return Err(RequesterError::OwnerSessionExpired),
-            _ => {}
-        }
         let receipt = RequesterReceipt {
             api_origin: self.api_origin.clone(),
             account: self.account.clone(),

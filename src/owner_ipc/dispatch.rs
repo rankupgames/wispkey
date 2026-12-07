@@ -98,6 +98,7 @@ fn status_response() -> Result<Value, Value> {
             "protocol_version": PROTOCOL_VERSION,
             "desktop_build": super::DESKTOP_BUILD,
             "relay_pending": false,
+            "relay_pairing_waiting": false,
             "relay_session_expired": false,
         }));
     }
@@ -108,6 +109,11 @@ fn status_response() -> Result<Value, Value> {
         imports::clear_imports();
         relay::clear_relay();
     }
+    let relay_attention_id = if session_active {
+        relay::approval_attention()?
+    } else {
+        None
+    };
     Ok(json!({
         "initialized": true,
         "session_active": session_active,
@@ -120,8 +126,10 @@ fn status_response() -> Result<Value, Value> {
         "protocol_version": PROTOCOL_VERSION,
         "desktop_build": super::DESKTOP_BUILD,
         "capabilities": ["relay"],
-        "relay_pending": session_active && relay::approval_pending()?,
-        "relay_session_expired": unlocked_vault.as_ref().is_some_and(relay::owner_session_expired),
+        "relay_pending": relay_attention_id.is_some(),
+        "relay_pairing_waiting": !session_active && relay::pairing_waiting(),
+        "relay_attention_id": relay_attention_id.map(|id| id.to_string()),
+        "relay_session_expired": relay::owner_session_expired(unlocked_vault.as_ref().unwrap_or(&vault)),
     }))
 }
 
