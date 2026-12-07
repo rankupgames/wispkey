@@ -490,6 +490,7 @@ fn approvals_queue_once_and_deny_seals() {
         for delivered in [&denied, &critical] {
             let staging = fixture.stage(delivered);
             apply_staging(&mut stage, delivered.request.id, staging);
+            assert_eq!(stage.attention_id, Some(delivered.request.id));
         }
         assert_eq!(stage.approvals.len(), 2);
     }
@@ -712,6 +713,143 @@ fn transfer_fence_survives_a_lock_for_the_same_owner_binding() {
         }),
     );
     assert!(stage().unwrap().releases_fenced());
+}
+
+#[test]
+fn locked_owner_gets_pairing_notice_then_receives_one_signed_delivery() {
+    if !isolated("locked_owner_gets_pairing_notice_then_receives_one_signed_delivery") {
+        return;
+    }
+    use crate::cloud::relay::tests::{ACCOUNT, Server, connect, ok};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ENDPOINT: OnceLock<(u16, Vec<u8>)> = OnceLock::new();
+    let mut vault = init_pairing_vault();
+    let device = vault.relay_device_ensure().unwrap();
+    let delivery = Arc::new(OnceLock::<Value>::new());
+    let claimed = Arc::new(AtomicBool::new(false));
+    let server = Server::new({
+        let device = device.clone();
+        let delivery = delivery.clone();
+        let claimed = claimed.clone();
+        move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/api/v1/owner") => ok(
+                200,
+                json!({
+                    "account": ACCOUNT,
+                    "pairingPending": !claimed.load(Ordering::SeqCst),
+                    "owner": {
+                        "deviceId": device.device_id,
+                        "signingPublicKey": device.signing_public_key,
+                        "encryptionPublicKey": device.encryption_public_key,
+                        "generation": 1, "presence": "locked", "claimedAt": 1,
+                    },
+                }),
+            ),
+            ("POST", "/api/v1/relay/inbox") => {
+                let key = key_bytes(&device.signing_public_key);
+                seen.verify(
+                    "wispkey-owner-v1",
+                    "inbox",
+                    "X-WispKey-Owner",
+                    "Signature",
+                    &key,
+                );
+                assert_eq!(seen.json()["presence"], "unlocked");
+                let requests = if claimed.swap(true, Ordering::SeqCst) {
+                    vec![]
+                } else {
+                    vec![delivery.get().unwrap().clone()]
+                };
+                ok(200, json!({ "generation": 1, "requests": requests }))
+            }
+            _ => panic!("unexpected fixture route"),
+        }
+    });
+    ENDPOINT
+        .set((server.port, server.cert_der.clone()))
+        .unwrap();
+    crate::cloud::relay::TEST_CLIENT
+        .set(|| {
+            let (port, cert) = ENDPOINT.get().unwrap();
+            connect(*port, cert)
+        })
+        .unwrap();
+
+    let keys = RequesterKeys::generate().unwrap();
+    let request = cloud_request("locked-pairing-0001");
+    let mut relay_context = context(&keys, &request);
+    relay_context.account = ACCOUNT.into();
+    let intent = keys
+        .seal_pair_intent(
+            &device,
+            server.client.origin(),
+            &relay_context,
+            "default",
+            "Test requester",
+        )
+        .unwrap();
+    let id = request.id.to_string();
+    delivery.set(json!({
+        "id": id, "clientRequestId": request.client_request_id, "ownerGeneration": 1,
+        "state": "delivered", "revision": 2, "createdAt": request.created_at,
+        "expiresAt": request.expires_at, "deliveredAt": request.delivered_at,
+        "requesterPublicKey": keys.signing_public_key().unwrap(), "sealedRequest": intent.sealed(),
+    })).unwrap();
+
+    let handle = super::super::dispatch::handle_request;
+    vault.lock().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(poll_inbox());
+    assert_eq!(
+        server.seen().len(),
+        1,
+        "the locked poll must only read the notice"
+    );
+    let status = handle(json!({"method":"status"}));
+    assert_eq!(status["result"]["relay_pairing_waiting"], true);
+    assert_eq!(status["result"]["relay_pending"], false);
+    assert!(!status.to_string().contains(&id));
+    assert_eq!(
+        handle(json!({"method":"relay_list_approvals"}))["ok"],
+        false
+    );
+    assert!(!claimed.load(Ordering::SeqCst));
+
+    vault.unlock(MASTER).unwrap();
+    rt.block_on(poll_inbox());
+    assert!(claimed.load(Ordering::SeqCst));
+    let status = handle(json!({"method":"status"}));
+    assert_eq!(status["result"]["relay_pairing_waiting"], false);
+    assert_eq!(status["result"]["relay_attention_id"], id);
+    assert!(vault.relay_pairings().unwrap().is_empty());
+    let approval = &list_approvals().unwrap()["approvals"][0];
+    assert_eq!(approval["code"], intent.comparison_code());
+    assert_eq!(
+        decide_approval(&json!({"id":id,"decision":"allow"})).unwrap()["accepted"],
+        true
+    );
+    assert_eq!(vault.relay_pairings().unwrap().len(), 1);
+    let stage = stage().unwrap();
+    let completion = stage.completions.front().unwrap();
+    assert_eq!(completion.outcome, Outcome::Released);
+    let sealed = URL_SAFE_NO_PAD.encode(completion.sealed.as_ref().unwrap());
+    assert_eq!(
+        keys.open_pair_result(&intent, &sealed).unwrap(),
+        RelayPairOutcome::Paired
+    );
+}
+
+fn init_pairing_vault() -> Vault {
+    Vault::init(MASTER).unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    vault.relay_set_critical_passphrase(None, CRITICAL).unwrap();
+    vault
+}
+
+fn key_bytes(base64: &str) -> [u8; 32] {
+    URL_SAFE_NO_PAD.decode(base64).unwrap().try_into().unwrap()
 }
 
 #[test]

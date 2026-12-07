@@ -9,7 +9,7 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::Stdio;
@@ -29,6 +29,8 @@ const BODY_CANARY: &str = "synthetic-webhook-body-never-log";
 const ABSENT_CREDENTIAL_ID: &str = "2c5ea4c0-4067-41e9-8bad-9b1deb4d3b7d";
 const UNKNOWN_INSTANCE_ID: &str = "6b3f2a10-8c7d-4e5f-9a1b-2c3d4e5f6a7b";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+// Debug builds verify real Argon2 instance credentials on each connection.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const MALFORMED: &str = r#"{"error":"malformed verification request"}"#;
 const UNAUTHENTICATED: &str = r#"{"error":"instance authentication failed"}"#;
@@ -239,7 +241,7 @@ fn request_head(delivery: &Delivery) -> Vec<u8> {
 fn send(port: u16, delivery: &Delivery) -> Reply {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect proxy");
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(RESPONSE_TIMEOUT))
         .expect("read timeout");
     let mut request = request_head(delivery);
     request.extend_from_slice(&delivery.body);
@@ -248,12 +250,12 @@ fn send(port: u16, delivery: &Delivery) -> Reply {
     let _ = stream.write_all(&request);
 
     let mut raw = Vec::new();
-    let mut buffer = [0_u8; 8192];
-    while let Ok(read) = stream.read(&mut buffer) {
-        if read == 0 {
-            break;
+    if let Err(error) = stream.read_to_end(&mut raw) {
+        // The oversized-body response can arrive before the peer closes the
+        // socket with unread request bytes.
+        if error.kind() != ErrorKind::ConnectionReset || raw.is_empty() {
+            panic!("could not read webhook verifier response: {error}");
         }
-        raw.extend_from_slice(&buffer[..read]);
     }
     parse_reply(raw)
 }
@@ -682,9 +684,7 @@ fn locking_during_upload_invalidates_the_authenticated_session() {
     let delivery =
         Delivery::signed(&worker, &signing, KEY_A, now(), BODY).plus("expect", "100-continue");
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(RESPONSE_TIMEOUT)).unwrap();
     stream.write_all(&request_head(&delivery)).unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();

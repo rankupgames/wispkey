@@ -12,8 +12,35 @@ use crate::UserEvent;
 
 // Reject unstarted work before the renderer's 30-second response deadline.
 const OWNER_QUEUE_TTL: Duration = Duration::from_secs(29);
-const APPROVAL_POLL: Duration = Duration::from_secs(5);
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(1);
+const RELAY_STATUS_POLL: Duration = Duration::from_secs(5);
+const RELAY_STATUS_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum RelayAttention {
+    None,
+    Approvals(String),
+    UnlockForPairing,
+    SessionExpired,
+}
+
+impl RelayAttention {
+    fn from_status(status: &Value) -> Self {
+        if status["relay_session_expired"] == true {
+            Self::SessionExpired
+        } else if status["relay_pairing_waiting"] == true && status["session_active"] == false {
+            Self::UnlockForPairing
+        } else if status["relay_pending"] == true {
+            Self::Approvals(
+                status["relay_attention_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        } else {
+            Self::None
+        }
+    }
+}
 
 pub(super) struct OwnerClient {
     jobs: SyncSender<OwnerJob>,
@@ -37,26 +64,29 @@ impl OwnerClient {
     pub(super) fn start(proxy: EventLoopProxy<UserEvent>) -> Self {
         let (jobs, receiver) = mpsc::sync_channel::<OwnerJob>(16);
         std::thread::spawn(move || {
-            let mut pending = false;
+            let mut attention = RelayAttention::None;
+            let mut next_poll = Instant::now() + RELAY_STATUS_POLL;
             loop {
-                let job = match receiver.recv_timeout(APPROVAL_POLL) {
+                if Instant::now() >= next_poll {
+                    let response = call_owner(json!({"method":"status"}), RELAY_STATUS_TIMEOUT);
+                    let next = RelayAttention::from_status(&response["result"]);
+                    if response["ok"] == true && next != attention {
+                        attention = next;
+                        if proxy
+                            .send_event(UserEvent::RelayAttention(attention.clone()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    next_poll = Instant::now() + RELAY_STATUS_POLL;
+                }
+                let job = match receiver
+                    .recv_timeout(next_poll.saturating_duration_since(Instant::now()))
+                {
                     Ok(job) => job,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let response = call_owner(json!({"method":"status"}), APPROVAL_TIMEOUT);
-                        let result = &response["result"];
-                        let next = result["relay_pending"] == true;
-                        if response["ok"] == true && next != pending {
-                            pending = next;
-                            if proxy
-                                .send_event(UserEvent::ApprovalPending(pending))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        continue;
-                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 };
                 let id = job.request.get("id").cloned().unwrap_or(Value::Null);
                 let response = dispatch_owner(job.request, job.deadline);
@@ -189,6 +219,16 @@ pub(super) fn clear_json(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_requests_refresh_attention_while_approvals_remain_pending() {
+        let status = |id| json!({"relay_pending": true, "relay_attention_id": id});
+        let first = RelayAttention::from_status(&status("first-pairing"));
+        let next = RelayAttention::from_status(&status("second-pairing"));
+        assert!(matches!(first, RelayAttention::Approvals(_)));
+        assert!(first == RelayAttention::from_status(&status("first-pairing")));
+        assert!(first != next);
+    }
 
     #[test]
     fn expired_queued_request_is_rejected_before_owner_dispatch() {

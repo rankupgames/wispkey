@@ -30,21 +30,24 @@
   const intake = createIntake({ session, request, feedback, fail: failure, isUnlocked: () => unlocked, navigation });
   const relay = createRelay({ session, request, feedback, fail: failure, isAvailable: () => relayAvailable });
   let vault = $state(null);
-  let menuOpen = $state(false);
   let dragging = $state(false);
   let projects = $state([]);
   let startAtLogin = $state(false);
-  let autostartSupported = $state(false);
+  let autostartSupported = $state(null);
+  let settingsReadPending = $state(false);
+  let settingsWritePending = $state(false);
   let update = $state({ phase: "current", version: null });
   let sendingUpdate = $state(false);
   let root;
   let scopeInitialized = false;
+  let openedRelayAttention;
   const view = $derived(navigation.view);
   const busy = $derived(session.busy);
   const message = $derived(feedback.message);
   const notice = $derived(feedback.notice);
   const unlocked = $derived(vault?.initialized === true && vault?.session_active === true);
-  const relayAvailable = $derived(unlocked && Array.isArray(vault?.capabilities) && vault.capabilities.includes("relay"));
+  const relaySupported = $derived(Array.isArray(vault?.capabilities) && vault.capabilities.includes("relay"));
+  const relayAvailable = $derived(unlocked && relaySupported);
   const updateProgress = $derived({
     downloading: "Downloading the desktop bundle",
     verifying: "Verifying the published bundle",
@@ -70,7 +73,6 @@
     if (view === "scanning") session.abandonPreview();
     inventory.clearPrivate();
     relay.clearPrivate();
-    menuOpen = false;
   }
 
   function privateView() {
@@ -106,12 +108,16 @@
     vault = next;
     if (!next.initialized || !next.session_active) {
       if (wasUnlocked) clearPrivateState();
-      if (view !== "settings" && view !== "update") navigation.view = "unlock";
+      if (view !== "settings" && view !== "update" && view !== "relay") navigation.view = "unlock";
     }
-    if (view === "relay" && !relayAvailable) {
+    if (view === "relay" && !relaySupported) {
       session.invalidate();
       relay.clearPrivate();
-      if (unlocked) navigation.view = "settings";
+      navigation.view = unlocked ? "settings" : "unlock";
+    }
+    if (view === "unlock" && relaySupported && !unlocked &&
+      (next.relay_pairing_waiting === true || next.relay_session_expired === true)) {
+      navigation.view = "relay";
     }
     if (!scopeInitialized && typeof next.active_project === "string") {
       entry.form.project = next.active_project;
@@ -119,8 +125,23 @@
       inventory.project = next.active_project;
       scopeInitialized = true;
     }
-    if (!wasUnlocked && unlocked && view === "unlock") await enterUnlocked();
-    if (view === "relay" && relayAvailable && !busy) await relay.load();
+    if (!wasUnlocked && unlocked) {
+      if (view === "unlock") await enterUnlocked();
+      else await loadScope();
+    }
+    const attention = next.relay_session_expired === true ? "session-expired"
+      : next.relay_pending === true ? next.relay_attention_id : undefined;
+    if (attention == null) openedRelayAttention = undefined;
+    if (view === "intake" && relayAvailable && !busy &&
+      typeof attention === "string" && attention !== openedRelayAttention) {
+      openedRelayAttention = attention;
+      await navigate("relay");
+      return;
+    }
+    if (view === "relay" && relayAvailable && !busy) {
+      openedRelayAttention = attention;
+      await relay.load();
+    }
   }
 
   async function loadProjects() {
@@ -138,7 +159,6 @@
 
   async function navigate(next) {
     session.invalidate();
-    menuOpen = false;
     feedback.message = "";
     feedback.notice = "";
     feedback.mutationNotice = "";
@@ -247,26 +267,43 @@
   }
 
   async function loadSettings() {
+    if (settingsReadPending || settingsWritePending) return;
+    settingsReadPending = true;
+    autostartSupported = null;
     const response = await request("get_settings");
-    if (!response.ok) { failure(response); return; }
-    startAtLogin = response.result.start_at_login === true;
-    autostartSupported = response.result.start_at_login_supported === true;
+    settingsReadPending = false;
+    if (!response.ok) {
+      if (view === "settings") failure(response);
+      return;
+    }
+    if (typeof response.result.start_at_login !== "boolean" || typeof response.result.start_at_login_supported !== "boolean") {
+      if (view === "settings") feedback.message = "Invalid settings response";
+      return;
+    }
+    startAtLogin = response.result.start_at_login;
+    autostartSupported = response.result.start_at_login_supported;
   }
 
-  async function saveSettings() {
-    const response = await request("set_settings", { start_at_login: startAtLogin });
-    if (!response.ok) { failure(response); return; }
-    feedback.notice = "Settings saved";
-  }
-
-  function closeMenus(event) {
-    if (!event.target.closest(".navigation")) menuOpen = false;
+  async function saveSettings(event) {
+    const checked = event.currentTarget.checked;
+    if (settingsReadPending || settingsWritePending || autostartSupported !== true || checked === startAtLogin) return;
+    const previous = startAtLogin;
+    startAtLogin = checked;
+    settingsWritePending = true;
+    feedback.message = "";
+    const response = await request("set_settings", { start_at_login: checked });
+    settingsWritePending = false;
+    if (response.ok && response.result.start_at_login === checked) return;
+    startAtLogin = previous;
+    if (view === "settings") {
+      await loadSettings();
+      if (view === "settings") feedback.message = response.ok ? "Could not confirm the setting" : response.error.message;
+    }
   }
 
   function escape(event) {
     if (event.key !== "Escape") return;
-    if (menuOpen) { menuOpen = false; root?.querySelector(".menu-button")?.focus(); }
-    else if (!inventory.dismissReview() && !busy) {
+    if (!inventory.dismissReview() && !busy) {
       if (intake.plan || view === "clipboard_name") void navigate("intake");
       else {
         if (unlocked) void navigate("intake");
@@ -280,14 +317,16 @@
     root,
     start: async (isAlive) => {
       await refreshStatus();
+      if (!isAlive()) return;
+      if (view === "settings") await loadSettings();
       if (!isAlive() || !unlocked) return;
-      if (requestedView === "intake" && relayAvailable && vault.relay_pending === true) {
+      if (view === "intake" && requestedView === "intake" && relayAvailable &&
+        (vault.relay_pending === true || vault.relay_session_expired === true)) {
         await navigate("relay");
         return;
       }
       await loadScope();
       if (view === "credentials") await inventory.loadCredentials();
-      if (view === "settings") await loadSettings();
     },
     refreshStatus,
     filesDropped: (paths) => {
@@ -307,22 +346,12 @@
   }));
 </script>
 
-<svelte:window onkeydown={(event) => { escape(event); session.activity(); }} onpointerdown={(event) => { closeMenus(event); session.activity(); }} />
+<svelte:window onkeydown={(event) => { escape(event); session.activity(); }} onpointerdown={session.activity} />
 <main bind:this={root}>
   <header>
-    {#if unlocked}
-      <div class="navigation" role="group" onpointerleave={() => (menuOpen = false)}>
-        <button class="icon-button menu-button" aria-label="Navigation" aria-expanded={menuOpen} aria-controls="navigation-menu" onpointerenter={() => (menuOpen = true)} onfocus={() => (menuOpen = true)} onclick={() => (menuOpen = true)}><Icon name="menu" /></button>
-        {#if menuOpen}
-          <nav id="navigation-menu" aria-label="Local navigation">
-            <button class:active={view === "intake"} onclick={() => navigate("intake")}><Icon name="download" />Intake</button>
-            <button class:active={view === "credentials"} onclick={() => navigate("credentials")}><Icon name="key" />Credentials</button>
-            <button class:active={view === "add"} onclick={() => navigate("add")}><Icon name="plus" />Add credential</button>
-          </nav>
-        {/if}
-      </div>
-    {/if}
-    <span class="logo">{#if unlocked}<img src={brandIcon} alt="WispKey" width="24" />{:else}<img src={brandLogo} alt="WispKey" width="85" />{/if}</span>
+    <button type="button" class="logo icon-button" aria-label={unlocked ? "Intake" : "Vault"} title={unlocked ? "Intake" : "Vault"} aria-current={view === "intake" || view === "unlock" ? "page" : undefined} onclick={() => navigate(unlocked ? "intake" : "unlock")}>
+      {#if unlocked}<img src={brandIcon} alt="" width="24" />{:else}<img src={brandLogo} alt="" width="85" />{/if}
+    </button>
     <span class="spacer"></span>
     {#if vault}
       <button class="lock-control" class:unlocked disabled={!unlocked || busy} aria-label={unlocked ? "Lock vault" : vault.initialized === false ? "No vault" : "Vault locked"} onclick={lockVault}><Icon name={unlocked ? "unlock" : "lock"} />{vault.initialized === false ? "No vault" : unlocked ? "Unlocked" : "Locked"}</button>
@@ -330,57 +359,66 @@
     {#if update.version}
       <button class="icon-button update-button" aria-label={`WispKey update ${update.version}`} title={`WispKey update ${update.version}`} disabled={busy} onclick={showUpdate}><Icon name="download" /></button>
     {/if}
-    <button class="icon-button" aria-label="Settings" onclick={() => navigate("settings")}><Icon name="settings" /></button>
+    {#if unlocked}
+      <button type="button" class="icon-button" aria-label="Credentials" title="Credentials" aria-current={view === "credentials" ? "page" : undefined} onclick={() => navigate("credentials")}><Icon name="key" /></button>
+    {/if}
+    <button type="button" class="icon-button" aria-label="Settings" title="Settings" aria-current={view === "settings" ? "page" : undefined} onclick={() => navigate("settings")}><Icon name="settings" /></button>
   </header>
   <section class="content" aria-busy={busy}>
-    {#if view === "settings"}
-      <div class="title-row">
-        <h1>Settings</h1>
-        {#if desktopVersion}<p class="muted">Version {desktopVersion}</p>{/if}
-      </div>
-    {/if}
-    {#if view === "update"}
-      <h1>Update WispKey {update.version || ""}</h1>
-      {#if updateProgress}
-        <p role="status">{updateProgress}</p>
-        <progress class="update-progress" aria-label={updateProgress} max="100" value={update.progress ?? undefined}></progress>
-      {:else if update.phase === "ready"}
-        <p role="status">Download verified. Ready to install.</p>
-      {:else if update.phase === "failed"}
-        <p class="error-text" role="alert">{update.error}</p>
+    <div class="content-body">
+      {#if view === "settings"}
+        <div class="title-row">
+          <h1>Settings</h1>
+          {#if desktopVersion}<p class="muted">Version {desktopVersion}</p>{/if}
+        </div>
       {/if}
-      <div class="actions">
-        <button disabled={update.phase === "installing"} onclick={() => navigate(unlocked ? "intake" : "unlock")}>Back</button>
-        {#if update.phase === "ready"}
-          <button class="primary" disabled={sendingUpdate} onclick={() => runUpdate("update_install")}>Install and restart</button>
-        {:else if update.phase === "failed" || update.phase === "available"}
-          <button class="primary" disabled={sendingUpdate} onclick={() => runUpdate("update_download")}>{update.phase === "failed" ? "Retry download" : "Download"}</button>
+      {#if view === "update"}
+        <h1>Update WispKey {update.version || ""}</h1>
+        {#if updateProgress}
+          <p role="status">{updateProgress}</p>
+          <progress class="update-progress" aria-label={updateProgress} max="100" value={update.progress ?? undefined}></progress>
+        {:else if update.phase === "ready"}
+          <p role="status">Download verified. Ready to install.</p>
+        {:else if update.phase === "failed"}
+          <p class="error-text" role="alert">{update.error}</p>
         {/if}
-      </div>
-    {:else if !vault}
-      <div class="empty"><p>Connecting to vault</p><button onclick={refreshStatus}>Retry</button></div>
-    {:else if view === "settings"}
-      <label class="check"><input type="checkbox" bind:checked={startAtLogin} disabled={!autostartSupported} /><span>Start at login</span></label>
-      {#if !autostartSupported}<p class="muted">Start at login is not supported on this platform.</p>{/if}
-      {#if unlocked}<button class="text-button" onclick={() => navigate("password")}>Change vault password</button>{/if}
-      {#if relayAvailable}<button class="text-button" onclick={() => navigate("relay")}>Approvals</button>{/if}
-      <div class="actions"><button onclick={() => navigate(unlocked ? "intake" : "unlock")}>Back</button><button class="primary" disabled={!autostartSupported} onclick={saveSettings}>Save</button></div>
-    {:else if !unlocked || view === "unlock"}
-      <Unlock {vault} {fields} {message} {busy} {unlockVault} />
-    {:else if view === "password"}
-      <ChangePassword {passwordChange} {busy} {changePassword} {navigate} />
-    {:else if view === "relay" && relayAvailable}
-      <Relay {relay} {busy} {navigate} />
-    {:else if view === "add"}
-      <AddCredential {entry} {projects} {busy} {feedback} {navigate} />
-    {:else if view === "credentials"}
-      <Credentials {inventory} {projects} {busy} />
-    {:else}
-      <Intake {intake} {view} {dragging} {busy} {navigate} />
-    {/if}
-    {#if message && ((unlocked && view !== "unlock") || view === "settings" || view === "update" || !vault)}<p class="error-text feedback" role="alert">{message}</p>{/if}
-    {#if update.notice && view !== "update"}<p class:error-text={update.installFailed} class="feedback" role="status">{update.notice}</p>{/if}
-    {#if notice}<p class="feedback" role="status">{notice}</p>{/if}
+        <div class="actions">
+          <button disabled={update.phase === "installing"} onclick={() => navigate(unlocked ? "intake" : "unlock")}>Back</button>
+          {#if update.phase === "ready"}
+            <button class="primary" disabled={sendingUpdate} onclick={() => runUpdate("update_install")}>Install and restart</button>
+          {:else if update.phase === "failed" || update.phase === "available"}
+            <button class="primary" disabled={sendingUpdate} onclick={() => runUpdate("update_download")}>{update.phase === "failed" ? "Retry download" : "Download"}</button>
+          {/if}
+        </div>
+      {:else if !vault}
+        <div class="empty"><p>Connecting to vault</p><button onclick={refreshStatus}>Retry</button></div>
+      {:else if view === "settings"}
+        <label class="check"><input type="checkbox" checked={startAtLogin} disabled={autostartSupported !== true || settingsReadPending || settingsWritePending} onchange={saveSettings} /><span>Start at login</span></label>
+        {#if autostartSupported === false}<p class="muted">Start at login is not supported on this platform.</p>{/if}
+        {#if unlocked}<button class="text-button" onclick={() => navigate("password")}>Change vault password</button>{/if}
+        {#if relaySupported}<button class="text-button" onclick={() => navigate("relay")}>Cloud Relay</button>{/if}
+      {:else if view === "relay" && relaySupported}
+        {#if unlocked}
+          <Relay {relay} {busy} {navigate} />
+        {:else}
+          <h1>Unlock for Cloud Relay</h1>
+          <Unlock {vault} {fields} {message} {busy} {unlockVault} />
+        {/if}
+      {:else if !unlocked || view === "unlock"}
+        <Unlock {vault} {fields} {message} {busy} {unlockVault} />
+      {:else if view === "password"}
+        <ChangePassword {passwordChange} {busy} {changePassword} {navigate} />
+      {:else if view === "add"}
+        <AddCredential {entry} {projects} {busy} {feedback} {navigate} />
+      {:else if view === "credentials"}
+        <Credentials {inventory} {projects} {busy} />
+      {:else}
+        <Intake {intake} {view} {dragging} {busy} {navigate} />
+      {/if}
+      {#if message && ((unlocked && view !== "unlock") || view === "settings" || view === "update" || !vault)}<p class="error-text feedback" role="alert">{message}</p>{/if}
+      {#if update.notice && view !== "update"}<p class:error-text={update.installFailed} class="feedback" role="status">{update.notice}</p>{/if}
+      {#if notice}<p class="feedback" role="status">{notice}</p>{/if}
+    </div>
   </section>
   <datalist id="projects">{#each projects as item}<option value={item.name}></option>{/each}</datalist>
 </main>

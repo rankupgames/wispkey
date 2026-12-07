@@ -38,15 +38,18 @@ export function createSession({ request, cancelPending }) {
       redact("hidden");
     };
     document.addEventListener("visibilitychange", hidden);
+    const content = root.querySelector(".content");
+    const body = content.querySelector(".content-body");
     let previousHeight = 0;
     const observer = new ResizeObserver(() => {
-      const content = root.querySelector(".content");
-      const height = Math.ceil(root.querySelector("header").getBoundingClientRect().height + content.scrollHeight + 2);
+      const frame = root.getBoundingClientRect().height - content.getBoundingClientRect().height;
+      const height = Math.ceil(frame + body.getBoundingClientRect().height);
       if (height === previousHeight) return;
       previousHeight = height;
       void request("resize_window", { height });
     });
     observer.observe(root);
+    observer.observe(body);
     activity();
     return () => {
       alive = false;

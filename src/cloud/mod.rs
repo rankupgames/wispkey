@@ -23,6 +23,8 @@ mod requester;
 mod sync;
 #[cfg(feature = "experimental-sync")]
 pub mod watch;
+pub(crate) use oauth::refresh::{refresh_owner_relay_session, reseal_owner_relay_refresh};
+pub(crate) use oauth::relay::relay_status_with_expiry;
 pub use oauth::relay::{RelayStatus, relay_status};
 pub use oauth::{LogoutReport, OAuthSession};
 pub(crate) use requester::{
