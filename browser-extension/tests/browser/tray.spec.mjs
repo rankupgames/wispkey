@@ -777,6 +777,10 @@ test("a queued pairing prompts for unlock and waits for explicit approval", asyn
   await approval.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.poll(async () => (await operations(page, "relay_decide_approval")).map(call => call.params))
     .toEqual([{ id: pairing.id, decision: "allow" }]);
+
+  await page.getByRole("button", { name: "Credentials", exact: true }).click();
+  await page.getByRole("button", { name: "By project", exact: true }).click();
+  await expect(page.getByLabel("Project", { exact: true }).locator("option")).toHaveText([scope]);
 });
 
 test("an expired owner session prompts for unlock and Cloud sign-in", async ({ page }) => {

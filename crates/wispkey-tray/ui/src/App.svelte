@@ -125,7 +125,10 @@
       inventory.project = next.active_project;
       scopeInitialized = true;
     }
-    if (!wasUnlocked && unlocked && view === "unlock") await enterUnlocked();
+    if (!wasUnlocked && unlocked) {
+      if (view === "unlock") await enterUnlocked();
+      else await loadScope();
+    }
     const attention = next.relay_session_expired === true ? "session-expired"
       : next.relay_pending === true ? next.relay_attention_id : undefined;
     if (attention == null) openedRelayAttention = undefined;
