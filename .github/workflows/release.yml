@@ -1,4 +1,5 @@
 name: Release
+run-name: Release on ${{ github.ref_name }}
 
 on:
   push:
@@ -32,9 +33,17 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      desktop-matrix: ${{ steps.desktop-targets.outputs.matrix }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Load desktop targets
+        id: desktop-targets
+        run: |
+          set -euo pipefail
+          matrix="$(python3 scripts/desktop_release_assets.py matrix)"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
       - name: Read version and require tag match
         id: meta
@@ -271,25 +280,12 @@ jobs:
         shell: bash
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            suffix: .exe
-            extension: zip
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            suffix: ''
-            extension: tar.gz
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            suffix: ''
-            extension: tar.gz
+      matrix: ${{ fromJSON(needs.verify.outputs.desktop-matrix) }}
     env:
       TARGET: ${{ matrix.target }}
       BINARY: wispkey${{ matrix.suffix }}
       TRAY: wispkey-tray${{ matrix.suffix }}
-      ARCHIVE: wispkey-with-tray-${{ matrix.target }}.${{ matrix.extension }}
+      ARCHIVE: ${{ matrix.archive }}
       VERSION: ${{ needs.verify.outputs.version }}
     steps:
       - name: Check out repository
@@ -439,35 +435,8 @@ jobs:
         if: ${{ steps.plan.outputs.publish == 'true' }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import hashlib
-          import os
-          import shutil
-          import sys
-          from pathlib import Path
-
-          targets = {
-              "aarch64-apple-darwin": "tar.gz",
-              "x86_64-apple-darwin": "tar.gz",
-              "x86_64-pc-windows-msvc": "zip",
-          }
-          artifacts = Path("artifacts")
-          commit = os.environ["GITHUB_SHA"]
-          expected = {f"desktop-tray-{target}-{commit}" for target in targets}
-          if {folder.name for folder in artifacts.iterdir()} != expected:
-              sys.exit("desktop artifacts do not match the expected platforms and commit")
-          dist = Path("dist")
-          dist.mkdir()
-          for target, extension in targets.items():
-              folder = artifacts / f"desktop-tray-{target}-{commit}"
-              name = f"wispkey-with-tray-{target}.{extension}"
-              archive = folder / name
-              with archive.open("rb") as stream:
-                  digest = hashlib.file_digest(stream, "sha256").hexdigest()
-              if (folder / "SHA256SUMS.txt").read_text().splitlines() != [f"{digest}  {name}"]:
-                  sys.exit(f"{name}: checksum mismatch")
-              shutil.copy2(archive, dist / name)
-          PY
+          python3 scripts/desktop_release_assets.py stage \
+            --artifacts artifacts --dist dist --commit "$GITHUB_SHA"
           bash scripts/sha256sums.sh --dir dist --out dist/SHA256SUMS.txt
 
       - name: Stage the desktop GitHub Release
@@ -493,27 +462,8 @@ jobs:
         run: |
           set -euo pipefail
           endpoint="repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}"
-          gh api "$endpoint" | python3 -c '
-          import hashlib
-          import json
-          import os
-          import sys
-          from pathlib import Path
-
-          release = json.load(sys.stdin)
-          if (not release["draft"] or release["tag_name"] != os.environ["RELEASE_TAG"]
-                  or release["target_commitish"] != os.environ["GITHUB_SHA"]):
-              sys.exit("desktop draft does not match this release")
-          expected = {}
-          for asset in Path("dist").iterdir():
-              with asset.open("rb") as stream:
-                  digest = hashlib.file_digest(stream, "sha256").hexdigest()
-              expected[asset.name] = f"sha256:{digest}"
-          uploaded = {asset["name"]: asset.get("digest") for asset in release["assets"]
-                      if asset["state"] == "uploaded"}
-          if uploaded != expected or len(release["assets"]) != len(expected):
-              sys.exit("desktop draft assets do not match the verified artifacts")
-          '
+          gh api "$endpoint" | python3 scripts/desktop_release_assets.py verify-draft \
+            --dist dist --tag "$RELEASE_TAG" --commit "$GITHUB_SHA"
           gh api "$endpoint" --method PATCH --field draft=false --raw-field make_latest=true --silent
 
   homebrew-local:
