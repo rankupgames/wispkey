@@ -3,8 +3,7 @@
 </script>
 
 <svg width={size} height={size} viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  {#if name === "menu"}<path d="M3 5.5h14M3 10h14M3 14.5h14" />
-  {:else if name === "key"}<circle cx="6" cy="9" r="3.5" /><path d="M9.5 9H17M14 9v3" />
+  {#if name === "key"}<circle cx="6" cy="9" r="3.5" /><path d="M9.5 9H17M14 9v3" />
   {:else if name === "lock" || name === "unlock"}<rect x="4" y="9" width="12" height="8" rx="2" />{#if name === "lock"}<path d="M7 9V6a3 3 0 016 0v3" />{:else}<path d="M7 9V6a3 3 0 015.5-1.5" />{/if}
   {:else if name === "settings"}<path d="M8 2h4l.5 2 2 .9 2-.6 2 3.4-1.5 1.5v2l1.5 1.5-2 3.4-2-.6-2 .9-.5 2H8l-.5-2-2-.9-2 .6-2-3.4L3 11.2v-2L1.5 7.7l2-3.4 2 .6 2-.9z" /><circle cx="10" cy="10" r="3" />
   {:else if name === "eye"}<path d="M2 10s3-5 8-5 8 5 8 5-3 5-8 5-8-5-8-5z" /><circle cx="10" cy="10" r="2.5" />

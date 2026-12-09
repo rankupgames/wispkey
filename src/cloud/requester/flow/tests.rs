@@ -83,6 +83,7 @@ impl RequesterTransport for FakeCloud {
         Ok(OwnerLookup {
             account: ACCOUNT.into(),
             owner: self.owner.clone(),
+            pairing_pending: false,
         })
     }
 
@@ -231,10 +232,12 @@ async fn pairing_code_matches_and_terminal_result_binds_the_intent() {
     let mut vault = Vault::open().unwrap();
     vault.unlock(MASTER).unwrap();
     let device = vault.relay_device_ensure().unwrap();
-    let cloud = FakeCloud::new(Some(owner(
+    let mut offline_owner = owner(
         key(&device.signing_public_key),
         key(&device.encryption_public_key),
-    )));
+    );
+    offline_owner.presence = OwnerPresence::Unavailable;
+    let cloud = FakeCloud::new(Some(offline_owner));
     let flow = flow(cloud, signer(RequesterKeys::generate().unwrap()));
     let receipt = flow
         .submit_pairing("default", "Synthetic requester", LIFETIME)

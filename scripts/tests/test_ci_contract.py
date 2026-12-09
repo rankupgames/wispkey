@@ -65,11 +65,11 @@ class CiContractTests(unittest.TestCase):
                 self.assertEqual(lane['status'], 'jenkins/wispkey/' + LANE_COMMANDS[name])
                 self.assertEqual(lane['command'], 'bash ci/jenkins/check.sh ' + LANE_COMMANDS[name])
                 self.assertEqual(lane['pullRequests'], 'same-repository')
-                vm = name in ('rust', 'browser')
+                execution = {'rust': 'instabox-only', 'browser': 'instabox-only', 'linux-tray': 'local-first'}.get(name, 'jenkins-only')
                 profile = 'default-4' if name == 'postgres' else 'small-web'
-                self.assertEqual(lane['execution'], 'instabox-only' if vm else 'jenkins-only')
+                self.assertEqual(lane['execution'], execution)
                 self.assertEqual(lane['runner'], {'os': 'linux', 'profile': profile})
-                self.assertEqual(lane.get('resources'), {'vcpus': 8, 'memoryMiB': 16384, 'diskGiB': 40} if vm else None)
+                self.assertEqual(lane.get('resources'), None if execution == 'jenkins-only' else {'vcpus': 8, 'memoryMiB': 16384, 'diskGiB': 40})
                 self.assertEqual(lane['artifacts'], 'target/jenkins/artifacts/wispkey-browser-extensions.tar' if name == 'browser' else '')
         self.assertEqual(jobs.count('uses: ./.github/workflows/jenkins-submit.yml'), len(request.LANES))
         self.assertEqual(jobs.count('source-sha: ${{ github.event.pull_request.head.sha || github.sha }}'), len(request.LANES))
@@ -80,6 +80,8 @@ class CiContractTests(unittest.TestCase):
         self.assertIn('    needs: linux-tray\n', postgres)
         self.assertEqual(jobs.count('      statuses: read\n'), 1)
         self.assertIn('      statuses: read\n', postgres)
+        self.assertEqual(jobs.count('cleanup-status:'), 1)
+        self.assertIn('      cleanup-status: jenkins/wispkey/tray\n', postgres)
 
     def test_registered_pipeline_requires_exact_source_pin(self):
         pipeline = (ROOT / 'Jenkinsfile').read_text()

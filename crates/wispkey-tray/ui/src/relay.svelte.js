@@ -17,6 +17,7 @@ function projectStatus(value) {
   return {
     approval_passphrase_set: value.approval_passphrase_set,
     owner_signed_in: value.owner_signed_in,
+    sessionExpired: value.relay_session_expired === true,
     approvalDayExpiresAt,
     transfer: transfer && (transfer.stage === "prepare"
       ? { id: transfer.id, stage: "prepare", device: transfer.device, code: transfer.code }
@@ -195,6 +196,7 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
 
   return {
     get stage() { return stage; },
+    get sessionExpired() { return status?.sessionExpired === true; },
     get transfer() { return status?.transfer ?? null; },
     get approvalDayExpiresAt() { return status?.approvalDayExpiresAt ?? null; },
     get approvals() { return approvals; },

@@ -25,6 +25,7 @@ pub mod access_ring;
 pub mod auth;
 pub(crate) mod cloud_sync;
 mod crypto;
+pub(crate) use crypto::CloudRelaySealKey;
 mod existing_login;
 mod instances;
 mod local_import;

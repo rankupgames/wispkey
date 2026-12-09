@@ -270,3 +270,74 @@ fn run_audit_failure_blocks_child_spawn() {
     assert!(!stderr.contains(RUN_SECRET_ONE_VALUE));
     assert!(!marker.exists(), "audit failure must prevent child spawn");
 }
+
+#[test]
+fn run_inline_credentials_inject_without_a_manifest() {
+    let vault_dir = tempfile::tempdir().expect("temp vault dir");
+    init_vault(vault_dir.path());
+    add_run_secrets(vault_dir.path());
+    let one = format!("WISPKEY_TEST_RUN_ONE={RUN_SECRET_ONE_NAME}");
+    let two = format!("WISPKEY_TEST_RUN_TWO={RUN_SECRET_TWO_NAME}");
+    let (one_checksum, one_length) = cksum_parts(RUN_SECRET_ONE_VALUE);
+    let (two_checksum, two_length) = cksum_parts(RUN_SECRET_TWO_VALUE);
+    let script = r#"set -eu
+test "$(printf %s "$WISPKEY_TEST_RUN_ONE" | cksum)" = "$1 $2"
+test "$(printf %s "$WISPKEY_TEST_RUN_TWO" | cksum)" = "$3 $4"
+"#;
+
+    let output = run_wispkey(
+        vault_dir.path(),
+        &[
+            "run",
+            "--credential",
+            &one,
+            "--credential",
+            &two,
+            "--",
+            "sh",
+            "-c",
+            script,
+            "run-inline",
+            &one_checksum,
+            &one_length,
+            &two_checksum,
+            &two_length,
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "run failed\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let combined = [output.stdout, output.stderr].concat();
+    let combined = String::from_utf8_lossy(&combined);
+    assert!(!combined.contains(RUN_SECRET_ONE_VALUE));
+    assert!(!combined.contains(RUN_SECRET_TWO_VALUE));
+}
+
+#[test]
+fn run_invalid_inline_credentials_fail_without_spawning_child() {
+    let vault_dir = tempfile::tempdir().expect("temp vault dir");
+    let marker_dir = tempfile::tempdir().expect("marker dir");
+    let marker = marker_dir.path().join("spawned");
+    let marker_arg = marker.to_string_lossy().to_string();
+    init_vault(vault_dir.path());
+    add_run_secrets(vault_dir.path());
+    let valid = format!("WISPKEY_TEST_RUN_ONE={RUN_SECRET_ONE_NAME}");
+
+    for bindings in [
+        vec!["missing-separator"],
+        vec!["WISPKEY_TEST_RUN_ONE="],
+        vec!["1INVALID=run-secret-one"],
+        vec![valid.as_str(), valid.as_str()],
+    ] {
+        let mut args = vec!["run"];
+        for binding in &bindings {
+            args.extend(["--credential", binding]);
+        }
+        args.extend(["--", "sh", "-c", "touch \"$1\"", "marker", &marker_arg]);
+        let output = run_wispkey(vault_dir.path(), &args);
+        assert!(!output.status.success(), "{bindings:?} should fail");
+        assert!(!marker.exists(), "{bindings:?} spawned the child");
+    }
+}

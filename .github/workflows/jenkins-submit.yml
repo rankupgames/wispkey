@@ -5,6 +5,8 @@ on:
       source-sha: {required: true, type: string}
       branch: {required: true, type: string}
       check-type: {required: true, type: string}
+      # Optional status context of another lane that must finish and release its worker first.
+      cleanup-status: {required: false, type: string, default: ''}
       machine: {required: false, type: string, default: ''}
       # Metadata only. A pull_request_target caller passes the number and head SHA, never PR source.
       pr-number: {required: false, type: string, default: ''}
@@ -13,10 +15,11 @@ on:
       JENKINS_TRIGGER_TOKEN: {required: true}
       CF_ACCESS_CLIENT_ID: {required: true}
       CF_ACCESS_CLIENT_SECRET: {required: true}
+# The caller job sets permissions: {} or, with cleanup-status, statuses: read.
 jobs:
   submit:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.check-type == 'postgres' && 70 || 2 }}
+    timeout-minutes: ${{ inputs.cleanup-status != '' && 70 || 2 }}
     env:
       JENKINS_URL: ${{ vars.HOMELAB_JENKINS_URL }}
       REPOSITORY: ${{ github.repository }}
@@ -26,13 +29,14 @@ jobs:
       MACHINE_CONFIG: ${{ inputs.machine }}
       PULL_REQUEST: ${{ inputs.pr-number }}
     steps:
-      - name: Wait for the Linux tray worker
-        if: inputs.check-type == 'postgres'
+      - name: Wait for the prerequisite to release its worker
+        if: inputs.cleanup-status != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          CLEANUP_STATUS: ${{ inputs.cleanup-status }}
         shell: bash
         run: |
-          python3 - <<'PY'
+          python3 - <<'WAIT'
           import json
           import os
           import re
@@ -40,9 +44,10 @@ jobs:
           import time
 
           source = os.environ['SOURCE_SHA']
+          context = os.environ['CLEANUP_STATUS']
           if not re.fullmatch('[a-f0-9]{40}', source):
               raise SystemExit('Exact source revision is invalid.')
-          endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/commits/{source}/status"
+          endpoint = f"repos/{os.environ['REPOSITORY']}/commits/{source}/status"
           terminal = {
               'success': 'Native Jenkins SUCCESS, source trust and cleanup verified',
               'failure': 'Native Jenkins acceptance failed or was canceled',
@@ -52,18 +57,18 @@ jobs:
               response = json.loads(subprocess.check_output(
                   ['gh', 'api', '--hostname', 'github.com', endpoint], timeout=20))
               if response.get('sha') != source:
-                  raise SystemExit('Tray status belongs to a different source revision.')
-              status = next((row for row in response['statuses'] if row['context'] == 'jenkins/wispkey/tray'), {})
+                  raise SystemExit('Prerequisite status belongs to a different source revision.')
+              status = next((row for row in response['statuses'] if row['context'] == context), {})
               state = status.get('state')
               if state in terminal and status.get('description') == terminal[state]:
-                  print('The native tray check finished and released the worker.')
+                  print('The prerequisite check finished and released its worker.')
                   break
               if state in {'success', 'failure', 'error'}:
-                  raise SystemExit('The tray check did not confirm cleanup.')
+                  raise SystemExit('The prerequisite check did not confirm cleanup.')
               time.sleep(15)
           else:
-              raise SystemExit('Timed out waiting for the native tray check.')
-          PY
+              raise SystemExit('Timed out waiting for the prerequisite check.')
+          WAIT
       - name: Submit typed request
         env:
           JENKINS_USER: ${{ secrets.JENKINS_TRIGGER_USER }}

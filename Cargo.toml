@@ -1,6 +1,6 @@
 [package]
 name = "wispkey"
-version = "0.8.5"
+version = "0.8.6"
 default-run = "wispkey"
 edition = "2024"
 authors = ["Miguel A. Lopez <miguel@rankupgames.com>"]

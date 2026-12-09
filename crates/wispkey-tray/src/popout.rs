@@ -20,7 +20,7 @@ use crate::owner_client::OwnerClient;
 
 const UI_HTML: &str = include_str!("../ui-dist/index.html");
 const WIDTH: f64 = 460.0;
-const MIN_HEIGHT: f64 = 300.0;
+const INITIAL_HEIGHT: f64 = 300.0;
 const MAX_HEIGHT: f64 = 820.0;
 
 pub(super) struct Popout {
@@ -64,7 +64,7 @@ impl Popout {
     }
 
     fn show(&self, anchor: Option<Anchor>) {
-        position_popout(&self.window, anchor, MIN_HEIGHT);
+        position_popout(&self.window, anchor, INITIAL_HEIGHT);
         self.window.set_visible(true);
         self.focus();
         #[cfg(target_os = "macos")]
@@ -79,7 +79,7 @@ impl Popout {
     }
 
     pub(super) fn resize(&self, height: f64, anchor: Option<Anchor>) {
-        let height = height.clamp(MIN_HEIGHT, MAX_HEIGHT);
+        let height = height.min(MAX_HEIGHT);
         let height = monitor_height(&self.window).map_or(height, |limit| height.min(limit));
         self.window.set_inner_size(LogicalSize::new(WIDTH, height));
         position_popout(&self.window, anchor, height);
@@ -165,7 +165,7 @@ pub(super) fn prepare_popout(
         .with_always_on_top(true)
         .with_resizable(false)
         .with_visible(false)
-        .with_inner_size(LogicalSize::new(WIDTH, MIN_HEIGHT))
+        .with_inner_size(LogicalSize::new(WIDTH, INITIAL_HEIGHT))
         .build(target)
         .ok()?;
     #[cfg(target_os = "windows")]
@@ -249,9 +249,9 @@ pub(super) fn prepare_popout(
 }
 
 fn monitor_height(window: &Window) -> Option<f64> {
-    window.current_monitor().map(|monitor| {
-        (f64::from(monitor.size().height) / window.scale_factor() - 64.0).max(MIN_HEIGHT)
-    })
+    window
+        .current_monitor()
+        .map(|monitor| (f64::from(monitor.size().height) / window.scale_factor() - 64.0).max(1.0))
 }
 
 fn position_popout(window: &Window, anchor: Option<Anchor>, height: f64) {
