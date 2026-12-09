@@ -24,12 +24,15 @@ pub(super) struct Grant {
     accepted_scopes: &'static [&'static str],
     binding_context: &'static [u8],
     config_query: &'static str,
+    /// Relay keeps a sealed refresh token so the owner host stays signed in.
+    keeps_refresh_token: bool,
 }
 pub(super) const SYNC: Grant = Grant {
     scope: "openid",
     accepted_scopes: &["openid", "openid offline_access", "offline_access openid"],
     binding_context: b"wispkey-cloud-oauth-v1",
     config_query: "",
+    keeps_refresh_token: false,
 };
 pub(super) const RELAY: Grant = Grant {
     scope: "wispkey:relay",
@@ -41,6 +44,7 @@ pub(super) const RELAY: Grant = Grant {
     ],
     binding_context: b"wispkey-cloud-relay-oauth-v1",
     config_query: "?scope=wispkey%3Arelay",
+    keeps_refresh_token: true,
 };
 
 fn invalid(message: &str) -> CloudError {
@@ -96,6 +100,8 @@ struct Metadata {
     grant_types_supported: Vec<String>,
     token_endpoint_auth_methods_supported: Vec<String>,
     code_challenge_methods_supported: Vec<String>,
+    #[serde(default)]
+    revocation_endpoint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -112,11 +118,17 @@ struct TokenResponse {
 }
 
 impl TokenResponse {
+    /// Zeroizes the OIDC ID token. No WispKey grant uses it.
+    fn discard_id_token(&mut self) {
+        if let Some(mut token) = self.id_token.take() {
+            token.zeroize();
+        }
+    }
+
     fn discard_unused_tokens(&mut self) {
-        for token in [&mut self.refresh_token, &mut self.id_token] {
-            if let Some(mut token) = token.take() {
-                token.zeroize();
-            }
+        self.discard_id_token();
+        if let Some(mut token) = self.refresh_token.take() {
+            token.zeroize();
         }
     }
 }
@@ -621,13 +633,12 @@ impl CloudClient {
         serde_json::from_slice(&bytes).map_err(|_| invalid("invalid_oauth_response"))
     }
 
-    /// Steps shared by every grant: pinned discovery, PKCE, loopback code and token exchange.
-    async fn exchange_code(
+    /// Pinned discovery of the Cloud deployment and its authorization server.
+    async fn discover(
         &self,
         grant: &Grant,
         previous: Option<&OAuthSession>,
-        open_browser: impl FnOnce(&reqwest::Url) -> CloudResult<()>,
-    ) -> CloudResult<Exchange> {
+    ) -> CloudResult<(String, Deployment, Metadata)> {
         let api_origin = https_origin(&self.config.api_url)?;
         let envelope: Envelope<Deployment> = self
             .oauth_json(self.http_client.get(format!(
@@ -647,6 +658,17 @@ impl CloudClient {
             )))
             .await?;
         metadata.validate(&deployment)?;
+        Ok((api_origin, deployment, metadata))
+    }
+
+    /// Steps shared by every grant: pinned discovery, PKCE, loopback code and token exchange.
+    async fn exchange_code(
+        &self,
+        grant: &Grant,
+        previous: Option<&OAuthSession>,
+        open_browser: impl FnOnce(&reqwest::Url) -> CloudResult<()>,
+    ) -> CloudResult<Exchange> {
+        let (api_origin, deployment, metadata) = self.discover(grant, previous).await?;
         let secrets = LoginSecrets::generate()?;
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -672,8 +694,12 @@ impl CloudClient {
             ]))
             .await?;
         // OIDC may return an ID token, and Clerk may include a refresh token.
-        // Neither authenticates sync or belongs in persisted Cloud state.
-        response.discard_unused_tokens();
+        // Only the relay grant keeps the refresh token, and only sealed.
+        if grant.keeps_refresh_token {
+            response.discard_id_token();
+        } else {
+            response.discard_unused_tokens();
+        }
         validate_token_response(grant, &response)?;
         Ok(Exchange {
             api_origin,
@@ -861,6 +887,7 @@ impl Drop for ConfigLock {
     }
 }
 
+pub(super) mod refresh;
 pub(super) mod relay;
 #[cfg(test)]
 mod tests;

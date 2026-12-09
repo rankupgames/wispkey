@@ -290,10 +290,36 @@ fn validate_database(manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
+fn inline_manifest(credentials: &[String]) -> Result<Manifest> {
+    let mut manifest = Manifest {
+        env: BTreeMap::new(),
+        worktree: WorktreeSettings::default(),
+    };
+    for binding in credentials {
+        let (name, credential) = binding
+            .split_once('=')
+            .ok_or("--credential expects NAME=CREDENTIAL")?;
+        if credential.is_empty()
+            || manifest
+                .env
+                .insert(name.to_string(), format!("cred:{credential}"))
+                .is_some()
+        {
+            return Err("--credential expects unique NAME=CREDENTIAL bindings");
+        }
+    }
+    validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
 pub(super) fn manual_manifest(
     explicit: Option<&str>,
     overrides: &[String],
+    credentials: &[String],
 ) -> Result<Option<Manifest>> {
+    if !credentials.is_empty() {
+        return inline_manifest(credentials).map(Some);
+    }
     let cwd = std::env::current_dir().map_err(|_| "current directory is unavailable")?;
     let path = explicit.map(PathBuf::from).or_else(|| {
         (!cwd.ancestors().any(|path| path.join(".git").exists()))

@@ -6,6 +6,7 @@
 //! [`RelayError::Unconfirmed`]; the caller reconciles with a status read or an idempotent replay.
 
 use super::*;
+use crate::core::relay::RelayDevicePublic;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::digest;
 use std::collections::HashMap;
@@ -144,10 +145,21 @@ pub(crate) struct Owner {
     pub last_seen_at: Option<i64>,
 }
 
+impl Owner {
+    pub(crate) fn device_public(&self) -> RelayDevicePublic {
+        RelayDevicePublic {
+            device_id: self.device_id.clone(),
+            signing_public_key: URL_SAFE_NO_PAD.encode(self.signing_public_key),
+            encryption_public_key: URL_SAFE_NO_PAD.encode(self.encryption_public_key),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OwnerLookup {
     pub account: String,
     pub owner: Option<Owner>,
+    pub pairing_pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,9 +206,12 @@ struct OwnerWire {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct LookupWire {
     account: String,
     owner: Option<OwnerWire>,
+    #[serde(default)]
+    pairing_pending: bool,
 }
 
 #[derive(Deserialize)]
@@ -441,6 +456,7 @@ impl RelayClient {
         Ok(OwnerLookup {
             account: wire.account,
             owner,
+            pairing_pending: wire.pairing_pending,
         })
     }
 

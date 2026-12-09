@@ -330,6 +330,7 @@ fn two_installations_settle_a_signed_transfer() {
 /// generation 1.
 fn old_setup() {
     let vault = init_vault();
+    vault.relay_set_critical_passphrase(None, CRITICAL).unwrap();
     let device = vault.relay_device_ensure().unwrap();
     write_device("owner.json", &device);
 }
@@ -408,19 +409,16 @@ fn replacement() {
 fn old_confirm() {
     let vault = Vault::open_with_session().unwrap();
     let binding = owner_binding();
-    let epoch = stage().unwrap().epoch;
-    finish_sign_in(
-        epoch,
-        Ok(SignInOutcome::Owner {
-            binding: binding.clone(),
-            releases_paused: false,
-        }),
-    );
+    assert!(current_binding().is_none());
     let (sender, mut receiver) = mpsc::channel(4);
     *JOBS.lock().unwrap() = Some(sender);
     let rt = runtime();
     rt.block_on(poll_inbox());
-    assert!(approval_pending().unwrap());
+    assert_eq!(current_binding().unwrap().1, binding);
+    assert_eq!(
+        approval_attention().unwrap().unwrap().to_string(),
+        REQUEST_ID
+    );
     {
         let stage = stage().unwrap();
         let (id, staged) = stage
@@ -435,7 +433,7 @@ fn old_confirm() {
         true
     );
     assert!(matches!(receiver.try_recv(), Ok(Job::Drain)));
-    assert!(!approval_pending().unwrap());
+    assert!(approval_attention().unwrap().is_none());
     {
         let stage = stage().unwrap();
         assert!(stage.releases_fenced());

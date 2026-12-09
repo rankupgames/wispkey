@@ -198,6 +198,9 @@ struct RunArgs {
     /// Override a declared worktree setting (NAME=VALUE); repeat as needed
     #[arg(long = "env")]
     overrides: Vec<String>,
+    /// Inject a credential without a manifest (NAME=CREDENTIAL); repeat as needed
+    #[arg(long = "credential", conflicts_with_all = ["overrides", "manifest"])]
+    credentials: Vec<String>,
     /// Explicit manifest; otherwise discover the repository binding (or local manifest outside Git)
     #[arg(long)]
     manifest: Option<String>,
@@ -1582,12 +1585,14 @@ async fn dispatch(command: Commands) {
         },
         Commands::Run(RunArgs {
             overrides,
+            credentials,
             manifest,
             project,
             command,
         }) => {
             cli::handle_run(cli::RunArgs {
                 overrides: &overrides,
+                credentials: &credentials,
                 manifest: manifest.as_deref(),
                 project: project.as_deref(),
                 command: &command,

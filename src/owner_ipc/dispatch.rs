@@ -98,14 +98,22 @@ fn status_response() -> Result<Value, Value> {
             "protocol_version": PROTOCOL_VERSION,
             "desktop_build": super::DESKTOP_BUILD,
             "relay_pending": false,
+            "relay_pairing_waiting": false,
+            "relay_session_expired": false,
         }));
     }
     let vault = Vault::open().map_err(vault_error)?;
-    let session_active = Vault::open_with_session().is_ok();
+    let unlocked_vault = Vault::open_with_session().ok();
+    let session_active = unlocked_vault.is_some();
     if !session_active {
         imports::clear_imports();
         relay::clear_relay();
     }
+    let relay_attention_id = if session_active {
+        relay::approval_attention()?
+    } else {
+        None
+    };
     Ok(json!({
         "initialized": true,
         "session_active": session_active,
@@ -118,7 +126,10 @@ fn status_response() -> Result<Value, Value> {
         "protocol_version": PROTOCOL_VERSION,
         "desktop_build": super::DESKTOP_BUILD,
         "capabilities": ["relay"],
-        "relay_pending": session_active && relay::approval_pending()?,
+        "relay_pending": relay_attention_id.is_some(),
+        "relay_pairing_waiting": !session_active && relay::pairing_waiting(),
+        "relay_attention_id": relay_attention_id.map(|id| id.to_string()),
+        "relay_session_expired": relay::owner_session_expired(unlocked_vault.as_ref().unwrap_or(&vault)),
     }))
 }
 
@@ -132,6 +143,10 @@ fn change_master_password_response(params: &Value) -> Result<Value, Value> {
     let new = zeroize::Zeroizing::new(required_string(params, "new_password")?);
     let confirm = zeroize::Zeroizing::new(required_string(params, "confirm_password")?);
     let change = Vault::change_master_password(current, &new, &confirm).map_err(vault_error)?;
+    let keys = &change.relay_seal_keys;
+    if let Err(error) = crate::cloud::reseal_owner_relay_refresh(&keys.previous, &keys.next) {
+        tracing::warn!(%error, "Cloud Relay renewal ended after the master password change");
+    }
     imports::clear_imports();
     relay::clear_relay();
     Ok(json!({ "session_active": change.session_active, "protector_cleared": true }))

@@ -204,6 +204,20 @@ impl Vault {
     pub fn relay_device_public(&self) -> Result<Option<RelayDevicePublic>> {
         let _ = self.ensure_unlocked()?;
         create_schema(&self.db)?;
+        self.read_relay_device_public()
+    }
+
+    /// Match the registered Cloud owner while locked without loading its private keys.
+    pub(crate) fn relay_device_matches_public(&self, owner: &RelayDevicePublic) -> Result<bool> {
+        Ok(self.read_relay_device_public()?.as_ref() == Some(owner))
+    }
+
+    pub(crate) fn has_relay_device(&self) -> bool {
+        self.read_relay_device_public()
+            .is_ok_and(|device| device.is_some())
+    }
+
+    fn read_relay_device_public(&self) -> Result<Option<RelayDevicePublic>> {
         Ok(self
             .db
             .query_row(

@@ -131,6 +131,7 @@ Each credential has an owner ring: `routine`, `restricted` or `critical`. Unclas
 wispkey exec --credential laptop-password --stdin -- sudo -S -p "" whoami
 wispkey exec --credential laptop-password --askpass -- sudo -A whoami
 wispkey run --manifest ./secrets/wispkey.toml -- npm test
+wispkey run --credential API_TOKEN=deploy-token --credential ACCOUNT_ID=account-id -- ./deploy.sh
 wispkey inject -i .env.template -o .env.local
 ```
 
@@ -156,7 +157,7 @@ wispkey inject -i .env.template -o .env.local
 | `wispkey login add-existing/update-existing <name> --project P --partition P --origin HTTPS [--stdin]` | Owner typed existing-login input; see [usage guide](USAGE.md#desktop-and-browser-handoff) |
 | `wispkey login list/archive/restore/activate` | Website-login metadata and lifecycle; review dates never auto-delete |
 | `wispkey exec --credential <name> [--project P] [--stdin] [--env VAR]... [--askpass] -- <command> [args...]` | Audited child-process secret injection |
-| `wispkey run [--manifest PATH] [--project P] -- <command> [args...]` | Manifest-defined child-only environment injection |
+| `wispkey run [--manifest PATH] [--credential NAME=CRED]... [--project P] -- <command> [args...]` | Child-only environment injection from a manifest or inline credential bindings |
 | `wispkey inject -i <infile|-> [-o <outfile>] [--project P] [--stdout]` | Render `{{ cred:<name> }}` references to owner-only file output or explicit stdout |
 | `wispkey serve [--port 7700] [--random-port] [--listen SPEC]... [--require-identity|--no-require-identity] [--all-projects] [--daemon]` | Start proxy; `SPEC` supports TCP, Unix sockets, feature-gated Linux AF_VSOCK, and Firecracker UDS-backed vsock |
 | `wispkey proxy status/stop/cleanup` | Inspect and manage local proxy lifecycle state |

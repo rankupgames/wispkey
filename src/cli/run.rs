@@ -7,6 +7,7 @@ use super::exec::{exit_code, open_unlocked_vault};
 
 pub struct RunArgs<'a> {
     pub overrides: &'a [String],
+    pub credentials: &'a [String],
     pub manifest: Option<&'a str>,
     pub project: Option<&'a str>,
     pub command: &'a [String],
@@ -19,13 +20,14 @@ pub async fn handle_run(args: RunArgs<'_>) {
     }
 
     // Parse manual config before opening a vault, preserving fail-closed preflight.
-    let manual = match super::worktree::manual_manifest(args.manifest, args.overrides) {
-        Ok(manifest) => manifest,
-        Err(error) => {
-            eprintln!("Error: {error}");
-            std::process::exit(1);
-        }
-    };
+    let manual =
+        match super::worktree::manual_manifest(args.manifest, args.overrides, args.credentials) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                eprintln!("Error: {error}");
+                std::process::exit(1);
+            }
+        };
     let vault = open_unlocked_vault();
     let transaction = match vault.db().unchecked_transaction() {
         Ok(transaction) => transaction,
