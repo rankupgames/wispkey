@@ -358,7 +358,7 @@
     </button>
     <span class="spacer"></span>
     {#if vault}
-      <button class="lock-control" class:unlocked disabled={!unlocked || busy} aria-label={unlocked ? "Lock vault" : vault.initialized === false ? "No vault" : "Vault locked"} onclick={lockVault}><Icon name={unlocked ? "unlock" : "lock"} />{vault.initialized === false ? "No vault" : unlocked ? "Unlocked" : "Locked"}</button>
+      <button class="lock-control" class:unlocked class:locked={vault.initialized === true && !unlocked} disabled={!unlocked || busy} aria-label={unlocked ? "Lock vault" : vault.initialized === false ? "No vault" : "Vault locked"} title={unlocked ? "Lock vault" : undefined} onclick={lockVault}><Icon name={unlocked ? "unlock" : "lock"} />{#if !unlocked}{vault.initialized === false ? "No vault" : "Locked"}{/if}</button>
     {/if}
     {#if update.version}
       <button class="icon-button update-button" aria-label={`WispKey update ${update.version}`} title={`WispKey update ${update.version}`} disabled={busy} onclick={showUpdate}><Icon name="download" /></button>
