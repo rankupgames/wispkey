@@ -38,6 +38,7 @@
   let settingsWritePending = $state(false);
   let update = $state({ phase: "current", version: null });
   let sendingUpdate = $state(false);
+  let updateNotice = $state(null);
   let root;
   let scopeInitialized = false;
   let openedRelayAttention;
@@ -162,6 +163,7 @@
     feedback.message = "";
     feedback.notice = "";
     feedback.mutationNotice = "";
+    updateNotice = null;
     clearSecrets();
     if (view === "relay") relay.clearPrivate();
     if (view === "scanning") session.abandonPreview();
@@ -247,7 +249,9 @@
 
   async function refreshUpdate() {
     const response = await request("update_status");
-    if (response.ok && typeof response.result.phase === "string") update = response.result;
+    if (!response.ok || typeof response.result.phase !== "string") return;
+    update = response.result;
+    if (typeof update.notice === "string") updateNotice = { text: update.notice, failed: update.installFailed === true };
   }
 
   async function runUpdate(method) {
@@ -416,7 +420,7 @@
         <Intake {intake} {view} {dragging} {busy} {navigate} />
       {/if}
       {#if message && ((unlocked && view !== "unlock") || view === "settings" || view === "update" || !vault)}<p class="error-text feedback" role="alert">{message}</p>{/if}
-      {#if update.notice && view !== "update"}<p class:error-text={update.installFailed} class="feedback" role="status">{update.notice}</p>{/if}
+      {#if updateNotice && view !== "update"}<p class:error-text={updateNotice.failed} class="feedback" role="status">{updateNotice.text}</p>{/if}
       {#if notice}<p class="feedback" role="status">{notice}</p>{/if}
     </div>
   </section>

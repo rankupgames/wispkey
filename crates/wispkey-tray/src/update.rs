@@ -114,6 +114,8 @@ impl Updater {
                 state.lock().unwrap().phase = release.map_or(Phase::Idle, Phase::Available);
             });
         }
+        // The renderer keeps the restart notice until the next navigation.
+        let notice = state.note.take();
         let (phase, version, error) = match &state.phase {
             Phase::Idle | Phase::Checking => ("current", None, None),
             Phase::Available(r) => ("available", Some(&r.version), None),
@@ -127,8 +129,8 @@ impl Updater {
             Phase::Downloading(release, bytes) => Some((*bytes * 100 / release.bytes) as u8),
             _ => None,
         };
-        json!({"ok":true,"result":{"phase":phase,"version":version,"error":error,"notice":state.note,"progress":progress,
-            "installFailed":std::env::var(RESULT_ENV).as_deref() == Ok("failed") && state.note.is_some()}})
+        json!({"ok":true,"result":{"phase":phase,"version":version,"error":error,"notice":notice,"progress":progress,
+            "installFailed":std::env::var(RESULT_ENV).as_deref() == Ok("failed") && notice.is_some()}})
     }
 
     pub(super) fn download(&self) -> Value {
