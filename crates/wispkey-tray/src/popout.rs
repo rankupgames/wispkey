@@ -50,6 +50,14 @@ impl From<tray_icon::Rect> for Anchor {
     }
 }
 
+/// Reads the tray icon position once the platform has placed the icon.
+/// A macOS status item that is not laid out yet reports its frame at x = 0
+/// on the bottom edge, which would pin the popout to the bottom-left corner.
+pub(super) fn tray_anchor(rect: Option<tray_icon::Rect>) -> Option<Anchor> {
+    rect.filter(|rect| !cfg!(target_os = "macos") || rect.position.x > 0.0)
+        .map(Anchor::from)
+}
+
 impl Popout {
     pub(super) fn id(&self) -> WindowId {
         self.window.id()
@@ -342,6 +350,20 @@ pub(super) fn tray_icon_image() -> Icon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_anchor_waits_for_a_placed_macos_status_item() {
+        let rect = |x| tray_icon::Rect {
+            position: tray_icon::dpi::PhysicalPosition::new(x, 2048.0),
+            size: tray_icon::dpi::PhysicalSize::new(48, 48),
+        };
+        assert_eq!(
+            tray_anchor(Some(rect(0.0))).is_some(),
+            !cfg!(target_os = "macos")
+        );
+        assert!(tray_anchor(Some(rect(2600.0))).is_some());
+        assert!(tray_anchor(None).is_none());
+    }
 
     #[test]
     fn tray_placement_keeps_top_and_bottom_popouts_on_the_selected_monitor() {

@@ -26,7 +26,7 @@ use bridge::RendererBridge;
 use owner_client::{OwnerClient, RelayAttention, wait_for_owner_endpoint};
 #[cfg(target_os = "macos")]
 use popout::macos_application_menu;
-use popout::{Anchor, Popout, dismiss, open_popout, prepare_popout, tray_icon_image};
+use popout::{Anchor, Popout, dismiss, open_popout, prepare_popout, tray_anchor, tray_icon_image};
 
 enum UserEvent {
     Menu(MenuId),
@@ -161,7 +161,7 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Menu(id)) if id == open_id => {
                 if popout.is_none() {
-                    anchor = tray.rect().map(Anchor::from).or(anchor);
+                    anchor = tray_anchor(tray.rect()).or(anchor);
                     popout = open_popout(target, &proxy, anchor, &mut prepared);
                 }
                 if let Some(dialog) = &popout {
@@ -222,7 +222,7 @@ fn main() {
                     if let Some(dialog) = popout.as_ref() {
                         dialog.focus();
                     } else {
-                        anchor = tray.rect().map(Anchor::from).or(anchor);
+                        anchor = tray_anchor(tray.rect()).or(anchor);
                         popout = open_popout(target, &proxy, anchor, &mut prepared);
                     }
                 }

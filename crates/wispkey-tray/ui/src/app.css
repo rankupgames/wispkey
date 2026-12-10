@@ -62,7 +62,9 @@ header { display: flex; align-items: center; gap: 8px; height: 56px; flex-shrink
 .icon-button.update-button { color: var(--accent); }
 .update-progress { width: 100%; height: 6px; accent-color: var(--accent); }
 .lock-control { height: 32px; min-height: 32px; padding: 0 10px 0 8px; color: var(--muted); font-size: 12px; font-weight: 600; border-color: transparent; background: transparent; }
-.lock-control.unlocked { color: var(--ink); }
+.lock-control.unlocked { width: 32px; padding: 0; }
+.lock-control.unlocked:hover:not(:disabled) { background: var(--raised); }
+.lock-control.locked { color: var(--error); }
 .lock-control.unlocked svg { color: var(--focus); }
 .lock-control:disabled { opacity: 1; }
 .content { max-height: min(800px, calc(100dvh - 60px)); overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
