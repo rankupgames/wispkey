@@ -504,6 +504,11 @@ async fn stable_requester_receives_verified_owner_callback() {
             .iter()
             .all(|call| call.method == "GET" && call.path == "/v1")
     );
+    assert!(
+        calls.iter().all(|call| call.header("user-agent")
+            == Some(concat!("WispKey/", env!("CARGO_PKG_VERSION")))),
+        "each request sends only the product name and version"
+    );
 }
 
 #[tokio::test]
