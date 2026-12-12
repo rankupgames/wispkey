@@ -483,8 +483,8 @@ fn relay_tools_require_a_paired_requester_and_never_use_a_local_vault() {
         &vault,
         true,
         &[
-            "wispkey_relay_list",
             "wispkey_relay_http_request",
+            "wispkey_relay_list",
             "wispkey_relay_operation_request",
         ],
     );
