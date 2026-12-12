@@ -24,6 +24,7 @@ pub(crate) mod audit;
 pub mod auth;
 pub(crate) mod cloud_sync;
 mod crypto;
+pub(crate) mod desktop;
 pub(crate) use crypto::CloudRelaySealKey;
 mod existing_login;
 mod instances;

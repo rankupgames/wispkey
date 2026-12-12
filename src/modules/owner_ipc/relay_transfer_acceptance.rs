@@ -402,6 +402,13 @@ fn replacement() {
     );
     finish_replacement(submitted, Ok(binding.clone()));
     assert_eq!(stage().unwrap().owner.as_ref(), Some(&binding));
+    let settings = super::super::settings::get_settings_response(false).unwrap();
+    assert_eq!(
+        settings["relay"],
+        json!({"role":"owner","state":"connected"})
+    );
+    let pause = super::super::settings::set_settings_response(&json!({"relay_enabled":false}));
+    assert_eq!(pause.unwrap_err()["code"], "unsupported");
 }
 
 /// Old installation: stages the delivered intent, shows the comparison code,

@@ -70,7 +70,7 @@ pub(super) fn handle_request(mut request: Value) -> Value {
         "relay_remove_unavailable" => relay::remove_unavailable(params),
         "relay_prepare_transfer" => relay::prepare_transfer(params),
         "relay_confirm_transfer" => relay::confirm_transfer(params),
-        "get_settings" => settings::get_settings_response(),
+        "get_settings" => settings::get_settings_response(params["check_owner"] == true),
         "set_settings" => settings::set_settings_response(params),
         "shutdown" => Ok(json!({ "ok": true, "shutdown": true })),
         "" => Err(error_body("invalid_input", "method is required")),

@@ -98,6 +98,10 @@ impl RequesterTransport for RelayClient {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum RequesterError {
+    #[error("Cloud Relay is paused on this device")]
+    Paused,
+    #[error("Cloud Relay preferences are unavailable")]
+    PreferencesUnavailable,
     #[error("relay owner is not claimed")]
     OwnerUnclaimed,
     #[error("could not store encrypted relay references")]
@@ -156,6 +160,8 @@ impl RequesterError {
     /// Stable client-facing codes omit provider response details.
     pub(crate) fn public_code(&self) -> &'static str {
         match self {
+            Self::Paused => "relay_paused",
+            Self::PreferencesUnavailable => "relay_preferences_unavailable",
             Self::ReferenceStore => "relay_reference_store_failed",
             Self::OwnerLocked => "relay_owner_locked",
             Self::OwnerUnclaimed => "relay_owner_unclaimed",
@@ -314,6 +320,34 @@ impl RequesterFlow<RelayClient> {
 }
 
 impl<T: RequesterTransport> RequesterFlow<T> {
+    fn check_routing(&self) -> Result<(), RequesterError> {
+        let prefs = crate::core::desktop::DesktopPreferences::read()
+            .map_err(|_| RequesterError::PreferencesUnavailable)?;
+        if prefs.paused_requester == Some(self.signer.public_key()) {
+            return Err(RequesterError::Paused);
+        }
+        Ok(())
+    }
+
+    async fn lookup_owner(&self) -> Result<Owner, RequesterError> {
+        let lookup = self.transport.owner().await?;
+        if lookup.account != self.account {
+            return Err(RequesterError::BindingChanged);
+        }
+        lookup.owner.ok_or(RequesterError::OwnerUnclaimed)
+    }
+
+    pub(crate) async fn owner_presence(
+        &self,
+        requester: [u8; 32],
+    ) -> Result<OwnerPresence, RequesterError> {
+        if requester != self.signer.public_key() {
+            return Err(RequesterError::BindingChanged);
+        }
+        self.check_routing()?;
+        Ok(self.lookup_owner().await?.presence)
+    }
+
     /// Seals `request` to the bound owner and creates it once. An unconfirmed
     /// create returns a receipt without a server ID; call `reconcile`.
     pub(crate) async fn submit(
@@ -321,6 +355,7 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         request: &RelayRequest,
         lifetime: Duration,
     ) -> Result<RequesterReceipt, RequesterError> {
+        self.check_routing()?;
         request
             .validate_delivery_input()
             .map_err(|_| RequesterError::InvalidRequest)?;
@@ -383,11 +418,7 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         if lifetime.as_millis() == 0 || lifetime > MAX_REQUEST_LIFETIME {
             return Err(RequesterError::InvalidLifetime);
         }
-        let lookup = self.transport.owner().await?;
-        if lookup.account != self.account {
-            return Err(RequesterError::BindingChanged);
-        }
-        let owner = lookup.owner.ok_or(RequesterError::OwnerUnclaimed)?;
+        let owner = self.lookup_owner().await?;
         let receipt = RequesterReceipt {
             api_origin: self.api_origin.clone(),
             account: self.account.clone(),
@@ -501,6 +532,11 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         receipt: &RequesterReceipt,
         sealed: &[u8],
     ) -> Result<uuid::Uuid, RequesterError> {
+        // A pause during owner lookup must still prevent the write. Keep pairing,
+        // cancellation and reads of already submitted requests available.
+        if receipt.pairing.is_none() {
+            self.check_routing()?;
+        }
         let (Write::Created(request) | Write::Replayed(request)) = self
             .transport
             .create(

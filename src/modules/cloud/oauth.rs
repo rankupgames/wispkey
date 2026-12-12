@@ -853,12 +853,12 @@ impl CloudClient {
     }
 }
 
-pub(super) struct ConfigLock {
+pub(crate) struct ConfigLock {
     file: std::fs::File,
     _lifecycle_lease: std::fs::File,
 }
 impl ConfigLock {
-    pub(super) fn acquire() -> CloudResult<Self> {
+    pub(crate) fn acquire() -> CloudResult<Self> {
         let lifecycle = crate::core::shared_lifecycle_lease(&Vault::vault_dir())?;
         let path = Vault::vault_dir().join("cloud-auth.lock");
         secure_files::create_private(&path, b"")?;
