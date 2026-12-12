@@ -14,7 +14,7 @@ keywords = ["credentials", "security", "ai-agents", "proxy", "mcp"]
 categories = ["authentication", "command-line-utilities"]
 
 [workspace]
-members = [".", "crates/wispkey-tray"]
+members = [".", "extensions/wispkey-tray"]
 default-members = ["."]
 resolver = "2"
 

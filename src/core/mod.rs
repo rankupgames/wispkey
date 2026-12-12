@@ -19,8 +19,6 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::secure_files;
-
 pub mod access_ring;
 pub mod auth;
 pub(crate) mod cloud_sync;
@@ -32,6 +30,7 @@ mod local_import;
 pub(crate) mod operation_grants;
 mod operation_session;
 mod password_rotation;
+pub mod random;
 pub mod relay;
 pub use password_rotation::MasterPasswordChange;
 mod protector;
@@ -42,6 +41,7 @@ pub use existing_login::{
 mod value_update;
 pub use value_update::{MAX_REPLACEMENT_VALUE_BYTES, PreparedValueUpdate};
 mod schema;
+pub mod secure_files;
 pub(crate) use schema::{
     ensure_no_incomplete_restore, restore_lifecycle_lease, shared_lifecycle_lease,
 };
