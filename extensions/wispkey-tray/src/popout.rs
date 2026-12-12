@@ -28,6 +28,7 @@ pub(super) struct Popout {
     webview: wry::WebView,
     window: Window,
     returning_from_picker: bool,
+    pub(super) touch_id_request: Option<String>,
     activity: u64,
 }
 
@@ -110,6 +111,10 @@ impl Popout {
             self.returning_from_picker = false;
         } else if !self.returning_from_picker {
             if cfg!(target_os = "macos") {
+                // LocalAuthentication can take focus from the locked popout.
+                if self.touch_id_request.is_some() {
+                    return false;
+                }
                 // A queued blur can arrive after the popout has regained focus.
                 return !self.window.is_focused();
             }
@@ -252,6 +257,7 @@ pub(super) fn prepare_popout(
         webview,
         window,
         returning_from_picker: false,
+        touch_id_request: None,
         activity: 0,
     })
 }

@@ -43,6 +43,8 @@ Webhook verification uses a noncritical credential in the owner vault. The calli
 
 Start owner IPC with `wispkey tray`. Use the native tray for credential entry, local imports, and approval prompts. The CLI remains the vault owner. Password unlock in the tray opens a 24-hour session. Locking the vault ends the session. [Tray setup and diagnostics](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/tray.md)
 
+On a Mac with Touch ID, select **Enable Touch ID** on the locked tray, enter the vault master password there and scan your finger. Next time, select **Unlock with Touch ID**. Cancelling leaves the vault locked. Use the master password if Touch ID is unavailable. To enroll again after a fingerprint change, unlock with the password, select **Settings → Turn off Touch ID**, then lock and set it up again. This unlocks the local vault only. Cloud Sync uses its own account sign-in.
+
 Use `wispkey login generate` for a new login, or owner-only `login add-existing` and `login update-existing` for an account with a known password. Encrypted signup profiles supply reusable identity details when generating credentials. [Store an existing login](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/existing-website-login.md) · [Signup profiles](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/signup-profiles.md)
 
 The [browser handoff preview](extensions/browser-extension/browser-handoff.md) binds a one-use fill to the approved HTTPS origin. The owner verifies with Windows Hello or macOS Touch ID in a separate browser profile and submits the form manually.

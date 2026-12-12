@@ -52,6 +52,8 @@ pub mod signup;
 mod templates;
 #[cfg(test)]
 mod tests;
+#[cfg(target_os = "macos")]
+pub(crate) mod touch_id;
 pub(crate) mod webhook;
 pub(crate) mod webhook_signing;
 

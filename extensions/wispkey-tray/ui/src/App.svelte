@@ -22,7 +22,7 @@
   const initialView = ({ list: "credentials", add: "add", login: "add", unlock: "unlock", settings: "settings" })[requestedView] || "intake";
   const navigation = $state({ view: initialView });
   const feedback = $state({ message: "", notice: "", mutationNotice: "" });
-  const fields = $state({ password: "", confirmation: "", revealPassword: false, remember: false });
+  const fields = $state({ password: "", confirmation: "", revealPassword: false, remember: false, touchId: false });
   const passwordChange = $state({ current: "", next: "", confirmation: "" });
   const session = createSession({ request, cancelPending });
   const entry = createCredentialEntry({ session, request, feedback, fail: failure, loadProjects, requestedView });
@@ -59,6 +59,8 @@
     fields.password = "";
     fields.confirmation = "";
     fields.revealPassword = false;
+    fields.touchId = false;
+    fields.remember = false;
     passwordChange.current = "";
     passwordChange.next = "";
     passwordChange.confirmation = "";
@@ -185,17 +187,39 @@
       clearSecrets();
       return;
     }
+    if (!vault.initialized) return submitUnlock("initialize", { password: fields.password, password_confirmation: fields.confirmation });
+    if (fields.touchId) {
+      if (!vault.touch_id_available || vault.touch_id_enabled) {
+        clearSecrets();
+        feedback.message = "Touch ID setup is unavailable";
+        return;
+      }
+      return submitUnlock("enable_touch_id", { password: fields.password });
+    }
+    return submitUnlock("unlock", { password: fields.password, remember: fields.remember });
+  }
+
+  async function submitUnlock(method, params = {}) {
+    if (busy) return;
+    feedback.message = "";
     const owner = session.begin();
-    const epoch = session.generation;
-    const response = await request(vault.initialized ? "unlock" : "initialize", vault.initialized
-      ? { password: fields.password, remember: fields.remember }
-      : { password: fields.password, password_confirmation: fields.confirmation });
-    if (epoch === session.generation) clearSecrets();
+    clearSecrets();
+    const response = await request(method, params);
     session.finish(owner);
     if (!response.ok) { failure(response); return; }
     await refreshStatus();
     if (!unlocked) { feedback.message = "The vault is still locked"; return; }
     if (view === "unlock") await enterUnlocked();
+  }
+
+  async function disableTouchId() {
+    if (busy) return;
+    const owner = session.begin();
+    feedback.message = "";
+    const response = await request("disable_touch_id");
+    session.finish(owner);
+    if (!response.ok) { failure(response); return; }
+    await refreshStatus();
   }
 
   async function lockVault() {
@@ -207,6 +231,7 @@
     vault = { ...vault, session_active: false };
     navigation.view = "unlock";
     feedback.message = "";
+    await refreshStatus();
   }
 
   async function changePassword(event) {
@@ -399,6 +424,7 @@
       {:else if view === "settings"}
         <label class="check"><input type="checkbox" checked={startAtLogin} disabled={autostartSupported !== true || settingsReadPending || settingsWritePending} onchange={saveSettings} /><span>Start at login</span></label>
         {#if autostartSupported === false}<p class="muted">Start at login is not supported on this platform.</p>{/if}
+        {#if unlocked && vault.touch_id_enabled}<button class="text-button" disabled={busy} onclick={disableTouchId}>Turn off Touch ID</button>{/if}
         {#if unlocked}<button class="text-button" onclick={() => navigate("password")}>Change vault password</button>{/if}
         {#if relaySupported}<button class="text-button" onclick={() => navigate("relay")}>Cloud Relay</button>{/if}
       {:else if view === "relay" && relaySupported}
@@ -406,10 +432,10 @@
           <Relay {relay} {busy} {navigate} />
         {:else}
           <h1>Unlock for Cloud Relay</h1>
-          <Unlock {vault} {fields} {message} {busy} {unlockVault} />
+          <Unlock {vault} {fields} {message} {busy} {unlockVault} {submitUnlock} />
         {/if}
       {:else if !unlocked || view === "unlock"}
-        <Unlock {vault} {fields} {message} {busy} {unlockVault} />
+        <Unlock {vault} {fields} {message} {busy} {unlockVault} {submitUnlock} />
       {:else if view === "password"}
         <ChangePassword {passwordChange} {busy} {changePassword} {navigate} />
       {:else if view === "add"}

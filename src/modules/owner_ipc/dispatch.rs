@@ -13,6 +13,8 @@ use crate::core::{
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
+const TRAY_SESSION_MINUTES: i64 = 24 * 60;
+
 pub(super) fn handle_request(mut request: Value) -> Value {
     let started = std::time::Instant::now();
     let id = request
@@ -34,6 +36,10 @@ pub(super) fn handle_request(mut request: Value) -> Value {
     let result = match method.as_str() {
         "status" => status_response(),
         "unlock" => unlock_response(params),
+        #[cfg(target_os = "macos")]
+        "enable_touch_id" | "unlock_touch_id" | "disable_touch_id" => {
+            touch_id_response(&method, params)
+        }
         "lock" => {
             imports::clear_imports();
             relay::clear_relay();
@@ -114,7 +120,7 @@ fn status_response() -> Result<Value, Value> {
     } else {
         None
     };
-    Ok(json!({
+    let status = json!({
         "initialized": true,
         "session_active": session_active,
         "session_protection": Vault::session_protection_label(),
@@ -130,7 +136,47 @@ fn status_response() -> Result<Value, Value> {
         "relay_pairing_waiting": !session_active && relay::pairing_waiting(),
         "relay_attention_id": relay_attention_id.map(|id| id.to_string()),
         "relay_session_expired": relay::owner_session_expired(unlocked_vault.as_ref().unwrap_or(&vault)),
-    }))
+    });
+    #[cfg(target_os = "macos")]
+    let status = {
+        let mut status = status;
+        status["touch_id_enabled"] = json!(core::touch_id::enrolled());
+        status["touch_id_available"] = json!(!session_active && core::touch_id::available());
+        status
+    };
+    Ok(status)
+}
+
+#[cfg(target_os = "macos")]
+fn touch_id_response(method: &str, params: &Value) -> Result<Value, Value> {
+    let enable = method == "enable_touch_id";
+    if params
+        .as_object()
+        .is_none_or(|fields| fields.len() != usize::from(enable))
+    {
+        return Err(error_body(
+            "invalid_input",
+            "Unexpected Touch ID parameters",
+        ));
+    }
+    if method == "disable_touch_id" {
+        let vault = Vault::open_with_session().map_err(vault_error)?;
+        core::touch_id::disable(&vault).map_err(vault_error)?;
+        return Ok(json!({"touch_id_enabled": false}));
+    }
+    let password = if enable {
+        Some(Zeroizing::new(required_string(params, "password")?))
+    } else {
+        None
+    };
+    let vault = Vault::open().map_err(vault_error)?;
+    core::touch_id::unlock(
+        &vault,
+        password.as_ref().map(|p| p.as_str()),
+        TRAY_SESSION_MINUTES,
+    )
+    .map_err(vault_error)?;
+    Ok(unlocked_response(&vault))
 }
 
 /// The session and remembered protector end in every committed case;
@@ -162,7 +208,7 @@ fn unlock_response(params: &Value) -> Result<Value, Value> {
     let password = zeroize::Zeroizing::new(required_string(params, "password")?);
     let mut vault = Vault::open().map_err(vault_error)?;
     vault
-        .unlock_with_timeout(&password, Some(24 * 60))
+        .unlock_with_timeout(&password, Some(TRAY_SESSION_MINUTES))
         .map_err(vault_error)?;
     if params.get("remember").and_then(Value::as_bool) == Some(true)
         && let Err(error) = vault.remember_protector(None)
@@ -170,6 +216,10 @@ fn unlock_response(params: &Value) -> Result<Value, Value> {
         vault.lock().map_err(vault_error)?;
         return Err(vault_error(error));
     }
+    Ok(unlocked_response(&vault))
+}
+
+fn unlocked_response(vault: &Vault) -> Value {
     audit::log_event(
         vault.db(),
         "VaultUnlocked",
@@ -183,7 +233,7 @@ fn unlock_response(params: &Value) -> Result<Value, Value> {
         None,
         None,
     );
-    Ok(json!({ "session_active": true }))
+    json!({ "session_active": true })
 }
 
 fn lock_response() -> Result<Value, Value> {
@@ -560,4 +610,21 @@ fn credential_action(method: &str, params: &Value) -> Result<Value, Value> {
         Some(&project),
     );
     Ok(json!({"credential": credential_metadata(&credential), "project": project}))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_caller_supplied_touch_id_verification_and_keys_before_opening_vault() {
+        for method in ["unlock_touch_id", "enable_touch_id", "disable_touch_id"] {
+            let response = handle_request(json!({
+                "method":method, "params":{"verified":true, "key":"fixture-key"}
+            }));
+            assert_eq!(response["error"]["code"], "invalid_input");
+            assert!(!response.to_string().contains("fixture-key"));
+        }
+        assert!(touch_id_response("enable_touch_id", &json!({})).is_err());
+    }
 }
