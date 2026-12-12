@@ -7,7 +7,8 @@ on:
   pull_request:
     branches: [main]
 
-permissions: {}
+permissions:
+  pull-requests: read
 
 env:
   JENKINS_CI: |
@@ -128,6 +129,7 @@ jobs:
   postgres:
     needs: linux-tray
     permissions:
+      pull-requests: read
       statuses: read
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: ./.github/workflows/jenkins-submit.yml

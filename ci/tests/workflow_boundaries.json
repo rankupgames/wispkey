@@ -538,8 +538,8 @@
       "on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]"
     ],
     "permissions": [
-      "permissions: {}",
-      "permissions:\n  statuses: read"
+      "permissions:\n  pull-requests: read",
+      "permissions:\n  pull-requests: read\n  statuses: read"
     ],
     "environment": [
       "env:\n  JENKINS_CI: |\n    {\n      \"schemaVersion\": 1,\n      \"project\": \"wispkey\",\n      \"lanes\": {\n        \"rust\": {\n          \"status\": \"jenkins/wispkey/rust\",\n          \"runner\": {\n            \"os\": \"linux\",\n            \"profile\": \"small-web\"\n          },\n          \"execution\": \"instabox-only\",\n          \"resources\": {\n            \"vcpus\": 8,\n            \"memoryMiB\": 16384,\n            \"diskGiB\": 40\n          },\n          \"pullRequests\": \"same-repository\",\n          \"timeoutMinutes\": 60,\n          \"command\": \"bash ci/jenkins/check.sh rust\",\n          \"cleanup\": \"\",\n          \"artifacts\": \"\"\n        },\n        \"linux-tray\": {\n          \"status\": \"jenkins/wispkey/tray\",\n          \"runner\": {\n            \"os\": \"linux\",\n            \"profile\": \"small-web\"\n          },\n          \"execution\": \"local-first\",\n          \"resources\": {\n            \"vcpus\": 8,\n            \"memoryMiB\": 16384,\n            \"diskGiB\": 40\n          },\n          \"pullRequests\": \"same-repository\",\n          \"timeoutMinutes\": 60,\n          \"command\": \"bash ci/jenkins/check.sh tray\",\n          \"cleanup\": \"\",\n          \"artifacts\": \"\"\n        },\n        \"browser\": {\n          \"status\": \"jenkins/wispkey/browser\",\n          \"runner\": {\n            \"os\": \"linux\",\n            \"profile\": \"small-web\"\n          },\n          \"execution\": \"instabox-only\",\n          \"resources\": {\n            \"vcpus\": 8,\n            \"memoryMiB\": 16384,\n            \"diskGiB\": 40\n          },\n          \"pullRequests\": \"same-repository\",\n          \"timeoutMinutes\": 60,\n          \"command\": \"bash ci/jenkins/check.sh browser\",\n          \"cleanup\": \"\",\n          \"artifacts\": \"target/jenkins/artifacts/wispkey-browser-extensions.tar\"\n        },\n        \"postgres\": {\n          \"status\": \"jenkins/wispkey/postgres\",\n          \"runner\": {\n            \"os\": \"linux\",\n            \"profile\": \"default-4\"\n          },\n          \"execution\": \"jenkins-only\",\n          \"pullRequests\": \"same-repository\",\n          \"timeoutMinutes\": 60,\n          \"command\": \"bash ci/jenkins/check.sh postgres\",\n          \"cleanup\": \"\",\n          \"artifacts\": \"\"\n        }\n      }\n    }"
@@ -561,6 +561,7 @@
     "environment": [
       "env:\n  JENKINS_URL: ${{ vars.HOMELAB_JENKINS_URL }}\n  REPOSITORY: ${{ github.repository }}\n  SOURCE_SHA: ${{ inputs.source-sha }}\n  SOURCE_BRANCH: ${{ inputs.branch }}\n  CHECK_TYPE: ${{ inputs.check-type }}\n  MACHINE_CONFIG: ${{ inputs.machine }}\n  PULL_REQUEST: ${{ inputs.pr-number }}",
       "env:\n  GH_TOKEN: ${{ github.token }}\n  CLEANUP_STATUS: ${{ inputs.cleanup-status }}",
+      "env:\n  GH_TOKEN: ${{ github.token }}",
       "env:\n  JENKINS_USER: ${{ secrets.JENKINS_TRIGGER_USER }}\n  JENKINS_TOKEN: ${{ secrets.JENKINS_TRIGGER_TOKEN }}\n  CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}\n  CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}"
     ],
     "job_gates": [],
