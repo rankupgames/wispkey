@@ -111,9 +111,11 @@ pub(crate) fn prepare_relay_http(
         })
 }
 
-/// No redirects, no environment proxy, HTTPS only, bounded time.
+/// No redirects, no environment proxy, HTTPS only, bounded time. Some upstreams
+/// reject requests without a User-Agent, so it names the product and version only.
 pub(crate) fn relay_http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        .user_agent(concat!("WispKey/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .no_proxy()
         .retry(reqwest::retry::never())
