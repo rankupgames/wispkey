@@ -136,7 +136,7 @@ mod schema_tests {
     #[test]
     fn schema_15_migrates_receiver_guard_atomically() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(include_str!("../../tests/fixtures/schema15.sql"))
+        db.execute_batch(include_str!("fixtures/schema15.sql"))
             .unwrap();
         db.execute("INSERT INTO vault_meta VALUES('version','15')", [])
             .unwrap();
@@ -164,7 +164,7 @@ mod schema_tests {
     fn schema_15_migration_failure_rolls_back_ddl_inside_or_outside_outer_transaction() {
         for nested in [false, true] {
             let db = Connection::open_in_memory().unwrap();
-            db.execute_batch(include_str!("../../tests/fixtures/schema15.sql"))
+            db.execute_batch(include_str!("fixtures/schema15.sql"))
                 .unwrap();
             db.execute_batch("INSERT INTO vault_meta VALUES('version','15');
                 CREATE TRIGGER reject_upgrade BEFORE UPDATE OF value ON vault_meta

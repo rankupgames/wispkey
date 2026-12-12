@@ -3,6 +3,14 @@
 use super::*;
 use ring::hmac;
 
+pub(crate) struct ImportWrite<'a> {
+    pub name: &'a str,
+    pub value: &'a str,
+    pub environment: &'a str,
+    pub hosts: &'a str,
+    pub replace: bool,
+}
+
 /// Private keyed revision of the selected project's encrypted rows and scope.
 /// This is never serialized or exposed as a low-entropy secret fingerprint.
 impl Vault {
@@ -41,7 +49,7 @@ impl Vault {
         session_revision: &str,
         fingerprint: &[u8],
         project: &str,
-        writes: &[crate::local_import::ImportWrite<'_>],
+        writes: &[ImportWrite<'_>],
         kept_ids: &[&str],
         check_sources: impl Fn() -> Result<()>,
     ) -> Result<Vec<Credential>> {
@@ -132,7 +140,7 @@ impl Vault {
                         review_at: None,
                     })?
                 };
-                crate::audit::try_log_event(
+                crate::core::audit::try_log_event(
                     &self.db,
                     if write.replace {
                         "CredentialValueReplaced"

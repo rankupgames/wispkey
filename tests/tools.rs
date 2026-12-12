@@ -1,0 +1,617 @@
+mod common;
+
+use std::env;
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use x509_parser::pem::parse_x509_pem;
+use x509_parser::prelude::parse_x509_certificate;
+
+const PASSWORD: &str = "synthetic-wispkey-vault-password";
+const SECRET: &str = "synthetic-api-value";
+const ORIGIN: &str = "https://account.example.test";
+const IDENTITY: &str = "fixture-owner@example.test";
+
+struct VaultFixture {
+    directory: TempDir,
+}
+
+impl VaultFixture {
+    fn new() -> Self {
+        Self {
+            directory: tempfile::tempdir().expect("isolated vault"),
+        }
+    }
+
+    fn process(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wispkey"));
+        for (key, _) in env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("WISPKEY_")
+            {
+                command.env_remove(key);
+            }
+        }
+        command
+            .current_dir(self.directory.path())
+            .env("WISPKEY_VAULT_PATH", self.directory.path().join("vault"))
+            .env("WISPKEY_PROTECTOR", "file");
+        command
+    }
+
+    fn command(&self, args: &[&str], input: &[u8]) -> Output {
+        let mut command = self.process();
+        if matches!(args.first(), Some(&"init" | &"unlock")) {
+            command.env("WISPKEY_PASSWORD", PASSWORD);
+        }
+        let mut child = command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start WispKey from the test build");
+        child
+            .stdin
+            .take()
+            .expect("child stdin")
+            .write_all(input)
+            .expect("write fixture input");
+        child.wait_with_output().expect("WispKey result")
+    }
+
+    fn cli(&self, args: &[&str], input: &[u8]) -> Output {
+        let output = self.command(args, input);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn rpc(&self, relay: bool, method: &str, params: Value) -> Value {
+        let request = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+        let args = if relay {
+            &["mcp", "serve", "--relay"][..]
+        } else {
+            &["mcp", "serve"][..]
+        };
+        let response = self.cli(args, format!("{request}\n").as_bytes());
+        let reply: Value = serde_json::from_slice(&response.stdout).expect("one JSON-RPC reply");
+        assert_eq!(reply["id"], 1);
+        assert!(reply["error"].is_null(), "{method}: {reply}");
+        reply["result"].clone()
+    }
+
+    fn tool(&self, relay: bool, name: &str, arguments: Value, error: bool) -> String {
+        let response = self.rpc(
+            relay,
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+        );
+        assert_eq!(
+            response["isError"].as_bool().unwrap_or(false),
+            error,
+            "{name}: {response}"
+        );
+        let text = response["content"][0]["text"]
+            .as_str()
+            .expect("MCP result text");
+        for synthetic_value in [PASSWORD, SECRET, IDENTITY] {
+            assert!(
+                !text.contains(synthetic_value),
+                "{name} exposed a fixture value"
+            );
+        }
+        text.to_owned()
+    }
+}
+
+fn body(text: String) -> Value {
+    serde_json::from_str(&text).expect("JSON tool result")
+}
+
+fn assert_tools(vault: &VaultFixture, relay: bool, names: &[&str]) {
+    let tools = vault.rpc(relay, "tools/list", json!({}));
+    let mut actual: Vec<&str> = tools["tools"]
+        .as_array()
+        .expect("tool inventory")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(actual, names, "exercise each advertised tool");
+}
+
+#[test]
+fn cli_scopes_credentials_and_injects_the_current_value() {
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    let status = vault.cli(&["status"], b"");
+    assert!(
+        String::from_utf8(status.stdout)
+            .unwrap()
+            .contains("Relay login: signed out")
+    );
+    vault.cli(&["project", "create", "fixture-project"], b"");
+    vault.cli(&["project", "use", "fixture-project"], b"");
+    vault.cli(&["partition", "create", "fixture-partition"], b"");
+    vault.cli(
+        &[
+            "add",
+            "fixture-api",
+            "--type",
+            "api_key",
+            "--value-file",
+            "-",
+            "--partition",
+            "fixture-partition",
+            "--hosts",
+            "api.example.test",
+        ],
+        SECRET.as_bytes(),
+    );
+    assert!(
+        !vault
+            .command(&["get", "fixture-api", "--project", "default"], b"")
+            .status
+            .success()
+    );
+
+    let get_token = || {
+        let result = vault.cli(
+            &["--format", "json", "get", "fixture-api", "--show-token"],
+            b"",
+        );
+        let data: Value = serde_json::from_slice(&result.stdout).expect("credential metadata");
+        assert_eq!(data["credential"]["name"], "fixture-api");
+        assert!(!data.to_string().contains(SECRET));
+        data["credential"]["wisp_token"]
+            .as_str()
+            .expect("opaque token")
+            .to_owned()
+    };
+    let before = get_token();
+    vault.cli(
+        &[
+            "replace-value",
+            "fixture-api",
+            "--project",
+            "fixture-project",
+            "--partition",
+            "fixture-partition",
+            "--stdin",
+        ],
+        b"synthetic-rotated-api-value",
+    );
+    assert_eq!(get_token(), before);
+    vault.cli(&["rotate", "fixture-api"], b"");
+    assert_ne!(get_token(), before);
+
+    #[cfg(unix)]
+    let child = [
+        "sh",
+        "-c",
+        "test \"$FIXTURE_API\" = synthetic-rotated-api-value",
+    ];
+    #[cfg(windows)]
+    let child = [
+        "cmd.exe",
+        "/D",
+        "/C",
+        "if not \"%FIXTURE_API%\"==\"synthetic-rotated-api-value\" exit /b 1",
+    ];
+    for mut args in [
+        vec![
+            "exec",
+            "--credential",
+            "fixture-api",
+            "--env",
+            "FIXTURE_API",
+            "--",
+        ],
+        vec!["run", "--credential", "FIXTURE_API=fixture-api", "--"],
+    ] {
+        args.extend(child);
+        let result = vault.cli(&args, b"");
+        assert!(result.stdout.is_empty());
+    }
+    let output = vault.cli(
+        &["inject", "-i", "-", "--stdout"],
+        b"{{ cred:fixture-api }}",
+    );
+    assert_eq!(output.stdout, b"synthetic-rotated-api-value");
+
+    let audit = vault.cli(
+        &["--format", "json", "log", "--credential", "fixture-api"],
+        b"",
+    );
+    let audit = String::from_utf8(audit.stdout).expect("audit output");
+    assert!(audit.contains("fixture-api"));
+    assert!(!audit.contains("synthetic-rotated-api-value"));
+    vault.cli(&["remove", "fixture-api"], b"");
+    assert!(!vault.command(&["get", "fixture-api"], b"").status.success());
+}
+
+#[test]
+fn owner_tools_use_the_same_vault_as_the_cli() {
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    assert_tools(
+        &vault,
+        false,
+        &[
+            "wispkey_browser_fill_status",
+            "wispkey_delete",
+            "wispkey_generate_login",
+            "wispkey_get_token",
+            "wispkey_issue_cert",
+            "wispkey_list",
+            "wispkey_project_list",
+            "wispkey_proxy_status",
+            "wispkey_request_browser_fill",
+            "wispkey_set",
+            "wispkey_signup_profile_list",
+        ],
+    );
+
+    let status = body(vault.tool(false, "wispkey_proxy_status", json!({}), false));
+    assert_eq!(status["vault"], "initialized");
+    assert_eq!(status["session"], "active");
+
+    vault.cli(&["project", "create", "fixture-project"], b"");
+    let projects = body(vault.tool(false, "wispkey_project_list", json!({}), false));
+    assert_eq!(projects["active_project"], "default");
+    assert!(
+        projects["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "fixture-project")
+    );
+
+    let credential = json!({"name":"fixture-api","value":SECRET,"type":"bearer_token","hosts":"api.example.test"});
+    let created = body(vault.tool(false, "wispkey_set", credential.clone(), false));
+    assert_eq!(created["action"], "created");
+    let token = created["wisp_token"].as_str().expect("wisp token");
+    assert!(token.starts_with("wk_"));
+    assert!(
+        vault
+            .tool(false, "wispkey_set", credential, true)
+            .contains("already exists")
+    );
+    assert!(
+        vault
+            .tool(
+                false,
+                "wispkey_get_token",
+                json!({"name":"fixture-api"}),
+                false
+            )
+            .contains(token)
+    );
+    let listed = body(vault.tool(false, "wispkey_list", json!({}), false));
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["credentials"][0]["name"], "fixture-api");
+    assert!(!listed.to_string().contains(token));
+    let other_project = body(vault.tool(
+        false,
+        "wispkey_list",
+        json!({"project":"fixture-project"}),
+        false,
+    ));
+    assert_eq!(other_project["count"], 0);
+
+    let deleted = body(vault.tool(
+        false,
+        "wispkey_delete",
+        json!({"name":"fixture-api"}),
+        false,
+    ));
+    assert_eq!(deleted["action"], "deleted");
+    for name in ["wispkey_get_token", "wispkey_delete"] {
+        assert!(
+            vault
+                .tool(false, name, json!({"name":"fixture-api"}), true)
+                .contains("not found")
+        );
+    }
+    let inventory = vault.cli(&["--format", "json", "list"], b"");
+    assert!(
+        serde_json::from_slice::<Value>(&inventory.stdout).unwrap()["credentials"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    vault.cli(&["lock"], b"");
+    let locked = body(vault.tool(false, "wispkey_proxy_status", json!({}), false));
+    assert_eq!(locked["session"], "locked");
+    let locked_inventory = body(vault.tool(false, "wispkey_list", json!({}), false));
+    assert_eq!(locked_inventory["vault_state"], "locked");
+    assert!(
+        vault
+            .tool(false, "wispkey_project_list", json!({}), true)
+            .contains("locked")
+    );
+    vault.cli(&["unlock"], b"");
+    assert_eq!(
+        body(vault.tool(false, "wispkey_proxy_status", json!({}), false))["session"],
+        "active"
+    );
+}
+
+#[test]
+fn owner_browser_tools_queue_the_login_and_return_metadata() {
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    vault.cli(
+        &[
+            "signup-profile",
+            "create",
+            "fixture-profile",
+            "--project",
+            "default",
+            "--partition",
+            "personal",
+            "--identity-file",
+            "-",
+        ],
+        json!({"email":IDENTITY,"username":null})
+            .to_string()
+            .as_bytes(),
+    );
+    assert!(
+        vault
+            .tool(false, "wispkey_signup_profile_list", json!({}), true)
+            .contains("explicit project")
+    );
+    let profiles = body(vault.tool(
+        false,
+        "wispkey_signup_profile_list",
+        json!({"project":"default","partition":"personal"}),
+        false,
+    ));
+    let profile = &profiles["profiles"][0];
+    assert_eq!(profile["name"], "fixture-profile");
+
+    let mut args = json!({"name":"fixture-login","url":ORIGIN,"project":"default","partition":"personal",
+        "profile":profile["id"],"profile_revision":"invalid"});
+    vault.tool(false, "wispkey_generate_login", args.clone(), true);
+    args["profile_revision"] = profile["revision"].clone();
+    let login = body(vault.tool(false, "wispkey_generate_login", args, false));
+    assert_eq!(login["action"], "created");
+    assert_eq!(login["origin"], ORIGIN);
+    assert!(login.get("password").is_none());
+
+    let mut request = json!({"name":"fixture-login","origin":"https://other.example.test",
+        "requester":"fixture-agent","reason":"test that approval is required"});
+    vault.tool(false, "wispkey_request_browser_fill", request.clone(), true);
+    request["origin"] = json!(ORIGIN);
+    let queued = body(vault.tool(false, "wispkey_request_browser_fill", request, false));
+    let request_id = queued["request_id"].as_str().expect("request ID");
+    let status = body(vault.tool(
+        false,
+        "wispkey_browser_fill_status",
+        json!({"request_id":request_id}),
+        false,
+    ));
+    assert_eq!(status["request_id"], request_id);
+    assert_eq!(status["status"], "pending");
+    vault.tool(
+        false,
+        "wispkey_browser_fill_status",
+        json!({"request_id":"invalid"}),
+        true,
+    );
+    assert!(
+        vault
+            .tool(
+                false,
+                "wispkey_get_token",
+                json!({"name":"fixture-login"}),
+                true
+            )
+            .contains("approved local fill")
+    );
+}
+
+#[test]
+fn owner_certificate_tool_signs_with_the_vault_ca() {
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    let ca_key = KeyPair::generate().expect("fixture CA key");
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let ca = params.self_signed(&ca_key).expect("fixture CA certificate");
+    let ca_pem = ca_key.serialize_pem();
+    let combined = format!("{}\n{}", ca.pem(), ca_pem);
+    vault.cli(
+        &[
+            "add",
+            "fixture-ca",
+            "--type",
+            "api_key",
+            "--value-file",
+            "-",
+        ],
+        combined.as_bytes(),
+    );
+    let result = vault.tool(false, "wispkey_issue_cert",
+        json!({"ca_credential":"fixture-ca","common_name":"leaf.example.test","san":["leaf.example.test"]}), false);
+    assert!(!result.contains(ca_pem.lines().nth(1).expect("key body")));
+    let issued = body(result);
+    assert_eq!(issued["action"], "issued");
+    assert_eq!(issued["san"], json!(["leaf.example.test"]));
+    let (_, pem) =
+        parse_x509_pem(issued["certificate_pem"].as_str().unwrap().as_bytes()).expect("leaf PEM");
+    let (_, leaf) = parse_x509_certificate(&pem.contents).expect("leaf certificate");
+    let (_, issuer) = parse_x509_certificate(ca.der()).expect("CA certificate");
+    leaf.verify_signature(Some(issuer.public_key()))
+        .expect("leaf signed by stored CA");
+    vault.tool(
+        false,
+        "wispkey_issue_cert",
+        json!({"ca_credential":"missing","common_name":"leaf.example.test"}),
+        true,
+    );
+}
+
+#[test]
+fn relay_tools_require_a_paired_requester_and_never_use_a_local_vault() {
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    vault.cli(
+        &[
+            "add",
+            "fixture-api",
+            "--type",
+            "api_key",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    assert_tools(
+        &vault,
+        true,
+        &[
+            "wispkey_relay_http_request",
+            "wispkey_relay_list",
+            "wispkey_relay_operation_request",
+        ],
+    );
+    let missing = body(vault.tool(true, "wispkey_relay_list", json!({}), true));
+    assert_eq!(missing["error"], "project_required");
+    let unpaired = body(vault.tool(
+        true,
+        "wispkey_relay_list",
+        json!({"project":"default"}),
+        true,
+    ));
+    assert_eq!(unpaired["error"], "relay_not_signed_in");
+    let no_pairing = body(vault.tool(true, "wispkey_relay_http_request",
+        json!({"project":"default","credential":"fixture-api","url":"https://api.example.test/","method":"GET"}), true));
+    assert_eq!(no_pairing["error"], "relay_not_signed_in");
+    let invalid_method = body(vault.tool(true, "wispkey_relay_http_request",
+        json!({"project":"default","credential":"fixture-api","url":"https://api.example.test/","method":"POST"}), true));
+    assert_eq!(invalid_method["error"], "method_unsupported");
+
+    let no_proxy = body(vault.tool(
+        true,
+        "wispkey_relay_operation_request",
+        json!({"project":"default","credential":"fixture-api","operation":"read-fixture"}),
+        true,
+    ));
+    assert_eq!(no_proxy["error"], "relay_proxy_unavailable");
+    let invalid_operation = body(vault.tool(
+        true,
+        "wispkey_relay_operation_request",
+        json!({"project":"default","credential":"fixture-api","operation":"unsupported operation"}),
+        true,
+    ));
+    assert_eq!(invalid_operation["error"], "operation_invalid");
+    let local = body(vault.tool(
+        true,
+        "wispkey_get_token",
+        json!({"name":"fixture-api"}),
+        true,
+    ));
+    assert_eq!(local["error"], "tool_unavailable_in_relay_mode");
+}
+
+#[test]
+fn proxy_substitutes_only_at_the_loopback_destination() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    vault.cli(
+        &[
+            "add",
+            "loopback",
+            "--ring",
+            "routine",
+            "--hosts",
+            "127.0.0.1",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let metadata: Value = serde_json::from_slice(
+        &vault
+            .cli(
+                &["--format", "json", "get", "loopback", "--show-token"],
+                b"",
+            )
+            .stdout,
+    )
+    .unwrap();
+    let token = metadata["credential"]["wisp_token"].as_str().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = upstream.local_addr().unwrap();
+    let _proxy = common::ChildGuard(
+        vault
+            .process()
+            .args(["serve", "--random-port"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let port = loop {
+        if let Ok(bytes) = std::fs::read(vault.directory.path().join("vault/proxy.json"))
+            && let Ok(info) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(port) = info["port"].as_u64()
+        {
+            break u16::try_from(port).unwrap();
+        }
+        assert!(Instant::now() < deadline, "proxy startup timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(client,"GET http://{address}/ HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let mut peer = loop {
+        match upstream.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            Err(error) => panic!("no upstream request: {error}"),
+        }
+    };
+    peer.set_nonblocking(false).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut saw_value = false;
+    for line in BufReader::new(&peer).lines() {
+        let line = line.unwrap();
+        if line.is_empty() {
+            break;
+        }
+        saw_value |= line.eq_ignore_ascii_case(&format!("Authorization: Bearer {SECRET}"));
+        assert!(!line.contains(token));
+    }
+    assert!(saw_value);
+    peer.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    drop(peer);
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 204") && !response.contains(SECRET));
+}

@@ -64,7 +64,8 @@ jobs:
                   print('The prerequisite check finished and released its worker.')
                   break
               if state in {'success', 'failure', 'error'}:
-                  raise SystemExit('The prerequisite check did not confirm cleanup.')
+                  raise SystemExit(f'{context} on {source} did not confirm cleanup ({state}). '
+                                   'No dependent job was submitted. Check the native Jenkins status.')
               time.sleep(15)
           else:
               raise SystemExit('Timed out waiting for the prerequisite check.')

@@ -266,7 +266,7 @@ impl Vault {
             "UPDATE vault_meta SET value = ?1 WHERE key = 'password_hash' AND value = ?2",
             params![new_hash, stored_hash],
         )?)?;
-        crate::audit::try_log_event(
+        crate::core::audit::try_log_event(
             &self.db,
             "MasterPasswordChanged",
             None,

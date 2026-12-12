@@ -37,7 +37,7 @@ source and this workflow identity. A version string or BUILD.json alone is not
 authenticated provenance. Verification needs the matching source checkout:
 
 ```sh
-python3 -B scripts/macos_staging_artifact.py verify \
+python3 -B packaging/browser/macos_staging_artifact.py verify \
   --directory /private/staging-download --commit FULL_REVIEWED_COMMIT
 ```
 

@@ -600,6 +600,38 @@ impl Vault {
         if recorded.as_deref() != Some(outcome.as_str()) {
             return Err(rejected("relay decision unavailable"));
         }
+        self.seal_result_payload(opened, outcome, body, device)
+    }
+
+    pub(super) fn seal_reference_result(
+        &self,
+        opened: &OpenedRelayRequest,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<String> {
+        let device = self.relay_device_secret()?;
+        if !opened.request.is_references()
+            || opened.context.expires_at_ms <= now_ms
+            || self.relay_active_pairing(opened)?.is_none_or(|p| {
+                self.resolve_project_id(&opened.request.project)
+                    .ok()
+                    .as_ref()
+                    != Some(&p.project_id)
+            })
+        {
+            return Err(rejected("reference request unavailable"));
+        }
+        self.seal_result_payload(opened, RelayOutcome::Allowed, Some(bytes), device)
+    }
+
+    fn seal_result_payload(
+        &self,
+        opened: &OpenedRelayRequest,
+        outcome: RelayOutcome,
+        body: Option<&[u8]>,
+        device: super::device::DeviceSecret,
+    ) -> Result<String> {
+        let context = &opened.context;
         let payload = ResultPayload {
             v: PAYLOAD_VERSION,
             account: context.account.clone(),
