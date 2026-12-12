@@ -1509,7 +1509,7 @@ fn stage_delivered(
         return Staging::Complete(failure(Outcome::Failed));
     }
     if opened.request().is_references() {
-        let Ok(sealed) = vault.relay_references(&opened, now) else {
+        let Ok(sealed) = vault.relay_references(&opened, now, operation_relay::references) else {
             return Staging::Complete(failure(Outcome::Failed));
         };
         let Ok(bytes) = URL_SAFE_NO_PAD.decode(sealed) else {

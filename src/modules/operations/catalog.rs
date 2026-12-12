@@ -1,6 +1,7 @@
 //! Strict, secret-free configuration preflight for the first cross-node operation slice.
 //! Parsing does not authenticate a requester or contact a destination.
 
+use crate::core::relay::valid_operation_id as valid_slug;
 use std::collections::HashSet;
 use std::net::IpAddr;
 
@@ -274,17 +275,6 @@ fn valid_relay_key(value: &str) -> bool {
     URL_SAFE_NO_PAD
         .decode(value)
         .is_ok_and(|key| key.len() == 32 && URL_SAFE_NO_PAD.encode(key) == value)
-}
-
-pub(crate) fn valid_slug(value: &str) -> bool {
-    value.len() <= 64
-        && value
-            .bytes()
-            .next()
-            .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 fn canonical_uuid(value: &str) -> bool {

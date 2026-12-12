@@ -40,14 +40,26 @@ pub(crate) fn references(
 
 pub(crate) struct ApprovedTarget {
     revision: ring::digest::Digest,
-    pub(crate) ssh: catalog::SshTarget,
-    pub(crate) credential_id: String,
+    ssh: catalog::SshTarget,
+    credential_id: String,
     target_id: String,
     expires_at: DateTime<Utc>,
-    pub(crate) max_grant_seconds: u32,
+    max_grant_seconds: u32,
     approved_until: Option<DateTime<Utc>>,
     runtime: Duration,
     connect_timeout: Duration,
+}
+
+impl crate::core::relay::RelaySshTarget for ApprovedTarget {
+    fn address(&self) -> std::net::IpAddr {
+        self.ssh.address
+    }
+    fn max_grant_seconds(&self) -> u32 {
+        self.max_grant_seconds
+    }
+    fn credential_id(&self) -> &str {
+        &self.credential_id
+    }
 }
 
 impl ApprovedTarget {

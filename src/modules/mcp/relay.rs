@@ -169,7 +169,7 @@ fn argument_fields<'a>(
 fn parse_operation_arguments(arguments: &Value) -> Result<RelayOperationInput, &'static str> {
     let fields = argument_fields(arguments, &OPERATION_KEYS)?;
     let operation = text_field(fields, "operation", 64)?;
-    if !crate::operations::valid_operation_id(&operation) {
+    if !crate::core::relay::valid_operation_id(&operation) {
         return Err("operation_invalid");
     }
     Ok(RelayOperationInput {

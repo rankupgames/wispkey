@@ -35,8 +35,7 @@ impl References {
             && data.credentials.iter().all(|name| valid_text(name, 128))
             && data.credentials.windows(2).all(|pair| pair[0] < pair[1])
             && data.operations.iter().all(|entry| {
-                valid_text(&entry.credential, 128)
-                    && crate::operations::valid_operation_id(&entry.operation)
+                valid_text(&entry.credential, 128) && super::valid_operation_id(&entry.operation)
             }))
         .then_some(data)
     }
@@ -68,6 +67,12 @@ impl Vault {
         &self,
         opened: &OpenedRelayRequest,
         now: DateTime<Utc>,
+        load_operations: impl FnOnce(
+            &str,
+            &str,
+            DateTime<Utc>,
+        )
+            -> std::result::Result<Vec<(String, String)>, &'static str>,
     ) -> Result<String> {
         let request = opened.request();
         let pairing = self
@@ -83,7 +88,7 @@ impl Vault {
             credentials: vec![],
             operations: vec![],
         };
-        let operations = crate::operations::relay::references(
+        let operations = load_operations(
             &pairing.project_id,
             &opened.context().requester_signing_key,
             now,

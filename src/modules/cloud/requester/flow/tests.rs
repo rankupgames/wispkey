@@ -690,7 +690,13 @@ async fn references_require_live_confirmation_after_restart_and_revocation() {
         let receipt = flow.submit(&request, LIFETIME).await.unwrap();
         let opened = open_for_delivery(&vault, &flow, &receipt);
         assert_eq!(opened.request().target == "full", step == 0 || step == 3);
-        let sealed = vault.relay_references(&opened, chrono::Utc::now()).unwrap();
+        let sealed = vault
+            .relay_references(
+                &opened,
+                chrono::Utc::now(),
+                crate::operations::relay::references,
+            )
+            .unwrap();
         let bytes = URL_SAFE_NO_PAD.decode(sealed).unwrap();
         {
             let mut rows = flow.transport.rows();
@@ -722,7 +728,8 @@ async fn references_require_live_confirmation_after_restart_and_revocation() {
         vault
             .relay_references(
                 &open_for_delivery(&vault, &first, &foreign),
-                chrono::Utc::now()
+                chrono::Utc::now(),
+                |_, _, _| panic!("foreign project reached catalog")
             )
             .is_err()
     );
@@ -730,7 +737,13 @@ async fn references_require_live_confirmation_after_restart_and_revocation() {
     let revoked = first.submit(&request, LIFETIME).await.unwrap();
     let opened = open_for_delivery(&vault, &first, &revoked);
     assert_ne!(opened.request().target, "full");
-    assert!(vault.relay_references(&opened, chrono::Utc::now()).is_err());
+    assert!(
+        vault
+            .relay_references(&opened, chrono::Utc::now(), |_, _, _| panic!(
+                "revoked pairing reached catalog"
+            ))
+            .is_err()
+    );
     assert!(matches!(
         first.poll(&revoked).await.unwrap(),
         RequesterPoll::Waiting
