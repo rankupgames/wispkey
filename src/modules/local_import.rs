@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::core::local_import::ImportWrite;
 use crate::core::{Credential, Vault, VaultError};
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
@@ -209,14 +210,6 @@ struct Plan {
 #[derive(Default)]
 pub struct ImportSession {
     plans: HashMap<String, Plan>,
-}
-
-pub(crate) struct ImportWrite<'a> {
-    pub name: &'a str,
-    pub value: &'a str,
-    pub environment: &'a str,
-    pub hosts: &'a str,
-    pub replace: bool,
 }
 
 impl ImportSession {

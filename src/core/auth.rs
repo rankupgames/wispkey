@@ -257,7 +257,7 @@ impl Vault {
         metadata.validate()?;
         self.validate_auth_credential(&credential, &metadata)?;
         self.write_auth_metadata(&credential.id, &metadata)?;
-        crate::audit::try_log_event(
+        crate::core::audit::try_log_event(
             &self.db,
             "AuthRegistered",
             Some(name),
@@ -285,7 +285,7 @@ impl Vault {
             metadata.revoked_at = Some(Utc::now());
             metadata.revision = Uuid::new_v4().to_string();
             self.write_auth_metadata(&credential.id, &metadata)?;
-            crate::audit::try_log_event(
+            crate::core::audit::try_log_event(
                 &self.db,
                 "AuthRevoked",
                 Some(name),
@@ -478,7 +478,7 @@ impl Vault {
         self.ensure_unlocked()?;
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         self.store_auth_bundle(bundle, false)?;
-        crate::audit::try_log_event(
+        crate::core::audit::try_log_event(
             &self.db,
             "AuthBundleSet",
             None,

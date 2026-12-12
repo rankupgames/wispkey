@@ -20,13 +20,14 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub mod access_ring;
+pub(crate) mod audit;
 pub mod auth;
 pub(crate) mod cloud_sync;
 mod crypto;
 pub(crate) use crypto::CloudRelaySealKey;
 mod existing_login;
 mod instances;
-mod local_import;
+pub(crate) mod local_import;
 pub(crate) mod operation_grants;
 mod operation_session;
 mod password_rotation;
@@ -51,6 +52,7 @@ pub mod signup;
 mod templates;
 #[cfg(test)]
 mod tests;
+pub(crate) mod webhook;
 pub(crate) mod webhook_signing;
 
 pub use instances::{
@@ -569,12 +571,12 @@ impl Vault {
                 "website login username must not be empty".into(),
             ));
         }
-        let mut policy = crate::random::PasswordPolicy::default_strong();
+        let mut policy = crate::core::random::PasswordPolicy::default_strong();
         if let Some(length) = request.length {
             policy.length = length;
         }
         policy.symbols = request.symbols;
-        let password = crate::random::generate_password(&policy)?;
+        let password = crate::core::random::generate_password(&policy)?;
         let payload = WebsiteLoginPayload {
             username: request.username.to_string(),
             password,
@@ -1381,7 +1383,7 @@ impl Vault {
         let slug = slug.trim_matches('_');
 
         loop {
-            let random_part = crate::random::alphanumeric(8, true)?;
+            let random_part = crate::core::random::alphanumeric(8, true)?;
             let token = format!("wk_{}_{}", slug, random_part);
 
             let exists: bool = self.db.query_row(

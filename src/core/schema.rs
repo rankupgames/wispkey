@@ -6,7 +6,7 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-use crate::secure_files;
+use crate::core::secure_files;
 
 use super::access_ring::insert_access_ring_policy;
 use super::rows::table_has_column;
@@ -113,7 +113,7 @@ impl Vault {
         insert_access_ring_policy(&db)?;
         // A newly created audit table contains no legacy tokens. Initialize its
         // marker now so concurrent first opens do not both need to write it.
-        crate::audit::redact_legacy_audit_tokens(&db)?;
+        crate::core::audit::redact_legacy_audit_tokens(&db)?;
 
         let now = Utc::now().to_rfc3339();
         db.execute(
@@ -181,7 +181,7 @@ impl Vault {
         // Most opens need no schema writes or repeated version probes. Read
         // errors (including SQLITE_BUSY) must never select an older migration.
         if version == CURRENT_SCHEMA_VERSION {
-            crate::audit::redact_legacy_audit_tokens(db)?;
+            crate::core::audit::redact_legacy_audit_tokens(db)?;
             return Ok(());
         }
 
@@ -647,7 +647,7 @@ impl Vault {
         // Older releases stored reusable capability tokens in audit rows. Remove
         // them on every open so databases do not retain credentials in history.
         if table_has_column(db, "audit_log", "wisp_token")? {
-            crate::audit::redact_legacy_audit_tokens(db)?;
+            crate::core::audit::redact_legacy_audit_tokens(db)?;
         }
 
         Ok(())

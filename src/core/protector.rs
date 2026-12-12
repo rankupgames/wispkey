@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 
-use crate::secure_files;
+use crate::core::secure_files;
 
 use super::session_store::{is_timeout_expired, session_store, validate_timeout_minutes};
 use super::{Result, Vault, VaultError};

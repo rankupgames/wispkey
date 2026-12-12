@@ -110,7 +110,7 @@ impl PreparedValueUpdate<'_> {
                 "credential changed while reading input; retry replacement",
             ));
         }
-        crate::audit::try_log_event(
+        crate::core::audit::try_log_event(
             &vault.db,
             "CredentialValueReplaced",
             Some(&self.credential.name),
