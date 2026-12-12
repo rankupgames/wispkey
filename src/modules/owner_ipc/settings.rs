@@ -4,8 +4,8 @@ use super::{
     protocol::{error_body, vault_error},
     relay,
 };
-use crate::cloud;
 use crate::cloud::relay::OwnerPresence;
+use crate::cloud::{self, CloudClient, CloudConfig};
 use crate::core::{Vault, desktop::DesktopPreferences};
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -13,11 +13,120 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use {crate::core::VaultError, std::path::PathBuf};
 
+enum SyncAction {
+    Idle,
+    SigningIn(Option<tokio::sync::oneshot::Sender<()>>),
+    SigningOut,
+    Failed(&'static str),
+    RevocationUnconfirmed,
+}
+
+static SYNC_ACTION: Mutex<SyncAction> = Mutex::new(SyncAction::Idle);
+
+fn sync_state(config: &CloudConfig) -> &'static str {
+    if config.has_active_session() {
+        "signed_in"
+    } else if config
+        .oauth_session
+        .as_ref()
+        .is_some_and(|s| s.expires_at <= chrono::Utc::now().timestamp())
+    {
+        "expired"
+    } else if config.clerk_session_token.is_some() || config.oauth_session.is_some() {
+        "invalid"
+    } else {
+        "signed_out"
+    }
+}
+
+fn sync_status() -> Value {
+    let Ok(mut action) = SYNC_ACTION.lock() else {
+        return json!({"state":"unavailable"});
+    };
+    let Ok(config) = cloud::load_config() else {
+        return json!({"state":"unavailable"});
+    };
+    let state = sync_state(&config);
+    match *action {
+        SyncAction::SigningIn(_) => json!({"state":"signing_in"}),
+        SyncAction::SigningOut => json!({"state":"signing_out"}),
+        SyncAction::Failed(previous) if previous == state => {
+            json!({"state":state,"error":"failed"})
+        }
+        SyncAction::RevocationUnconfirmed if state == "signed_out" => {
+            json!({"state":state,"error":"revocation_unconfirmed"})
+        }
+        _ => {
+            *action = SyncAction::Idle;
+            json!({"state":state})
+        }
+    }
+}
+
 fn require_unlocked_if_initialized() -> Result<(), Value> {
     if Vault::exists() {
         Vault::session_metadata().map_err(vault_error)?;
     }
     Ok(())
+}
+
+pub(super) fn cancel_sign_in() -> Result<Value, Value> {
+    let mut action = SYNC_ACTION
+        .lock()
+        .map_err(|_| error_body("unavailable", "Cloud Sync is unavailable"))?;
+    if let SyncAction::SigningIn(cancel) = &mut *action
+        && let Some(sender) = cancel.take()
+    {
+        let _ = sender.send(());
+        return Ok(json!({"accepted": true}));
+    }
+    Err(error_body("stale", "No Cloud Sync sign-in is pending"))
+}
+
+/// Only the explicit tray action opens a browser. Keep tokens, URLs and errors
+/// out of IPC and leave the separate owner inbox running during the callback.
+pub(super) fn change_session(sign_in: bool) -> Result<Value, Value> {
+    require_unlocked_if_initialized()?;
+    let unavailable = || error_body("unavailable", "Cloud Sync is unavailable");
+    let mut action = SYNC_ACTION.lock().map_err(|_| unavailable())?;
+    if matches!(*action, SyncAction::SigningIn(_) | SyncAction::SigningOut) {
+        return Err(error_body("busy", "Cloud Sync sign-in is changing"));
+    }
+    let config = cloud::load_config().map_err(|_| unavailable())?;
+    if config.has_active_session() == sign_in {
+        return Err(error_body("stale", "Cloud Sync status changed"));
+    }
+    let previous = sync_state(&config);
+    let pending = if sign_in {
+        let (sender, cancelled) = tokio::sync::oneshot::channel();
+        *action = SyncAction::SigningIn(Some(sender));
+        Some(cancelled)
+    } else {
+        *action = SyncAction::SigningOut;
+        None
+    };
+    tokio::spawn(async move {
+        let mut client = CloudClient::new(config);
+        let result = if let Some(cancelled) = pending {
+            tokio::select! {
+                biased;
+                _ = cancelled => Ok(SyncAction::Idle),
+                result = client.tray_login() => result.map(|_| SyncAction::Idle),
+            }
+        } else {
+            client.logout().await.map(|report| {
+                if report.remote_revocation == "revoked" {
+                    SyncAction::Idle
+                } else {
+                    SyncAction::RevocationUnconfirmed
+                }
+            })
+        };
+        if let Ok(mut action) = SYNC_ACTION.lock() {
+            *action = result.unwrap_or(SyncAction::Failed(previous));
+        }
+    });
+    Ok(json!({"accepted":true}))
 }
 
 fn has_owner_key() -> Result<bool, Value> {
@@ -108,6 +217,7 @@ pub(super) fn get_settings_response(check_owner: bool) -> Result<Value, Value> {
         "platform":std::env::consts::OS,
         "start_at_login":prefs.start_at_login,
         "start_at_login_supported":cfg!(target_os="linux"),
+        "cloud_sync":sync_status(),
         "relay":routing(&prefs, check_owner).unwrap_or_else(|_| json!({"role":"unavailable"})),
     }))
 }
@@ -218,7 +328,17 @@ mod tests {
         let read = || get_settings_response(false).unwrap();
         let switch = |enabled: bool| set_settings_response(&json!({"relay_enabled":enabled}));
         assert_eq!(read()["relay"]["role"], "unpaired");
+        assert_eq!(read()["cloud_sync"]["state"], "signed_out");
         assert_eq!(switch(true).unwrap_err()["code"], "unpaired");
+        assert!(change_session(false).is_err());
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        *SYNC_ACTION.lock().unwrap() = SyncAction::SigningIn(Some(cancel));
+        assert_eq!(read()["cloud_sync"]["state"], "signing_in");
+        assert_eq!(change_session(true).unwrap_err()["code"], "busy");
+        assert_eq!(cancel_sign_in().unwrap()["accepted"], true);
+        cancelled.try_recv().unwrap();
+        assert_eq!(cancel_sign_in().unwrap_err()["code"], "stale");
+        *SYNC_ACTION.lock().unwrap() = SyncAction::Idle;
         let dir = Vault::vault_dir();
         secure_files::write_private(&dir.join("tray.json"), br#"{"start_at_login":true}"#).unwrap();
         let path = dir.join("cloud-relay-enrollment.json");
@@ -263,5 +383,9 @@ mod tests {
         assert!(cloud::clear_enrollment().unwrap());
         assert_eq!(read()["relay"]["role"], "owner_setup");
         assert_eq!(switch(false).unwrap_err()["code"], "unpaired");
+        *SYNC_ACTION.lock().unwrap() = SyncAction::Failed("expired");
+        assert!(read()["cloud_sync"].get("error").is_none());
+        secure_files::write_private(&cloud::config_path(), b"{").unwrap();
+        assert_eq!(read()["cloud_sync"]["state"], "unavailable");
     }
 }

@@ -297,6 +297,9 @@ fn owner_method_allowed(method: &str) -> bool {
             | "import_review"
             | "import_commit"
             | "import_cancel"
+            | "cloud_sync_sign_in"
+            | "cloud_sync_sign_out"
+            | "cloud_sync_cancel"
             | "get_settings"
             | "set_settings"
             | "change_master_password"
@@ -378,6 +381,13 @@ mod tests {
         assert!(!owner_method_allowed("get_token"));
         assert!(!owner_method_allowed("shutdown"));
         assert!(!owner_method_allowed("cloud_login"));
+        for method in [
+            "cloud_sync_sign_in",
+            "cloud_sync_sign_out",
+            "cloud_sync_cancel",
+        ] {
+            assert!(owner_method_allowed(method));
+        }
         assert!(owner_method_allowed("import_commit"));
         assert!(owner_method_allowed("change_master_password"));
         assert!(owner_method_allowed("relay_decide_approval"));
