@@ -1,5 +1,6 @@
 //! Owner-controlled catalogs and authenticated, one-use cross-node operations.
 mod catalog;
+mod credential_set;
 pub(crate) mod environment;
 pub(crate) mod helper;
 mod identity;

@@ -35,7 +35,7 @@ Bind a Git repository with `wispkey env bind --project P --environment developme
 
 Use an identity-required listener and enroll each worker with the credentials it needs. Protect enrollment output as a secret. For cross-machine TCP, use authenticated encrypted transport. Bootstrap enrollment can limit scope, lifetime, and use count. Rotate instance secrets with a bounded rollout window. [Multi-instance deployment](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/multi-instance-deployment.md)
 
-One-use operations require an owner-reviewed catalog, a finite session, and a fresh grant for the exact request. The supported operation kinds in source cover a fixed SSH helper, a Kubernetes Secret adapter, and a scoped PostgreSQL password change. Check the destination before approval and reconcile an uncertain post-dispatch outcome before retrying. [Runtime and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-runtime.md) · [Catalog preflight](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-preflight.md) · [PostgreSQL issuer](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/postgres-issuer.md)
+One-use operations require an owner-reviewed catalog, a finite session, and a fresh grant for the exact request. The supported operation kinds in source cover a fixed SSH helper, a fixed SSH helper with a credential set, a Kubernetes Secret adapter, and a scoped PostgreSQL password change. Check the destination before approval and reconcile an uncertain post-dispatch outcome before retrying. [Runtime and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-runtime.md) · [Catalog preflight](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-preflight.md) · [PostgreSQL issuer](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/postgres-issuer.md)
 
 Webhook verification uses a noncritical credential in the owner vault. The calling receiver owns delivery deduplication. [Webhook verification](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/webhook-verification.md)
 
@@ -77,5 +77,40 @@ Sign-in renewal uses a token encrypted with the owner's vault key. Older sign-in
 For a headless requester, use `wispkey cloud relay invite --project PROJECT --output INVITE` on the signed-in, unlocked owner. Deliver the private invite file through your trusted provisioning channel to the requester. The requester runs `wispkey cloud relay enroll --invite-file INVITE --label DEVICE`. Compare the code printed by the requester with the code in the owner tray, then approve there. The requester keeps its own private key and can start the relay proxy without a browser. An invite lasts ten minutes and admits one pairing. An approved device grant lasts seven days. Use `wispkey cloud relay revoke-enrollment --invite-file INVITE` on the owner to revoke it. The requester can clear its saved enrollment with `wispkey cloud relay logout`.
 
 For a named SSH helper operation, run `wispkey serve --relay` on the requester. The relay MCP tool `wispkey_relay_operation_request` uses that loopback proxy and returns only the request ID and outcome. The owner adds an `ssh-helper` entry to the private version 2 operation catalog with `requester_principal = "relay:<requester signing public key>"`. The catalog binds the operation ID, project ID, noncritical API-key ID and pinned SSH helper. Approve each request once in the owner tray. Only the fixed destination process receives the credential on stdin.
+
+Use an `ssh-credential-set` entry when one fixed process needs two bearer tokens and one basic login. Only a relay requester can use this kind. The first binding must be the operation's `credential_id`, and the requester names that credential. One tray approval covers the complete set and names each credential. WispKey checks every credential again at release and sends all three or none. Credentials must be noncritical and have no auth registry entry. As with `ssh-helper`, credential host limits do not apply to the SSH destination.
+
+```toml
+[operation.credential_set]
+helper_config_sha256 = "<sha256sum of the installed helper.toml>"
+[[operation.credential_set.binding]]
+name = "build-login"
+type = "basic_auth"
+credential_id = "<credential ID>"
+# Add two more bindings with type = "bearer_token".
+```
+
+The destination `helper.toml` uses version 2. It fixes the program, its arguments, its stdin and one environment variable for each credential:
+
+```toml
+version = 2
+program = "/usr/local/libexec/dispatch"
+args = ["dispatch"]
+
+[credential_set]
+operation = "<operation ID>"
+stdin_file = "/etc/wispkey/request.json"
+pinned_file = [
+  { path = "/usr/local/libexec/dispatch", sha256 = "<sha256>" },
+  { path = "/etc/wispkey/request.json", sha256 = "<sha256>" },
+]
+binding = [
+  { name = "build-login", type = "basic_auth", env = "BUILD_AUTH" },
+  { name = "read-token", type = "bearer_token", env = "READ_TOKEN" },
+  { name = "source-token", type = "bearer_token", env = "SOURCE_TOKEN" },
+]
+```
+
+Keep the bindings in the same order in both files. Pin the program, the stdin file and each absolute path in `args`. The same owner and permission rules apply to every pinned file as to `program`. The owner releases nothing until the helper proves the pinned configuration digest, and the helper stops if a pinned file changed. After an approved change to `helper.toml`, update `helper_config_sha256`. Pins do not cover other files that the program loads, so also pin a script's local modules. The child starts with only these variables, in `/` on Unix. Other processes of the same account or an administrator can read a process environment on the destination. Update the helper before you add this kind. An older helper or owner refuses it.
 
 On Windows, install the helper, fixed consumer, `helper.toml` and an empty `attempts.db` in the same private directory. Configure the existing SSH identity to force the helper. Use a drive-qualified path with forward slashes for `program` and `helper_path`. The helper keeps its child processes running only when startup succeeds.
