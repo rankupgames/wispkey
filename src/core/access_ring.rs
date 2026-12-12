@@ -248,7 +248,7 @@ impl Vault {
         project: &str,
     ) -> Result<()> {
         let detail = format!("{previous}->{next}");
-        crate::audit::try_log_event(
+        crate::core::audit::try_log_event(
             &self.db,
             "AccessRingChanged",
             Some(name),

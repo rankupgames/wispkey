@@ -5,7 +5,7 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 
 use super::{CredentialType, LIFECYCLE_ARCHIVED, Vault, WebsiteLoginPayload, parse_https_origin};
-use crate::audit;
+use crate::core::audit;
 
 const TTL_SECONDS: i64 = 300;
 const MAX_PENDING: i64 = 32;

@@ -45,7 +45,7 @@ Start owner IPC with `wispkey tray`. Use the native tray for credential entry, l
 
 Use `wispkey login generate` for a new login, or owner-only `login add-existing` and `login update-existing` for an account with a known password. Encrypted signup profiles supply reusable identity details when generating credentials. [Store an existing login](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/existing-website-login.md) · [Signup profiles](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/signup-profiles.md)
 
-The [browser handoff preview](browser-extension/browser-handoff.md) binds a one-use fill to the approved HTTPS origin. The owner verifies with Windows Hello or macOS Touch ID in a separate browser profile and submits the form manually.
+The [browser handoff preview](extensions/browser-extension/browser-handoff.md) binds a one-use fill to the approved HTTPS origin. The owner verifies with Windows Hello or macOS Touch ID in a separate browser profile and submits the form manually.
 
 ## Cloud sign-in and encrypted sync
 
@@ -58,11 +58,13 @@ The default build provides manual sync. `experimental-sync` enables a bounded fo
 Use `wispkey mcp serve` on the vault owner device for local vault and proxy tools. Use `wispkey mcp serve --relay` on a paired Cloud requester, including Windows and WSL. `Session: locked` describes the requester's local vault only.
 
 1. Run `wispkey cloud relay status` with the `WISPKEY_VAULT_PATH` configured for the relay MCP server. Check requester identity and saved enrollment. Headless enrollment can work with relay sign-in inactive.
-2. Confirm active project pairing and the exact capability with the owner. Check the credential and allowed HTTPS method and destination, or the named operation and its bindings. Local status and the MCP tool list cannot prove that the owner allows a specific request.
+2. Call `wispkey_relay_list` for the paired project. Omit `project` for a saved enrollment. Check the credential and allowed HTTPS method and destination, or the named operation and its bindings. Local status and the MCP tool list cannot prove that the owner allows a specific request.
 3. For a named operation, run `wispkey proxy status` on the requester. Check that the proxy is running in `relay` mode.
 4. Submit the supported request. When policy requires approval, ask the owner to approve that request in the tray.
 
-If the tool returns `relay_owner_session_expired`, sign in to Cloud Relay from the owner tray. If it returns `relay_owner_unavailable`, check whether the owner tray is signed out or offline. Cloud did not queue a request in either case. If the tool returns `relay_unconfirmed`, check the owner tray or destination before retrying. When neither confirms the request, check the Cloud relay transport.
+The enrolled relay MCP server refreshes references at startup and every three minutes after each result. Each lookup checks the owner immediately. Only a signed, encrypted reply is cached. A cache hit requires the owner to confirm the current inventory. New values take effect on the next use without a sync command. The catalog lists HTTPS credential names and requester-bound SSH operations. It grants no access. Both devices need 0.8.8 for discovery.
+
+If the tool returns `relay_owner_locked`, unlock the vault in the owner tray. If the tool returns `relay_owner_session_expired`, sign in to Cloud Relay from the owner tray. If it returns `relay_owner_unavailable`, check whether the owner tray is signed out or offline. Cloud did not queue a request in either case. If the tool returns `relay_unconfirmed`, check the owner tray or destination before retrying. When neither confirms the request, check the Cloud relay transport.
 
 `wispkey_relay_http_request` sends an HTTPS `GET` or `HEAD` and returns a request ID, outcome, and HTTP status. The owner checks the active pairing, credential revision, destination, and required approval each time. To read a native Jenkins console, use an approved owner-side route unless a scoped response-body capability is available. An HTTP 200 from the relay confirms the status only. [Requester setup](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-login.md#remote-requester)
 

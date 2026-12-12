@@ -1,5 +1,5 @@
 //! Owner relay core: owner device keys, sealed request/result envelopes and
-//! vault-local approval records. Transport and sign-in live in `src/cloud`.
+//! vault-local approval records. Transport and sign-in live in `src/modules/cloud`.
 //!
 //! The relay tables are created on first relay use with `IF NOT EXISTS`, so
 //! the vault schema version does not change and older clients ignore them.
@@ -12,11 +12,24 @@ use rusqlite::Connection;
 
 use super::{Result, VaultError};
 
+pub(crate) fn valid_operation_id(value: &str) -> bool {
+    value.len() <= 64
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
 mod approval;
 mod device;
 mod envelope;
 mod execute;
 mod pairing;
+mod references;
+pub(crate) use references::{References, reference_revision};
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -30,8 +43,8 @@ pub use envelope::{
     MAX_SEALED_REQUEST_BYTES, MAX_SEALED_RESULT_BYTES, OpenedRelayRequest, OpenedRelayResult,
     RelayContext, RelayOutcome, RelayRequest, RequesterKeys,
 };
-pub(crate) use execute::parse_relay_http_target;
 pub use execute::{PreparedRelayHttp, RelayDeliveryLedger, RelayDestination, RelayHttpMethod};
+pub(crate) use execute::{RelaySshTarget, parse_relay_http_target};
 pub(crate) const SSH_OPERATION_ACTION: &str = "operation.ssh-helper";
 pub use pairing::{OpenedRelayPairIntent, RelayPairOutcome, RequesterPairIntent};
 pub use transfer::{OpenedRelayTransferIntent, RelayTransferOffer, RequesterTransferIntent};

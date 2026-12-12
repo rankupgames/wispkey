@@ -1,6 +1,6 @@
 [package]
 name = "wispkey"
-version = "0.8.4"
+version = "0.8.8"
 default-run = "wispkey"
 edition = "2024"
 authors = ["Miguel A. Lopez <miguel@rankupgames.com>"]
@@ -14,7 +14,7 @@ keywords = ["credentials", "security", "ai-agents", "proxy", "mcp"]
 categories = ["authentication", "command-line-utilities"]
 
 [workspace]
-members = [".", "crates/wispkey-tray"]
+members = [".", "extensions/wispkey-tray"]
 default-members = ["."]
 resolver = "2"
 
