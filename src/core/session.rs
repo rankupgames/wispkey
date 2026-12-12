@@ -1,7 +1,7 @@
 use argon2::{Argon2, PasswordVerifier};
 use chrono::{DateTime, Utc};
 
-use crate::audit;
+use crate::core::audit;
 
 use super::protector::{self, ProtectorBackend, ProtectorStatus};
 use super::session_store::{

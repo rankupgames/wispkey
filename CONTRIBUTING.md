@@ -22,9 +22,15 @@ cargo test
 
 ## Development Workflow
 
-Run `python3 scripts/verify.py --all` for the CLI, browser UI, and automation suites.
+The vault, session, and cryptography live in `src/core`. CLI, MCP, relay, and
+proxy features live in `src/modules`, with public entry points in `src/lib.rs`.
+The native browser host lives in `src/extensions`. The tray and browser preview
+packages live in `extensions`. Repository checks and release tools are in `ci`.
+
+Run `python3 ci/verify.py --all` for the CLI, browser UI, and automation suites.
 Use `--help` to list optional native and destination suites. Fixtures use synthetic
-data. Installed browser, native approval, and real destination checks need
+data. Run `cargo test --locked --test tools` for the CLI and MCP fixture vaults.
+Installed browser, native approval, and real destination checks need
 separate acceptance. [Feature coverage and acceptance procedures](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/testing.md)
 
 1. Fork the repo and create a feature branch from `main`
@@ -41,8 +47,8 @@ Default `cargo test` and `cargo clippy` build the CLI crate only (`default-membe
 
 ```bash
 sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev
-npm --prefix crates/wispkey-tray/ui ci
-npm --prefix crates/wispkey-tray/ui run build
+npm --prefix extensions/wispkey-tray/ui ci
+npm --prefix extensions/wispkey-tray/ui run build
 cargo build --locked -p wispkey-tray
 cargo test --locked -p wispkey-tray
 ```
@@ -84,7 +90,7 @@ Worker toolchains, credential references, capacity, and trust policy stay privat
 Unsupported profiles or resources fail explicitly.
 
 Run `bash ci/jenkins/check.sh rust|tray|browser|postgres` on a prepared Linux
-worker. Run `python3 scripts/verify.py --suite cross-node` for the standalone
+worker. Run `python3 ci/verify.py --suite cross-node` for the standalone
 cross-node fixture on a disposable Linux runner with Docker and kind.
 The `rust` lane uses the GitHub Releases packaging script and verifies the
 extracted Linux binary, version, and commit.
@@ -121,7 +127,7 @@ Unsupported requests remain blocked until the owning runtime policy supports the
 
 Standalone CLI releases use `v*` tags. `.github/workflows/release.yml` requires tests, clippy, `cargo audit`, `cargo publish --dry-run`, native packaging, downloaded-binary smoke tests, Homebrew formula install/test, checksums, Sigstore signatures, provenance, and the Cargo registry token preflight before publication.
 
-1. Set `version` in the root `Cargo.toml` (and keep `crates/wispkey-tray` in lockstep if it changed).
+1. Set `version` in the root `Cargo.toml` (and keep `extensions/wispkey-tray` in lockstep if it changed).
 2. Update [`CHANGES.md`](CHANGES.md) and [`INSTALL.md`](INSTALL.md) if the install path changed.
 3. Push an annotated tag that matches the crate version, for example `v0.4.0`.
 4. Configure the `CARGO_REGISTRY_TOKEN` repository secret before the first crates.io publish. The non-dry-run tag path checks it before any external publication.

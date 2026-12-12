@@ -271,13 +271,14 @@ Available tools:
 - **`wispkey_set`** -- Create or update a credential (`name`, `value` required; `type`, `description`, `hosts`, `tags`, `project`, `header_name`, `param_name` optional). Refuses to overwrite unless `overwrite: true`. On update, the wisp token is preserved. Refuses `website_login`; use `wispkey_generate_login`.
 - **`wispkey_signup_profile_list`** -- List profile IDs, revisions, labels and scope only; explicit `project` and `partition` required.
 - **`wispkey_generate_login`** -- Generate a unique website login (`name` and `url` required). Accepts either legacy `username` or an explicit `profile` ID with `profile_revision`, `project`, and `partition`. Returns metadata only—never identity or password.
-- **`wispkey_request_browser_fill`** -- Queue a five-minute one-use request (`name`, `origin`, `requester`, `reason`; optional `project`). Returns only a request ID. Requires human approval in a separate browser profile and Windows Hello or macOS Touch ID; see `browser-extension/browser-handoff.md`.
+- **`wispkey_request_browser_fill`** -- Queue a five-minute one-use request (`name`, `origin`, `requester`, `reason`; optional `project`). Returns only a request ID. Requires human approval in a separate browser profile and Windows Hello or macOS Touch ID; see `extensions/browser-extension/browser-handoff.md`.
 - **`wispkey_browser_fill_status`** -- Read request status by `request_id`; metadata only. Completed means fields were filled, not submitted.
 - **`wispkey_delete`** -- Delete a credential by `name` (optional `project` scope)
 - **`wispkey_issue_cert`** -- Issue an X.509 leaf certificate with a CA private key held in the vault (`ca_credential` required). Generates an `ec-p256` keypair by default or signs a PEM `csr`. Returns the leaf certificate and, when generated, the leaf private key. The CA private key never leaves the vault. Optional: `common_name`, `san`, `validity_days` (default 365, max 3650), `key_type` (`ec-p256`, `ec-p384`, `rsa-2048`, `rsa-4096`), `ca_cert` when the credential is key-only, `project`.
 
 On a paired Cloud requester, use `wispkey mcp serve --relay`. A local vault lock applies only to that vault. Check requester sign-in or saved headless enrollment with `wispkey cloud relay status`. Confirm project pairing and the exact capability with the owner. Ask for approval in the owner tray when the request requires it.
 
+- **`wispkey_relay_list`** lists the paired project’s HTTPS credential names and named operations. Omit `project` for headless enrollment. Each delivery still requires live authorization.
 - **`wispkey_relay_http_request`** accepts `project`, `credential`, `method` (`GET` or `HEAD`), and a canonical HTTPS `url`. It returns a request ID, outcome, and HTTP status only.
 - **`wispkey_relay_operation_request`** accepts `project`, `credential`, and an owner-cataloged `operation`. Check for a running relay proxy with `wispkey proxy status`. Each request requires one owner approval and returns a request ID and outcome only.
 
@@ -359,7 +360,7 @@ Use `wispkey auth register/list/revoke` and `auth bundle set/list/resolve` for o
 
 ## Experimental browser receiver
 
-The default-off `experimental-browser-receiver` feature provides a local metadata bridge only. See `browser-extension/browser-receiver.md`. No shipping transport, enrollment or CLI activation exists; never implement authentication by parsing caller-supplied identity or a verification boolean. Receiver requests still require the existing native owner approval. Schema16 prevents older clients ignoring the new release guard.
+The default-off `experimental-browser-receiver` feature provides a local metadata bridge only. See `extensions/browser-extension/browser-receiver.md`. No shipping transport, enrollment or CLI activation exists; never implement authentication by parsing caller-supplied identity or a verification boolean. Receiver requests still require the existing native owner approval. Schema16 prevents older clients ignoring the new release guard.
 
 ## Legacy fallback audit remediation
 

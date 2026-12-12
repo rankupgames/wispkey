@@ -659,7 +659,7 @@ impl Vault {
             return Err(rejected("relay request replayed"));
         }
         if day.is_some() {
-            crate::audit::try_log_event(
+            crate::core::audit::try_log_event(
                 &self.db,
                 "RelayDailyApprovalStarted",
                 None,

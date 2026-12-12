@@ -20,12 +20,12 @@ need_node() {
     command -v homelab-npm-ci >/dev/null || { echo 'homelab-npm-ci is required' >&2; exit 1; }
     test -z "$(npm config get min-release-age-exclude)" \
         || { echo 'npm min-release-age-exclude must be empty' >&2; exit 1; }
-    test -f browser-extension/package-lock.json
-    test -f crates/wispkey-tray/ui/package-lock.json
+    test -f extensions/browser-extension/package-lock.json
+    test -f extensions/wispkey-tray/ui/package-lock.json
 }
 
 build_tray_ui() {
-    (cd crates/wispkey-tray/ui && homelab-npm-ci && npm run build)
+    (cd extensions/wispkey-tray/ui && homelab-npm-ci && npm run build)
 }
 
 # InstaBox source archives have no .git; the runner supplies the revision it verified.
@@ -70,13 +70,13 @@ rust)
     cargo test --locked --lib schema
     cargo test --locked --features experimental-browser-receiver
     cargo test --locked --features vsock,experimental-sync,experimental-browser-receiver
-    python3 scripts/verify_personal_offline.py
+    python3 ci/checks/verify_personal_offline.py
     cargo publish --dry-run --locked
     cargo build --locked --release
     version="$(awk '/^\[package\]/{p=1} p&&/^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
     revision="$(source_revision)"
     target="$(rustc -vV | sed -n 's/^host: //p')"
-    archive="$(bash scripts/package-release-asset.sh --target "$target" \
+    archive="$(bash ci/release/package-release-asset.sh --target "$target" \
         --binary "$cargo_target/release/wispkey" --version "$version" --commit "$revision" \
         --license LICENSE --readme README.md --out-dir "$cargo_target/dist")"
     mkdir "$cargo_target/extracted"
@@ -102,24 +102,24 @@ postgres)
     need_rust
     export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0
     WISPKEY_CONTAINER_ENGINE=docker WISPKEY_FIXTURE_CONTAINER_NAME=wispkey-postgres-fixture \
-        bash tests/support/postgres_operation_fixture.sh
+        bash ci/fixtures/postgres_operation_fixture.sh
     ;;
 browser)
     need_node
     python3 --version
     export PLAYWRIGHT_BROWSERS_PATH="$lane_root/ms-playwright"
-    (cd browser-extension && homelab-npm-ci && npm test && npm run build)
+    (cd extensions/browser-extension && homelab-npm-ci && npm test && npm run build)
     build_tray_ui
     # --no-install keeps npx on the locked local Playwright package.
-    (cd browser-extension && npx --no-install playwright install chromium firefox && npm run test:browser)
-    python3 -m unittest discover -s scripts/tests -v
+    (cd extensions/browser-extension && npx --no-install playwright install chromium firefox && npm run test:browser)
+    python3 -m unittest discover -s ci/tests -v
     # Pack the extensions as the lane artifact, unpack them as a consumer, and require identical trees.
     artifact="$lane_root/artifacts"
     rm -rf -- "$artifact"
     mkdir -p "$artifact/downloaded"
-    tar --create --file "$artifact/wispkey-browser-extensions.tar" -C browser-extension/dist .
+    tar --create --file "$artifact/wispkey-browser-extensions.tar" -C extensions/browser-extension/dist .
     tar --extract --file "$artifact/wispkey-browser-extensions.tar" -C "$artifact/downloaded"
-    python3 scripts/verify_artifact_tree.py browser-extension/dist/ "$artifact/downloaded"
+    python3 ci/checks/verify_artifact_tree.py extensions/browser-extension/dist/ "$artifact/downloaded"
     ;;
 *)
     echo "unknown lane: $lane" >&2

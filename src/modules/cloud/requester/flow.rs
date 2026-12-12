@@ -1,0 +1,636 @@
+//! Requester relay flow: resolve the bound owner, seal one request, submit it
+//! once and read its signed callback.
+//!
+//! A [`RequesterReceipt`] pins the Cloud origin, account, owner device and
+//! generation, requester key, client request ID and deadline. Every later
+//! call uses only that binding: the flow never looks up a new owner for an
+//! existing receipt, so an owner transfer ends it as `cancelled` or
+//! `outcome_unknown`. Mutations are never retried automatically. After an
+//! unconfirmed create the receipt has no server ID and keeps only the sealed
+//! ciphertext, so the caller can make one exact idempotent replay with
+//! [`RequesterFlow::reconcile`] before the deadline.
+
+mod references;
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+use super::{RequesterSigner, relay_requester_signer};
+use crate::cloud::CloudResult;
+use crate::cloud::oauth::relay::relay_credential;
+use crate::cloud::relay::{
+    Owner, OwnerLookup, OwnerPresence, RelayClient, RelayError, RelayRequest as CloudRequest,
+    RelaySigner, RequestState, Write,
+};
+use crate::core::relay::{
+    RelayContext, RelayOutcome, RelayPairOutcome, RelayRequest, RequesterPairIntent,
+};
+use crate::proxy::relay::RelayHttpReport;
+
+/// Cloud admits a request deadline at most five minutes after admission.
+pub(crate) const MAX_REQUEST_LIFETIME: Duration = Duration::from_secs(5 * 60);
+
+/// The signed Cloud relay routes the requester flow uses.
+pub(crate) trait RequesterTransport {
+    async fn owner(&self) -> Result<OwnerLookup, RelayError>;
+    async fn create(
+        &self,
+        client_request_id: &str,
+        owner_generation: u64,
+        expires_at_ms: u64,
+        sealed_request: &[u8],
+        signer: &dyn RelaySigner,
+    ) -> Result<Write<CloudRequest>, RelayError>;
+    async fn status(
+        &self,
+        id: uuid::Uuid,
+        signer: &dyn RelaySigner,
+    ) -> Result<CloudRequest, RelayError>;
+    #[allow(dead_code)] // Reserved for callers that retain the live receipt.
+    async fn cancel(
+        &self,
+        id: uuid::Uuid,
+        signer: &dyn RelaySigner,
+    ) -> Result<CloudRequest, RelayError>;
+}
+
+impl RequesterTransport for RelayClient {
+    async fn owner(&self) -> Result<OwnerLookup, RelayError> {
+        RelayClient::owner(self).await
+    }
+
+    async fn create(
+        &self,
+        client_request_id: &str,
+        owner_generation: u64,
+        expires_at_ms: u64,
+        sealed_request: &[u8],
+        signer: &dyn RelaySigner,
+    ) -> Result<Write<CloudRequest>, RelayError> {
+        RelayClient::create(
+            self,
+            client_request_id,
+            owner_generation,
+            expires_at_ms,
+            sealed_request,
+            signer,
+        )
+        .await
+    }
+
+    async fn status(
+        &self,
+        id: uuid::Uuid,
+        signer: &dyn RelaySigner,
+    ) -> Result<CloudRequest, RelayError> {
+        RelayClient::status(self, id, signer).await
+    }
+
+    async fn cancel(
+        &self,
+        id: uuid::Uuid,
+        signer: &dyn RelaySigner,
+    ) -> Result<CloudRequest, RelayError> {
+        RelayClient::cancel(self, id, signer).await
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum RequesterError {
+    #[error("relay owner is not claimed")]
+    OwnerUnclaimed,
+    #[error("could not store encrypted relay references")]
+    ReferenceStore,
+    #[error(
+        "Cloud Relay owner is unavailable. Check whether the owner tray is signed out or offline"
+    )]
+    OwnerUnavailable,
+    #[error("Cloud Relay owner vault is locked. Unlock it in the owner tray")]
+    OwnerLocked,
+    #[error("Cloud Relay owner sign-in expired. Sign in again from the owner tray")]
+    OwnerSessionExpired,
+    #[error("relay sign-in changed during the request")]
+    BindingChanged,
+    #[error("relay request lifetime must be 1 ms to 5 minutes")]
+    InvalidLifetime,
+    #[error("relay polling interval must be at least 1 ms")]
+    InvalidPollInterval,
+    #[error("relay request invalid")]
+    InvalidRequest,
+    #[error("relay request creation could not be confirmed")]
+    Unconfirmed,
+    #[error("relay request deadline passed without a terminal state")]
+    DeadlinePassed,
+    #[error("relay result does not match the request")]
+    ResultMismatch,
+    #[error(transparent)]
+    Transport(RelayError),
+}
+
+impl From<RelayError> for RequesterError {
+    fn from(error: RelayError) -> Self {
+        match &error {
+            RelayError::Rejected { status: 423, code } if code == "owner_locked" => {
+                Self::OwnerLocked
+            }
+            RelayError::Rejected { status: 503, code } if code == "owner_unavailable" => {
+                Self::OwnerUnavailable
+            }
+            RelayError::Rejected { status: 409, code } if code == "owner_session_expired" => {
+                Self::OwnerSessionExpired
+            }
+            _ => Self::Transport(error),
+        }
+    }
+}
+
+impl RequesterError {
+    pub(crate) fn load_code(error: &crate::cloud::CloudError) -> &'static str {
+        match error {
+            crate::cloud::CloudError::NotAuthenticated => "relay_not_signed_in",
+            _ => "relay_requester_unavailable",
+        }
+    }
+
+    /// Stable client-facing codes omit provider response details.
+    pub(crate) fn public_code(&self) -> &'static str {
+        match self {
+            Self::ReferenceStore => "relay_reference_store_failed",
+            Self::OwnerLocked => "relay_owner_locked",
+            Self::OwnerUnclaimed => "relay_owner_unclaimed",
+            Self::OwnerUnavailable => "relay_owner_unavailable",
+            Self::OwnerSessionExpired => "relay_owner_session_expired",
+            Self::BindingChanged => "relay_binding_changed",
+            Self::InvalidLifetime | Self::InvalidPollInterval | Self::InvalidRequest => {
+                "relay_request_invalid"
+            }
+            Self::Unconfirmed | Self::Transport(RelayError::Unconfirmed) => "relay_unconfirmed",
+            Self::DeadlinePassed => "relay_deadline_passed",
+            Self::ResultMismatch => "relay_result_mismatch",
+            Self::Transport(RelayError::Rejected { .. }) => "relay_rejected",
+            Self::Transport(_) => "relay_transport_failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OwnerBinding {
+    generation: u64,
+    signing_public_key: [u8; 32],
+}
+
+/// Opaque handle for one submitted request. It holds public binding data and,
+/// only while creation is unconfirmed, the sealed ciphertext. Debug output
+/// shows no keys or ciphertext.
+pub(crate) struct RequesterReceipt {
+    api_origin: String,
+    account: String,
+    requester_signing_key: [u8; 32],
+    owner: OwnerBinding,
+    client_request_id: String,
+    expires_at_ms: u64,
+    server_id: Option<uuid::Uuid>,
+    unconfirmed_create: Option<Vec<u8>>,
+    pairing: Option<RequesterPairIntent>,
+    ssh_operation: bool,
+    references: Option<(String, Option<String>)>,
+}
+
+impl std::fmt::Debug for RequesterReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequesterReceipt")
+            .field("client_request_id", &self.client_request_id)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("confirmed", &self.server_id.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RequesterReceipt {
+    #[cfg(test)]
+    pub(crate) fn client_request_id(&self) -> &str {
+        &self.client_request_id
+    }
+
+    pub(crate) fn server_id(&self) -> Option<uuid::Uuid> {
+        self.server_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_generation(&self) -> u64 {
+        self.owner.generation
+    }
+
+    pub(crate) fn comparison_code(&self) -> Option<String> {
+        self.pairing
+            .as_ref()
+            .map(RequesterPairIntent::comparison_code)
+    }
+
+    fn context(&self) -> RelayContext {
+        RelayContext {
+            account: self.account.clone(),
+            owner_generation: self.owner.generation,
+            requester_signing_key: URL_SAFE_NO_PAD.encode(self.requester_signing_key),
+            client_request_id: self.client_request_id.clone(),
+            expires_at_ms: self.expires_at_ms,
+        }
+    }
+}
+
+/// Terminal request outcome from the Cloud, checked against the signed result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RequesterOutcome {
+    Released,
+    Denied,
+    Failed,
+    Cancelled,
+    Expired,
+    OutcomeUnknown,
+}
+
+/// Verified terminal callback. An HTTP delivery exposes only its status.
+#[derive(Debug)]
+pub(crate) struct RequesterCallback {
+    outcome: RequesterOutcome,
+    http_status: Option<u16>,
+    pub(crate) references: Option<crate::core::relay::References>,
+}
+
+impl RequesterCallback {
+    pub(crate) fn outcome(&self) -> RequesterOutcome {
+        self.outcome
+    }
+
+    pub(crate) fn http_status(&self) -> Option<u16> {
+        self.http_status
+    }
+}
+
+/// One status read: still waiting, or a verified terminal callback.
+#[derive(Debug)]
+pub(crate) enum RequesterPoll {
+    Waiting,
+    Terminal(RequesterCallback),
+}
+
+pub(crate) struct RequesterFlow<T> {
+    transport: T,
+    signer: RequesterSigner,
+    api_origin: String,
+    account: String,
+}
+
+impl RequesterFlow<RelayClient> {
+    /// Binds the flow to the checked relay sign-in and its requester keys.
+    pub(crate) fn load() -> CloudResult<Self> {
+        if let Some((invite, signer)) = super::enrollment::load_enrollment()? {
+            return Ok(Self::for_enrollment(&invite, signer));
+        }
+        let credential = relay_credential()?;
+        let transport = RelayClient::from_credential(&credential);
+        let signer = relay_requester_signer(&credential.api_origin, &credential.account_id)?;
+        Ok(Self {
+            transport,
+            signer,
+            api_origin: credential.api_origin,
+            account: credential.account_id,
+        })
+    }
+
+    pub(super) fn for_enrollment(
+        invite: &super::enrollment::EnrollmentInvite,
+        signer: RequesterSigner,
+    ) -> Self {
+        Self {
+            transport: RelayClient::from_enrollment(invite),
+            signer,
+            api_origin: invite.api_origin.clone(),
+            account: invite.account.clone(),
+        }
+    }
+}
+
+impl<T: RequesterTransport> RequesterFlow<T> {
+    /// Seals `request` to the bound owner and creates it once. An unconfirmed
+    /// create returns a receipt without a server ID; call `reconcile`.
+    pub(crate) async fn submit(
+        &self,
+        request: &RelayRequest,
+        lifetime: Duration,
+    ) -> Result<RequesterReceipt, RequesterError> {
+        request
+            .validate_delivery_input()
+            .map_err(|_| RequesterError::InvalidRequest)?;
+        let (mut receipt, owner) = self.prepare_receipt(lifetime).await?;
+        match owner.presence {
+            OwnerPresence::Locked => return Err(RequesterError::OwnerLocked),
+            OwnerPresence::Unavailable => return Err(RequesterError::OwnerUnavailable),
+            OwnerPresence::SessionExpired => return Err(RequesterError::OwnerSessionExpired),
+            _ => {}
+        }
+        let lookup;
+        let request = if request.is_references() {
+            lookup = self.prepare_references(&mut receipt, request.project.clone());
+            &lookup
+        } else {
+            request
+        };
+        receipt.ssh_operation = request.is_ssh_operation();
+        let sealed = self
+            .signer
+            .keys
+            .seal_request(
+                &URL_SAFE_NO_PAD.encode(owner.encryption_public_key),
+                &receipt.context(),
+                request,
+            )
+            .map_err(|_| RequesterError::InvalidRequest)?;
+        self.submit_sealed(receipt, &sealed).await
+    }
+
+    /// Sends an explicit pairing intent to the current owner for one project.
+    pub(crate) async fn submit_pairing(
+        &self,
+        project: &str,
+        label: &str,
+        lifetime: Duration,
+    ) -> Result<RequesterReceipt, RequesterError> {
+        let (mut receipt, owner) = self.prepare_receipt(lifetime).await?;
+        let device = owner.device_public();
+        let pairing = self
+            .signer
+            .keys
+            .seal_pair_intent(
+                &device,
+                &self.api_origin,
+                &receipt.context(),
+                project,
+                label,
+            )
+            .map_err(|_| RequesterError::InvalidRequest)?;
+        let sealed = pairing.sealed().to_owned();
+        receipt.pairing = Some(pairing);
+        self.submit_sealed(receipt, &sealed).await
+    }
+
+    async fn prepare_receipt(
+        &self,
+        lifetime: Duration,
+    ) -> Result<(RequesterReceipt, Owner), RequesterError> {
+        if lifetime.as_millis() == 0 || lifetime > MAX_REQUEST_LIFETIME {
+            return Err(RequesterError::InvalidLifetime);
+        }
+        let lookup = self.transport.owner().await?;
+        if lookup.account != self.account {
+            return Err(RequesterError::BindingChanged);
+        }
+        let owner = lookup.owner.ok_or(RequesterError::OwnerUnclaimed)?;
+        let receipt = RequesterReceipt {
+            api_origin: self.api_origin.clone(),
+            account: self.account.clone(),
+            requester_signing_key: self.signer.public_key(),
+            owner: OwnerBinding {
+                generation: owner.generation,
+                signing_public_key: owner.signing_public_key,
+            },
+            client_request_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+            expires_at_ms: now_ms() + lifetime.as_millis() as u64,
+            server_id: None,
+            unconfirmed_create: None,
+            pairing: None,
+            ssh_operation: false,
+            references: None,
+        };
+        Ok((receipt, owner))
+    }
+
+    async fn submit_sealed(
+        &self,
+        mut receipt: RequesterReceipt,
+        sealed: &str,
+    ) -> Result<RequesterReceipt, RequesterError> {
+        let sealed = URL_SAFE_NO_PAD
+            .decode(sealed)
+            .map_err(|_| RequesterError::InvalidRequest)?;
+        match self.create(&receipt, &sealed).await {
+            Ok(id) => receipt.server_id = Some(id),
+            Err(RequesterError::Transport(RelayError::Unconfirmed)) => {
+                receipt.unconfirmed_create = Some(sealed);
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(receipt)
+    }
+
+    /// Replays an unconfirmed create once with the exact same body. A
+    /// confirmed receipt is unchanged. Never call it after the deadline.
+    #[allow(dead_code)] // An interactive caller must choose to replay.
+    pub(crate) async fn reconcile(
+        &self,
+        receipt: &mut RequesterReceipt,
+    ) -> Result<(), RequesterError> {
+        self.check_binding(receipt)?;
+        if receipt.server_id.is_some() {
+            return Ok(());
+        }
+        if now_ms() >= receipt.expires_at_ms {
+            return Err(RequesterError::DeadlinePassed);
+        }
+        let sealed = receipt
+            .unconfirmed_create
+            .take()
+            .ok_or(RequesterError::Unconfirmed)?;
+        let id = self.create(receipt, &sealed).await?;
+        receipt.server_id = Some(id);
+        Ok(())
+    }
+
+    /// One status read, verified against the receipt binding.
+    pub(crate) async fn poll(
+        &self,
+        receipt: &RequesterReceipt,
+    ) -> Result<RequesterPoll, RequesterError> {
+        let id = self.confirmed_id(receipt)?;
+        let request = self.transport.status(id, &self.signer).await?;
+        self.verify(receipt, request)
+    }
+
+    /// Reads until a terminal state or the original deadline. After the
+    /// deadline it makes one last read so Cloud expiry can settle the state.
+    pub(crate) async fn wait(
+        &self,
+        receipt: &RequesterReceipt,
+        interval: Duration,
+    ) -> Result<RequesterCallback, RequesterError> {
+        if interval.as_millis() == 0 {
+            return Err(RequesterError::InvalidPollInterval);
+        }
+        loop {
+            let past_deadline = now_ms() >= receipt.expires_at_ms;
+            if let RequesterPoll::Terminal(callback) = self.poll(receipt).await? {
+                return Ok(callback);
+            }
+            if past_deadline {
+                return Err(RequesterError::DeadlinePassed);
+            }
+            let remaining = receipt.expires_at_ms.saturating_sub(now_ms());
+            tokio::time::sleep(interval.min(Duration::from_millis(remaining.max(1)))).await;
+        }
+    }
+
+    /// Cancels a pending request once. Cloud refuses a delivered request with
+    /// `request_in_flight`; `Unconfirmed` means read the status next.
+    #[allow(dead_code)] // Reserved for callers that retain the live receipt.
+    pub(crate) async fn cancel(
+        &self,
+        receipt: &RequesterReceipt,
+    ) -> Result<RequesterCallback, RequesterError> {
+        let id = self.confirmed_id(receipt)?;
+        let request = self.transport.cancel(id, &self.signer).await?;
+        match self.verify(receipt, request)? {
+            RequesterPoll::Terminal(callback) => Ok(callback),
+            RequesterPoll::Waiting => Err(RequesterError::ResultMismatch),
+        }
+    }
+
+    async fn create(
+        &self,
+        receipt: &RequesterReceipt,
+        sealed: &[u8],
+    ) -> Result<uuid::Uuid, RequesterError> {
+        let (Write::Created(request) | Write::Replayed(request)) = self
+            .transport
+            .create(
+                &receipt.client_request_id,
+                receipt.owner.generation,
+                receipt.expires_at_ms,
+                sealed,
+                &self.signer,
+            )
+            .await?;
+        // A replay can report a later state; `poll` verifies it.
+        if request.client_request_id != receipt.client_request_id
+            || request.owner_generation != receipt.owner.generation
+            || request.expires_at != receipt.expires_at_ms as i64
+        {
+            return Err(RequesterError::ResultMismatch);
+        }
+        Ok(request.id)
+    }
+
+    fn check_binding(&self, receipt: &RequesterReceipt) -> Result<(), RequesterError> {
+        if receipt.api_origin != self.api_origin
+            || receipt.account != self.account
+            || receipt.requester_signing_key != self.signer.public_key()
+        {
+            return Err(RequesterError::BindingChanged);
+        }
+        Ok(())
+    }
+
+    fn confirmed_id(&self, receipt: &RequesterReceipt) -> Result<uuid::Uuid, RequesterError> {
+        self.check_binding(receipt)?;
+        receipt.server_id.ok_or(RequesterError::Unconfirmed)
+    }
+
+    fn verify(
+        &self,
+        receipt: &RequesterReceipt,
+        request: CloudRequest,
+    ) -> Result<RequesterPoll, RequesterError> {
+        if Some(request.id) != receipt.server_id
+            || request.client_request_id != receipt.client_request_id
+            || request.owner_generation != receipt.owner.generation
+            || request.expires_at != receipt.expires_at_ms as i64
+        {
+            return Err(RequesterError::ResultMismatch);
+        }
+        let (outcome, sealed_outcome) = match request.state {
+            RequestState::Pending | RequestState::Delivered => {
+                return match request.sealed_result {
+                    None => Ok(RequesterPoll::Waiting),
+                    Some(_) => Err(RequesterError::ResultMismatch),
+                };
+            }
+            RequestState::Released => (RequesterOutcome::Released, Some(RelayOutcome::Allowed)),
+            RequestState::Denied => (RequesterOutcome::Denied, Some(RelayOutcome::Denied)),
+            RequestState::Failed => (RequesterOutcome::Failed, None),
+            RequestState::Cancelled => (RequesterOutcome::Cancelled, None),
+            RequestState::Expired => (RequesterOutcome::Expired, None),
+            RequestState::OutcomeUnknown => (RequesterOutcome::OutcomeUnknown, None),
+        };
+        let mut references = None;
+        let http_status = match (sealed_outcome, request.sealed_result, &receipt.pairing) {
+            (None, None, _) => None,
+            (Some(expected), Some(sealed), Some(intent)) => {
+                let outcome = self
+                    .signer
+                    .keys
+                    .open_pair_result(intent, &URL_SAFE_NO_PAD.encode(sealed))
+                    .map_err(|_| RequesterError::ResultMismatch)?;
+                if !matches!(
+                    (expected, outcome),
+                    (RelayOutcome::Allowed, RelayPairOutcome::Paired)
+                        | (RelayOutcome::Denied, RelayPairOutcome::Denied)
+                ) {
+                    return Err(RequesterError::ResultMismatch);
+                }
+                None
+            }
+            (Some(expected), Some(sealed), None) => {
+                let opened = self
+                    .signer
+                    .keys
+                    .open_result(
+                        &URL_SAFE_NO_PAD.encode(receipt.owner.signing_public_key),
+                        &receipt.context(),
+                        &URL_SAFE_NO_PAD.encode(&sealed),
+                    )
+                    .map_err(|_| RequesterError::ResultMismatch)?;
+                if opened.outcome() != expected {
+                    return Err(RequesterError::ResultMismatch);
+                }
+                if expected == RelayOutcome::Allowed && receipt.references.is_some() {
+                    references = Some(self.verify_references(
+                        receipt,
+                        opened.body().ok_or(RequesterError::ResultMismatch)?,
+                        &sealed,
+                    )?);
+                    None
+                } else if expected == RelayOutcome::Allowed && receipt.ssh_operation {
+                    if opened.body() != Some(crate::operations::relay::SUCCESS_BODY) {
+                        return Err(RequesterError::ResultMismatch);
+                    }
+                    None
+                } else if expected == RelayOutcome::Allowed {
+                    Some(
+                        opened
+                            .body()
+                            .and_then(RelayHttpReport::delivered_status)
+                            .ok_or(RequesterError::ResultMismatch)?,
+                    )
+                } else {
+                    None
+                }
+            }
+            _ => return Err(RequesterError::ResultMismatch),
+        };
+        Ok(RequesterPoll::Terminal(RequesterCallback {
+            outcome,
+            http_status,
+            references,
+        }))
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests;

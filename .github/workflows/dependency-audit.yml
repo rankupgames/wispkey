@@ -7,8 +7,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/dependency-audit.yml'
-      - 'scripts/audit_dependencies.py'
-      - 'scripts/tests/test_audit_dependencies.py'
+      - 'ci/checks/audit_dependencies.py'
+      - 'ci/tests/test_audit_dependencies.py'
 
 permissions:
   contents: read
@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: python3 -B -m unittest discover -s scripts/tests -p 'test_audit_dependencies.py'
+      - run: python3 -B -m unittest discover -s ci/tests -p 'test_audit_dependencies.py'
 
   audit:
     name: RustSec (${{ matrix.branch }})
@@ -59,4 +59,4 @@ jobs:
       - name: Install reviewed audit tool
         run: cargo install cargo-audit --version 0.22.2 --locked
       - name: Audit current lockfile against freshly fetched RustSec database
-        run: python3 scripts/audit_dependencies.py audited/Cargo.lock
+        run: python3 ci/checks/audit_dependencies.py audited/Cargo.lock

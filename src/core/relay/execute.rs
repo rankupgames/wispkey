@@ -159,9 +159,12 @@ impl RelayRequest {
     }
 
     pub(crate) fn validate_delivery_input(&self) -> Result<()> {
+        if self.is_references() {
+            return self.validate();
+        }
         if self.is_ssh_operation() {
             self.validate()?;
-            if !crate::operations::valid_operation_id(&self.target) {
+            if !super::valid_operation_id(&self.target) {
                 return Err(rejected("relay operation name invalid"));
             }
             return Ok(());
@@ -201,7 +204,7 @@ fn header_name_allowed(name: &str) -> bool {
 
 /// The header that carries the credential. `ApiKey` has no defined scheme and
 /// `QueryParam` would change the approved URL, so both are unsupported.
-fn credential_header(credential_type: &CredentialType) -> Result<String> {
+pub(super) fn credential_header(credential_type: &CredentialType) -> Result<String> {
     match credential_type {
         CredentialType::BearerToken | CredentialType::BasicAuth => Ok("authorization".into()),
         CredentialType::CustomHeader { header_name } if header_name_allowed(header_name) => {
@@ -221,6 +224,13 @@ fn header_value(credential_type: &CredentialType, secret: &str) -> Zeroizing<Str
         ),
         _ => secret.to_owned(),
     })
+}
+
+/// Delivery constraints from an owner-approved catalog entry.
+pub(crate) trait RelaySshTarget {
+    fn address(&self) -> std::net::IpAddr;
+    fn max_grant_seconds(&self) -> u32;
+    fn credential_id(&self) -> &str;
 }
 
 impl Vault {
@@ -296,7 +306,7 @@ impl Vault {
         &self,
         opened: &OpenedRelayRequest,
         ledger: &RelayDeliveryLedger,
-        operation: &crate::operations::relay::ApprovedTarget,
+        operation: &impl RelaySshTarget,
         now: DateTime<Utc>,
     ) -> Result<Zeroizing<Vec<u8>>> {
         let request = opened.request();
@@ -310,15 +320,15 @@ impl Vault {
             None,
             RelayDeliveryTarget {
                 origin: None,
-                host: &operation.ssh.address.to_string(),
+                host: &operation.address().to_string(),
                 path: &request.target,
                 action: super::SSH_OPERATION_ACTION,
                 max_approval_age: Some(chrono::Duration::seconds(
-                    operation.max_grant_seconds.into(),
+                    operation.max_grant_seconds().into(),
                 )),
             },
             |credential| {
-                if credential.id != operation.credential_id
+                if credential.id != operation.credential_id()
                     || credential.credential_type != CredentialType::ApiKey
                     || self.auth_metadata_for_id(&credential.id)?.is_some()
                 {
@@ -440,7 +450,7 @@ impl Vault {
         let plaintext = Zeroizing::new(self.decrypt_bytes(key, &ciphertext)?);
         release()?;
         let prepared = convert(plaintext)?;
-        crate::audit::try_log_event(
+        crate::core::audit::try_log_event(
             &self.db,
             "RelayCredentialReleased",
             Some(&credential.name),
