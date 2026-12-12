@@ -120,6 +120,12 @@ pub(super) fn save_protector(key: &[u8; 32], timeout_minutes: i64) -> Result<Pro
                 Ok(ProtectorBackend::Os)
             }
             Err(error) => {
+                // Never report a successful file fallback if an older OS item
+                // could still take precedence on the next unlock.
+                #[cfg(target_os = "macos")]
+                if keychain::present()? {
+                    return Err(error);
+                }
                 tracing::info!(
                     "OS session protector unavailable ({error}); writing machine-bound file protector"
                 );
@@ -322,7 +328,12 @@ fn load_os_protector() -> Result<ProtectorRecord> {
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
+fn clear_os_protector() -> Result<()> {
+    keychain::delete()
+}
+
+#[cfg(windows)]
 fn clear_os_protector() -> Result<()> {
     match with_entry(keyring::Entry::delete_credential) {
         Ok(()) | Err(VaultError::ProtectorUnavailable) => Ok(()),

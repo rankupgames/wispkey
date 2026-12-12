@@ -16,6 +16,7 @@ unsafe extern "C" {
         password: *mut *mut c_void,
         item: *mut *mut c_void,
     ) -> i32;
+    fn SecKeychainItemDelete(item: *mut c_void) -> i32;
     fn CFRelease(object: *mut c_void);
     fn SecKeychainGetUserInteractionAllowed(state: *mut u8) -> i32;
     fn SecKeychainSetUserInteractionAllowed(state: u8) -> i32;
@@ -48,8 +49,33 @@ pub(super) fn silent<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
 // Match keyring's user domain, service and per-vault account. Passing null for
 // both password outputs checks existence without asking for the protected value.
 pub(super) fn present() -> Result<bool> {
+    with_item(|_| Ok(()))
+}
+
+pub(super) fn delete() -> Result<()> {
+    with_item(|item| {
+        // SAFETY: the retained item is valid for the duration of the callback.
+        delete_result(unsafe { SecKeychainItemDelete(item) })
+    })
+    .map(drop)
+}
+
+const ITEM_NOT_FOUND: i32 = -25300;
+
+fn delete_result(status: i32) -> Result<()> {
+    match status {
+        0 | ITEM_NOT_FOUND => Ok(()),
+        _ => Err(VaultError::ProtectorUnavailableOs(
+            "Could not delete the login Keychain item".into(),
+        )),
+    }
+}
+
+// The keyring crate reads the password before deleting it. A newly installed
+// build may have permission to delete an old item but not to read its value.
+fn with_item(action: impl FnOnce(*mut c_void) -> Result<()>) -> Result<bool> {
     const USER_DOMAIN: i32 = 0;
-    const ITEM_NOT_FOUND: i32 = -25300;
+    let mut item = ptr::null_mut();
     let account = super::keyring_user();
     let service = super::KEYRING_SERVICE;
     silent(|| {
@@ -70,13 +96,18 @@ pub(super) fn present() -> Result<bool> {
                 account.as_ptr(),
                 ptr::null_mut(),
                 ptr::null_mut(),
-                ptr::null_mut(),
+                &mut item,
             );
             CFRelease(keychain);
             status
         };
         match result {
-            0 => Ok(true),
+            0 if !item.is_null() => {
+                let outcome = action(item);
+                // SAFETY: Find returned a retained reference, even on deletion.
+                unsafe { CFRelease(item) };
+                outcome.map(|()| true)
+            }
             ITEM_NOT_FOUND => Ok(false),
             _ => Err(unavailable()),
         }
@@ -86,6 +117,14 @@ pub(super) fn present() -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_a_remembered_item_fails_closed_on_access_denial() {
+        delete_result(0).unwrap();
+        delete_result(ITEM_NOT_FOUND).unwrap();
+        assert!(delete_result(-25308).is_err()); // interaction required
+        assert!(delete_result(-25293).is_err()); // authentication failed
+    }
 
     #[test]
     fn legacy_keychain_operations_disallow_dialogs_even_on_error() {

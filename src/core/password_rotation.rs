@@ -138,10 +138,10 @@ impl Vault {
                 // Invalidate the old session and protector before commit. If the
                 // commit then fails, the old password still unlocks the vault.
                 let guard = store.lock()?;
+                protector::clear_all_protectors()?;
                 store.clear_locked()?;
                 #[cfg(target_os = "macos")]
                 touch_id::remove()?;
-                protector::clear_all_protectors()?;
                 Ok((new_key, relay_seal_keys, guard))
             }) {
                 Ok(value) => value,
