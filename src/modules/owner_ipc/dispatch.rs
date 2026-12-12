@@ -37,7 +37,7 @@ pub(super) fn handle_request(mut request: Value) -> Value {
         "status" => status_response(),
         "unlock" => unlock_response(params),
         #[cfg(target_os = "macos")]
-        "enable_touch_id" | "unlock_touch_id" | "disable_touch_id" => {
+        "enroll_touch_id" | "enable_touch_id" | "unlock_touch_id" | "disable_touch_id" => {
             touch_id_response(&method, params)
         }
         "lock" => {
@@ -141,7 +141,9 @@ fn status_response() -> Result<Value, Value> {
     let status = {
         let mut status = status;
         status["touch_id_enabled"] = json!(core::touch_id::enrolled());
-        status["touch_id_available"] = json!(!session_active && core::touch_id::available());
+        status["touch_id_supported"] = json!(core::touch_id::available());
+        status["touch_id_available"] =
+            json!(!session_active && status["touch_id_supported"] == true);
         status
     };
     Ok(status)
@@ -149,7 +151,7 @@ fn status_response() -> Result<Value, Value> {
 
 #[cfg(target_os = "macos")]
 fn touch_id_response(method: &str, params: &Value) -> Result<Value, Value> {
-    let enable = method == "enable_touch_id";
+    let enable = matches!(method, "enable_touch_id" | "enroll_touch_id");
     if params
         .as_object()
         .is_none_or(|fields| fields.len() != usize::from(enable))
@@ -158,6 +160,12 @@ fn touch_id_response(method: &str, params: &Value) -> Result<Value, Value> {
             "invalid_input",
             "Unexpected Touch ID parameters",
         ));
+    }
+    if method == "enroll_touch_id" {
+        let password = Zeroizing::new(required_string(params, "password")?);
+        let vault = Vault::open_with_session().map_err(vault_error)?;
+        core::touch_id::enroll(&vault, &password).map_err(vault_error)?;
+        return Ok(json!({"touch_id_enabled": true}));
     }
     if method == "disable_touch_id" {
         let vault = Vault::open_with_session().map_err(vault_error)?;
@@ -618,7 +626,12 @@ mod tests {
 
     #[test]
     fn rejects_caller_supplied_touch_id_verification_and_keys_before_opening_vault() {
-        for method in ["unlock_touch_id", "enable_touch_id", "disable_touch_id"] {
+        for method in [
+            "unlock_touch_id",
+            "enable_touch_id",
+            "enroll_touch_id",
+            "disable_touch_id",
+        ] {
             let response = handle_request(json!({
                 "method":method, "params":{"verified":true, "key":"fixture-key"}
             }));

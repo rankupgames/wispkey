@@ -102,6 +102,37 @@ fn open(input: &[u8], binding: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
     }
 }
 
+fn publish(envelope: &[u8]) -> Result<()> {
+    if !secure_files::publish_private(&path(), envelope)? {
+        return Err(VaultError::AuthRejected(
+            "Turn off Touch ID before setting it up again.",
+        ));
+    }
+    Ok(())
+}
+
+// Settings enrollment must never create or extend a session. Let the proxy
+// and relay use the current session during the scan, then pin it for publication.
+pub(crate) fn enroll(vault: &Vault, password: &str) -> Result<()> {
+    enroll_with(vault, password, seal)
+}
+
+fn enroll_with(
+    vault: &Vault,
+    password: &str,
+    seal_key: impl FnOnce(&[u8; 32], &[u8; 32]) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let issued_at = vault.pin_current_session()?.issued_at();
+    let identity = binding(vault)?;
+    let key = Zeroizing::new(vault.key_from_password(password)?);
+    let envelope = seal_key(&key, &identity)?;
+    let session = vault.pin_current_session()?;
+    if session.issued_at() != issued_at || binding(vault)? != identity {
+        return Err(VaultError::SessionInvalid);
+    }
+    publish(&envelope)
+}
+
 pub(crate) fn unlock(vault: &Vault, password: Option<&str>, minutes: i64) -> Result<()> {
     unlock_with(vault, password, minutes, seal, open)
 }
@@ -120,11 +151,7 @@ fn unlock_with(
     let key = if let Some(password) = password {
         let key = Zeroizing::new(vault.key_from_password(password)?);
         let envelope = seal_key(&key, &binding)?;
-        if !secure_files::publish_private(&path(), &envelope)? {
-            return Err(VaultError::AuthRejected(
-                "Turn off Touch ID before setting it up again.",
-            ));
-        }
+        publish(&envelope)?;
         key
     } else {
         let envelope =
@@ -225,5 +252,22 @@ mod tests {
         assert!(unlock_with(&vault, None, 1440, never, |_, _| panic!("absent envelope")).is_err());
         assert!(Vault::open_with_session().is_err());
         vault.unlock(PASSWORD).unwrap();
+        let session = Vault::session_metadata().unwrap();
+        enroll_with(&vault, PASSWORD, |_, _| {
+            assert_eq!(Vault::session_metadata().unwrap(), session);
+            Ok(b"synthetic".to_vec())
+        })
+        .unwrap();
+        assert_eq!(session, Vault::session_metadata().unwrap());
+        disable(&vault).unwrap();
+        assert!(
+            enroll_with(&vault, PASSWORD, |_, _| {
+                Vault::lock_session().unwrap();
+                Ok(b"synthetic".to_vec())
+            })
+            .is_err()
+        );
+        assert!(!enrolled());
+        assert!(Vault::session_metadata().is_err());
     }
 }

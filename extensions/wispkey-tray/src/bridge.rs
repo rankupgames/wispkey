@@ -176,7 +176,7 @@ fn decode(body: &str) -> Option<(Value, HostCommand)> {
 fn queue(dialog: &mut Popout, owner: &OwnerClient, id: &Value, request: Value, copy_token: bool) {
     let scan = matches!(
         request["method"].as_str(),
-        Some("unlock_touch_id" | "enable_touch_id")
+        Some("unlock_touch_id" | "enable_touch_id" | "enroll_touch_id")
     );
     if !owner.queue(dialog.id(), request, copy_token, dialog.activity()) {
         deliver(dialog, id, &failure("busy", "desktop is busy; try again"));
@@ -273,7 +273,7 @@ fn owner_method_allowed(method: &str) -> bool {
     #[cfg(target_os = "macos")]
     if matches!(
         method,
-        "enable_touch_id" | "unlock_touch_id" | "disable_touch_id"
+        "enroll_touch_id" | "enable_touch_id" | "unlock_touch_id" | "disable_touch_id"
     ) {
         return true;
     }
@@ -321,7 +321,12 @@ mod tests {
 
     #[test]
     fn touch_id_actions_are_only_routed_to_the_macos_owner() {
-        for method in ["enable_touch_id", "unlock_touch_id", "disable_touch_id"] {
+        for method in [
+            "enable_touch_id",
+            "enroll_touch_id",
+            "unlock_touch_id",
+            "disable_touch_id",
+        ] {
             assert_eq!(owner_method_allowed(method), cfg!(target_os = "macos"));
         }
         assert!(!owner_method_allowed("approve_touch_id"));
