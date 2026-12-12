@@ -17,6 +17,8 @@ mod device;
 mod envelope;
 mod execute;
 mod pairing;
+mod references;
+pub(crate) use references::{References, reference_revision};
 #[cfg(test)]
 mod tests;
 mod transfer;

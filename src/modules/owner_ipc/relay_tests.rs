@@ -233,6 +233,38 @@ async fn named_operation_requires_one_decision_for_the_pinned_target() {
     let original_catalog = toml::to_string(&catalog).unwrap();
     let path = crate::operations::runtime::catalog_path();
     crate::secure_files::write_private(&path, original_catalog.as_bytes()).unwrap();
+    let lookup = cloud_request("references-000001");
+    let ctx = context(&fixture.keys, &lookup);
+    let ciphertext = fixture
+        .keys
+        .seal_request(
+            &fixture.device.encryption_public_key,
+            &ctx,
+            &RelayRequest::references("default".into(), None),
+        )
+        .unwrap();
+    let mut lookup = delivered_with(&fixture.keys, lookup, &ciphertext);
+    lookup.enrollment_project = Some("other".into());
+    failed_without_result(fixture.stage(&lookup));
+    lookup.enrollment_project = Some("default".into());
+    let Staging::Complete(reply) = fixture.stage(&lookup) else {
+        panic!("lookup should complete without a release")
+    };
+    let result = fixture
+        .keys
+        .open_result(
+            &fixture.device.signing_public_key,
+            &ctx,
+            &URL_SAFE_NO_PAD.encode(reply.sealed.unwrap()),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(result.body().unwrap()).unwrap(),
+        json!({
+            "project":"default","credentials":[],"operations":[{"credential":"restricted-key","operation":"fixture-start"}]
+        })
+    );
+
     let opened = fixture
         .vault
         .relay_open_request(

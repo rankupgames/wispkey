@@ -278,6 +278,7 @@ Available tools:
 
 On a paired Cloud requester, use `wispkey mcp serve --relay`. A local vault lock applies only to that vault. Check requester sign-in or saved headless enrollment with `wispkey cloud relay status`. Confirm project pairing and the exact capability with the owner. Ask for approval in the owner tray when the request requires it.
 
+- **`wispkey_relay_list`** lists the paired project’s HTTPS credential names and named operations. Omit `project` for headless enrollment. Each delivery still requires live authorization.
 - **`wispkey_relay_http_request`** accepts `project`, `credential`, `method` (`GET` or `HEAD`), and a canonical HTTPS `url`. It returns a request ID, outcome, and HTTP status only.
 - **`wispkey_relay_operation_request`** accepts `project`, `credential`, and an owner-cataloged `operation`. Check for a running relay proxy with `wispkey proxy status`. Each request requires one owner approval and returns a request ID and outcome only.
 

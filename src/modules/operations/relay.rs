@@ -12,6 +12,32 @@ use crate::core::{Vault, VaultError};
 
 pub(crate) const SUCCESS_BODY: &[u8] = br#"{"operation_status":"succeeded"}"#;
 
+pub(crate) fn references(
+    project_id: &str,
+    requester: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<(String, String)>, &'static str> {
+    let path = runtime::catalog_path();
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(_) => return Err("operation catalog unavailable"),
+        Ok(_) => {}
+    }
+    let catalog = catalog::parse_catalog(&identity::read_private_catalog(&path)?)?;
+    Ok(catalog
+        .operations
+        .into_iter()
+        .filter(|entry| {
+            catalog.version == 2
+                && entry.project_id == project_id
+                && entry.expires_at > now
+                && entry.requester_principal.strip_prefix("relay:") == Some(requester)
+                && matches!(entry.kind, catalog::OperationKind::SshHelper(_))
+        })
+        .map(|entry| (entry.credential_id, entry.id))
+        .collect())
+}
+
 pub(crate) struct ApprovedTarget {
     revision: ring::digest::Digest,
     pub(crate) ssh: catalog::SshTarget,

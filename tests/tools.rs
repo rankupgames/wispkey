@@ -133,6 +133,12 @@ fn assert_tools(vault: &VaultFixture, relay: bool, names: &[&str]) {
 fn cli_scopes_credentials_and_injects_the_current_value() {
     let vault = VaultFixture::new();
     vault.cli(&["init"], b"");
+    let status = vault.cli(&["status"], b"");
+    assert!(
+        String::from_utf8(status.stdout)
+            .unwrap()
+            .contains("Relay login: signed out")
+    );
     vault.cli(&["project", "create", "fixture-project"], b"");
     vault.cli(&["project", "use", "fixture-project"], b"");
     vault.cli(&["partition", "create", "fixture-partition"], b"");
@@ -477,10 +483,20 @@ fn relay_tools_require_a_paired_requester_and_never_use_a_local_vault() {
         &vault,
         true,
         &[
+            "wispkey_relay_list",
             "wispkey_relay_http_request",
             "wispkey_relay_operation_request",
         ],
     );
+    let missing = body(vault.tool(true, "wispkey_relay_list", json!({}), true));
+    assert_eq!(missing["error"], "project_required");
+    let unpaired = body(vault.tool(
+        true,
+        "wispkey_relay_list",
+        json!({"project":"default"}),
+        true,
+    ));
+    assert_eq!(unpaired["error"], "relay_not_signed_in");
     let no_pairing = body(vault.tool(true, "wispkey_relay_http_request",
         json!({"project":"default","credential":"fixture-api","url":"https://api.example.test/","method":"GET"}), true));
     assert_eq!(no_pairing["error"], "relay_not_signed_in");

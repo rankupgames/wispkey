@@ -1508,6 +1508,18 @@ fn stage_delivered(
     {
         return Staging::Complete(failure(Outcome::Failed));
     }
+    if opened.request().is_references() {
+        let Ok(sealed) = vault.relay_references(&opened, now) else {
+            return Staging::Complete(failure(Outcome::Failed));
+        };
+        let Ok(bytes) = URL_SAFE_NO_PAD.decode(sealed) else {
+            return Staging::Complete(failure(Outcome::Failed));
+        };
+        return Staging::Complete(Completion {
+            sealed: Some(bytes),
+            ..failure(Outcome::Released)
+        });
+    }
     let view = match vault.relay_inspect(&opened, now) {
         Ok(view) => view,
         Err(VaultError::AuthRejected("credential unavailable")) => {

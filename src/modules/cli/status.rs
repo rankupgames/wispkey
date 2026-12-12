@@ -3,6 +3,27 @@ use crate::proxy::lifecycle;
 
 use super::shared::{json_output, print_json};
 
+fn relay_summary() -> String {
+    let Ok((status, expired, sealed)) = crate::cloud::relay_diagnostics() else {
+        return "configuration unreadable".into();
+    };
+    if !expired && !status.authenticated {
+        return "signed out".into();
+    }
+    let state = if expired { "expired" } else { "signed in" };
+    let renewal = if sealed {
+        "sealed renewal saved"
+    } else {
+        "sign in again to enable renewal"
+    };
+    let expiry = status
+        .expires_at
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .map(|time| format!(", expiry {}", time.to_rfc3339()))
+        .unwrap_or_default();
+    format!("{state}{expiry}, {renewal}")
+}
+
 pub async fn handle_status() {
     if !Vault::exists() {
         if json_output() {
@@ -80,6 +101,7 @@ pub async fn handle_status() {
                 "Session:     {}",
                 if session_active { "active" } else { "locked" }
             );
+            println!("Relay login: {}", relay_summary());
             println!("Protection:  {}", Vault::session_protection_label());
             if let Some(expires_at) = session_expires_at {
                 println!("Expires:     {}", expires_at);

@@ -10,6 +10,7 @@
 //! ciphertext, so the caller can make one exact idempotent replay with
 //! [`RequesterFlow::reconcile`] before the deadline.
 
+mod references;
 use std::time::Duration;
 
 use base64::Engine;
@@ -99,6 +100,8 @@ impl RequesterTransport for RelayClient {
 pub(crate) enum RequesterError {
     #[error("relay owner is not claimed")]
     OwnerUnclaimed,
+    #[error("could not store encrypted relay references")]
+    ReferenceStore,
     #[error(
         "Cloud Relay owner is unavailable. Check whether the owner tray is signed out or offline"
     )]
@@ -153,6 +156,7 @@ impl RequesterError {
     /// Stable client-facing codes omit provider response details.
     pub(crate) fn public_code(&self) -> &'static str {
         match self {
+            Self::ReferenceStore => "relay_reference_store_failed",
             Self::OwnerLocked => "relay_owner_locked",
             Self::OwnerUnclaimed => "relay_owner_unclaimed",
             Self::OwnerUnavailable => "relay_owner_unavailable",
@@ -190,6 +194,7 @@ pub(crate) struct RequesterReceipt {
     unconfirmed_create: Option<Vec<u8>>,
     pairing: Option<RequesterPairIntent>,
     ssh_operation: bool,
+    references: Option<(String, Option<String>)>,
 }
 
 impl std::fmt::Debug for RequesterReceipt {
@@ -251,6 +256,7 @@ pub(crate) enum RequesterOutcome {
 pub(crate) struct RequesterCallback {
     outcome: RequesterOutcome,
     http_status: Option<u16>,
+    pub(crate) references: Option<crate::core::relay::References>,
 }
 
 impl RequesterCallback {
@@ -325,6 +331,13 @@ impl<T: RequesterTransport> RequesterFlow<T> {
             OwnerPresence::SessionExpired => return Err(RequesterError::OwnerSessionExpired),
             _ => {}
         }
+        let lookup;
+        let request = if request.is_references() {
+            lookup = self.prepare_references(&mut receipt, request.project.clone());
+            &lookup
+        } else {
+            request
+        };
         receipt.ssh_operation = request.is_ssh_operation();
         let sealed = self
             .signer
@@ -389,6 +402,7 @@ impl<T: RequesterTransport> RequesterFlow<T> {
             unconfirmed_create: None,
             pairing: None,
             ssh_operation: false,
+            references: None,
         };
         Ok((receipt, owner))
     }
@@ -548,6 +562,7 @@ impl<T: RequesterTransport> RequesterFlow<T> {
             RequestState::Expired => (RequesterOutcome::Expired, None),
             RequestState::OutcomeUnknown => (RequesterOutcome::OutcomeUnknown, None),
         };
+        let mut references = None;
         let http_status = match (sealed_outcome, request.sealed_result, &receipt.pairing) {
             (None, None, _) => None,
             (Some(expected), Some(sealed), Some(intent)) => {
@@ -572,13 +587,20 @@ impl<T: RequesterTransport> RequesterFlow<T> {
                     .open_result(
                         &URL_SAFE_NO_PAD.encode(receipt.owner.signing_public_key),
                         &receipt.context(),
-                        &URL_SAFE_NO_PAD.encode(sealed),
+                        &URL_SAFE_NO_PAD.encode(&sealed),
                     )
                     .map_err(|_| RequesterError::ResultMismatch)?;
                 if opened.outcome() != expected {
                     return Err(RequesterError::ResultMismatch);
                 }
-                if expected == RelayOutcome::Allowed && receipt.ssh_operation {
+                if expected == RelayOutcome::Allowed && receipt.references.is_some() {
+                    references = Some(self.verify_references(
+                        receipt,
+                        opened.body().ok_or(RequesterError::ResultMismatch)?,
+                        &sealed,
+                    )?);
+                    None
+                } else if expected == RelayOutcome::Allowed && receipt.ssh_operation {
                     if opened.body() != Some(crate::operations::relay::SUCCESS_BODY) {
                         return Err(RequesterError::ResultMismatch);
                     }
@@ -599,6 +621,7 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         Ok(RequesterPoll::Terminal(RequesterCallback {
             outcome,
             http_status,
+            references,
         }))
     }
 }

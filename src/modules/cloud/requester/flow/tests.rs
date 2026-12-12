@@ -214,6 +214,7 @@ fn copy(receipt: &RequesterReceipt) -> RequesterReceipt {
         account: receipt.account.clone(),
         client_request_id: receipt.client_request_id.clone(),
         unconfirmed_create: receipt.unconfirmed_create.clone(),
+        references: receipt.references.clone(),
         pairing: None,
         ..*receipt
     }
@@ -638,4 +639,100 @@ async fn unavailable_or_expired_owner_fails_before_create() {
         );
         assert_eq!(flow.transport.create_attempts.load(Ordering::Relaxed), 0);
     }
+}
+
+#[tokio::test]
+async fn references_require_live_confirmation_after_restart_and_revocation() {
+    if !isolated("references_require_live_confirmation_after_restart_and_revocation") {
+        return;
+    }
+    Vault::init(MASTER).unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    let device = vault.relay_device_ensure().unwrap();
+    ensure(ORIGIN, ACCOUNT).unwrap();
+    let restart = || {
+        let (keys, _) = load(ORIGIN, ACCOUNT).unwrap().unwrap();
+        flow(
+            FakeCloud::new(Some(owner(
+                key(&device.signing_public_key),
+                key(&device.encryption_public_key),
+            ))),
+            signer(keys),
+        )
+    };
+    let first = restart();
+    let pair = first.submit(&relay_request(), LIFETIME).await.unwrap();
+    let pairing = vault
+        .relay_pair(
+            &open_for_delivery(&vault, &first, &pair),
+            "default",
+            "fixture",
+        )
+        .unwrap();
+    let request = RelayRequest::references("default".into(), None);
+    for step in 0..4 {
+        let flow = restart();
+        if step == 2 {
+            vault
+                .add_classified_credential(
+                    AddCredentialRequest::new(
+                        "visible-name",
+                        CredentialType::BearerToken,
+                        "synthetic-value",
+                    )
+                    .hosts(Some("api.example"))
+                    .project(Some("default")),
+                    Some(AccessRing::Restricted),
+                )
+                .unwrap();
+        }
+        let receipt = flow.submit(&request, LIFETIME).await.unwrap();
+        let opened = open_for_delivery(&vault, &flow, &receipt);
+        assert_eq!(opened.request().target == "full", step == 0 || step == 3);
+        let sealed = vault.relay_references(&opened, chrono::Utc::now()).unwrap();
+        let bytes = URL_SAFE_NO_PAD.decode(sealed).unwrap();
+        {
+            let mut rows = flow.transport.rows();
+            rows[0].request.state = RequestState::Released;
+            rows[0].request.sealed_result = Some(bytes);
+        }
+        let result = flow.wait(&receipt, Duration::from_millis(5)).await.unwrap();
+        let data = result.references.unwrap();
+        assert!(data.operations.is_empty());
+        if step < 2 {
+            assert!(data.credentials.is_empty());
+        } else {
+            assert_eq!(data.credentials, ["visible-name"]);
+        }
+        let path = receipt.reference_path("default");
+        let cache = std::fs::read_to_string(&path).unwrap();
+        for value in ["visible-name", "synthetic-value", "api.example", "default"] {
+            assert!(!cache.contains(value));
+        }
+        if step == 2 {
+            std::fs::write(path, b"corrupt").unwrap();
+        }
+    }
+    let foreign = first
+        .submit(&RelayRequest::references("other".into(), None), LIFETIME)
+        .await
+        .unwrap();
+    assert!(
+        vault
+            .relay_references(
+                &open_for_delivery(&vault, &first, &foreign),
+                chrono::Utc::now()
+            )
+            .is_err()
+    );
+    vault.relay_revoke_pairing(&pairing.id).unwrap();
+    let revoked = first.submit(&request, LIFETIME).await.unwrap();
+    let opened = open_for_delivery(&vault, &first, &revoked);
+    assert_ne!(opened.request().target, "full");
+    assert!(vault.relay_references(&opened, chrono::Utc::now()).is_err());
+    assert!(matches!(
+        first.poll(&revoked).await.unwrap(),
+        RequesterPoll::Waiting
+    ));
 }

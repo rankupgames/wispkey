@@ -18,10 +18,12 @@ use crate::core::relay::{RelayRequest, parse_relay_http_target, valid_text};
 use crate::proxy::{RelayOperationInput, request_relay_operation};
 
 pub(super) const RELAY_TOOL: &str = "wispkey_relay_http_request";
+const REFERENCES_TOOL: &str = "wispkey_relay_list";
 const OPERATION_TOOL: &str = "wispkey_relay_operation_request";
 
 pub(super) const INSTRUCTIONS: &str = concat!(
     "This server uses Cloud relay. Local vault lock state applies only to the local vault. ",
+    "Use wispkey_relay_list to discover current project references. ",
     "Check requester sign-in or saved headless enrollment with `wispkey cloud relay status`. ",
     "Confirm active project pairing and the exact request capability with the owner. ",
     "Check `wispkey proxy status` for a running proxy in relay mode before using a named operation. ",
@@ -37,6 +39,10 @@ const ARGUMENT_KEYS: [&str; 4] = ["project", "credential", "method", "url"];
 const OPERATION_KEYS: [&str; 3] = ["project", "credential", "operation"];
 pub(super) fn tool_definitions() -> Value {
     json!([{
+        "name": REFERENCES_TOOL,
+        "description": "List current HTTPS credential names and named SSH operations for a paired project. Omit project for a saved enrollment. Each use still requires owner policy checks.",
+        "inputSchema": {"type":"object", "properties":{"project":{"type":"string"}}, "additionalProperties":false}
+    }, {
         "name": RELAY_TOOL,
         "description": "Send one GET or HEAD HTTPS request through Cloud relay. Check requester sign-in or headless enrollment, approved project pairing, and the allowed destination with the owner. Ask for owner tray approval when required by policy. Returns the request ID, terminal outcome and HTTP status only. Use an approved response-body route to read content.",
         "inputSchema": {
@@ -68,8 +74,27 @@ pub(super) fn tool_definitions() -> Value {
 
 pub(super) async fn call_tool(tool_name: &str, arguments: &Value) -> Value {
     match tool_name {
+        REFERENCES_TOOL => {
+            let fields = match argument_fields(arguments, &["project"]) {
+                Ok(fields) => fields,
+                Err(code) => return relay_error(code, None),
+            };
+            let project = if fields.contains_key("project") {
+                match text_field(fields, "project", 128) {
+                    Ok(project) => project,
+                    Err(code) => return relay_error(code, None),
+                }
+            } else {
+                match cloud::enrollment_summary() {
+                    Ok(Some(project)) => project,
+                    Ok(None) => return relay_error("project_required", None),
+                    Err(_) => return relay_error("relay_requester_unavailable", None),
+                }
+            };
+            request_owner(&RelayRequest::references(project, None)).await
+        }
         RELAY_TOOL => match parse_arguments(arguments) {
-            Ok(request) => request_http(&request).await,
+            Ok(request) => request_owner(&request).await,
             Err(code) => relay_error(code, None),
         },
         OPERATION_TOOL => {
@@ -89,7 +114,21 @@ pub(super) async fn call_tool(tool_name: &str, arguments: &Value) -> Value {
     }
 }
 
-async fn request_http(request: &RelayRequest) -> Value {
+/// Refresh once at startup, then leave room for delivery in the shared
+/// one-hour Cloud retention window (1024 rows for up to 32 enrollments).
+pub(super) async fn refresh_enrolled_references() {
+    while let Ok(Some(project)) = cloud::enrollment_summary() {
+        let result = request_owner(&RelayRequest::references(project, None)).await;
+        if result["isError"] != false {
+            tracing::warn!(
+                "relay references unavailable, use wispkey_relay_list for the current owner state"
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(180)).await;
+    }
+}
+
+async fn request_owner(request: &RelayRequest) -> Value {
     let flow = match cloud::RequesterFlow::load() {
         Ok(flow) => flow,
         Err(error) => {
@@ -105,6 +144,9 @@ async fn request_http(request: &RelayRequest) -> Value {
         return relay_error(RequesterError::Unconfirmed.public_code(), None);
     };
     match flow.wait(&receipt, RELAY_POLL).await {
+        Ok(callback) if callback.references.is_some() => {
+            tool_text(json!(callback.references), false)
+        }
         Ok(callback) => outcome_result(request_id, callback.outcome(), callback.http_status()),
         Err(error) => relay_error(error.public_code(), Some(request_id)),
     }

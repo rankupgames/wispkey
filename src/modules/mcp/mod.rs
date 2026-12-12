@@ -41,7 +41,10 @@ pub async fn run_mcp_server() -> ServeResult {
 
 /// Runs the remote-only MCP server backed by the paired relay requester.
 pub async fn run_relay_mcp_server() -> ServeResult {
-    serve(Mode::Relay).await
+    let refresh = tokio::spawn(relay::refresh_enrolled_references());
+    let result = serve(Mode::Relay).await;
+    refresh.abort();
+    result
 }
 
 async fn serve(mode: Mode) -> ServeResult {

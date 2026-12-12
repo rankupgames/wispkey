@@ -151,6 +151,10 @@ pub fn relay_status() -> CloudResult<RelayStatus> {
 }
 
 pub(crate) fn relay_status_with_expiry() -> CloudResult<(RelayStatus, bool)> {
+    relay_diagnostics().map(|(status, expired, _)| (status, expired))
+}
+
+pub(crate) fn relay_diagnostics() -> CloudResult<(RelayStatus, bool, bool)> {
     #[cfg(test)]
     if let Some(make) = crate::cloud::relay::TEST_CLIENT.get() {
         let client = make();
@@ -161,6 +165,7 @@ pub(crate) fn relay_status_with_expiry() -> CloudResult<(RelayStatus, bool)> {
                 api_origin: Some(client.origin().to_owned()),
                 expires_at: None,
             },
+            false,
             false,
         ));
     }
@@ -184,6 +189,7 @@ pub(crate) fn relay_status_with_expiry() -> CloudResult<(RelayStatus, bool)> {
             expires_at: session.map(|s| s.expires_at),
         },
         expired,
+        auth.refresh_sealed.is_some(),
     ))
 }
 

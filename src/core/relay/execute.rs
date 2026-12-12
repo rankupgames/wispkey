@@ -159,6 +159,9 @@ impl RelayRequest {
     }
 
     pub(crate) fn validate_delivery_input(&self) -> Result<()> {
+        if self.is_references() {
+            return self.validate();
+        }
         if self.is_ssh_operation() {
             self.validate()?;
             if !crate::operations::valid_operation_id(&self.target) {
@@ -201,7 +204,7 @@ fn header_name_allowed(name: &str) -> bool {
 
 /// The header that carries the credential. `ApiKey` has no defined scheme and
 /// `QueryParam` would change the approved URL, so both are unsupported.
-fn credential_header(credential_type: &CredentialType) -> Result<String> {
+pub(super) fn credential_header(credential_type: &CredentialType) -> Result<String> {
     match credential_type {
         CredentialType::BearerToken | CredentialType::BasicAuth => Ok("authorization".into()),
         CredentialType::CustomHeader { header_name } if header_name_allowed(header_name) => {

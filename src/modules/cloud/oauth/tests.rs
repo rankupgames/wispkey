@@ -1290,10 +1290,31 @@ async fn relay_refresh_rotates_sealed_token_and_fails_closed() {
 
     // Rotation: each refresh consumes the latest token. The generation that
     // pinned relay clients (a staged transfer) compare stays the same.
-    let sealed = fixture.fresh_relay(Some(&key)).await;
+    let mut sealed = fixture.fresh_relay(Some(&key)).await;
     assert!(sealed.refresh_sealed.is_some());
     assert_no_plaintext(&stored());
-    client.refresh_relay(&key).await.unwrap();
+    // A restarted owner may have missed the entire renewal window.
+    save_config(&CloudConfig {
+        api_url: fixture.api.clone(),
+        ..CloudConfig::default()
+    })
+    .unwrap();
+    let session = sealed.session.as_mut().unwrap();
+    session.expires_at = chrono::Utc::now().timestamp() - 1;
+    session.issued_at = session.expires_at - 60;
+    session.binding_sha256 = binding_digest_for(&RELAY, session, OPAQUE);
+    write_private_json(&relay_auth_path(), &sealed).unwrap();
+    let (status, expired, renewable) = relay::relay_diagnostics().unwrap();
+    assert!(!status.authenticated && expired && renewable);
+    drop(vault);
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    client
+        .refresh_relay(&vault.cloud_relay_seal_key().unwrap())
+        .await
+        .unwrap();
+    let (status, expired, renewable) = relay::relay_diagnostics().unwrap();
+    assert!(status.authenticated && !expired && renewable);
     let first = relay::load_relay_auth().unwrap();
     assert_eq!(first.auth_generation, sealed.auth_generation);
     assert_ne!(first.refresh_sealed, sealed.refresh_sealed);
