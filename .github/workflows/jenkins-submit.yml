@@ -15,7 +15,7 @@ on:
       JENKINS_TRIGGER_TOKEN: {required: true}
       CF_ACCESS_CLIENT_ID: {required: true}
       CF_ACCESS_CLIENT_SECRET: {required: true}
-# The caller grants pull-requests: read and, for cleanup only, statuses: read.
+# The caller job sets permissions: {} or, with cleanup-status, statuses: read.
 jobs:
   submit:
     runs-on: ubuntu-latest
@@ -70,43 +70,6 @@ jobs:
           else:
               raise SystemExit('Timed out waiting for the prerequisite check.')
           WAIT
-      # Check after the cleanup wait because the PR may have advanced in the meantime.
-      - name: Confirm the current PR head is mergeable
-        if: inputs.pr-number != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          python3 - <<'PR_HEAD'
-          import json
-          import os
-          import re
-          import subprocess
-          import time
-
-          repo = os.environ['REPOSITORY']
-          number = os.environ['PULL_REQUEST']
-          if not re.fullmatch('[1-9][0-9]{0,8}', number):
-              raise SystemExit('Invalid pull request number.')
-          endpoint = f'repos/{repo}/pulls/{number}'
-          for attempt in range(10):
-              pull = json.loads(subprocess.check_output(
-                  ['gh', 'api', '--hostname', 'github.com', endpoint], timeout=6))
-              head, base = pull['head'], pull['base']
-              if (pull['number'] != int(number) or pull['state'] != 'open'
-                      or base['ref'] != 'main' or base['repo']['full_name'] != repo
-                      or head['repo']['full_name'] != repo or head['ref'] != os.environ['SOURCE_BRANCH']
-                      or head['sha'] != os.environ['SOURCE_SHA']):
-                  raise SystemExit('The PR no longer matches this workflow run. Nothing submitted.')
-              if pull['mergeable'] is True:
-                  break
-              if pull['mergeable'] is not None:
-                  raise SystemExit('GitHub did not confirm a mergeable PR. Nothing submitted.')
-              if attempt < 9:
-                  time.sleep(3)
-          else:
-              raise SystemExit('PR mergeability is still unknown. Nothing submitted.')
-          PR_HEAD
       - name: Submit typed request
         env:
           JENKINS_USER: ${{ secrets.JENKINS_TRIGGER_USER }}
