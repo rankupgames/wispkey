@@ -77,6 +77,15 @@ impl Vault {
         if let Some(timeout_minutes) = timeout_minutes {
             validate_timeout_minutes(timeout_minutes)?;
         }
+        self.master_key = Some(self.key_from_password(password)?);
+        self.session_timeout_override = timeout_minutes;
+        self.write_session()?;
+
+        tracing::info!("Vault unlocked");
+        Ok(())
+    }
+
+    pub(super) fn key_from_password(&self, password: &str) -> Result<[u8; 32]> {
         let stored_hash: String = self.db.query_row(
             "SELECT value FROM vault_meta WHERE key = 'password_hash'",
             [],
@@ -98,12 +107,7 @@ impl Vault {
             .salt
             .ok_or_else(|| VaultError::Encryption("missing salt in hash".into()))?
             .to_string();
-        self.master_key = Some(Self::derive_key(password, &salt));
-        self.session_timeout_override = timeout_minutes;
-        self.write_session()?;
-
-        tracing::info!("Vault unlocked");
-        Ok(())
+        Ok(Self::derive_key(password, &salt))
     }
 
     /// Reloads a valid session and optionally refreshes its timeout.
@@ -150,6 +154,11 @@ impl Vault {
 
     /// Deletes any remembered OS or file protector.
     pub fn forget_protector() -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let _guard = session_store().lock()?;
+            super::touch_id::remove()?;
+        }
         protector::clear_protector()
     }
 
@@ -257,6 +266,10 @@ impl Vault {
     /// Status of a remembered OS or file protector, if any.
     #[must_use]
     pub fn protector_status() -> ProtectorStatus {
+        protector::protector_status().unwrap_or_else(|_| protector::unavailable_status())
+    }
+
+    pub(crate) fn checked_protector_status() -> Result<ProtectorStatus> {
         protector::protector_status()
     }
 

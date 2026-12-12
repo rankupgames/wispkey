@@ -44,7 +44,7 @@ pub(crate) struct EnrollmentInvite {
     pub(crate) api_origin: String,
     pub(crate) account: String,
     pub(crate) owner: EnrollmentOwner,
-    project: String,
+    pub(super) project: String,
     expires_at_ms: u64,
 }
 

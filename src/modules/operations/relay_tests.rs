@@ -1,0 +1,364 @@
+use super::*;
+use crate::core::AddCredentialRequest;
+use crate::core::access_ring::AccessRing;
+use crate::core::relay::{
+    RelayContext, RelayRequest, RelayResolution, RequesterKeys, SSH_OPERATION_ACTION,
+};
+use crate::operations::ssh::tests::{HelperFixture, spawn_helper_fixture};
+use serde_json::json;
+
+const MASTER: &str = "synthetic-owner-master";
+const FLAG: &str = "WISPKEY_OPERATION_RELAY_CHILD";
+const VALUES: [(&str, &str); 3] = [
+    ("build-login", "synthetic-owner:synthetic-password"),
+    ("read-token", "synthetic-token-one"),
+    ("source-token", "synthetic-token-two"),
+];
+
+/// Runs the named test in a child process with an isolated vault and session.
+fn isolated(name: &str) -> bool {
+    if std::env::var_os(FLAG).is_some() {
+        return true;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("modules::operations::relay::tests::{name}"),
+        ])
+        .env(FLAG, "1")
+        .env(
+            "WISPKEY_VAULT_PATH",
+            directory.path().canonicalize().unwrap(),
+        )
+        .env("WISPKEY_PROTECTOR", "file")
+        .env("WISPKEY_SESSION_TIMEOUT", "30")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+struct Fixture {
+    vault: Vault,
+    keys: RequesterKeys,
+    helper: HelperFixture,
+    ledger: RelayDeliveryLedger,
+}
+
+async fn fixture() -> Fixture {
+    Vault::init(MASTER).unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    for (name, value) in VALUES {
+        let credential_type = if value.contains(':') {
+            CredentialType::BasicAuth
+        } else {
+            CredentialType::BearerToken
+        };
+        vault
+            .add_classified_credential(
+                AddCredentialRequest::new(name, credential_type, value).project(Some("default")),
+                Some(AccessRing::Restricted),
+            )
+            .unwrap();
+    }
+    let keys = RequesterKeys::generate().unwrap();
+    let helper = spawn_helper_fixture().await;
+    let fixture = Fixture {
+        vault,
+        keys,
+        helper,
+        ledger: RelayDeliveryLedger::new(Utc::now()),
+    };
+    fixture.write_catalog(&fixture.helper.config_sha256);
+    let pairing = fixture.open("pairing-000001");
+    fixture
+        .vault
+        .relay_pair(&pairing, "default", "synthetic agent")
+        .unwrap();
+    fixture
+}
+
+impl Fixture {
+    fn write_catalog(&self, config_sha256: &str) {
+        let bindings: Vec<_> = VALUES
+            .iter()
+            .map(|(name, value)| {
+                json!({
+                    "name": name,
+                    "credential_id": self.credential_id(name),
+                    "type": if value.contains(':') { "basic_auth" } else { "bearer_token" }
+                })
+            })
+            .collect();
+        let catalog = json!({
+            "version": 2,
+            "operation": [{
+                "id": "fixture-dispatch", "kind": "ssh-credential-set", "project_id": "default",
+                "credential_id": self.credential_id("build-login"),
+                "requester_principal": format!("relay:{}", self.keys.signing_public_key().unwrap()),
+                "environment_id": "fixture", "target_id": "fixture-host",
+                "expires_at": "2099-01-01T00:00:00Z", "max_grant_seconds": 60,
+                "max_runtime_seconds": 30, "connect_timeout_seconds": 10, "max_concurrency": 1,
+                "ssh": self.helper.target,
+                "credential_set": { "helper_config_sha256": config_sha256, "binding": bindings }
+            }]
+        });
+        std::fs::remove_file(runtime::catalog_path()).ok();
+        crate::secure_files::write_private(
+            &runtime::catalog_path(),
+            toml::to_string(&catalog).unwrap().as_bytes(),
+        )
+        .unwrap();
+    }
+
+    fn credential_id(&self, name: &str) -> String {
+        self.vault
+            .get_credential_in_project("default", name)
+            .unwrap()
+            .id
+    }
+
+    fn open(&self, client_request_id: &str) -> OpenedRelayRequest {
+        let now_ms = Utc::now().timestamp_millis() as u64;
+        let context = RelayContext {
+            account: "acct_synthetic".into(),
+            owner_generation: 1,
+            requester_signing_key: self.keys.signing_public_key().unwrap(),
+            client_request_id: format!("{client_request_id}-synthetic"),
+            expires_at_ms: now_ms + 5 * 60 * 1000,
+        };
+        let sealed = self
+            .keys
+            .seal_request(
+                &self
+                    .vault
+                    .relay_device_ensure()
+                    .unwrap()
+                    .encryption_public_key,
+                &context,
+                &RelayRequest {
+                    project: "default".into(),
+                    credential: "build-login".into(),
+                    action: SSH_OPERATION_ACTION.into(),
+                    target: "fixture-dispatch".into(),
+                },
+            )
+            .unwrap();
+        self.vault
+            .relay_open_request(&context, &sealed, now_ms)
+            .unwrap()
+    }
+
+    fn load(&self, opened: &OpenedRelayRequest) -> Result<ApprovedTarget, &'static str> {
+        let view = self.vault.relay_inspect(opened, Utc::now()).unwrap();
+        ApprovedTarget::load(&self.vault, &view)
+    }
+
+    fn approve(&self, client_request_id: &str) -> (OpenedRelayRequest, ApprovedTarget) {
+        let opened = self.open(client_request_id);
+        self.vault.relay_authorize(&opened, Utc::now()).unwrap();
+        let mut target = self.load(&opened).unwrap();
+        let now = Utc::now();
+        self.vault
+            .relay_resolve(&opened, RelayResolution::AllowOperation, now)
+            .unwrap();
+        target.approve_once(now);
+        (opened, target)
+    }
+
+    async fn execute(
+        &self,
+        opened: &OpenedRelayRequest,
+        target: &ApprovedTarget,
+    ) -> ssh::SshOutcome {
+        target
+            .execute(opened, &uuid::Uuid::new_v4(), &self.ledger, || Ok(()))
+            .await
+    }
+}
+
+#[tokio::test]
+async fn one_approval_releases_the_complete_set_once() {
+    if !isolated("one_approval_releases_the_complete_set_once") {
+        return;
+    }
+    let fixture = fixture().await;
+    let listed = references(
+        "default",
+        &fixture.keys.signing_public_key().unwrap(),
+        Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(
+        listed,
+        [(
+            fixture.credential_id("build-login"),
+            "fixture-dispatch".to_string(),
+            CredentialType::BasicAuth
+        )]
+    );
+    let opened = fixture.open("unapproved-001");
+    let unapproved = fixture.load(&opened).unwrap();
+    assert_eq!(
+        fixture.execute(&opened, &unapproved).await,
+        ssh::SshOutcome::FailedChild
+    );
+
+    let (opened, target) = fixture.approve("dispatch-000001");
+    let destination = target.destination();
+    for (name, value) in VALUES {
+        assert!(destination.contains(name) && !destination.contains(value));
+    }
+    assert_eq!(
+        fixture.execute(&opened, &target).await,
+        ssh::SshOutcome::Succeeded
+    );
+    let observed = fixture.helper.observed().unwrap();
+    assert_eq!(observed, VALUES.map(|(_, value)| value).join("\n") + "\n");
+    let released: Vec<_> = crate::audit::query_log(fixture.vault.db(), 50, None, None)
+        .into_iter()
+        .filter(|entry| entry.event_type == "RelayCredentialReleased")
+        .filter_map(|entry| entry.credential_name)
+        .collect();
+    assert_eq!(released.len(), 3);
+    for (name, _) in VALUES {
+        assert!(released.iter().any(|released| released == name));
+    }
+
+    // A new attempt ID cannot reuse the decision after its delivery.
+    fixture.helper.clear_observed();
+    assert_eq!(
+        fixture.execute(&opened, &target).await,
+        ssh::SshOutcome::FailedChild
+    );
+    assert_eq!(fixture.helper.observed(), None);
+}
+
+#[tokio::test]
+async fn helper_with_another_configuration_receives_nothing() {
+    if !isolated("helper_with_another_configuration_receives_nothing") {
+        return;
+    }
+    let fixture = fixture().await;
+    fixture.write_catalog(&"0".repeat(64));
+    let (opened, target) = fixture.approve("dispatch-000002");
+    assert_eq!(
+        fixture.execute(&opened, &target).await,
+        ssh::SshOutcome::FailedChild
+    );
+    assert_eq!(fixture.helper.observed(), None);
+    // The refusal happened before the vault released or claimed anything.
+    assert!(
+        fixture
+            .vault
+            .relay_prepare_ssh_credential_set(
+                &opened,
+                &fixture.ledger,
+                &target,
+                &target.credential_set.as_ref().unwrap().reviewed,
+                Utc::now(),
+            )
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn changed_secondary_credential_stops_the_complete_set() {
+    if !isolated("changed_secondary_credential_stops_the_complete_set") {
+        return;
+    }
+    let fixture = fixture().await;
+    let (opened, target) = fixture.approve("dispatch-000003");
+    fixture
+        .vault
+        .remove_credential_in_project("default", "source-token")
+        .unwrap();
+    let refused = |fixture: &Fixture| {
+        fixture
+            .vault
+            .relay_prepare_ssh_credential_set(
+                &opened,
+                &fixture.ledger,
+                &target,
+                &target.credential_set.as_ref().unwrap().reviewed,
+                Utc::now(),
+            )
+            .is_err()
+    };
+    assert!(refused(&fixture));
+    assert_eq!(
+        fixture.execute(&opened, &target).await,
+        ssh::SshOutcome::FailedChild
+    );
+    assert_eq!(fixture.helper.observed(), None);
+
+    // The same name with another type, project or ring is not the approved set.
+    for (project, credential_type, ring) in [
+        ("default", CredentialType::ApiKey, AccessRing::Restricted),
+        ("other", CredentialType::BearerToken, AccessRing::Restricted),
+        ("default", CredentialType::BearerToken, AccessRing::Critical),
+    ] {
+        if project == "other" {
+            fixture.vault.create_project("other", "").unwrap();
+        }
+        let credential = fixture
+            .vault
+            .add_classified_credential(
+                AddCredentialRequest::new("source-token", credential_type, "synthetic-other")
+                    .project(Some(project)),
+                Some(ring),
+            )
+            .unwrap();
+        assert!(
+            fixture
+                .vault
+                .relay_credential_binding(
+                    "default",
+                    &credential.id,
+                    CredentialType::BearerToken,
+                    Utc::now()
+                )
+                .is_err(),
+            "{project} {ring:?}"
+        );
+        fixture
+            .vault
+            .remove_credential_in_project(project, "source-token")
+            .unwrap();
+    }
+
+    // A credential change after approval also stops the release.
+    let (opened, target) = {
+        fixture
+            .vault
+            .add_classified_credential(
+                AddCredentialRequest::new(
+                    "source-token",
+                    CredentialType::BearerToken,
+                    "synthetic-token-two",
+                )
+                .project(Some("default")),
+                Some(AccessRing::Routine),
+            )
+            .unwrap();
+        fixture.write_catalog(&fixture.helper.config_sha256);
+        fixture.approve("dispatch-000004")
+    };
+    fixture
+        .vault
+        .rotate_wisp_token_in_project("default", "source-token")
+        .unwrap();
+    assert!(target.recheck(&fixture.vault, &opened).is_err());
+    assert_eq!(
+        fixture.execute(&opened, &target).await,
+        ssh::SshOutcome::FailedChild
+    );
+    assert_eq!(fixture.helper.observed(), None);
+}

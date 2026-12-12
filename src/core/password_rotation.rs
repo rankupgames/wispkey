@@ -138,8 +138,10 @@ impl Vault {
                 // Invalidate the old session and protector before commit. If the
                 // commit then fails, the old password still unlocks the vault.
                 let guard = store.lock()?;
-                store.clear_locked()?;
                 protector::clear_all_protectors()?;
+                store.clear_locked()?;
+                #[cfg(target_os = "macos")]
+                touch_id::remove()?;
                 Ok((new_key, relay_seal_keys, guard))
             }) {
                 Ok(value) => value,
@@ -577,6 +579,8 @@ mod tests {
         }
         let vault = fixture();
         vault.remember_protector(None).unwrap();
+        #[cfg(target_os = "macos")]
+        secure_files::write_private(&Vault::vault_dir().join("touch-id"), b"synthetic").unwrap();
         let before = snapshot_bytes(&vault);
         let old_hash = vault
             .cloud_snapshot_hash(
@@ -606,6 +610,8 @@ mod tests {
 
         assert!(!unlocks_with(OLD));
         assert!(!Vault::protector_status().available);
+        #[cfg(target_os = "macos")]
+        assert!(!touch_id::enrolled());
         let mut vault = Vault::open_with_session().unwrap();
         assert_eq!(snapshot_bytes(&vault), before);
         assert_eq!(

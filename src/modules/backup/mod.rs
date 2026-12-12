@@ -68,6 +68,7 @@ const PROTECTED_VAULT_OUTPUT_NAMES: &[&str] = &[
     "session",
     "session-device-seed",
     "session-protector",
+    "touch-id",
     "proxy.pid",
     "proxy.json",
     "owner.sock",

@@ -20,7 +20,7 @@ use crate::owner_client::OwnerClient;
 
 const UI_HTML: &str = include_str!("../ui-dist/index.html");
 const WIDTH: f64 = 460.0;
-const INITIAL_HEIGHT: f64 = 300.0;
+const INITIAL_HEIGHT: f64 = 528.0;
 const MAX_HEIGHT: f64 = 820.0;
 
 pub(super) struct Popout {
@@ -28,6 +28,7 @@ pub(super) struct Popout {
     webview: wry::WebView,
     window: Window,
     returning_from_picker: bool,
+    pub(super) touch_id_request: Option<String>,
     activity: u64,
 }
 
@@ -72,7 +73,7 @@ impl Popout {
     }
 
     fn show(&self, anchor: Option<Anchor>) {
-        position_popout(&self.window, anchor, INITIAL_HEIGHT);
+        self.resize(INITIAL_HEIGHT, anchor);
         self.window.set_visible(true);
         self.focus();
         #[cfg(target_os = "macos")]
@@ -110,6 +111,10 @@ impl Popout {
             self.returning_from_picker = false;
         } else if !self.returning_from_picker {
             if cfg!(target_os = "macos") {
+                // LocalAuthentication can take focus from the locked popout.
+                if self.touch_id_request.is_some() {
+                    return false;
+                }
                 // A queued blur can arrive after the popout has regained focus.
                 return !self.window.is_focused();
             }
@@ -252,6 +257,7 @@ pub(super) fn prepare_popout(
         webview,
         window,
         returning_from_picker: false,
+        touch_id_request: None,
         activity: 0,
     })
 }

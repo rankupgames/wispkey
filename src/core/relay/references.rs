@@ -71,8 +71,10 @@ impl Vault {
             &str,
             &str,
             DateTime<Utc>,
-        )
-            -> std::result::Result<Vec<(String, String)>, &'static str>,
+        ) -> std::result::Result<
+            Vec<(String, String, CredentialType)>,
+            &'static str,
+        >,
     ) -> Result<String> {
         let request = opened.request();
         let pairing = self
@@ -104,19 +106,23 @@ impl Vault {
             if !credential.hosts.is_empty()
                 && super::execute::credential_header(&credential.credential_type).is_ok()
             {
-                data.credentials.push(credential.name);
-            } else if credential.credential_type == CredentialType::ApiKey
+                data.credentials.push(credential.name.clone());
+            }
+            let mut named = operations
+                .iter()
+                .filter(|(id, _, required)| {
+                    *id == credential.id && *required == credential.credential_type
+                })
+                .peekable();
+            if named.peek().is_some()
                 && self.transport_access_ring(&credential.id)? != AccessRing::Critical
                 && self.auth_metadata_for_id(&credential.id)?.is_none()
             {
-                for (id, operation) in &operations {
-                    if *id == credential.id {
-                        data.operations.push(OperationReference {
-                            credential: credential.name.clone(),
-                            operation: operation.clone(),
-                        });
-                    }
-                }
+                data.operations
+                    .extend(named.map(|(_, operation, _)| OperationReference {
+                        credential: credential.name.clone(),
+                        operation: operation.clone(),
+                    }));
             }
         }
         let body = serde_json::to_vec(&data).map_err(|_| rejected("invalid references"))?;

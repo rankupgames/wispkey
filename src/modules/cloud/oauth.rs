@@ -784,6 +784,16 @@ impl CloudClient {
         self.persist_login(candidate)
     }
 
+    /// The tray reports progress itself. Do not install a process-wide Ctrl-C handler.
+    pub(crate) async fn tray_login(&mut self) -> CloudResult<()> {
+        let candidate = self
+            .login_inner(|url| {
+                open::that_detached(url.as_str()).map_err(|_| invalid("system_browser_unavailable"))
+            })
+            .await?;
+        self.persist_login(candidate).map(|_| ())
+    }
+
     fn persist_login(&mut self, candidate: CloudConfig) -> CloudResult<CloudConfig> {
         let _lock = ConfigLock::acquire()?;
         if load_config()? != self.config {
@@ -853,12 +863,12 @@ impl CloudClient {
     }
 }
 
-pub(super) struct ConfigLock {
+pub(crate) struct ConfigLock {
     file: std::fs::File,
     _lifecycle_lease: std::fs::File,
 }
 impl ConfigLock {
-    pub(super) fn acquire() -> CloudResult<Self> {
+    pub(crate) fn acquire() -> CloudResult<Self> {
         let lifecycle = crate::core::shared_lifecycle_lease(&Vault::vault_dir())?;
         let path = Vault::vault_dir().join("cloud-auth.lock");
         secure_files::create_private(&path, b"")?;

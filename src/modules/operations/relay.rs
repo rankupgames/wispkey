@@ -7,8 +7,10 @@ use tokio::sync::watch;
 use tokio::time::{Instant, interval};
 
 use super::{catalog, identity, runtime, ssh};
-use crate::core::relay::{OpenedRelayRequest, RelayApprovalView, RelayDeliveryLedger};
-use crate::core::{Vault, VaultError};
+use crate::core::relay::{
+    OpenedRelayRequest, RelayApprovalView, RelayCredentialBinding, RelayDeliveryLedger,
+};
+use crate::core::{CredentialType, Vault, VaultError};
 
 pub(crate) const SUCCESS_BODY: &[u8] = br#"{"operation_status":"succeeded"}"#;
 
@@ -16,7 +18,7 @@ pub(crate) fn references(
     project_id: &str,
     requester: &str,
     now: DateTime<Utc>,
-) -> Result<Vec<(String, String)>, &'static str> {
+) -> Result<Vec<(String, String, CredentialType)>, &'static str> {
     let path = runtime::catalog_path();
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -32,15 +34,25 @@ pub(crate) fn references(
                 && entry.project_id == project_id
                 && entry.expires_at > now
                 && entry.requester_principal.strip_prefix("relay:") == Some(requester)
-                && matches!(entry.kind, catalog::OperationKind::SshHelper(_))
         })
-        .map(|entry| (entry.credential_id, entry.id))
+        .filter_map(|entry| {
+            let required = match entry.kind {
+                catalog::OperationKind::SshHelper(_) => CredentialType::ApiKey,
+                catalog::OperationKind::SshCredentialSet(set) => {
+                    set.bindings.first()?.binding_type.credential_type()
+                }
+                _ => return None,
+            };
+            Some((entry.credential_id, entry.id, required))
+        })
         .collect())
 }
 
 pub(crate) struct ApprovedTarget {
     revision: ring::digest::Digest,
+    operation_id: String,
     ssh: catalog::SshTarget,
+    credential_set: Option<ApprovedCredentialSet>,
     credential_id: String,
     target_id: String,
     expires_at: DateTime<Utc>,
@@ -48,6 +60,13 @@ pub(crate) struct ApprovedTarget {
     approved_until: Option<DateTime<Utc>>,
     runtime: Duration,
     connect_timeout: Duration,
+}
+
+/// The helper pin and the binding facts that the owner reviews and approves.
+struct ApprovedCredentialSet {
+    helper_config_sha256: String,
+    bindings: Vec<catalog::CredentialBinding>,
+    reviewed: Vec<RelayCredentialBinding>,
 }
 
 impl crate::core::relay::RelaySshTarget for ApprovedTarget {
@@ -84,12 +103,37 @@ impl ApprovedTarget {
             })
             .ok_or("relay operation unavailable")?;
         let encoded = serde_json::to_vec(&entry).map_err(|_| "relay operation unavailable")?;
-        let catalog::OperationKind::SshHelper(ssh) = entry.kind else {
-            return Err("relay operation unavailable");
+        let (ssh, credential_set) = match entry.kind {
+            catalog::OperationKind::SshHelper(ssh) => (ssh, None),
+            catalog::OperationKind::SshCredentialSet(set) => {
+                let now = Utc::now();
+                let reviewed = set
+                    .bindings
+                    .iter()
+                    .map(|binding| {
+                        vault.relay_credential_binding(
+                            &project_id,
+                            &binding.credential_id,
+                            binding.binding_type.credential_type(),
+                            now,
+                        )
+                    })
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| "relay operation credential unavailable")?;
+                let approved = ApprovedCredentialSet {
+                    helper_config_sha256: set.helper_config_sha256,
+                    bindings: set.bindings,
+                    reviewed,
+                };
+                (set.ssh, Some(approved))
+            }
+            _ => return Err("relay operation unavailable"),
         };
         Ok(Self {
             revision: ring::digest::digest(&ring::digest::SHA256, &encoded),
+            operation_id: entry.id,
             ssh,
+            credential_set,
             credential_id: entry.credential_id,
             target_id: entry.target_id,
             expires_at: entry.expires_at,
@@ -101,12 +145,21 @@ impl ApprovedTarget {
     }
 
     pub(crate) fn destination(&self) -> String {
-        format!(
+        let target = format!(
             "{} ({}@{})",
             self.target_id,
             self.ssh.account,
             std::net::SocketAddr::new(self.ssh.address, self.ssh.port)
-        )
+        );
+        let Some(set) = &self.credential_set else {
+            return target;
+        };
+        let names: Vec<_> = set
+            .reviewed
+            .iter()
+            .map(|binding| binding.credential_name.as_str())
+            .collect();
+        format!("{target}, credentials: {}", names.join(", "))
     }
 
     pub(crate) fn approve_once(&mut self, now: DateTime<Utc>) {
@@ -122,7 +175,15 @@ impl ApprovedTarget {
             .relay_inspect(opened, Utc::now())
             .map_err(|_| "relay operation unavailable")?;
         let current = Self::load(vault, &view)?;
-        if current.revision.as_ref() != self.revision.as_ref() {
+        let reviewed = |target: &Self| {
+            target
+                .credential_set
+                .as_ref()
+                .map(|set| set.reviewed.clone())
+        };
+        if current.revision.as_ref() != self.revision.as_ref()
+            || reviewed(&current) != reviewed(self)
+        {
             return Err("relay operation configuration changed");
         }
         Ok(())
@@ -158,24 +219,59 @@ impl ApprovedTarget {
             return ssh::SshOutcome::FailedChild;
         }
         let attempt_id = attempt.to_string();
-        let release = || {
-            let vault = recheck()?;
-            let mut secret = vault
-                .relay_prepare_ssh_operation(opened, ledger, self, Utc::now())
-                .map_err(|error| match error {
-                    VaultError::AuthRejected(reason) => reason,
-                    _ => "relay operation release unavailable",
-                })?;
-            Ok(std::mem::take(&mut *secret))
+        let delivery = async {
+            let Some(set) = &self.credential_set else {
+                let release = || {
+                    let mut secret = recheck()?
+                        .relay_prepare_ssh_operation(opened, ledger, self, Utc::now())
+                        .map_err(release_error)?;
+                    Ok(std::mem::take(&mut *secret))
+                };
+                return ssh::execute(
+                    &self.ssh,
+                    &attempt_id,
+                    deadline,
+                    self.connect_timeout,
+                    cancelled,
+                    release,
+                )
+                .await;
+            };
+            let release = || {
+                let values = recheck()?
+                    .relay_prepare_ssh_credential_set(
+                        opened,
+                        ledger,
+                        self,
+                        &set.reviewed,
+                        Utc::now(),
+                    )
+                    .map_err(release_error)?;
+                Ok(set
+                    .bindings
+                    .iter()
+                    .zip(values)
+                    .map(|(binding, value)| ssh::ReleasedCredential {
+                        name: &binding.name,
+                        binding_type: binding.binding_type,
+                        value,
+                    })
+                    .collect())
+            };
+            ssh::execute_credential_set(
+                &self.ssh,
+                &ssh::PinnedHelper {
+                    operation: &self.operation_id,
+                    config_sha256: &set.helper_config_sha256,
+                },
+                &attempt_id,
+                deadline,
+                self.connect_timeout,
+                cancelled,
+                release,
+            )
+            .await
         };
-        let delivery = ssh::execute(
-            &self.ssh,
-            &attempt_id,
-            deadline,
-            self.connect_timeout,
-            cancelled,
-            release,
-        );
         tokio::pin!(delivery);
         let mut tick = interval(Duration::from_millis(250));
         loop {
@@ -190,3 +286,14 @@ impl ApprovedTarget {
         }
     }
 }
+
+fn release_error(error: VaultError) -> &'static str {
+    match error {
+        VaultError::AuthRejected(reason) => reason,
+        _ => "relay operation release unavailable",
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "relay_tests.rs"]
+mod tests;

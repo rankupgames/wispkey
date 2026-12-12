@@ -13,6 +13,9 @@ use crate::core::secure_files;
 use super::session_store::{is_timeout_expired, session_store, validate_timeout_minutes};
 use super::{Result, Vault, VaultError};
 
+#[cfg(target_os = "macos")]
+mod keychain;
+
 const PROTECTOR_FILE_NAME: &str = "session-protector";
 const PROTECTOR_FILE_HEADER: &str = "v1:protector";
 const PROTECTOR_ENV: &str = "WISPKEY_PROTECTOR";
@@ -117,6 +120,12 @@ pub(super) fn save_protector(key: &[u8; 32], timeout_minutes: i64) -> Result<Pro
                 Ok(ProtectorBackend::Os)
             }
             Err(error) => {
+                // Never report a successful file fallback if an older OS item
+                // could still take precedence on the next unlock.
+                #[cfg(target_os = "macos")]
+                if keychain::present()? {
+                    return Err(error);
+                }
                 tracing::info!(
                     "OS session protector unavailable ({error}); writing machine-bound file protector"
                 );
@@ -157,8 +166,29 @@ pub(super) fn clear_all_protectors() -> Result<()> {
     file_result.and(os_result)
 }
 
-pub(super) fn protector_status() -> ProtectorStatus {
-    match load_protector() {
+pub(super) fn protector_status() -> Result<ProtectorStatus> {
+    #[cfg(target_os = "macos")]
+    let record = {
+        let preference = ProtectorPreference::from_env();
+        if preference != ProtectorPreference::File && keychain::present()? {
+            // Expiry is inside the secret payload. Only unlock may read it.
+            return Ok(ProtectorStatus {
+                available: true,
+                backend: Some(ProtectorBackend::Os),
+                expires_at: None,
+                timeout_minutes: None,
+                preference: preference_label(),
+            });
+        }
+        if preference == ProtectorPreference::Os {
+            Err(VaultError::ProtectorUnavailable)
+        } else {
+            load_file_protector()
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let record = load_protector();
+    Ok(match record {
         Ok(record) => ProtectorStatus {
             available: true,
             backend: Some(record.backend),
@@ -166,13 +196,17 @@ pub(super) fn protector_status() -> ProtectorStatus {
             timeout_minutes: Some(record.timeout_minutes),
             preference: preference_label(),
         },
-        Err(_) => ProtectorStatus {
-            available: false,
-            backend: None,
-            expires_at: None,
-            timeout_minutes: None,
-            preference: preference_label(),
-        },
+        Err(_) => unavailable_status(),
+    })
+}
+
+pub(super) fn unavailable_status() -> ProtectorStatus {
+    ProtectorStatus {
+        available: false,
+        backend: None,
+        expires_at: None,
+        timeout_minutes: None,
+        preference: preference_label(),
     }
 }
 
@@ -278,12 +312,12 @@ fn keyring_user() -> String {
 
 #[cfg(any(target_os = "macos", windows))]
 fn save_os_protector(payload: &str) -> Result<()> {
-    os_entry()?.set_password(payload).map_err(map_keyring_error)
+    with_entry(|entry| entry.set_password(payload))
 }
 
 #[cfg(any(target_os = "macos", windows))]
 fn load_os_protector() -> Result<ProtectorRecord> {
-    let raw = os_entry()?.get_password().map_err(map_keyring_error)?;
+    let raw = zeroize::Zeroizing::new(with_entry(keyring::Entry::get_password)?);
     match decode_payload(&raw, ProtectorBackend::Os) {
         Ok(record) => Ok(record),
         Err(VaultError::ProtectorExpired) => {
@@ -294,17 +328,30 @@ fn load_os_protector() -> Result<ProtectorRecord> {
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 fn clear_os_protector() -> Result<()> {
-    match os_entry()?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(map_keyring_error(error)),
+    keychain::delete()
+}
+
+#[cfg(windows)]
+fn clear_os_protector() -> Result<()> {
+    match with_entry(keyring::Entry::delete_credential) {
+        Ok(()) | Err(VaultError::ProtectorUnavailable) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn os_entry() -> Result<keyring::Entry> {
-    keyring::Entry::new(KEYRING_SERVICE, &keyring_user()).map_err(map_keyring_error)
+fn with_entry<T>(action: impl FnOnce(&keyring::Entry) -> keyring::Result<T>) -> Result<T> {
+    let operation = || {
+        let entry =
+            keyring::Entry::new(KEYRING_SERVICE, &keyring_user()).map_err(map_keyring_error)?;
+        action(&entry).map_err(map_keyring_error)
+    };
+    #[cfg(target_os = "macos")]
+    return keychain::silent(operation);
+    #[cfg(windows)]
+    operation()
 }
 
 #[cfg(any(target_os = "macos", windows))]
