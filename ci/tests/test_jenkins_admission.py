@@ -11,6 +11,7 @@ WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/jenkins-subm
 ENV = {"REPOSITORY": "example/fixture", "CLEANUP_STATUS": "jenkins/wispkey/tray",
        "SOURCE_SHA": "a" * 40}
 SUCCESS = "Native Jenkins SUCCESS, source trust and cleanup verified"
+FAILURE = "Native Jenkins acceptance failed or was canceled"
 
 
 def status(state, description, sha=ENV["SOURCE_SHA"], context=ENV["CLEANUP_STATUS"]):
@@ -32,6 +33,16 @@ class JenkinsAdmissionTests(unittest.TestCase):
     def test_waits_for_tray_on_current_commit(self):
         self.run_gate([status("success", SUCCESS, context="jenkins/wispkey/browser"),
                        status("pending", ""), status("success", SUCCESS)])
+
+    def test_completed_tray_failure_releases_worker_for_postgres(self):
+        self.run_gate([status("pending", ""), status("failure", FAILURE)])
+
+    def test_refusal_or_mismatched_result_cannot_confirm_cleanup(self):
+        for state, description in (("error", FAILURE), ("error", SUCCESS),
+                                   ("success", FAILURE), ("failure", SUCCESS)):
+            with self.subTest(state=state, description=description), self.assertRaisesRegex(
+                    SystemExit, "No dependent job was submitted"):
+                self.run_gate([status(state, description)])
 
     def test_blocks_unverified_cleanup(self):
         for state in ("error", "failure", "success"):
