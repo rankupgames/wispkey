@@ -43,7 +43,9 @@ Webhook verification uses a noncritical credential in the owner vault. The calli
 
 Start owner IPC with `wispkey tray`. Use the native tray for credential entry, local imports, and approval prompts. The CLI remains the vault owner. Password unlock in the tray opens a 24-hour session. Locking the vault ends the session. [Tray setup and diagnostics](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/tray.md)
 
-On a Mac with Touch ID, select **Enable Touch ID** on the locked tray, enter the vault master password there and scan your finger. Next time, select **Unlock with Touch ID**. Cancelling leaves the vault locked. Use the master password if Touch ID is unavailable. To enroll again after a fingerprint change, unlock with the password, select **Settings → Turn off Touch ID**, then lock and set it up again. This unlocks the local vault only. Cloud Sync uses its own account sign-in.
+On a Mac with Touch ID, select **Enable Touch ID** on the locked tray, enter the vault master password there and scan your finger. Next time, select **Unlock with Touch ID**. Cancelling leaves the vault locked. Use the master password if Touch ID is unavailable. To enroll again after a fingerprint change, unlock with the password, turn **Settings → Vault → Touch ID** off and set it up again. This unlocks the local vault only. Use **Settings → Cloud Sync** to check your sign-in, sign in or sign out. Signing in opens your browser. Sync runs when you start it. Your Cloud Relay session is separate.
+
+On a paired requester, turn off **Settings → Relay → Send requests to main Mac** to pause new requests. Existing requests can still be reviewed. Turn it back on to resume with the same pairing. This switch is disabled on the main Mac. Open **Owner approvals** there to review requests.
 
 Use `wispkey login generate` for a new login, or owner-only `login add-existing` and `login update-existing` for an account with a known password. Encrypted signup profiles supply reusable identity details when generating credentials. [Store an existing login](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/existing-website-login.md) · [Signup profiles](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/signup-profiles.md)
 
@@ -70,7 +72,7 @@ If the tool returns `relay_owner_locked`, unlock the vault in the owner tray. If
 
 `wispkey_relay_http_request` sends an HTTPS `GET` or `HEAD` and returns a request ID, outcome, and HTTP status. The owner checks the active pairing, credential revision, destination, and required approval each time. To read a native Jenkins console, use an approved owner-side route unless a scoped response-body capability is available. An HTTP 200 from the relay confirms the status only. [Requester setup](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-login.md#remote-requester)
 
-For an interactive requester, run `wispkey cloud relay login --requester`, then `wispkey cloud relay pair --project PROJECT --label DEVICE`. Cloud can hold a new pairing for up to five minutes while the owner is offline or locked. A running owner tray with a valid Cloud Relay session prompts for unlock. Open **Settings → Cloud Relay** to connect, then compare the pairing code and approve.
+For an interactive requester, run `wispkey cloud relay login --requester`, then `wispkey cloud relay pair --project PROJECT --label DEVICE`. Cloud can hold a new pairing for up to five minutes while the owner is offline or locked. A running owner tray with a valid Cloud Relay session prompts for unlock. Open **Settings → Relay → Owner approvals** to connect, then compare the pairing code and approve.
 
 Sign-in renewal uses a token encrypted with the owner's vault key. Older sign-ins may need one browser login to acquire that token.
 

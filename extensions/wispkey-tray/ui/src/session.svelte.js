@@ -14,7 +14,7 @@ export function createSession({ request, cancelPending }) {
 
   // Host callbacks and timers are installed once for this popout and removed
   // together. Feature controllers decide which private fields must be cleared.
-  function bindWindow({ root, start, refreshStatus, filesDropped, setDragging, clearPrivate }) {
+  function bindWindow({ start, refreshStatus, filesDropped, setDragging, clearPrivate }) {
     let alive = true;
     let polling = false;
     redact = clearPrivate;
@@ -38,24 +38,12 @@ export function createSession({ request, cancelPending }) {
       redact("hidden");
     };
     document.addEventListener("visibilitychange", hidden);
-    const content = root.querySelector(".content");
-    const body = content.querySelector(".content-body");
-    let previousHeight = 0;
-    const observer = new ResizeObserver(() => {
-      const frame = root.getBoundingClientRect().height - content.getBoundingClientRect().height;
-      const height = Math.ceil(frame + body.getBoundingClientRect().height);
-      if (height === previousHeight) return;
-      previousHeight = height;
-      void request("resize_window", { height });
-    });
-    observer.observe(root);
-    observer.observe(body);
+    void request("resize_window", { height: 528 });
     activity();
     return () => {
       alive = false;
       clearInterval(poll);
       clearTimeout(idleTimer);
-      observer.disconnect();
       document.removeEventListener("visibilitychange", hidden);
       delete window.__wispkeyFiles;
       delete window.__wispkeyDrag;

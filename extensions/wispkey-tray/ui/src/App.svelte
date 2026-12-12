@@ -7,6 +7,7 @@
   import AddCredential from "./AddCredential.svelte";
   import Credentials from "./Credentials.svelte";
   import Intake from "./Intake.svelte";
+  import Settings from "./Settings.svelte";
   import ChangePassword from "./ChangePassword.svelte";
   import Relay from "./Relay.svelte";
   import { request, cancelPending } from "./ipc.js";
@@ -32,14 +33,14 @@
   let vault = $state(null);
   let dragging = $state(false);
   let projects = $state([]);
-  let startAtLogin = $state(false);
-  let autostartSupported = $state(null);
+  let settings = $state(null);
+  let readRevision = 0;
   let settingsReadPending = $state(false);
   let settingsWritePending = $state(false);
   let update = $state({ phase: "current", version: null });
   let sendingUpdate = $state(false);
   let updateNotice = $state(null);
-  let root;
+  let content;
   let scopeInitialized = false;
   let openedRelayAttention;
   const view = $derived(navigation.view);
@@ -141,6 +142,7 @@
       await navigate("relay");
       return;
     }
+    if (view === "settings") await loadSettings();
     if (view === "relay" && relayAvailable && !busy) {
       openedRelayAttention = attention;
       await relay.load();
@@ -171,6 +173,7 @@
     if (view === "scanning") session.abandonPreview();
     intake.discardPlan();
     intake.outcome = null;
+    content?.scrollTo(0, 0);
     navigation.view = next;
     if (next === "credentials") await inventory.loadCredentials();
     if (next === "add") await entry.loadPartitions(entry.form.project);
@@ -188,6 +191,14 @@
       return;
     }
     if (!vault.initialized) return submitUnlock("initialize", { password: fields.password, password_confirmation: fields.confirmation });
+    if (view === "touch_setup") {
+      if (!vault.touch_id_supported || vault.touch_id_enabled) {
+        clearSecrets();
+        feedback.message = "Touch ID setup is unavailable";
+        return;
+      }
+      return submitUnlock("enroll_touch_id", { password: fields.password });
+    }
     if (fields.touchId) {
       if (!vault.touch_id_available || vault.touch_id_enabled) {
         clearSecrets();
@@ -209,7 +220,8 @@
     if (!response.ok) { failure(response); return; }
     await refreshStatus();
     if (!unlocked) { feedback.message = "The vault is still locked"; return; }
-    if (view === "unlock") await enterUnlocked();
+    if (view === "touch_setup" && vault.touch_id_enabled) await navigate("settings");
+    else if (view === "unlock") await enterUnlocked();
   }
 
   async function disableTouchId() {
@@ -296,38 +308,45 @@
   }
 
   async function loadSettings() {
-    if (settingsReadPending || settingsWritePending) return;
+    if (!vault || settingsReadPending || settingsWritePending) return;
+    const revision = ++readRevision;
     settingsReadPending = true;
-    autostartSupported = null;
-    const response = await request("get_settings");
+    const response = await request("get_settings", { check_owner: unlocked || !vault.initialized });
+    if (revision !== readRevision) return;
     settingsReadPending = false;
-    if (!response.ok) {
-      if (view === "settings") failure(response);
+    if (view !== "settings") return;
+    if (!response.ok || typeof response.result.start_at_login !== "boolean" ||
+        typeof response.result.start_at_login_supported !== "boolean") {
+      settings = null;
+      if (!response.ok) failure(response);
+      else feedback.message = "Invalid settings response";
       return;
     }
-    if (typeof response.result.start_at_login !== "boolean" || typeof response.result.start_at_login_supported !== "boolean") {
-      if (view === "settings") feedback.message = "Invalid settings response";
-      return;
-    }
-    startAtLogin = response.result.start_at_login;
-    autostartSupported = response.result.start_at_login_supported;
+    settings = response.result;
   }
 
-  async function saveSettings(event) {
-    const checked = event.currentTarget.checked;
-    if (settingsReadPending || settingsWritePending || autostartSupported !== true || checked === startAtLogin) return;
-    const previous = startAtLogin;
-    startAtLogin = checked;
+  async function updateSettings(method, params = {}) {
+    if (busy || settingsWritePending) return;
+    ++readRevision;
+    settingsReadPending = false;
     settingsWritePending = true;
     feedback.message = "";
-    const response = await request("set_settings", { start_at_login: checked });
+    const response = await request(method, params);
     settingsWritePending = false;
-    if (response.ok && response.result.start_at_login === checked) return;
-    startAtLogin = previous;
-    if (view === "settings") {
-      await loadSettings();
-      if (view === "settings") feedback.message = response.ok ? "Could not confirm the setting" : response.error.message;
+    if (view !== "settings") return;
+    await loadSettings();
+    if (view !== "settings") return;
+    if (!response.ok) { failure(response); return; }
+    if ((method !== "set_settings" && response.result.accepted !== true) ||
+        ("start_at_login" in params && settings?.start_at_login !== params.start_at_login) ||
+        ("relay_enabled" in params && settings?.relay?.enabled !== params.relay_enabled)) {
+      feedback.message = "Could not confirm the setting";
     }
+  }
+
+  async function signInOwner() {
+    await navigate("relay");
+    if (view === "relay" && relay.stage === "owner") await relay.signIn();
   }
 
   function escape(event) {
@@ -343,11 +362,9 @@
   }
 
   onMount(() => session.bindWindow({
-    root,
     start: async (isAlive) => {
       await refreshStatus();
       if (!isAlive()) return;
-      if (view === "settings") await loadSettings();
       if (!isAlive() || !unlocked) return;
       if (view === "intake" && requestedView === "intake" && relayAvailable &&
         (vault.relay_pending === true || vault.relay_session_expired === true)) {
@@ -376,25 +393,25 @@
 </script>
 
 <svelte:window onkeydown={(event) => { escape(event); session.activity(); }} onpointerdown={session.activity} />
-<main bind:this={root}>
+<main>
   <header>
     <button type="button" class="logo icon-button" aria-label={unlocked ? "Intake" : "Vault"} title={unlocked ? "Intake" : "Vault"} aria-current={view === "intake" || view === "unlock" ? "page" : undefined} onclick={() => navigate(unlocked ? "intake" : "unlock")}>
       {#if unlocked}<img src={brandIcon} alt="" width="24" />{:else}<img src={brandLogo} alt="" width="85" />{/if}
     </button>
     <span class="spacer"></span>
-    {#if vault}
-      <button class="lock-control" class:unlocked class:locked={vault.initialized === true && !unlocked} disabled={!unlocked || busy} aria-label={unlocked ? "Lock vault" : vault.initialized === false ? "No vault" : "Vault locked"} title={unlocked ? "Lock vault" : undefined} onclick={lockVault}><Icon name={unlocked ? "unlock" : "lock"} />{#if !unlocked}{vault.initialized === false ? "No vault" : "Locked"}{/if}</button>
-    {/if}
     {#if update.version}
       <button class="icon-button update-button" aria-label={`WispKey update ${update.version}`} title={`WispKey update ${update.version}`} disabled={busy} onclick={showUpdate}><Icon name="download" /></button>
     {/if}
     {#if unlocked}
       <button type="button" class="icon-button" aria-label="Credentials" title="Credentials" aria-current={view === "credentials" ? "page" : undefined} onclick={() => navigate("credentials")}><Icon name="key" /></button>
     {/if}
+    {#if vault}
+      <button class="lock-control" class:unlocked class:locked={vault.initialized === true && !unlocked} disabled={!unlocked || busy} aria-label={unlocked ? "Lock vault" : vault.initialized === false ? "No vault" : "Vault locked"} title={unlocked ? "Lock vault" : undefined} onclick={lockVault}><Icon name={unlocked ? "unlock" : "lock"} />{#if !unlocked}{vault.initialized === false ? "No vault" : "Locked"}{/if}</button>
+    {/if}
     <button type="button" class="icon-button" aria-label="Settings" title="Settings" aria-current={view === "settings" ? "page" : undefined} onclick={() => navigate("settings")}><Icon name="settings" /></button>
   </header>
-  <section class="content" aria-busy={busy}>
-    <div class="content-body">
+  <section bind:this={content} class="content" aria-busy={busy}>
+    <div class="content-body" class:intake={view === "intake"} class:grouped={view === "settings"}>
       {#if view === "settings"}
         <div class="title-row">
           <h1>Settings</h1>
@@ -422,11 +439,14 @@
       {:else if !vault}
         <div class="empty"><p>Connecting to vault</p><button onclick={refreshStatus}>Retry</button></div>
       {:else if view === "settings"}
-        <label class="check"><input type="checkbox" checked={startAtLogin} disabled={autostartSupported !== true || settingsReadPending || settingsWritePending} onchange={saveSettings} /><span>Start at login</span></label>
-        {#if autostartSupported === false}<p class="muted">Start at login is not supported on this platform.</p>{/if}
-        {#if unlocked && vault.touch_id_enabled}<button class="text-button" disabled={busy} onclick={disableTouchId}>Turn off Touch ID</button>{/if}
-        {#if unlocked}<button class="text-button" onclick={() => navigate("password")}>Change vault password</button>{/if}
-        {#if relaySupported}<button class="text-button" onclick={() => navigate("relay")}>Cloud Relay</button>{/if}
+        <Settings {vault} {unlocked} {settings} {busy} {navigate} {relaySupported} {signInOwner}
+          saving={settingsWritePending} save={(params) => updateSettings("set_settings", params)}
+          syncAction={(action) => updateSettings("cloud_sync_" + action)}
+          toggleTouch={(on) => on ? navigate("touch_setup") : disableTouchId()} />
+      {:else if view === "touch_setup" && unlocked}
+        <h1>Set up Touch ID</h1>
+        <Unlock {vault} {fields} message="" {busy} {unlockVault} {submitUnlock} setup />
+        <button class="text-button" disabled={busy} onclick={() => navigate("settings")}>Cancel</button>
       {:else if view === "relay" && relaySupported}
         {#if unlocked}
           <Relay {relay} {busy} {navigate} />

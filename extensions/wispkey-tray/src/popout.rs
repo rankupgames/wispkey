@@ -20,7 +20,7 @@ use crate::owner_client::OwnerClient;
 
 const UI_HTML: &str = include_str!("../ui-dist/index.html");
 const WIDTH: f64 = 460.0;
-const INITIAL_HEIGHT: f64 = 300.0;
+const INITIAL_HEIGHT: f64 = 528.0;
 const MAX_HEIGHT: f64 = 820.0;
 
 pub(super) struct Popout {
@@ -73,7 +73,7 @@ impl Popout {
     }
 
     fn show(&self, anchor: Option<Anchor>) {
-        position_popout(&self.window, anchor, INITIAL_HEIGHT);
+        self.resize(INITIAL_HEIGHT, anchor);
         self.window.set_visible(true);
         self.focus();
         #[cfg(target_os = "macos")]
