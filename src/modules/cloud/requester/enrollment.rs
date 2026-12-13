@@ -10,7 +10,9 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::flow::PairCheckpoint;
-use super::{RequesterFlow, RequesterOutcome, RequesterSigner, store_error};
+use super::{
+    RequesterError, RequesterFlow, RequesterOutcome, RequesterReceipt, RequesterSigner, store_error,
+};
 use crate::cloud::CloudResult;
 use crate::cloud::oauth::ConfigLock;
 use crate::cloud::oauth::relay::relay_api_url;
@@ -273,7 +275,26 @@ pub(crate) async fn enroll_requester(
     if !valid_text(label, 128) {
         return Err(store_error("relay_enrollment_label_invalid"));
     }
-    let (device, attempt) = enrollment_attempt(invite, renew)?;
+    let saved = load_saved()?;
+    let pending = load_pending()?;
+    // The previous run installed this grant but stopped before removing its checkpoint.
+    if let (Some(active), Some(checkpoint)) = (&saved, &pending)
+        && active.invite == invite
+        && checkpoint.device.invite == invite
+        && checkpoint.device.device_secret == active.device_secret
+        && checkpoint.attempt.label == label
+        && checkpoint.attempt.expires_at_ms != 0
+        && checkpoint
+            .attempt
+            .server_id
+            .as_deref()
+            .is_some_and(|id| Uuid::parse_str(id).is_ok())
+    {
+        active.signer()?;
+        remove_private(&pending_path())?;
+        return Ok(());
+    }
+    let (device, attempt) = enrollment_attempt(invite, renew, saved, pending)?;
     let flow = RequesterFlow::for_enrollment(&device.invite, device.signer()?);
     let (receipt, attempt) = flow
         .prepare_pairing(&device.invite.project, label, PAIR_LIFETIME, attempt)
@@ -281,12 +302,8 @@ pub(crate) async fn enroll_requester(
         .map_err(|error| store_error(&error.to_string()))?;
     let mut pending = PendingEnrollment { device, attempt };
     persist(&pending_path(), &pending)?;
-    let receipt = flow
-        .submit_enrollment(receipt, &pending.attempt)
-        .await
-        .map_err(|error| store_error(&error.to_string()))?;
-    pending.attempt.server_id = receipt.server_id().map(|id| id.to_string());
-    persist(&pending_path(), &pending)?;
+    let submission = flow.submit_enrollment(receipt, &pending.attempt).await;
+    let receipt = record_submission(&mut pending, submission)?;
     if let Some(code) = receipt.comparison_code() {
         eprintln!("Match device code {code} and approve enrollment in the owner tray.");
     }
@@ -297,6 +314,28 @@ pub(crate) async fn enroll_requester(
     finish_enrollment(&mut pending, result.outcome())
 }
 
+fn record_submission(
+    pending: &mut PendingEnrollment,
+    submission: Result<RequesterReceipt, RequesterError>,
+) -> CloudResult<RequesterReceipt> {
+    // Cloud checks for an exact replay before reporting the device limit. A
+    // limit refusal therefore leaves the invite unused. Uncertain writes must
+    // retain the original sealed request for reconciliation.
+    if matches!(submission, Err(RequesterError::MachineLimitReached)) {
+        retire_attempt(pending)?;
+    }
+    let receipt = submission.map_err(|error| store_error(&error.to_string()))?;
+    pending.attempt.server_id = receipt.server_id().map(|id| id.to_string());
+    persist(&pending_path(), pending)?;
+    Ok(receipt)
+}
+
+fn retire_attempt(pending: &mut PendingEnrollment) -> CloudResult<()> {
+    // Keep the device key for the next attempt, including a first enrollment.
+    pending.attempt.expires_at_ms = 0;
+    persist(&pending_path(), pending)
+}
+
 fn finish_enrollment(
     pending: &mut PendingEnrollment,
     outcome: RequesterOutcome,
@@ -304,10 +343,7 @@ fn finish_enrollment(
     match outcome {
         RequesterOutcome::Released => persist(&saved_path(), &pending.device)?,
         RequesterOutcome::Expired => {
-            // Only a verified expiry retires the sealed attempt. Keep its key for
-            // a fresh invite, even if the local clock trails the Cloud clock.
-            pending.attempt.expires_at_ms = 0;
-            persist(&pending_path(), pending)?;
+            retire_attempt(pending)?;
             return Err(store_error(
                 "Pairing expired. Request a new invite and enroll with --renew.",
             ));
@@ -330,9 +366,9 @@ fn finish_enrollment(
 fn enrollment_attempt(
     invite: EnrollmentInvite,
     renew: bool,
+    mut device: Option<SavedEnrollment>,
+    pending: Option<PendingEnrollment>,
 ) -> CloudResult<(SavedEnrollment, Option<PairCheckpoint>)> {
-    let mut device = load_saved()?;
-    let pending = load_pending()?;
     let now = crate::cloud::relay::now_ms();
     if let Some(active) = &device {
         if active.invite == invite || !renew {
@@ -351,6 +387,11 @@ fn enrollment_attempt(
         }
         if pending.device.invite == invite {
             if pending.attempt.expires_at_ms == 0 {
+                // A refused create has no request ID. Unlike an expired
+                // submission, it has not consumed the invite.
+                if pending.attempt.server_id.is_none() && invite.expires_at_ms > now {
+                    return Ok((pending.device, None));
+                }
                 return Err(store_error("relay_enrollment_invite_expired"));
             }
             return Ok((pending.device, Some(pending.attempt)));
@@ -452,8 +493,8 @@ mod tests {
         assert_eq!(invite_device_name(Path::new("..")), None);
     }
 
-    #[test]
-    fn one_identity_per_profile_survives_renewal_and_concurrent_starts() {
+    #[tokio::test]
+    async fn one_identity_per_profile_survives_renewal_and_concurrent_starts() {
         const CHILD: &str = "WISPKEY_ENROLLMENT_FIXTURE";
         if std::env::var_os(CHILD).is_none() {
             let dir = tempfile::tempdir().unwrap();
@@ -488,8 +529,10 @@ mod tests {
             },
             expires_at_ms: now_ms() + 600_000,
         };
-        assert!(enrollment_attempt(invite.clone(), true).is_err());
-        let (first, _) = enrollment_attempt(invite.clone(), false).unwrap();
+        let attempt_for =
+            |invite, renew| enrollment_attempt(invite, renew, load_saved()?, load_pending()?);
+        assert!(attempt_for(invite.clone(), true).is_err());
+        let (first, _) = attempt_for(invite.clone(), false).unwrap();
         let key = first.signer().unwrap().public_key();
         let attempt = serde_json::from_value(serde_json::json!({
             "client_request_id": Uuid::new_v4().to_string(), "expires_at_ms": now_ms()+60_000,
@@ -508,30 +551,48 @@ mod tests {
         assert!(load_enrollment().unwrap().is_none());
         assert!(pending_device_code().unwrap().is_none());
         let mut confirmed = load_pending().unwrap().unwrap();
+        let mut fresh = invite.clone();
+        fresh.id = Uuid::new_v4().to_string();
+        let original = std::fs::read(pending_path()).unwrap();
+        let uncertain = RequesterError::Transport(crate::cloud::relay::RelayError::Unconfirmed);
+        assert!(record_submission(&mut confirmed, Err(uncertain)).is_err());
+        assert!(std::fs::read(pending_path()).unwrap() == original);
+        assert!(attempt_for(fresh.clone(), true).is_err());
+
+        let mut refused = load_pending().unwrap().unwrap();
+        let limit = Err(RequesterError::MachineLimitReached);
+        let error = record_submission(&mut refused, limit).err().unwrap();
+        assert!(error.to_string().contains("5 devices"));
+        let (same, attempt) = attempt_for(invite.clone(), false).unwrap();
+        assert!(attempt.is_none());
+        assert_eq!(same.signer().unwrap().public_key(), key);
+        let (replacement, attempt) = attempt_for(fresh.clone(), true).unwrap();
+        assert!(attempt.is_none());
+        assert_eq!(replacement.signer().unwrap().public_key(), key);
+        assert!(load_saved().unwrap().is_none());
+
         confirmed.attempt.server_id = Some(Uuid::new_v4().to_string());
         persist(&pending_path(), &confirmed).unwrap();
         assert_eq!(
             pending_device_code().unwrap().as_deref(),
             Some("ABCD2345EFGH6789")
         );
-        let mut fresh = invite.clone();
-        fresh.id = Uuid::new_v4().to_string();
-        assert!(enrollment_attempt(fresh.clone(), false).is_err());
-        assert!(enrollment_attempt(fresh.clone(), true).is_err());
+        assert!(attempt_for(fresh.clone(), false).is_err());
+        assert!(attempt_for(fresh.clone(), true).is_err());
         drop(guard);
         assert!(begin_interactive_pairing().is_err());
-        let (retry, attempt) = enrollment_attempt(invite.clone(), false).unwrap();
+        let (retry, attempt) = attempt_for(invite.clone(), false).unwrap();
         assert!(attempt.is_some());
         assert_eq!(retry.signer().unwrap().public_key(), key);
         assert!(finish_enrollment(&mut confirmed, RequesterOutcome::Expired).is_err());
         assert!(load_enrollment().unwrap().is_none());
         assert!(pending_device_code().unwrap().is_none());
-        assert!(enrollment_attempt(invite.clone(), false).is_err());
-        assert!(enrollment_attempt(fresh.clone(), false).is_err());
+        assert!(attempt_for(invite.clone(), false).is_err());
+        assert!(attempt_for(fresh.clone(), false).is_err());
         let mut other = fresh.clone();
         other.project = "other".into();
-        assert!(enrollment_attempt(other, true).is_err());
-        let (retry, attempt) = enrollment_attempt(fresh.clone(), true).unwrap();
+        assert!(attempt_for(other, true).is_err());
+        let (retry, attempt) = attempt_for(fresh.clone(), true).unwrap();
         assert_eq!(retry.signer().unwrap().public_key(), key);
         assert!(attempt.is_none());
         let invite = fresh.clone();
@@ -541,12 +602,41 @@ mod tests {
         persist(&pending_path(), &confirmed).unwrap();
         persist(&saved_path(), &retry).unwrap();
         assert!(pending_device_code().unwrap().is_none());
-        assert!(enrollment_attempt(invite, false).is_err());
-        assert!(enrollment_attempt(fresh.clone(), false).is_err());
-        let (renewal, attempt) = enrollment_attempt(fresh.clone(), true).unwrap();
+        // Simulate interruption after the approved grant was saved but before cleanup.
+        let path = Vault::vault_dir().join("office.invite");
+        persist(&path, &invite).unwrap();
+        assert!(enroll_requester(&path, "another", true).await.is_err());
+        let mut other = load_pending().unwrap().unwrap();
+        let mut unconfirmed = load_pending().unwrap().unwrap();
+        let keys = RequesterKeys::generate().unwrap();
+        other.device.device_secret = URL_SAFE_NO_PAD.encode(keys.to_secret_bytes().as_slice());
+        persist(&pending_path(), &other).unwrap();
+        assert!(enroll_requester(&path, "office", true).await.is_err());
+        assert!(load_pending().unwrap().is_some());
+        unconfirmed.attempt.server_id = None;
+        persist(&pending_path(), &unconfirmed).unwrap();
+        assert!(enroll_requester(&path, "office", true).await.is_err());
+        assert!(load_pending().unwrap().is_some());
+        persist(&pending_path(), &confirmed).unwrap();
+        enroll_requester(&path, "office", true).await.unwrap();
+        assert!(load_pending().unwrap().is_none());
+        assert_eq!(load_enrollment().unwrap().unwrap().1.public_key(), key);
+        assert!(enroll_requester(&path, "office", true).await.is_err());
+        assert!(attempt_for(invite, false).is_err());
+        assert!(attempt_for(fresh.clone(), false).is_err());
+        let (renewal, attempt) = attempt_for(fresh.clone(), true).unwrap();
         assert!(attempt.is_none());
         assert_eq!(renewal.signer().unwrap().public_key(), key);
         confirmed.device.invite = fresh.clone();
+        refused.device.invite = fresh.clone();
+        refused.attempt.expires_at_ms = now_ms() + 60_000;
+        persist(&pending_path(), &refused).unwrap();
+        assert!(record_submission(&mut refused, Err(RequesterError::MachineLimitReached)).is_err());
+        assert_eq!(load_saved().unwrap().unwrap().invite.id, retry.invite.id);
+        assert_eq!(load_enrollment().unwrap().unwrap().1.public_key(), key);
+        let mut next = fresh.clone();
+        next.id = Uuid::new_v4().to_string();
+        assert!(attempt_for(next, true).is_ok());
         persist(&pending_path(), &confirmed).unwrap();
         let failed = finish_enrollment(&mut confirmed, RequesterOutcome::OutcomeUnknown);
         assert!(failed.is_err());
@@ -557,10 +647,10 @@ mod tests {
         assert_eq!(load_saved().unwrap().unwrap().invite.id, retry.invite.id);
         assert_eq!(load_enrollment().unwrap().unwrap().1.public_key(), key);
         fresh.project = "other".into();
-        assert!(enrollment_attempt(fresh.clone(), true).is_err());
+        assert!(attempt_for(fresh.clone(), true).is_err());
         fresh.project = "default".into();
         fresh.owner.generation += 1;
-        assert!(enrollment_attempt(fresh, true).is_err());
+        assert!(attempt_for(fresh, true).is_err());
         assert!(clear_enrollment().unwrap());
         assert!(begin_interactive_pairing().is_ok());
     }
