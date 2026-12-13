@@ -301,9 +301,9 @@ fn attach_skips_unselected_shell_concatenation() {
     let prefix = concat!(
         "PATH=\"$HOME/bin\":$PATH\n",
         "OTHER=\"first\":'second\nAPI_TOKEN=hidden\nlast':$OTHER # don't parse comments\n",
+        "HASH=\"first\":'second'#'third\nAPI_TOKEN=hidden\nlast'\n",
     );
     let original = format!("{prefix}API_TOKEN=synthetic-value\n");
-    fs::write(&path, &original).unwrap();
     let attach = |key: &str| {
         crate::migrate::attach_env_file(
             &vault,
@@ -314,6 +314,12 @@ fn attach_skips_unselected_shell_concatenation() {
             Some("api.example.com"),
         )
     };
+    fs::write(&path, prefix).unwrap();
+    assert!(
+        matches!(attach("API_TOKEN"), Err(VaultError::InvalidEnvFile(message)) if message.contains("not found"))
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), prefix);
+    fs::write(&path, &original).unwrap();
     assert!(matches!(attach("PATH"), Err(VaultError::InvalidEnvFile(_))));
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
     let result = attach("API_TOKEN").unwrap();

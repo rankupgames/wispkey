@@ -719,27 +719,23 @@ fn parse_selected_assignment(
         return Ok(None);
     };
     let key = name.trim_end();
-    let wanted = selected.contains(key);
     cursor = line.len()
         - rhs
             .trim_start_matches(|c: char| c.is_ascii_whitespace())
             .len();
 
+    if !selected.contains(key) {
+        *remaining = skip_unselected_value(&source[cursor..])?;
+        return Ok(None);
+    }
     let (value, range) = if matches!(bytes.get(cursor), Some(b'\'' | b'"' | b'`')) {
         let quote = bytes[cursor];
         let value_start = cursor + 1;
-        let mut value_end = quoted_value_end(source, cursor)?;
-        // Each concatenated segment can hide assignment-like lines.
-        while !wanted && let Some(next) = next_quoted_segment(&source[value_end + 1..]) {
-            value_end = quoted_value_end(source, value_end + 1 + next)?;
-        }
+        let value_end = quoted_value_end(source, cursor)?;
         let (tail, rest) = source[value_end + 1..]
             .split_once('\n')
             .unwrap_or((&source[value_end + 1..], ""));
         *remaining = rest;
-        if !wanted {
-            return Ok(None);
-        }
         let trailing = tail.trim_start();
         if !trailing.is_empty() && !trailing.starts_with('#') {
             return Err(VaultError::InvalidEnvFile(
@@ -756,9 +752,6 @@ fn parse_selected_assignment(
             line_offset + value_start..line_offset + value_end,
         )
     } else {
-        if !wanted {
-            return Ok(None);
-        }
         let value_start = cursor;
         let mut value_end = bytes.len();
         for index in value_start..bytes.len() {
@@ -785,21 +778,40 @@ fn parse_selected_assignment(
     }))
 }
 
-fn next_quoted_segment(tail: &str) -> Option<usize> {
-    let mut chars = tail.char_indices().take_while(|&(_, ch)| ch != '\n');
+/// Skip one logical value without evaluating it or treating embedded lines as keys.
+fn skip_unselected_value(source: &str) -> crate::core::Result<&str> {
+    let bytes = source.as_bytes();
+    let mut cursor = 0;
     let mut comment_allowed = true;
-    while let Some((offset, ch)) = chars.next() {
-        match ch {
-            '#' if comment_allowed => return None,
-            '\'' | '"' | '`' => return Some(offset),
-            '\\' => {
-                chars.next();
+    // Plain dotenv values can contain literal apostrophes. Only quoted or
+    // continued settings require scanning concatenated shell segments.
+    let mut segments = matches!(bytes.first(), Some(b'\'' | b'"' | b'`'));
+    while let Some(&byte) = bytes.get(cursor) {
+        match byte {
+            b'\n' => return Ok(&source[cursor + 1..]),
+            b'#' if comment_allowed => {
+                return Ok(source[cursor..]
+                    .split_once('\n')
+                    .map_or("", |(_, rest)| rest));
             }
+            b'\\' => {
+                let suffix = &bytes[cursor + 1..];
+                if suffix.starts_with(b"\n") || suffix.starts_with(b"\r\n") {
+                    cursor += if suffix[0] == b'\r' { 3 } else { 2 };
+                    segments = true;
+                    continue;
+                }
+                cursor += 1;
+            }
+            b'\'' | b'"' | b'`' if segments => cursor = quoted_value_end(source, cursor)?,
             _ => {}
         }
-        comment_allowed = ch.is_ascii_whitespace();
+        // A quote or an escaped space is part of the current word. A line
+        // continuation above preserves that word's existing comment boundary.
+        comment_allowed = byte.is_ascii_whitespace();
+        cursor += 1;
     }
-    None
+    Ok("")
 }
 
 fn quoted_value_end(source: &str, opening: usize) -> crate::core::Result<usize> {
