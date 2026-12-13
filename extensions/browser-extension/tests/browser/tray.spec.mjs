@@ -1222,6 +1222,22 @@ test("an in-progress enrollment displays a comparison code and cannot route", as
   await expect(page.getByText("Owner approvals")).toHaveCount(0);
 });
 
+test("renewal keeps the current relay switch and comparison code together", async ({ page }) => {
+  await fixture(page, "settings", { settings: {
+    relay: { role: "requester", enabled: true, project: "demo", code: "ABCD2345EFGH6789" },
+  } });
+  const toggle = page.getByRole("switch", { name: "Send requests to main device" });
+  const code = page.getByText("ABCD-2345-EFGH-6789");
+  await expect(code).toBeVisible();
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await expect(page.getByText(/Still paired/)).toBeVisible();
+  await expect(code).toBeVisible();
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  await expect(page.getByText(/Turns on after approval/)).toHaveCount(0);
+});
+
 test("a failed pause shows the confirmed routing state", async ({ page }) => {
   await fixture(page, "settings", { failMethod: "set_settings",
     settings: { relay: { role: "requester", enabled: true, project: "demo" } } });

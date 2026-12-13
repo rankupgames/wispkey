@@ -245,20 +245,27 @@ fn routing(prefs: &DesktopPreferences, check_owner: bool) -> Result<Value, Value
     if state == "connected" {
         return Ok(json!({"role":"owner","state":state}));
     }
-    if check_owner
-        && require_unlocked_if_initialized().is_ok()
-        && let Some(code) = cloud::pending_device_code()
+    let can_check = check_owner && require_unlocked_if_initialized().is_ok();
+    let pending = if can_check {
+        cloud::pending_device_code()
             .map_err(|_| error_body("unavailable", "Cannot read pairing"))?
-    {
-        return Ok(json!({"role":"pairing", "code":code}));
+    } else {
+        None
+    };
+    let requester = cloud::requester_settings()
+        .map_err(|_| error_body("unavailable", "Cannot read relay pairing"))?;
+    // Interactive sign-in alone does not grant routing during a first enrollment.
+    if pending.is_some() && !matches!(requester, Some((_, Some(_)))) {
+        return Ok(json!({"role":"pairing","code":pending}));
     }
-    match cloud::requester_settings()
-        .map_err(|_| error_body("unavailable", "Cannot read relay pairing"))?
-    {
+    match requester {
         Some((key, project)) => {
             let enabled = prefs.paused_requester != Some(key);
             let mut result = json!({"role":"requester","enabled":enabled,"project":project});
-            if enabled && check_owner && require_unlocked_if_initialized().is_ok() {
+            if let Some(code) = pending {
+                result["code"] = json!(code);
+            }
+            if enabled && can_check {
                 result["presence"] = json!(owner_presence(key));
             }
             Ok(result)
@@ -420,6 +427,22 @@ mod tests {
         assert!(!read().to_string().contains(&secret));
         assert_eq!(switch(false).unwrap()["relay"]["enabled"], false);
         assert_eq!(read()["relay"]["enabled"], false);
+        let pending = dir.join("cloud-relay-enrollment-pending.json");
+        let mut device: Value = serde_json::from_slice(&stored).unwrap();
+        device["invite"]["id"] = json!(uuid::Uuid::new_v4().to_string());
+        let renewal = json!({"device":device,"attempt":{
+            "client_request_id": uuid::Uuid::new_v4().to_string(),
+            "expires_at_ms":u64::MAX, "sealed":"synthetic","label":"office",
+            "server_id":uuid::Uuid::new_v4().to_string(),"comparison_code":"ABCD2345EFGH6789"
+        }});
+        secure_files::write_private(&pending, &serde_json::to_vec(&renewal).unwrap()).unwrap();
+        assert_eq!(
+            get_settings_response(true).unwrap()["relay"],
+            json!({"role":"requester","project":"fixture","enabled":false,"code":"ABCD2345EFGH6789"})
+        );
+        assert_eq!(switch(true).unwrap()["relay"]["enabled"], true);
+        assert_eq!(switch(false).unwrap()["relay"]["enabled"], false);
+        std::fs::remove_file(pending).unwrap();
         assert!(
             get_settings_response(true).unwrap()["relay"]
                 .get("presence")

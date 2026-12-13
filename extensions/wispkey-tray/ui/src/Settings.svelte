@@ -3,9 +3,10 @@
   let { vault, unlocked, settings, busy, saving, navigate, save, syncAction, toggleTouch, relaySupported, signInOwner, viewAccount, pauseFailed, touchFailed } = $props();
   const sync = $derived(settings?.cloud_sync);
   const relay = $derived(settings?.relay);
-  const pairing = $derived(relay?.role === "pairing" && /^[A-Z0-9]{16}$/.test(relay.code));
   const owner = $derived(relay?.role === "owner" || relay?.role === "owner_setup");
   const requester = $derived(relay?.role === "requester" && typeof relay.enabled === "boolean");
+  const pairing = $derived((relay?.role === "pairing" || (requester && relay.project)) &&
+    typeof relay.code === "string" && /^[A-Z0-9]{16}$/.test(relay.code));
   const locked = $derived(vault.initialized && !unlocked);
   const ownerExpired = $derived(relay?.state === "expired" || vault.relay_session_expired);
   const startup = $derived(settings?.start_at_login_supported === true);
@@ -26,7 +27,7 @@
   });
   const routeTone = $derived(pauseFailed && requester && relay.enabled ? "error-text" : requester && relay.enabled && relay.project && ["expired", "offline"].includes(relay.presence) ? "warning-text" : "muted");
   const routeText = $derived.by(() => {
-    if (pairing) return "Turns on after approval on the main device.";
+    if (pairing && !requester) return "Turns on after approval on the main device.";
     if (pauseFailed && requester && relay.enabled) return "Could not pause. Requests still go to the main device.";
     if (owner && relay.state === "replacement") return "Ownership transfer is pending.";
     if (owner && relay.state === "connected") return "This is the main device. It approves requests.";
