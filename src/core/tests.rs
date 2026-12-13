@@ -294,6 +294,34 @@ fn token_lookup_waits_for_writer_before_reading_and_updates_last_use() {
 }
 
 #[test]
+fn attach_skips_single_quoted_trailing_backslash() {
+    let vault = test_vault("pw");
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join(".env.production");
+    let prefix = "CACHE_DIR='C:\\cache\\'\r\nAPI_TOKEN=";
+    fs::write(&path, format!("{prefix}synthetic\r\n")).unwrap();
+    let result = crate::migrate::attach_env_file(
+        &vault,
+        path.to_str().unwrap(),
+        &["API_TOKEN".into()],
+        "attach-literal",
+        None,
+        Some("api.example.com"),
+    )
+    .unwrap();
+    assert_eq!(result.updated, 1);
+    let updated = fs::read_to_string(path).unwrap();
+    assert!(updated.starts_with(&format!("{prefix}wk_")));
+    assert!(updated.ends_with("\r\n"));
+    assert_eq!(
+        vault
+            .decrypt_credential_value_in_project("attach-literal", "production-api-token")
+            .unwrap(),
+        "synthetic"
+    );
+}
+
+#[test]
 fn attach_source_failure_reports_committed_credentials_and_can_retry() {
     let mut vault = test_vault("pw");
     let workspace = tempfile::tempdir().unwrap();

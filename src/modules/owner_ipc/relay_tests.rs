@@ -1336,6 +1336,19 @@ fn relay_import_selects_only_named_values_without_modifying_the_source() {
 }
 
 #[test]
+fn relay_import_preserves_single_quoted_trailing_backslash() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".env.local");
+    let content = "CACHE_DIR='C:\\cache\\'\r\nAPI_TOKEN=synthetic\r\n";
+    std::fs::write(&path, content).unwrap();
+    for (key, value) in [("CACHE_DIR", "C:\\cache\\"), ("API_TOKEN", "synthetic")] {
+        let batch = crate::local_import::read_relay_import(&path, &[key.into()]).unwrap();
+        assert_eq!(batch.0, [(key.into(), value.into())]);
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), content);
+}
+
+#[test]
 fn relay_import_reads_complete_assignments_only() {
     use crate::local_import::read_relay_import;
     let dir = tempfile::tempdir().unwrap();

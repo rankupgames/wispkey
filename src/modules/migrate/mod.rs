@@ -731,7 +731,8 @@ fn parse_selected_assignment(
         let bytes = source.as_bytes();
         let mut value_end = value_start;
         while value_end < bytes.len() && bytes[value_end] != quote {
-            value_end += if bytes[value_end] == b'\\' { 2 } else { 1 };
+            let escape = quote != b'\'' && bytes[value_end] == b'\\';
+            value_end += if escape { 2 } else { 1 };
         }
         if value_end >= bytes.len() {
             return Err(VaultError::InvalidEnvFile(
