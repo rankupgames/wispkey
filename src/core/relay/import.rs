@@ -101,17 +101,17 @@ impl Vault {
         revision: &str,
         destination: Option<(&str, &str)>,
     ) -> Result<String> {
-        self.with_current_operation_session(revision, || {
+        self.with_current_import_session(revision, || {
             let pairing = self.import_pairing(opened)?;
             let (batch, envelope_digest) = opened
                 .import
                 .as_ref()
                 .ok_or_else(|| rejected("missing import"))?;
             let (outcome, body) = if let Some((project, partition)) = destination {
-                self.get_partition_in_project(project, partition)?;
-                let prefix = normalize_name(partition);
+                let destination = self.get_partition_in_project(project, partition)?;
+                let mut prefix = normalize_name(partition);
                 if prefix.is_empty() {
-                    return Err(rejected("invalid import destination"));
+                    prefix = format!("partition-{}", destination.id);
                 }
                 for (key, value) in &batch.0 {
                     let name = format!("{prefix}-{}", normalize_name(key));

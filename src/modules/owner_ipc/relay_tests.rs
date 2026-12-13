@@ -1404,3 +1404,28 @@ fn relay_import_pins_a_nonexpiring_session() {
         true
     );
 }
+
+#[test]
+fn relay_import_distinguishes_unicode_partitions() {
+    if !isolated("relay_import_distinguishes_unicode_partitions") {
+        return;
+    }
+    let f = fixture();
+    std::fs::write(
+        Vault::vault_dir().join(".env.local"),
+        "FIRST_KEY=a\nPASSWORD=b",
+    )
+    .unwrap();
+    for (i, name) in ["開発", "本番"].iter().enumerate() {
+        let partition = f.vault.create_partition(name, "", Some("default")).unwrap();
+        let offer = import_offer(&f, &format!("unicode-{i}"), "default");
+        apply_staging(&mut bound_stage(&f), offer.request.id, f.stage(&offer));
+        let params = json!({"id":offer.request.id.to_string(),"decision":"allow","project":"default","partition":name,"destination_confirmed":true});
+        assert_eq!(decide_approval(&params).unwrap()["accepted"], true);
+        let saved = f
+            .vault
+            .get_credential_in_project("default", &format!("partition-{}-first-key", partition.id))
+            .unwrap();
+        assert_eq!(saved.partition_id.as_deref(), Some(partition.id.as_str()));
+    }
+}
