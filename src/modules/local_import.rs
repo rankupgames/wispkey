@@ -706,6 +706,30 @@ fn checked_path(path: &Path) -> Result<PathBuf> {
     fs::canonicalize(path).map_err(|_| ImportError::SourceChanged)
 }
 
+pub(crate) fn read_relay_import(
+    path: &Path,
+    keys: &[String],
+) -> Result<crate::core::relay::RelayImport> {
+    if !path
+        .file_name()
+        .is_some_and(crate::migrate::is_attachable_env_file)
+    {
+        return Err(ImportError::InvalidInput);
+    }
+    if keys.is_empty() || keys.iter().collect::<HashSet<_>>().len() != keys.len() {
+        return Err(ImportError::InvalidSelection);
+    }
+    let content = read_source(path)?;
+    let entries = crate::migrate::selected_env_entries(&content, keys)
+        .map_err(|_| ImportError::InvalidSelection)?;
+    Ok(crate::core::relay::RelayImport(
+        entries
+            .into_iter()
+            .map(|entry| (entry.key, entry.value))
+            .collect(),
+    ))
+}
+
 fn read_source(path: &Path) -> Result<Zeroizing<String>> {
     let metadata = fs::symlink_metadata(path).map_err(|_| ImportError::SourceChanged)?;
     if metadata.file_type().is_symlink()

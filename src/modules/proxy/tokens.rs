@@ -100,6 +100,12 @@ fn credential_replacement_value(credential_type: &CredentialType, real_value: &s
 }
 
 pub(super) fn check_host_restriction(allowed_hosts: &[String], target_host: &str) -> bool {
+    if allowed_hosts
+        .iter()
+        .any(|host| host == crate::core::relay::NO_HTTP_HOST)
+    {
+        return false;
+    }
     let target_host = target_host.to_ascii_lowercase();
     allowed_hosts.is_empty()
         || allowed_hosts

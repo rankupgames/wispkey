@@ -1147,3 +1147,187 @@ fn device_pairing_stages_code_and_seals_owner_decision() {
         Staging::Release(_)
     ));
 }
+
+#[test]
+fn enrolled_import_is_private_atomic_and_requires_one_owner_decision() {
+    if !isolated("enrolled_import_is_private_atomic_and_requires_one_owner_decision") {
+        return;
+    }
+    let mut f = fixture();
+    f.vault.create_project("destination", "").unwrap();
+    f.vault
+        .create_partition("local-test", "", Some("destination"))
+        .unwrap();
+    let file = Vault::vault_dir().join(".env.local");
+    let content =
+        "FIRST_KEY=synthetic-value-1\nUNSELECTED=sentinel-never-sent\nPASSWORD=synthetic-value-2\n";
+    std::fs::write(&file, content).unwrap();
+    let offer = |id: &str, project: &str| {
+        let request = cloud_request(id);
+        let batch =
+            crate::local_import::read_relay_import(&file, &["FIRST_KEY".into(), "PASSWORD".into()])
+                .unwrap();
+        assert!(!format!("{batch:?}").contains("synthetic-value"));
+        let sealed = f
+            .keys
+            .seal_import(
+                &f.device.encryption_public_key,
+                &context(&f.keys, &request),
+                project,
+                batch,
+            )
+            .unwrap();
+        let mut delivery = delivered_with(&f.keys, request, &sealed);
+        assert!(!String::from_utf8_lossy(&delivery.sealed_request).contains("synthetic-value"));
+        delivery.enrollment_project = Some(project.into());
+        delivery
+    };
+    failed_without_result(f.stage(&offer("wrong-project", "destination")));
+    let mut delivery = offer("import-0001", "default");
+    delivery.enrollment_project = None;
+    failed_without_result(f.stage(&delivery));
+    delivery.enrollment_project = Some("default".into());
+    let id = delivery.request.id.to_string();
+    apply_staging(
+        &mut bound_stage(&f),
+        delivery.request.id,
+        f.stage(&delivery),
+    );
+    let view = list_approvals().unwrap();
+    assert_eq!(
+        view["approvals"][0]["keys"],
+        json!(["FIRST_KEY", "PASSWORD"])
+    );
+    assert_eq!(view["approvals"][0]["agent"], "synthetic agent");
+    for private in [
+        "synthetic-value",
+        "UNSELECTED",
+        "sentinel-never-sent",
+        ".env.local",
+    ] {
+        assert!(!view.to_string().contains(private));
+    }
+    let allow = |id: &str, partition: &str| json!({"id":id,"decision":"allow","project":"destination","partition":partition,"destination_confirmed":true});
+    assert!(decide_approval(&json!({"id":id,"decision":"allow_24h"})).is_err());
+    assert!(
+        decide_approval(
+            &json!({"id":id,"decision":"allow","project":"destination","partition":"local-test"})
+        )
+        .is_err()
+    );
+    assert!(decide_approval(&allow(&id, "missing")).is_err());
+    assert!(
+        f.vault
+            .get_partition_in_project("destination", "missing")
+            .is_err()
+    );
+    f.vault
+        .add_credential(
+            AddCredentialRequest::new("personal-password", CredentialType::ApiKey, "original")
+                .project(Some("destination")),
+        )
+        .unwrap();
+    assert_eq!(
+        decide_approval(&allow(&id, "personal")).unwrap_err()["code"],
+        "conflict"
+    );
+    assert!(
+        f.vault
+            .get_credential_in_project("destination", "personal-first-key")
+            .is_err()
+    );
+    assert_eq!(
+        f.vault
+            .decrypt_credential_value_in_project("destination", "personal-password")
+            .unwrap(),
+        "original"
+    );
+    assert_eq!(
+        decide_approval(&allow(&id, "local-test")).unwrap()["accepted"],
+        true
+    );
+    assert!(decide_approval(&allow(&id, "personal")).is_err());
+    failed_without_result(f.stage(&delivery));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+    for (name, value) in [
+        ("local-test-first-key", "synthetic-value-1"),
+        ("local-test-password", "synthetic-value-2"),
+    ] {
+        let row = f
+            .vault
+            .get_credential_in_project("destination", name)
+            .unwrap();
+        assert_eq!(row.hosts, ["/"]);
+        assert_eq!(
+            f.vault
+                .decrypt_credential_value_in_project("destination", name)
+                .unwrap(),
+            value
+        );
+        assert!(f.vault.get_credential_in_project("default", name).is_err());
+    }
+    let completion = stage().unwrap().completions.pop_front().unwrap();
+    let result = f
+        .keys
+        .open_result(
+            &f.device.signing_public_key,
+            &context(&f.keys, &delivery.request),
+            &URL_SAFE_NO_PAD.encode(completion.sealed.unwrap()),
+        )
+        .unwrap();
+    assert_eq!(result.body(), Some(crate::core::relay::IMPORTED));
+    let denied = offer("import-deny", "default");
+    apply_staging(&mut bound_stage(&f), denied.request.id, f.stage(&denied));
+    decide_approval(&json!({"id":denied.request.id.to_string(),"decision":"deny"})).unwrap();
+    failed_without_result(f.stage(&denied));
+    assert_eq!(
+        stage().unwrap().completions.pop_front().unwrap().outcome,
+        Outcome::Denied
+    );
+    let stale = offer("import-stale", "default");
+    apply_staging(&mut bound_stage(&f), stale.request.id, f.stage(&stale));
+    Vault::lock_session().unwrap();
+    f.vault.unlock(MASTER).unwrap();
+    let mut params = allow(&stale.request.id.to_string(), "personal");
+    params["project"] = json!("default");
+    assert!(decide_approval(&params).is_err());
+    assert!(
+        f.vault
+            .get_credential_in_project("default", "personal-first-key")
+            .is_err()
+    );
+}
+
+#[test]
+fn relay_import_selects_only_named_values_without_modifying_the_source() {
+    use crate::local_import::read_relay_import;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".env.local");
+    let source = "export SECRET='synthetic value'\r\nOMIT=never-send\r\n";
+    std::fs::write(&path, source).unwrap();
+    let keys = ["SECRET".into()];
+    let batch = read_relay_import(&path, &keys).unwrap();
+    assert_eq!(batch.0, vec![("SECRET".into(), "synthetic value".into())]);
+    for invalid in [
+        vec![],
+        vec!["MISSING".into()],
+        vec!["SECRET".into(), "SECRET".into()],
+    ] {
+        assert!(read_relay_import(&path, &invalid).is_err());
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    let sample = dir.path().join(".env.example");
+    std::fs::write(&sample, source).unwrap();
+    assert!(read_relay_import(&sample, &keys).is_err());
+    #[cfg(unix)]
+    {
+        let link = dir.path().join(".env.link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(read_relay_import(&link, &keys).is_err());
+    }
+    for invalid in ["SECRET=a\nSECRET=b", "SECRET=", "SECRET='private-canary"] {
+        std::fs::write(&path, invalid).unwrap();
+        let err = read_relay_import(&path, &keys).unwrap_err();
+        assert!(!err.to_string().contains("private-canary"));
+    }
+}
