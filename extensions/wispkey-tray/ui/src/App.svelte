@@ -469,7 +469,7 @@
         <button class="text-button" disabled={busy} onclick={() => navigate("settings")}>Cancel</button>
       {:else if view === "relay" && relaySupported}
         {#if unlocked}
-          <Relay {relay} {busy} {navigate} />
+          <Relay {relay} {busy} {navigate} {projects} />
         {:else}
           <h1>Unlock for Cloud Relay</h1>
           <Unlock {vault} {fields} {message} {busy} {unlockVault} {submitUnlock} />

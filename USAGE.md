@@ -84,6 +84,20 @@ For a headless requester, use `wispkey cloud relay invite --project PROJECT --ou
 
 If enrollment is interrupted, repeat the same command with the same private invite, label and vault path. WispKey resumes the saved request. Only one pairing can run per profile. For an expired grant or an expired pending request, get a fresh invite for the same account, owner and project and run `wispkey cloud relay enroll --renew --invite-file INVITE --label DEVICE`. Compare the new code and approve it on the owner device. Renewal keeps the device key. A revoked key cannot renew. Use separate vault profiles for independent requesters such as Windows and WSL.
 
+To send selected values from an enrolled device, use the same vault path as the paired requester. The requester needs its saved enrollment and no local vault unlock.
+
+```bash
+wispkey cloud relay import --env-file .env.local --key DATABASE_URL --key SERVICE_TOKEN
+```
+
+WispKey reads the selected assignments without changing the file. It accepts a leading UTF-8 byte order mark and quoted values that span multiple lines. It encrypts the key names and values to the owner key saved at enrollment. The file path stays on the requester. The sealed request must fit in 8 KiB. Split larger sets into separate requests.
+
+Inside single quotes, `\'` represents an apostrophe. At the end of a line, the backslash stays literal and the quote closes the value. Before `#`, WispKey treats the apostrophe as escaped if another single quote follows on the same line. For example, `'can\' # wait'` imports as `can' # wait`.
+
+In **Owner approvals**, check the device and key names. Choose an existing destination project and partition, then select **Approve import** or **Deny**. The destination can differ from the paired project. This does not grant the device access to that project. Daily approvals do not apply.
+
+The owner saves the entire batch as API keys for process injection with HTTP substitution blocked. For example, `DATABASE_URL` in `local-test` becomes `local-test-database-url`. If the partition name has no ASCII letters or digits, WispKey uses `partition-<partition ID>` as the prefix. A name conflict stops the whole import. The requester receives a signed result without values. If confirmation is lost, check the owner vault before sending another request.
+
 For a named SSH helper operation, run `wispkey serve --relay` on the requester. The relay MCP tool `wispkey_relay_operation_request` uses that loopback proxy and returns only the request ID and outcome. The owner adds an `ssh-helper` entry to the private version 2 operation catalog with `requester_principal = "relay:<requester signing public key>"`. The catalog binds the operation ID, project ID, noncritical API-key ID and pinned SSH helper. Approve each request once in the owner tray. Only the fixed destination process receives the credential on stdin.
 
 Use an `ssh-credential-set` entry when one fixed process needs two bearer tokens and one basic login. Only a relay requester can use this kind. The first binding must be the operation's `credential_id`, and the requester names that credential. One tray approval covers the complete set and names each credential. WispKey checks every credential again at release and sends all three or none. Credentials must be noncritical and have no auth registry entry. As with `ssh-helper`, credential host limits do not apply to the SSH destination.

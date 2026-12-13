@@ -68,6 +68,7 @@ struct Staged {
     agent: String,
     device: String,
     operation: Option<operation_relay::ApprovedTarget>,
+    import_session: Option<String>,
 }
 
 /// A signed pair intent waiting for the owner to compare the code.
@@ -439,6 +440,12 @@ pub(super) fn list_approvals() -> Result<Value, Value> {
     let approvals: Vec<Value> = pairings
         .chain(stage.approvals.iter().map(|(id, staged)| {
             let request = staged.opened.request();
+            if let Some(keys) = staged.opened.import_keys() {
+                return json!({
+                    "id": id, "tier": "import", "device": staged.device, "agent": staged.agent,
+                    "project": request.project, "keys": keys,
+                });
+            }
             json!({
                 "id": id,
                 "tier": if staged.operation.is_some() { "operation" } else { staged.ring.as_str() },
@@ -530,6 +537,68 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
         owner.generation == staged.generation && owner.account == staged.opened.context().account
     }) {
         return Err(error_body("unavailable", "relay owner binding changed"));
+    }
+    if let Some(session) = &staged.import_session {
+        if stage.completions.len() >= MAX_COMPLETIONS {
+            return Err(error_body("busy", "relay outcome queue is full"));
+        }
+        let destination = match decision.as_str() {
+            "deny" => None,
+            "allow" => {
+                super::protocol::require_destination_confirmation(params)?;
+                Some((
+                    required_string(params, "project")?,
+                    required_string(params, "partition")?,
+                ))
+            }
+            _ => {
+                return Err(error_body(
+                    "invalid_input",
+                    "import requires a one-time decision",
+                ));
+            }
+        };
+        let sealed = vault
+            .decide_relay_import(
+                &staged.opened,
+                session,
+                destination
+                    .as_ref()
+                    .map(|(project, partition)| (project.as_str(), partition.as_str())),
+            )
+            .map_err(|error| match error {
+                VaultError::DuplicateCredential(_) => error_body(
+                    "conflict",
+                    "A credential already exists. No keys were saved.",
+                ),
+                VaultError::ProjectNotFound(_) | VaultError::PartitionNotFound(_) => {
+                    error_body("invalid_input", "Choose an existing project and partition.")
+                }
+                _ => error_body(
+                    "unavailable",
+                    "Import unavailable. Check the owner session and request.",
+                ),
+            })?;
+        let completion = Completion {
+            request_id: staged.request_id,
+            generation: staged.generation,
+            revision: staged.revision,
+            outcome: if destination.is_some() {
+                Outcome::Released
+            } else {
+                Outcome::Denied
+            },
+            sealed: Some(
+                URL_SAFE_NO_PAD
+                    .decode(sealed)
+                    .map_err(|_| error_body("unavailable", "Check the vault before retrying."))?,
+            ),
+            enrollment_project: None,
+            created_pairing: None,
+        };
+        stage.approvals.remove(&id);
+        push_completion(&mut stage, completion);
+        return Ok(json!({"accepted":true}));
     }
     if decision != "deny" && stage.releases.len() >= MAX_STAGED {
         return Err(error_body("busy", "relay release queue is full"));
@@ -627,7 +696,7 @@ fn release_daily_pending(vault: &Vault, stage: &mut Stage, now: DateTime<Utc>) {
         .approvals
         .iter()
         .filter_map(|(id, staged)| {
-            if staged.operation.is_some() {
+            if staged.operation.is_some() || staged.opened.is_import() {
                 return None;
             }
             let result = vault
@@ -1452,6 +1521,9 @@ enum Staging {
 
 fn apply_staging(stage: &mut Stage, request_id: uuid::Uuid, staging: Staging) {
     let id = request_id.hyphenated().to_string();
+    if stage.approvals.contains_key(&id) || stage.pairings.contains_key(&id) {
+        return;
+    }
     match staging {
         Staging::Approval(staged)
             if !stage.releases_fenced() && stage.approvals.len() < MAX_STAGED =>
@@ -1599,6 +1671,28 @@ fn stage_delivered(
     let Ok(opened) = vault.relay_open_request(&context, &sealed, ms(now)) else {
         return Staging::Complete(failure(Outcome::Failed));
     };
+    if opened.is_import() {
+        if delivered.enrollment_project.as_deref() != Some(&opened.request().project) {
+            return Staging::Complete(failure(Outcome::Failed));
+        }
+        let (Ok(agent), Ok(session)) = (
+            vault.inspect_relay_import(&opened),
+            vault.import_session_revision(),
+        ) else {
+            return Staging::Complete(failure(Outcome::Failed));
+        };
+        return Staging::Approval(Box::new(Staged {
+            request_id: request.id,
+            generation,
+            revision: request.revision,
+            agent,
+            device: context.requester_signing_key.chars().take(12).collect(),
+            operation: None,
+            ring: AccessRing::Restricted,
+            opened,
+            import_session: Some(session),
+        }));
+    }
     if opened.request().validate_delivery_input().is_err()
         || delivered
             .enrollment_project
@@ -1659,6 +1753,7 @@ fn stage_delivered(
         agent: view.pairing_label,
         device: view.requester_signing_key.chars().take(12).collect(),
         operation,
+        import_session: None,
         opened,
     };
     match vault.relay_authorize_with_day(&staged.opened, now, day) {

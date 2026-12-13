@@ -27,6 +27,8 @@ mod approval;
 mod device;
 mod envelope;
 mod execute;
+mod import;
+pub(crate) use import::{IMPORTED, NO_HTTP_HOST, RelayImport};
 mod pairing;
 mod references;
 pub(crate) use references::{References, reference_revision};

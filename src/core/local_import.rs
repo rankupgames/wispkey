@@ -53,7 +53,7 @@ impl Vault {
         kept_ids: &[&str],
         check_sources: impl Fn() -> Result<()>,
     ) -> Result<Vec<Credential>> {
-        self.with_current_operation_session(session_revision, || {
+        self.with_current_import_session(session_revision, || {
             if self.local_import_fingerprint(project)? != fingerprint {
                 return Err(VaultError::AuthRejected(
                     "vault changed after import review",
@@ -126,19 +126,7 @@ impl Vault {
                     self.ensure_auth_usable(&credential.id, false, None)?;
                     self.get_credential_in_project(project, write.name)?
                 } else {
-                    self.insert_transport_credential(AddCredentialRequest {
-                        name: write.name,
-                        credential_type: CredentialType::ApiKey,
-                        value: write.value,
-                        description: None,
-                        hosts: Some(write.hosts),
-                        tags: Some("imported"),
-                        partition: Some(write.environment),
-                        project: Some(project),
-                        origin: None,
-                        lifecycle_state: None,
-                        review_at: None,
-                    })?
+                    self.insert_import(project, write)?
                 };
                 crate::core::audit::try_log_event(
                     &self.db,
@@ -169,4 +157,44 @@ impl Vault {
             Ok(saved)
         })
     }
+}
+
+impl Vault {
+    pub(super) fn insert_import(
+        &self,
+        project: &str,
+        write: &ImportWrite<'_>,
+    ) -> Result<Credential> {
+        self.insert_transport_credential(AddCredentialRequest {
+            name: write.name,
+            credential_type: CredentialType::ApiKey,
+            value: write.value,
+            description: None,
+            hosts: Some(write.hosts),
+            tags: Some("imported"),
+            partition: Some(write.environment),
+            project: Some(project),
+            origin: None,
+            lifecycle_state: None,
+            review_at: None,
+        })
+    }
+}
+
+pub(crate) fn normalize_name(value: &str) -> String {
+    let mut name = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() {
+            name.push(ch.to_ascii_lowercase());
+        } else if !name.is_empty() && !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    name.trim_end_matches('-').to_owned()
+}
+
+pub(crate) fn is_valid_env_key(key: &str) -> bool {
+    let mut characters = key.chars();
+    matches!(characters.next(), Some(first) if first == '_' || first.is_ascii_alphabetic())
+        && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
 }

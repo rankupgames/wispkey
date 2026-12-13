@@ -208,6 +208,14 @@ fn host_restriction_empty_allows_all() {
 }
 
 #[test]
+fn relay_import_disallows_http_substitution() {
+    let hosts = vec![crate::core::relay::NO_HTTP_HOST.to_string()];
+    for host in ["api.example.com", "127.0.0.1", "[::1]", "/"] {
+        assert!(!check_host_restriction(&hosts, host));
+    }
+}
+
+#[test]
 fn host_restriction_exact_match() {
     let hosts = vec!["api.example.com".to_string()];
     assert!(check_host_restriction(&hosts, "api.example.com"));

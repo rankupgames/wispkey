@@ -185,7 +185,7 @@ pub(super) fn expired(opened: &OpenedRelayRequest, now: DateTime<Utc>) -> bool {
 pub(super) struct ActivePairing {
     pub(super) id: String,
     pub(super) project_id: String,
-    label: String,
+    pub(super) label: String,
 }
 
 pub(super) struct StoredDecision {
@@ -441,6 +441,9 @@ impl Vault {
             return Ok(decision(RelayOutcome::Denied, "request expired"));
         }
         let context = opened.context();
+        if opened.is_import() {
+            return Err(rejected("import requires owner review"));
+        }
         let digest = request_digest(opened);
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let session = self.pin_current_session()?;

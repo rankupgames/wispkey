@@ -20,6 +20,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::audit;
+use crate::core::local_import::is_valid_env_key;
 use crate::core::{AddCredentialRequest, CredentialType, Vault, VaultError};
 use crate::secure_files;
 
@@ -492,7 +493,7 @@ fn is_skipped_directory(name: &OsStr) -> bool {
     SKIPPED_DIRECTORIES.contains(&name.as_ref())
 }
 
-fn is_attachable_env_file(name: &OsStr) -> bool {
+pub(crate) fn is_attachable_env_file(name: &OsStr) -> bool {
     let name = name.to_string_lossy();
     (name == ".env" || name.starts_with(".env."))
         && !name.ends_with(".previous")
@@ -642,11 +643,11 @@ pub(crate) fn selected_env_entries(
 
     let mut entries = Vec::with_capacity(selected.len());
     let mut found = HashSet::new();
-    let mut offset = 0;
-    for segment in content.split_inclusive('\n') {
-        let line = segment.strip_suffix('\n').unwrap_or(segment);
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if let Some(entry) = parse_selected_assignment(line, offset, &selected)? {
+    // Ranges refer to the original file, including a possible UTF-8 signature.
+    let mut remaining = content.strip_prefix('\u{feff}').unwrap_or(content);
+    while !remaining.is_empty() {
+        let offset = content.len() - remaining.len();
+        if let Some(entry) = parse_selected_assignment(&mut remaining, offset, &selected)? {
             if !found.insert(entry.key.clone()) {
                 return Err(VaultError::InvalidEnvFile(format!(
                     "selected key '{}' is defined more than once",
@@ -661,7 +662,6 @@ pub(crate) fn selected_env_entries(
             }
             entries.push(entry);
         }
-        offset += segment.len();
     }
 
     let mut missing: Vec<&str> = selected
@@ -679,11 +679,17 @@ pub(crate) fn selected_env_entries(
     Ok(entries)
 }
 
+/// Advance past the entire assignment even when its key is not selected.
+/// Quoted text can contain lines that look like separate assignments.
 fn parse_selected_assignment(
-    line: &str,
+    remaining: &mut &str,
     line_offset: usize,
     selected: &HashSet<&str>,
 ) -> crate::core::Result<Option<SelectedEnvEntry>> {
+    let source = *remaining;
+    let (line, rest) = source.split_once('\n').unwrap_or((source, ""));
+    *remaining = rest;
+    let line = line.strip_suffix('\r').unwrap_or(line);
     let bytes = line.as_bytes();
     let mut cursor = 0;
     while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
@@ -704,72 +710,65 @@ fn parse_selected_assignment(
         }
     }
 
-    let key_start = cursor;
-    if bytes
-        .get(cursor)
-        .is_none_or(|byte| *byte != b'_' && !byte.is_ascii_alphabetic())
-    {
+    let Some((name, rhs)) = line[cursor..].split_once('=') else {
+        if selected.contains(line[cursor..].trim_end()) {
+            return Err(VaultError::InvalidEnvFile(
+                "invalid selected assignment".into(),
+            ));
+        }
         return Ok(None);
-    }
-    cursor += 1;
-    while cursor < bytes.len() && (bytes[cursor] == b'_' || bytes[cursor].is_ascii_alphanumeric()) {
-        cursor += 1;
-    }
-    let key = &line[key_start..cursor];
-    if !selected.contains(key) {
-        return Ok(None);
-    }
+    };
+    let key = name.trim_end();
+    let wanted = selected.contains(key);
+    cursor = line.len()
+        - rhs
+            .trim_start_matches(|c: char| c.is_ascii_whitespace())
+            .len();
 
-    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-        cursor += 1;
-    }
-    if bytes.get(cursor) != Some(&b'=') {
-        return Err(VaultError::InvalidEnvFile(format!(
-            "selected key '{key}' is not a KEY=value assignment"
-        )));
-    }
-    cursor += 1;
-    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-        cursor += 1;
-    }
-
-    let (value, range) = if matches!(bytes.get(cursor), Some(b'\'' | b'"')) {
+    let (value, range) = if matches!(bytes.get(cursor), Some(b'\'' | b'"' | b'`')) {
         let quote = bytes[cursor];
         let value_start = cursor + 1;
+        let bytes = source.as_bytes();
         let mut value_end = value_start;
-        let mut closed = false;
-        while value_end < bytes.len() {
-            if bytes[value_end] == quote {
-                closed = true;
-                break;
-            }
-            if quote == b'"' && bytes[value_end] == b'\\' && value_end + 1 < bytes.len() {
-                value_end += 2;
-            } else {
-                value_end += 1;
-            }
+        while value_end < bytes.len() && bytes[value_end] != quote {
+            let escape = bytes[value_end] == b'\\'
+                && (quote != b'\''
+                    || source[value_end + 1..]
+                        .strip_prefix('\'')
+                        .is_some_and(escaped_apostrophe));
+            value_end += if escape { 2 } else { 1 };
         }
-        if !closed {
-            return Err(VaultError::InvalidEnvFile(format!(
-                "selected key '{key}' has an unterminated quoted value"
-            )));
+        if value_end >= bytes.len() {
+            return Err(VaultError::InvalidEnvFile(
+                "unterminated quoted value".into(),
+            ));
         }
-        let trailing = line[value_end + 1..].trim_start();
+        let (tail, rest) = source[value_end + 1..]
+            .split_once('\n')
+            .unwrap_or((&source[value_end + 1..], ""));
+        *remaining = rest;
+        let trailing = tail.trim_start();
         if !trailing.is_empty() && !trailing.starts_with('#') {
-            return Err(VaultError::InvalidEnvFile(format!(
-                "selected key '{key}' has invalid content after its quoted value"
-            )));
+            return Err(VaultError::InvalidEnvFile(
+                "invalid content after quoted value".into(),
+            ));
         }
-        let raw_value = &line[value_start..value_end];
+        if !wanted {
+            return Ok(None);
+        }
+        let raw_value = &source[value_start..value_end];
         (
-            if quote == b'"' {
-                decode_double_quoted_value(raw_value)
-            } else {
-                raw_value.to_string()
+            match quote {
+                b'"' => decode_double_quoted_value(raw_value),
+                b'\'' => raw_value.replace("\\'", "'"),
+                _ => raw_value.to_string(),
             },
             line_offset + value_start..line_offset + value_end,
         )
     } else {
+        if !wanted {
+            return Ok(None);
+        }
         let value_start = cursor;
         let mut value_end = bytes.len();
         for index in value_start..bytes.len() {
@@ -794,6 +793,18 @@ fn parse_selected_assignment(
         value,
         value_range: range,
     }))
+}
+
+/// After a backslash and apostrophe, a line ending closes a literal path.
+/// Before a possible comment, prefer a later quote on the same line so that
+/// embedded hash signs stay in the value. Never look into the next assignment.
+fn escaped_apostrophe(tail: &str) -> bool {
+    let tail = tail.trim_start_matches([' ', '\t']);
+    match tail.as_bytes().first() {
+        None | Some(b'\n' | b'\r') => false,
+        Some(b'#') => tail.bytes().find(|b| matches!(b, b'\'' | b'\n' | b'\r')) == Some(b'\''),
+        _ => true,
+    }
 }
 
 fn decode_double_quoted_value(value: &str) -> String {
@@ -990,12 +1001,6 @@ fn parse_env(content: &str) -> Vec<EnvEntry> {
     entries
 }
 
-fn is_valid_env_key(key: &str) -> bool {
-    let mut characters = key.chars();
-    matches!(characters.next(), Some(first) if first == '_' || first.is_ascii_alphabetic())
-        && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
-}
-
 fn env_key_to_credential_name(key: &str) -> String {
     let mut result = String::with_capacity(key.len() + 8);
     let chars: Vec<char> = key.chars().collect();
@@ -1177,6 +1182,22 @@ mod tests {
         let entries = parse_env(content);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].key, "SAFE_KEY");
+    }
+
+    #[test]
+    fn selected_ranges_preserve_bom_and_unselected_multiline_values() {
+        let content =
+            "\u{feff}FIRST='one\r\ntwo'\r\nSKIP=\"x\\\"y\nLAST=hidden\nz\"\nLAST=real # end";
+        let entries = selected_env_entries(content, &["FIRST".into(), "LAST".into()]).unwrap();
+        assert_eq!(entries.len(), 2);
+        let mut updated = content.to_owned();
+        for entry in entries.iter().rev() {
+            updated.replace_range(entry.value_range.clone(), "token");
+        }
+        assert_eq!(
+            updated,
+            "\u{feff}FIRST='token'\r\nSKIP=\"x\\\"y\nLAST=hidden\nz\"\nLAST=token # end"
+        );
     }
 
     #[test]

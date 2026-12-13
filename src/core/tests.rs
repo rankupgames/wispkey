@@ -294,6 +294,37 @@ fn token_lookup_waits_for_writer_before_reading_and_updates_last_use() {
 }
 
 #[test]
+fn attach_preserves_single_quoted_paths_and_escaped_apostrophes() {
+    let vault = test_vault("pw");
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join(".env.production");
+    let prefix = "CACHE_DIR='C:\\cache\\'\r\nDISPLAY_NAME='Let\\'s go!'\r\nAPI_TOKEN='";
+    let suffix = "' # outside\r\n";
+    fs::write(&path, format!("{prefix}can\\' # wait{suffix}")).unwrap();
+    let result = crate::migrate::attach_env_file(
+        &vault,
+        path.to_str().unwrap(),
+        &["API_TOKEN".into()],
+        "attach-literal",
+        None,
+        Some("api.example.com"),
+    )
+    .unwrap();
+    assert_eq!(result.updated, 1);
+    let updated = fs::read_to_string(path).unwrap();
+    assert_eq!(
+        updated,
+        format!("{prefix}{}{suffix}", result.credentials[0].wisp_token)
+    );
+    assert_eq!(
+        vault
+            .decrypt_credential_value_in_project("attach-literal", "production-api-token")
+            .unwrap(),
+        "can' # wait"
+    );
+}
+
+#[test]
 fn attach_source_failure_reports_committed_credentials_and_can_retry() {
     let mut vault = test_vault("pw");
     let workspace = tempfile::tempdir().unwrap();

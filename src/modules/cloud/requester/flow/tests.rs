@@ -885,3 +885,87 @@ async fn pause_blocks_new_requests_without_losing_pending_or_repaired_requests()
         RequesterError::PreferencesUnavailable
     );
 }
+
+#[tokio::test]
+async fn import_requires_a_pinned_enrollment_and_signed_save_receipt() {
+    use crate::core::relay::RelayImport;
+    if !isolated("import_requires_a_pinned_enrollment_and_signed_save_receipt") {
+        return;
+    }
+    Vault::init(MASTER).unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    let device = vault.relay_device_ensure().unwrap();
+    ensure(ORIGIN, ACCOUNT).unwrap();
+    assert!(RequesterFlow::load_for_import().is_err());
+    let cloud = FakeCloud::new(Some(owner(
+        key(&device.signing_public_key),
+        key(&device.encryption_public_key),
+    )));
+    let flow = flow(cloud, signer(RequesterKeys::generate().unwrap()));
+    for invalid in [
+        vec![],
+        vec![("A".into(), " ".into())],
+        vec![("KEY".into(), "wk_fake".into())],
+        vec![("KEY".into(), "a".repeat(8192))],
+        vec![("a-b".into(), "v".into())],
+        vec![("KEY".into(), "v".into()), ("key".into(), "v".into())],
+    ] {
+        assert_eq!(
+            flow.submit_import("default", RelayImport(invalid), LIFETIME)
+                .await
+                .unwrap_err(),
+            RequesterError::InvalidRequest
+        );
+    }
+    assert!(flow.transport.rows().is_empty());
+    let batch = || RelayImport(vec![("DB_URL".into(), "synthetic-import-value".into())]);
+    let cancelled = flow
+        .submit_import("default", batch(), LIFETIME)
+        .await
+        .unwrap();
+    flow.cancel(&cancelled).await.unwrap();
+    assert_eq!(
+        flow.wait(&cancelled, Duration::from_millis(5))
+            .await
+            .unwrap()
+            .outcome(),
+        RequesterOutcome::Cancelled
+    );
+    let receipt = flow
+        .submit_import("default", batch(), LIFETIME)
+        .await
+        .unwrap();
+    let opened = open_for_delivery(&vault, &flow, &receipt);
+    assert!(!format!("{receipt:?}{opened:?}").contains("synthetic-import-value"));
+    vault
+        .relay_pair(&opened, "default", "synthetic device")
+        .unwrap();
+    let binding = vault.operation_session_binding().unwrap();
+    let sealed = vault
+        .decide_relay_import(&opened, &binding.revision, Some(("default", "personal")))
+        .unwrap();
+    let wrong = vault
+        .relay_seal_result(
+            &opened,
+            RelayOutcome::Allowed,
+            Some(b"different-operation"),
+            now_ms(),
+        )
+        .unwrap();
+    let complete = |body: String| {
+        let mut rows = flow.transport.rows();
+        let row = rows.last_mut().unwrap();
+        row.request.state = RequestState::Released;
+        row.request.sealed_result = Some(URL_SAFE_NO_PAD.decode(body).unwrap());
+    };
+    complete(wrong);
+    assert_eq!(
+        poll_error(&flow, &receipt).await,
+        RequesterError::ResultMismatch
+    );
+    complete(sealed);
+    let result = flow.wait(&receipt, Duration::from_millis(5)).await.unwrap();
+    assert_eq!(result.outcome(), RequesterOutcome::Released);
+    assert!(result.http_status().is_none());
+}

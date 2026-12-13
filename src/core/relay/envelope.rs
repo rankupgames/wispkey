@@ -134,6 +134,8 @@ struct RequestPayload {
     credential: String,
     action: String,
     target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    import: Option<super::RelayImport>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -156,9 +158,20 @@ pub struct OpenedRelayRequest {
     context: RelayContext,
     reply_key: String,
     request: RelayRequest,
+    pub(super) import: Option<(super::RelayImport, String)>,
 }
 
 impl OpenedRelayRequest {
+    pub(crate) fn is_import(&self) -> bool {
+        self.import.is_some()
+    }
+
+    pub(crate) fn import_keys(&self) -> Option<Vec<&str>> {
+        self.import
+            .as_ref()
+            .map(|(batch, _)| batch.0.iter().map(|(key, _)| key.as_str()).collect())
+    }
+
     pub fn context(&self) -> &RelayContext {
         &self.context
     }
@@ -425,8 +438,34 @@ impl RequesterKeys {
         context: &RelayContext,
         request: &RelayRequest,
     ) -> Result<String> {
+        self.seal_payload(owner_encryption_public_key, context, request, None)
+    }
+
+    pub(crate) fn seal_import(
+        &self,
+        owner_key: &str,
+        context: &RelayContext,
+        project: &str,
+        batch: super::RelayImport,
+    ) -> Result<String> {
+        self.seal_payload(
+            owner_key,
+            context,
+            &RelayRequest::import(project),
+            Some(batch),
+        )
+    }
+
+    fn seal_payload(
+        &self,
+        owner_encryption_public_key: &str,
+        context: &RelayContext,
+        request: &RelayRequest,
+        import: Option<super::RelayImport>,
+    ) -> Result<String> {
         context.validate()?;
         request.validate()?;
+        super::RelayImport::validate_payload(request, import.as_ref())?;
         if context.requester_signing_key != self.signing_public_key()? {
             return Err(rejected("relay context invalid"));
         }
@@ -442,13 +481,16 @@ impl RequesterKeys {
             credential: request.credential.clone(),
             action: request.action.clone(),
             target: request.target.clone(),
+            import,
         };
-        let json = serde_json::to_vec(&payload).map_err(|_| rejected("relay request invalid"))?;
+        let json = Zeroizing::new(
+            serde_json::to_vec(&payload).map_err(|_| rejected("relay request invalid"))?,
+        );
         let aad = context.aad(KIND_REQUEST);
-        let signature = self
-            .signing_pair()?
-            .sign(&signed_message(KIND_REQUEST, &aad, &json));
-        let plaintext = [signature.as_ref(), json.as_slice()].concat();
+        let signature =
+            self.signing_pair()?
+                .sign(&Zeroizing::new(signed_message(KIND_REQUEST, &aad, &json)));
+        let plaintext = Zeroizing::new([signature.as_ref(), json.as_slice()].concat());
         seal(
             owner_encryption_public_key,
             KIND_REQUEST,
@@ -535,7 +577,7 @@ impl Vault {
         let (signature, json) = split_signed(&plaintext)?;
         verify_signature(
             &context.requester_signing_key,
-            &signed_message(KIND_REQUEST, &aad, json),
+            &Zeroizing::new(signed_message(KIND_REQUEST, &aad, json)),
             signature,
         )?;
         let payload: RequestPayload =
@@ -557,7 +599,13 @@ impl Vault {
             target: payload.target,
         };
         request.validate()?;
+        super::RelayImport::validate_payload(&request, payload.import.as_ref())?;
         Ok(OpenedRelayRequest {
+            import: payload.import.map(|batch| {
+                // Bind the decision to the ciphertext, never to a guessable plaintext hash.
+                let digest = ring::digest::digest(&ring::digest::SHA256, sealed.as_bytes());
+                (batch, encode_b64url(digest.as_ref()))
+            }),
             context: context.clone(),
             reply_key: payload.reply_key,
             request,
