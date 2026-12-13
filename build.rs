@@ -51,6 +51,9 @@ fn build_touch_id() {
         .status()
         .expect("Swift compiler is required");
     assert!(status.success(), "Touch ID bridge compilation failed");
+    // Swift libraries can use @rpath install names on Intel Macs. The SDK
+    // search paths below only apply at link time, not when dyld starts the CLI.
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
     for path in [
         sdk.join("usr/lib/swift"),
         toolchain.join("lib/swift/macosx"),
