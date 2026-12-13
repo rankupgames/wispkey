@@ -1221,7 +1221,7 @@ enum CloudRelayCommands {
     },
     /// Show relay sign-in metadata
     Status,
-    /// Write a private one-use invitation from the owner Mac
+    /// Write a private one-use invitation from the owner device
     Invite {
         #[arg(long)]
         project: String,
@@ -1234,8 +1234,11 @@ enum CloudRelayCommands {
         invite_file: std::path::PathBuf,
         #[arg(long)]
         label: String,
+        /// Renew this profile with a fresh invite and the same device key
+        #[arg(long)]
+        renew: bool,
     },
-    /// Revoke a headless device or unused invite from the owner Mac
+    /// Revoke a headless device or unused invite from the owner device
     RevokeEnrollment {
         #[arg(long)]
         invite_file: std::path::PathBuf,
@@ -2184,9 +2187,11 @@ async fn dispatch_cloud(command: CloudCommands) {
             CloudRelayCommands::Invite { project, output } => {
                 Box::pin(cli::handle_cloud_relay_invite(&project, &output)).await
             }
-            CloudRelayCommands::Enroll { invite_file, label } => {
-                Box::pin(cli::handle_cloud_relay_enroll(&invite_file, &label)).await
-            }
+            CloudRelayCommands::Enroll {
+                invite_file,
+                label,
+                renew,
+            } => Box::pin(cli::handle_cloud_relay_enroll(&invite_file, &label, renew)).await,
             CloudRelayCommands::RevokeEnrollment { invite_file } => {
                 Box::pin(cli::handle_cloud_relay_revoke_enrollment(&invite_file)).await
             }

@@ -905,6 +905,84 @@ fn key_bytes(base64: &str) -> [u8; 32] {
 }
 
 #[test]
+fn cloud_refusal_rolls_back_only_a_new_enrollment_and_notifies_the_owner() {
+    if !isolated("cloud_refusal_rolls_back_only_a_new_enrollment_and_notifies_the_owner") {
+        return;
+    }
+    let fixture = fixture();
+    let epoch = bound_stage(&fixture).epoch;
+    let approve = |keys: &RequesterKeys, request_id: &str| {
+        let request = cloud_request(request_id);
+        let id = request.id;
+        let intent = keys
+            .seal_pair_intent(
+                &fixture.device,
+                &fixture.binding.origin,
+                &context(keys, &request),
+                "default",
+                "laptop",
+            )
+            .unwrap();
+        let mut delivered = delivered_with(keys, request, intent.sealed());
+        delivered.enrollment_project = Some("default".into());
+        apply_staging(&mut stage().unwrap(), id, fixture.stage(&delivered));
+        decide_approval(&json!({"id":id.to_string(),"decision":"allow"})).unwrap();
+        stage().unwrap().completions.pop_front().unwrap()
+    };
+    for code in ["machine_limit_reached", "request_not_completable"] {
+        let before = fixture.vault.relay_pairings().unwrap();
+        let keys = RequesterKeys::generate().unwrap();
+        let completion = approve(&keys, "pair-refusal-0001");
+        let id = completion.request_id;
+        let created = completion.created_pairing.as_ref().unwrap();
+        completion.handle_rejection(epoch, &RelayError::Unconfirmed);
+        assert!(
+            fixture
+                .vault
+                .relay_pairings()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == *created && p.active)
+        );
+        assert!(stage().unwrap().unavailable.is_empty());
+        completion.handle_rejection(
+            epoch,
+            &RelayError::Rejected {
+                status: 409,
+                code: code.into(),
+            },
+        );
+        assert_eq!(list_approvals().unwrap()["unavailable"][0]["reason"], code);
+        remove_unavailable(&json!({"id":id.to_string()})).unwrap();
+        let retry = approve(&keys, "pair-refusal-0002");
+        assert_ne!(retry.created_pairing.as_ref().unwrap(), created);
+        let renewal = approve(&keys, "pair-refusal-0003");
+        assert!(renewal.created_pairing.is_none());
+        let refused = RelayError::Rejected {
+            status: 409,
+            code: code.into(),
+        };
+        renewal.handle_rejection(epoch, &refused);
+        remove_unavailable(&json!({"id":renewal.request_id.to_string()})).unwrap();
+        let pairings = fixture.vault.relay_pairings().unwrap();
+        assert_eq!(pairings.len(), before.len() + 1);
+        let retried = retry.created_pairing.as_ref().unwrap();
+        assert!(pairings.iter().any(|p| p.id == *retried && p.active));
+        fixture.vault.relay_revoke_pairing(retried).unwrap();
+        retry.handle_rejection(epoch, &refused);
+        assert!(
+            fixture
+                .vault
+                .relay_pairings()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == *retried && !p.active)
+        );
+        remove_unavailable(&json!({"id":retry.request_id.to_string()})).unwrap();
+    }
+}
+
+#[test]
 fn device_pairing_stages_code_and_seals_owner_decision() {
     if !isolated("device_pairing_stages_code_and_seals_owner_decision") {
         return;
@@ -984,6 +1062,38 @@ fn device_pairing_stages_code_and_seals_owner_decision() {
         assert!(!stage.pairings.contains_key(&ids[index]));
         let completion = stage.completions.back().unwrap();
         assert_eq!(completion.outcome, outcome);
+        for code in [
+            "enrollment_unavailable",
+            "device_key_in_use",
+            "device_key_revoked",
+            "machine_limit_reached",
+            "request_not_completable",
+        ] {
+            let rejected = RelayError::Rejected {
+                status: 409,
+                code: code.into(),
+            };
+            assert_eq!(
+                completion.rejected_pairing(&rejected).is_some(),
+                index == 0,
+                "{code}"
+            );
+        }
+        for (status, code) in [(409, "revision_conflict"), (500, "machine_limit_reached")] {
+            assert!(
+                completion
+                    .rejected_pairing(&RelayError::Rejected {
+                        status,
+                        code: code.into()
+                    })
+                    .is_none()
+            );
+        }
+        assert!(
+            completion
+                .rejected_pairing(&RelayError::Unconfirmed)
+                .is_none()
+        );
         assert_eq!(
             completion.enrollment_project.as_deref(),
             (index == 0).then_some("default")
@@ -995,6 +1105,37 @@ fn device_pairing_stages_code_and_seals_owner_decision() {
     assert_eq!(fixture.vault.relay_pairings().unwrap().len(), 2);
     let error = decide_approval(&json!({ "id": ids[0], "decision": "allow" })).unwrap_err();
     assert_eq!(error["code"], "not_found");
+    // A new headless invite requires its own decision, but retains the pairing.
+    let (keys, _) = &intents[0];
+    let before = fixture.vault.relay_pairings().unwrap();
+    for (request_id, decision, expected) in [
+        ("pair-renewal-0001", "deny", RelayPairOutcome::Denied),
+        ("pair-renewal-0002", "allow", RelayPairOutcome::Paired),
+    ] {
+        let request = cloud_request(request_id);
+        let intent = keys
+            .seal_pair_intent(
+                &fixture.device,
+                &fixture.binding.origin,
+                &context(keys, &request),
+                "default",
+                "renamed laptop",
+            )
+            .unwrap();
+        let mut delivered = delivered_with(keys, request, intent.sealed());
+        delivered.enrollment_project = Some("default".into());
+        let id = delivered.request.id;
+        let staging = fixture.stage(&delivered);
+        assert!(matches!(staging, Staging::Pairing(_)));
+        apply_staging(&mut stage().unwrap(), id, staging);
+        decide_approval(&json!({ "id": id.to_string(), "decision": decision })).unwrap();
+        let state = stage().unwrap();
+        let completion = state.completions.back().unwrap();
+        assert!(completion.created_pairing.is_none());
+        let sealed = URL_SAFE_NO_PAD.encode(completion.sealed.as_ref().unwrap());
+        assert_eq!(keys.open_pair_result(&intent, &sealed).unwrap(), expected);
+        assert_eq!(fixture.vault.relay_pairings().unwrap(), before);
+    }
     // The newly paired requester now reaches routine credentials.
     assert!(matches!(
         fixture.stage(&sealed_by(

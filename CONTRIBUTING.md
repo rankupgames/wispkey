@@ -76,14 +76,22 @@ Firecracker UDS bridge.
 
 See [tray usage](USAGE.md#desktop-and-browser-handoff) for owner IPC and tray usage.
 
+### CI credential ownership
+
+Jenkins and the release workflows use infrastructure-managed credentials scoped to each job. An operator can use WispKey to inspect a failure or provision a credential directly into the platform's secret store. Keep that handoff outside the pipeline.
+
+When changing authentication, verify that checks, status reporting and authorized deployment steps work with the owner device offline. A missing binding must fail the affected step without falling back to a personal vault. Tests of WispKey itself use disposable vaults and synthetic secrets.
+
+### Jenkins checks
+
 `.github/workflows/jenkins.yml` owns the Linux CI contract and status names.
 Each lane calls the local generic `jenkins-submit.yml`, which submits metadata only.
 Jenkins reads the exact committed workflow and source before execution.
 Rust and browser use the existing Jenkins VM runner and request 40 GiB of disk.
 The `linux-tray` lane uses the existing local small-web worker with Linux GUI
-development packages. Its status is `jenkins/wispkey/tray`. The workflow
-submits PostgreSQL after the tray check reports cleanup for that commit, so
-the two jobs can share the local worker. The cross-node acceptance workflow
+development packages. Its status is `jenkins/wispkey/tray`. PostgreSQL and
+tray submit independently. Jenkins waits for an idle local worker before
+it admits PostgreSQL. The cross-node acceptance workflow
 uses a disposable GitHub Actions runner for kind.
 A started failure never moves to another runner.
 Worker toolchains, credential references, capacity, and trust policy stay private.

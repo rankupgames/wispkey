@@ -27,19 +27,11 @@ export HTTP_PROXY=http://localhost:7700
 
 `HTTPS_PROXY` uses blind CONNECT tunneling and cannot substitute tokens inside TLS. Send HTTPS requests that contain `wk_*` tokens to reverse proxy mode at `http://localhost:7700` with `X-Target-Url`, or use `exec`/`run`/`inject` for non-HTTP consumers.
 
-## Non-Interactive Mode (CI / Agents)
+## Who needs the credential?
 
-Set `WISPKEY_PASSWORD` to skip interactive prompts:
-```bash
-export WISPKEY_PASSWORD='your-master-password'
-wispkey init        # no prompt
-wispkey unlock      # no prompt
-printf '%s' "$SECRET_VALUE" | wispkey add "key" --type api_key --value-file -  # no prompt
-```
-
-`wispkey add --value` still works, but warns on stderr because command-line arguments can be exposed through shell history and process listings. Prefer `--value-file <path>` or `--value-file -` for non-interactive secret input.
-
-For repeated headless unlocks, prefer `wispkey unlock --remember --password-file ~/.wispkey/master.pass` so later `wispkey unlock` calls can remint a bounded session without the password. `wispkey lock` revokes the session; `wispkey lock --forget` also drops the remembered protector. See [usage guide](USAGE.md#vault-and-recovery).
+- **An agent helping a person.** Keep reusable credentials in the owner vault. Use the proxy, a [paired requester](USAGE.md#paired-remote-requests), or direct injection into an approved process. Give the agent only the reference or result it needs. Never put secret values in prompts, command arguments, logs or tool responses.
+- **A paired machine.** Use its saved project enrollment. Preserve it through upgrades. If the owner must unlock or approve, use the native owner tray. A locked requester vault does not require a local unlock for relay.
+- **A CI job or deployed service.** Use infrastructure-managed credentials. An operator may use WispKey to provision a binding or diagnose a job. The job must run independently of WispKey, the owner device and tray approvals. See [CI credential ownership](CONTRIBUTING.md#ci-credential-ownership).
 
 ## Project Scoping
 
@@ -237,7 +229,7 @@ Use `WISPKEY_BUNDLE_PASSPHRASE` or `--bundle-passphrase-file`. After restore, un
 
 ## MCP Tools (for IDE agents)
 
-Configure local tools on the vault owner device. Keep `command` as `wispkey` so clients use the installed binary from `PATH`. Prefer an unlocked WispKey session for vault-backed credentials. Use `WISPKEY_PASSWORD` only for trusted automation.
+Configure local tools on the vault owner device. Keep `command` as `wispkey` so clients use the installed binary from `PATH`. Use the owner's unlocked session. Never give an MCP client the vault password.
 ```json
 {
   "mcpServers": {
@@ -350,7 +342,7 @@ Workspace crate with an optional `wispkey-tray` GUI member. Default `cargo test`
 
 - Toolchain: the base image's default Rust is too old to compile this crate (`edition = "2024"` needs Rust ≥ 1.85; the project targets 1.94+). The startup update script installs and defaults the `stable` toolchain (currently 1.98) with `clippy`/`rustfmt`, so just use `cargo`/`clippy`/`fmt` normally. If a session ever lands on old Rust, run `rustup default stable`.
 - `cargo test` compiles and boots real loopback TCP proxies; the full suite takes ~2-3 min. This is expected, not a hang.
-- Running the CLI/proxy non-interactively: set `WISPKEY_PASSWORD` to skip master-password prompts, and set `WISPKEY_VAULT_PATH` to a scratch dir (e.g. `/tmp/wk-demo`) so you never touch a real `~/.wispkey` vault.
+- For unattended WispKey tests, set `WISPKEY_VAULT_PATH` to a fresh, private scratch directory and use only synthetic credentials and a disposable `WISPKEY_PASSWORD`. Never use an owner's vault or password.
 - `wispkey serve` is a long-running foreground process — run it in a tmux session (or `serve --daemon`). Forward-proxy (`HTTP_PROXY`) token swapping only works for plain HTTP; HTTPS requires reverse-proxy mode via the `X-Target-Url` header (see "HTTPS Proxy" above).
 - `wispkey tray --ipc-only` is a long-running owner IPC server. The optional GUI crate needs extra system libraries (`libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev` on Debian/Ubuntu); see [usage guide](USAGE.md#desktop-and-browser-handoff).
 

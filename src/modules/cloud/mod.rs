@@ -35,7 +35,7 @@ pub(crate) use requester::{
 pub use requester::{RequesterIdentity, ensure_relay_requester, relay_requester_identity};
 pub(crate) use requester::{
     clear_enrollment, create_enrollment_invite, enroll_requester, enrollment_summary,
-    requester_settings, revoke_enrollment,
+    pending_device_code, requester_settings, revoke_enrollment,
 };
 pub use sync::{PartitionState, SyncMode, recover_partition};
 

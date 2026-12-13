@@ -299,6 +299,35 @@ impl Vault {
         Ok(pairings)
     }
 
+    /// Undo only the unused row created for this refused first grant. Never
+    /// erase an explicit revocation or cascade into existing approval history.
+    pub(crate) fn relay_rollback_enrollment(&self, pairing_id: &str) -> Result<()> {
+        let _ = self.ensure_unlocked()?;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let session = self.pin_current_session()?;
+        let removed = tx.execute(
+            "DELETE FROM relay_pairings WHERE id=?1 AND state='active'
+             AND NOT EXISTS (SELECT 1 FROM relay_approvals WHERE pairing_id=?1)
+             AND NOT EXISTS (SELECT 1 FROM relay_decisions WHERE pairing_id=?1)",
+            [pairing_id],
+        )?;
+        if removed == 0 {
+            // A concurrent revocation is already final. Any other surviving
+            // row cannot safely be discarded.
+            let revoked: bool = tx.query_row(
+                "SELECT state='revoked' FROM relay_pairings WHERE id=?1",
+                [pairing_id],
+                |row| row.get(0),
+            )?;
+            if !revoked {
+                return Err(rejected("relay enrollment already used"));
+            }
+        }
+        session.validate(self)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Revokes a pairing and deletes its approvals. Decision rows stay until
     /// pruned so a revoked requester cannot replay a request id. The change
     /// commits only while the pinned owner session stays current.

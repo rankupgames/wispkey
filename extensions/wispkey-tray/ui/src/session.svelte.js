@@ -38,7 +38,7 @@ export function createSession({ request, cancelPending }) {
       redact("hidden");
     };
     document.addEventListener("visibilitychange", hidden);
-    void request("resize_window", { height: 528 });
+    void request("resize_window", { height: 370 });
     activity();
     return () => {
       alive = false;
