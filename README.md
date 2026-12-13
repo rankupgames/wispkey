@@ -1,6 +1,8 @@
 # WispKey
 
-WispKey is a local-first credential firewall for AI agents. Give an agent an opaque `wk_*` token. WispKey checks the request against your policy and attaches the stored credential at the proxy.
+WispKey stores reusable credentials in a local encrypted vault. Give an agent an opaque `wk_*` token or let a [paired machine](USAGE.md#paired-remote-requests) request an action through the vault owner. WispKey checks policy and sends the credential directly to the approved destination.
+
+Use your CI platform's own credentials for builds and deployments. They must be able to run with the vault owner offline.
 
 ## Get started
 

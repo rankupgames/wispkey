@@ -76,6 +76,14 @@ Firecracker UDS bridge.
 
 See [tray usage](USAGE.md#desktop-and-browser-handoff) for owner IPC and tray usage.
 
+### CI credential ownership
+
+Jenkins and the release workflows use infrastructure-managed credentials scoped to each job. An operator can use WispKey to inspect a failure or provision a credential directly into the platform's secret store. Keep that handoff outside the pipeline.
+
+When changing authentication, verify that checks, status reporting and authorized deployment steps work with the owner device offline. A missing binding must fail the affected step without falling back to a personal vault. Tests of WispKey itself use disposable vaults and synthetic secrets.
+
+### Jenkins checks
+
 `.github/workflows/jenkins.yml` owns the Linux CI contract and status names.
 Each lane calls the local generic `jenkins-submit.yml`, which submits metadata only.
 Jenkins reads the exact committed workflow and source before execution.
