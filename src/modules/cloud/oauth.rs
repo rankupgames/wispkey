@@ -869,8 +869,17 @@ pub(crate) struct ConfigLock {
 }
 impl ConfigLock {
     pub(crate) fn acquire() -> CloudResult<Self> {
+        Self::named("cloud-auth.lock", "cloud_auth_change_in_progress")
+    }
+
+    // Pairing can wait minutes for approval. Do not block Sync or OAuth refresh.
+    pub(super) fn pairing() -> CloudResult<Self> {
+        Self::named("cloud-relay-pair.lock", "relay_pairing_in_progress")
+    }
+
+    fn named(name: &str, busy: &str) -> CloudResult<Self> {
         let lifecycle = crate::core::shared_lifecycle_lease(&Vault::vault_dir())?;
-        let path = Vault::vault_dir().join("cloud-auth.lock");
+        let path = Vault::vault_dir().join(name);
         secure_files::create_private(&path, b"")?;
         let metadata =
             fs::symlink_metadata(&path).map_err(|_| invalid("unsafe_cloud_auth_lock"))?;
@@ -883,8 +892,7 @@ impl ConfigLock {
             .write(true)
             .open(path)
             .map_err(|_| invalid("cloud_auth_lock_unavailable"))?;
-        fs2::FileExt::try_lock_exclusive(&file)
-            .map_err(|_| invalid("cloud_auth_change_in_progress"))?;
+        fs2::FileExt::try_lock_exclusive(&file).map_err(|_| invalid(busy))?;
         Ok(Self {
             file,
             _lifecycle_lease: lifecycle,

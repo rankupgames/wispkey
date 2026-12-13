@@ -194,6 +194,13 @@ fn routing(prefs: &DesktopPreferences, check_owner: bool) -> Result<Value, Value
     if state == "connected" {
         return Ok(json!({"role":"owner","state":state}));
     }
+    if check_owner
+        && require_unlocked_if_initialized().is_ok()
+        && let Some(code) = cloud::pending_device_code()
+            .map_err(|_| error_body("unavailable", "Cannot read pairing"))?
+    {
+        return Ok(json!({"role":"pairing", "code":code}));
+    }
     match cloud::requester_settings()
         .map_err(|_| error_body("unavailable", "Cannot read relay pairing"))?
     {
