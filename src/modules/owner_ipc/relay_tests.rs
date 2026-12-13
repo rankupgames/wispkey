@@ -1331,3 +1331,27 @@ fn relay_import_selects_only_named_values_without_modifying_the_source() {
         assert!(!err.to_string().contains("private-canary"));
     }
 }
+
+#[test]
+fn relay_import_reads_complete_assignments_only() {
+    use crate::local_import::read_relay_import;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".env.local");
+    let selected = ["REAL".into()];
+    for quote in ["'", "\"", "`"] {
+        let hidden = format!("export OTHER = {quote}start\r\nREAL=hidden\r\nend{quote} # tail\r\n");
+        std::fs::write(&path, &hidden).unwrap();
+        assert!(read_relay_import(&path, &selected).is_err());
+        std::fs::write(&path, format!("{hidden}REAL={quote}one\r\ntwo{quote}\r\n")).unwrap();
+        let batch = read_relay_import(&path, &selected).unwrap();
+        assert_eq!(batch.0, [("REAL".into(), "one\r\ntwo".into())]);
+    }
+    for source in [
+        "OTHER='unclosed\nREAL=hidden\n",
+        "OTHER=\"unclosed\\\"\nREAL=hidden\n",
+        "REAL='one\ntwo'\nREAL=duplicate",
+    ] {
+        std::fs::write(&path, source).unwrap();
+        assert!(read_relay_import(&path, &selected).is_err());
+    }
+}
