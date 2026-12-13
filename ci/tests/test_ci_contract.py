@@ -76,24 +76,17 @@ class CiContractTests(unittest.TestCase):
         self.assertEqual(jobs.count("if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"), len(request.LANES))
         self.assertNotIn('secrets: inherit', jobs)
         self.assertNotIn('machine:', jobs)
-        postgres = jobs.split('  postgres:\n', 1)[1]
-        self.assertIn('    needs: linux-tray\n', postgres)
-        self.assertEqual(jobs.count('      statuses: read\n'), 1)
-        self.assertIn('      statuses: read\n', postgres)
-        self.assertEqual(jobs.count('cleanup-status:'), 1)
-        self.assertIn('      cleanup-status: jenkins/wispkey/tray\n', postgres)
+        # Lanes submit independently. Jenkins owns worker capacity and queueing.
+        self.assertEqual(blocks(jobs, 'needs'), [])
 
-    def test_jenkins_admission_accepts_only_cleanup_status_read(self):
+    def test_jenkins_admission_grants_no_token_permission(self):
         # The Jenkins admission validator rejects additional job permissions,
         # even read-only ones. A workflow snapshot update must not relax this.
         workflow = (ROOT / '.github/workflows/jenkins.yml').read_text()
-        self.assertEqual(blocks(workflow, 'permissions'), [
-            'permissions: {}', 'permissions:\n  statuses: read',
-        ])
+        self.assertEqual(blocks(workflow, 'permissions'), ['permissions: {}'])
         submit = (ROOT / '.github/workflows/jenkins-submit.yml').read_text()
         self.assertEqual(blocks(submit, 'permissions'), [])
-        self.assertEqual(submit.count('GH_TOKEN:'), 1)
-        self.assertIn('GH_TOKEN: ${{ github.token }}', submit.split('- name: Submit typed request')[0])
+        self.assertNotIn('github.token', submit)
 
     def test_registered_pipeline_requires_exact_source_pin(self):
         pipeline = (ROOT / 'Jenkinsfile').read_text()
