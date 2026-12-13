@@ -728,33 +728,23 @@ fn parse_selected_assignment(
     let (value, range) = if matches!(bytes.get(cursor), Some(b'\'' | b'"' | b'`')) {
         let quote = bytes[cursor];
         let value_start = cursor + 1;
-        let bytes = source.as_bytes();
-        let mut value_end = value_start;
-        while value_end < bytes.len() && bytes[value_end] != quote {
-            let escape = bytes[value_end] == b'\\'
-                && (quote != b'\''
-                    || source[value_end + 1..]
-                        .strip_prefix('\'')
-                        .is_some_and(escaped_apostrophe));
-            value_end += if escape { 2 } else { 1 };
-        }
-        if value_end >= bytes.len() {
-            return Err(VaultError::InvalidEnvFile(
-                "unterminated quoted value".into(),
-            ));
+        let mut value_end = quoted_value_end(source, cursor)?;
+        // Each concatenated segment can hide assignment-like lines.
+        while !wanted && let Some(next) = next_quoted_segment(&source[value_end + 1..]) {
+            value_end = quoted_value_end(source, value_end + 1 + next)?;
         }
         let (tail, rest) = source[value_end + 1..]
             .split_once('\n')
             .unwrap_or((&source[value_end + 1..], ""));
         *remaining = rest;
+        if !wanted {
+            return Ok(None);
+        }
         let trailing = tail.trim_start();
         if !trailing.is_empty() && !trailing.starts_with('#') {
             return Err(VaultError::InvalidEnvFile(
                 "invalid content after quoted value".into(),
             ));
-        }
-        if !wanted {
-            return Ok(None);
         }
         let raw_value = &source[value_start..value_end];
         (
@@ -793,6 +783,43 @@ fn parse_selected_assignment(
         value,
         value_range: range,
     }))
+}
+
+fn next_quoted_segment(tail: &str) -> Option<usize> {
+    let mut chars = tail.char_indices().take_while(|&(_, ch)| ch != '\n');
+    let mut comment_allowed = true;
+    while let Some((offset, ch)) = chars.next() {
+        match ch {
+            '#' if comment_allowed => return None,
+            '\'' | '"' | '`' => return Some(offset),
+            '\\' => {
+                chars.next();
+            }
+            _ => {}
+        }
+        comment_allowed = ch.is_ascii_whitespace();
+    }
+    None
+}
+
+fn quoted_value_end(source: &str, opening: usize) -> crate::core::Result<usize> {
+    let bytes = source.as_bytes();
+    let quote = bytes[opening];
+    let mut value_end = opening + 1;
+    while value_end < bytes.len() && bytes[value_end] != quote {
+        let escape = bytes[value_end] == b'\\'
+            && (quote != b'\''
+                || source[value_end + 1..]
+                    .strip_prefix('\'')
+                    .is_some_and(escaped_apostrophe));
+        value_end += if escape { 2 } else { 1 };
+    }
+    if value_end >= bytes.len() {
+        return Err(VaultError::InvalidEnvFile(
+            "unterminated quoted value".into(),
+        ));
+    }
+    Ok(value_end)
 }
 
 /// After a backslash and apostrophe, a line ending closes a literal path.

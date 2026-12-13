@@ -294,6 +294,43 @@ fn token_lookup_waits_for_writer_before_reading_and_updates_last_use() {
 }
 
 #[test]
+fn attach_skips_unselected_shell_concatenation() {
+    let vault = test_vault("pw");
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join(".env.local");
+    let prefix = concat!(
+        "PATH=\"$HOME/bin\":$PATH\n",
+        "OTHER=\"first\":'second\nAPI_TOKEN=hidden\nlast':$OTHER # don't parse comments\n",
+    );
+    let original = format!("{prefix}API_TOKEN=synthetic-value\n");
+    fs::write(&path, &original).unwrap();
+    let attach = |key: &str| {
+        crate::migrate::attach_env_file(
+            &vault,
+            path.to_str().unwrap(),
+            &[key.into()],
+            "attach-concat",
+            None,
+            Some("api.example.com"),
+        )
+    };
+    assert!(matches!(attach("PATH"), Err(VaultError::InvalidEnvFile(_))));
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let result = attach("API_TOKEN").unwrap();
+    assert_eq!(result.updated, 1);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("{prefix}API_TOKEN={}\n", result.credentials[0].wisp_token)
+    );
+    assert_eq!(
+        vault
+            .decrypt_credential_value_in_project("attach-concat", "local-api-token")
+            .unwrap(),
+        "synthetic-value"
+    );
+}
+
+#[test]
 fn attach_preserves_single_quoted_paths_and_escaped_apostrophes() {
     let vault = test_vault("pw");
     let workspace = tempfile::tempdir().unwrap();
