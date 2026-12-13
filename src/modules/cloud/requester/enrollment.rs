@@ -201,6 +201,10 @@ pub(crate) fn enrollment_summary() -> CloudResult<Option<String>> {
     Ok(load_saved()?.map(|saved| saved.invite.project.clone()))
 }
 
+fn invite_device_name(output: &Path) -> Option<&str> {
+    output.file_stem()?.to_str()
+}
+
 pub(crate) async fn create_enrollment_invite(project: &str, output: &Path) -> CloudResult<u64> {
     if !valid_text(project, 128) || super::reject_link(output)? {
         return Err(store_error(
@@ -231,8 +235,9 @@ pub(crate) async fn create_enrollment_invite(project: &str, output: &Path) -> Cl
         encryption_key: owner.encryption_public_key,
     };
     let id = Uuid::new_v4();
+    let device_name = invite_device_name(output);
     let response = client
-        .invite_requester(id, owner.generation, project, &signer)
+        .invite_requester(id, owner.generation, project, device_name, &signer)
         .await
         .map_err(|error| store_error(&error.to_string()))?;
     let invite = EnrollmentInvite {
@@ -411,6 +416,19 @@ fn remove_private(path: &Path) -> CloudResult<bool> {
 mod tests {
     use super::*;
     use crate::cloud::relay::{RelaySigner, now_ms};
+
+    #[test]
+    fn invite_name_excludes_the_directory_and_final_extension() {
+        assert_eq!(
+            invite_device_name(Path::new("private/a/build.linux.invite")),
+            Some("build.linux")
+        );
+        assert_eq!(
+            invite_device_name(Path::new("private/build-linux")),
+            Some("build-linux")
+        );
+        assert_eq!(invite_device_name(Path::new("..")), None);
+    }
 
     #[test]
     fn one_identity_per_profile_survives_renewal_and_concurrent_starts() {
