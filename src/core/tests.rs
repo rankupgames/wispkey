@@ -300,30 +300,53 @@ fn attach_skips_unselected_shell_concatenation() {
     let path = workspace.path().join(".env.local");
     let prefix = concat!(
         "PATH=\"$HOME/bin\":$PATH\n",
+        "CONTINUED=\"first\":\\\n'second\nAPI_TOKEN=hidden\nlast'\n",
         "OTHER=\"first\":'second\nAPI_TOKEN=hidden\nlast':$OTHER # don't parse comments\n",
         "HASH=\"first\":'second'#'third\nAPI_TOKEN=hidden\nlast'\n",
         "MIXED=plain:\"first\":'second'#'third\nAPI_TOKEN=hidden\nlast'\n",
     );
     let original = format!("{prefix}API_TOKEN=synthetic-value\n");
-    let attach = |key: &str| {
+    let attach = |keys: &[String]| {
         crate::migrate::attach_env_file(
             &vault,
             path.to_str().unwrap(),
-            &[key.into()],
+            keys,
             "attach-concat",
             None,
             Some("api.example.com"),
         )
     };
+    let token = ["API_TOKEN".into()];
+    let both = ["OTHER".into(), "API_TOKEN".into()];
+    for (source, keys) in [
+        (
+            "WORD=don't\nOTHER='first\nAPI_TOKEN=hidden\nlast'\n",
+            &token[..],
+        ),
+        ("OTHER=plain'x\nAPI_TOKEN=hidden\nB=y'suffix\n", &token),
+        ("OTHER=plain'x\nAPI_TOKEN=hidden\n# it's\n", &token),
+        ("OTHER='C:\\':'x\nAPI_TOKEN=hidden\ny'\n", &token),
+        ("OTHER=plain:'x\nAPI_TOKEN=hidden\ny'\n", &both),
+        ("OTHER=plain\\\nAPI_TOKEN=hidden\n", &both),
+    ] {
+        fs::write(&path, source).unwrap();
+        assert!(matches!(attach(keys), Err(VaultError::InvalidEnvFile(_))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        assert_eq!(vault.credential_count().unwrap(), 0);
+        assert_eq!(vault.list_projects().unwrap().len(), 1);
+    }
     fs::write(&path, prefix).unwrap();
     assert!(
-        matches!(attach("API_TOKEN"), Err(VaultError::InvalidEnvFile(message)) if message.contains("not found"))
+        matches!(attach(&token), Err(VaultError::InvalidEnvFile(message)) if message.contains("not found"))
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), prefix);
     fs::write(&path, &original).unwrap();
-    assert!(matches!(attach("PATH"), Err(VaultError::InvalidEnvFile(_))));
+    assert!(matches!(
+        attach(&["PATH".into()]),
+        Err(VaultError::InvalidEnvFile(_))
+    ));
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
-    let result = attach("API_TOKEN").unwrap();
+    let result = attach(&token).unwrap();
     assert_eq!(result.updated, 1);
     assert_eq!(
         fs::read_to_string(path).unwrap(),

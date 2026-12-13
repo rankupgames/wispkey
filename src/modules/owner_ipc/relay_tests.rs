@@ -1414,12 +1414,23 @@ fn relay_import_reads_complete_assignments_only() {
     }
     for source in [
         "OTHER=\"first\"\\\nREAL=hidden\n",
+        "OTHER='C:\\':'x\nREAL=hidden\ny'\n",
+        "OTHER=plain'x\nREAL=hidden\nB=y'suffix\n",
+        "OTHER=plain'x\nREAL=hidden\n# it's\n",
         "OTHER='unclosed\nREAL=hidden\n",
         "OTHER=\"unclosed\\\"\nREAL=hidden\n",
         "REAL='one\ntwo'\nREAL=duplicate",
     ] {
         std::fs::write(&path, source).unwrap();
         assert!(read_relay_import(&path, &selected).is_err());
+    }
+    for source in [
+        "OTHER=plain:'x\nREAL=hidden\ny'\n",
+        "OTHER=plain\\\nREAL=hidden\n",
+    ] {
+        std::fs::write(&path, source).unwrap();
+        assert!(read_relay_import(&path, &["OTHER".into(), "REAL".into()]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     }
 }
 
