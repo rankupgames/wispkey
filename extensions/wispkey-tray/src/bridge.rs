@@ -112,13 +112,19 @@ impl RendererBridge {
     /// Replaces native token results before any response reaches the renderer.
     pub(super) fn respond(
         &mut self,
-        dialog: Option<&Popout>,
+        dialog: Option<&mut Popout>,
         id: &Value,
         mut response: Value,
         copy_token: bool,
         activity: u64,
     ) {
         if let Some(dialog) = dialog {
+            if dialog.touch_id_request.is_some()
+                && dialog.touch_id_request.as_deref() == id.as_str()
+            {
+                dialog.touch_id_request = None;
+                dialog.focus();
+            }
             if copy_token && response["ok"] == true {
                 copy_token_response(
                     &mut response,
@@ -167,9 +173,15 @@ fn decode(body: &str) -> Option<(Value, HostCommand)> {
     Some((id, command))
 }
 
-fn queue(dialog: &Popout, owner: &OwnerClient, id: &Value, request: Value, copy_token: bool) {
+fn queue(dialog: &mut Popout, owner: &OwnerClient, id: &Value, request: Value, copy_token: bool) {
+    let scan = matches!(
+        request["method"].as_str(),
+        Some("unlock_touch_id" | "enable_touch_id" | "enroll_touch_id")
+    );
     if !owner.queue(dialog.id(), request, copy_token, dialog.activity()) {
         deliver(dialog, id, &failure("busy", "desktop is busy; try again"));
+    } else if scan {
+        dialog.touch_id_request = id.as_str().map(String::from);
     }
 }
 
@@ -258,6 +270,13 @@ fn clipboard_preview(content: &str, params: &Value) -> Result<Value, Value> {
 }
 
 fn owner_method_allowed(method: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    if matches!(
+        method,
+        "enroll_touch_id" | "enable_touch_id" | "unlock_touch_id" | "disable_touch_id"
+    ) {
+        return true;
+    }
     matches!(
         method,
         "status"
@@ -278,6 +297,9 @@ fn owner_method_allowed(method: &str) -> bool {
             | "import_review"
             | "import_commit"
             | "import_cancel"
+            | "cloud_sync_sign_in"
+            | "cloud_sync_sign_out"
+            | "cloud_sync_cancel"
             | "get_settings"
             | "set_settings"
             | "change_master_password"
@@ -299,6 +321,19 @@ fn deliver(dialog: &Popout, id: &Value, response: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touch_id_actions_are_only_routed_to_the_macos_owner() {
+        for method in [
+            "enable_touch_id",
+            "enroll_touch_id",
+            "unlock_touch_id",
+            "disable_touch_id",
+        ] {
+            assert_eq!(owner_method_allowed(method), cfg!(target_os = "macos"));
+        }
+        assert!(!owner_method_allowed("approve_touch_id"));
+    }
 
     #[test]
     fn obsolete_token_copy_never_opens_the_clipboard_or_retains_the_token() {
@@ -346,6 +381,13 @@ mod tests {
         assert!(!owner_method_allowed("get_token"));
         assert!(!owner_method_allowed("shutdown"));
         assert!(!owner_method_allowed("cloud_login"));
+        for method in [
+            "cloud_sync_sign_in",
+            "cloud_sync_sign_out",
+            "cloud_sync_cancel",
+        ] {
+            assert!(owner_method_allowed(method));
+        }
         assert!(owner_method_allowed("import_commit"));
         assert!(owner_method_allowed("change_master_password"));
         assert!(owner_method_allowed("relay_decide_approval"));

@@ -420,6 +420,36 @@ mod unix {
                 if line.iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    // A tray enrollment uses a dedicated connection. Keep serving
+                    // the relay and other clients while macOS waits for a scan.
+                    #[derive(serde::Deserialize)]
+                    struct Header<'a> {
+                        method: &'a str,
+                    }
+                    static ENROLLMENT: tokio::sync::Semaphore =
+                        tokio::sync::Semaphore::const_new(1);
+                    if serde_json::from_slice::<Header<'_>>(&line)
+                        .is_ok_and(|header| header.method == "enroll_touch_id")
+                    {
+                        let Ok(permit) = ENROLLMENT.try_acquire() else {
+                            write_response(&mut writer, &serde_json::json!({"ok":false,"error":{"code":"busy","message":"Touch ID setup in progress"}})).await;
+                            break;
+                        };
+                        tokio::spawn(async move {
+                            let result = tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                process_line(&line)
+                            })
+                            .await;
+                            if let Ok(processed) = result {
+                                write_response(&mut writer, &processed.response).await;
+                            }
+                        });
+                        break;
+                    }
+                }
                 let processed = process_line(&line);
                 let delivered = write_response(&mut writer, &processed.response).await;
                 if processed.shutdown {

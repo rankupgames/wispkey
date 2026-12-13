@@ -138,6 +138,14 @@ struct PairingWake {
 }
 
 impl Stage {
+    fn owner_authenticated(&self, session: &crate::cloud::RelayStatus) -> bool {
+        session.authenticated
+            && self.owner.as_ref().is_some_and(|owner| {
+                session.account_id.as_deref() == Some(owner.account.as_str())
+                    && session.api_origin.as_deref() == Some(owner.origin.as_str())
+            })
+    }
+
     fn releases_fenced(&self) -> bool {
         self.owner.is_some() && self.owner == self.transfer_fence
     }
@@ -185,6 +193,26 @@ pub(super) fn pairing_waiting() -> bool {
                     && status.account_id.as_deref() == Some(wake.account.as_str())
             })
         })
+}
+
+/// Report owner state without unlocking the vault or returning account details.
+pub(super) fn owner_state() -> Result<&'static str, Value> {
+    let (session, expired) = crate::cloud::relay_status_with_expiry()
+        .map_err(|_| error_body("unavailable", "relay status unavailable"))?;
+    let stage = stage()?;
+    Ok(if stage.sign_in_running {
+        "signing_in"
+    } else if expired {
+        "expired"
+    } else if !session.authenticated {
+        "signed_out"
+    } else if stage.replacement.is_some() {
+        "replacement"
+    } else if stage.owner_authenticated(&session) {
+        "connected"
+    } else {
+        "disconnected"
+    })
 }
 
 /// Shows an expiry prompt for a device that has set up Cloud Relay.
@@ -291,11 +319,7 @@ pub(super) fn status() -> Result<Value, Value> {
     if let Some(message) = stage.sign_in_failure {
         return Err(error_body("relay_sign_in_failed", message));
     }
-    let owner_signed_in = session.authenticated
-        && stage.owner.as_ref().is_some_and(|owner| {
-            session.account_id.as_deref() == Some(owner.account.as_str())
-                && session.api_origin.as_deref() == Some(owner.origin.as_str())
-        });
+    let owner_signed_in = stage.owner_authenticated(&session);
     let approval_day_expires_at = if owner_signed_in {
         active_approval_day(&vault, &stage, Utc::now())
             .map_err(relay_error)?

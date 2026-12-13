@@ -217,6 +217,22 @@ fn relay_requester_signer(api_origin: &str, account_id: &str) -> CloudResult<Req
     RequesterSigner::from_keys(keys).map_err(|_| store_error("relay_requester_key_invalid"))
 }
 
+/// Public identity only. A saved enrollment takes precedence over interactive login,
+/// exactly as in RequesterFlow::load. This does not contact the owner or create keys.
+pub(crate) fn requester_settings() -> CloudResult<Option<([u8; 32], Option<String>)>> {
+    if let Some((invite, signer)) = enrollment::load_enrollment()? {
+        return Ok(Some((signer.public_key, Some(invite.project))));
+    }
+    let status = relay_status()?;
+    let (Some(origin), Some(account)) = (status.api_origin, status.account_id) else {
+        return Ok(None);
+    };
+    let Some((keys, _)) = load(&origin, &account)? else {
+        return Ok(None);
+    };
+    Ok(Some((keys.signing_public_key_bytes()?, None)))
+}
+
 mod enrollment;
 mod flow;
 

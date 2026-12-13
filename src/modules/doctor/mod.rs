@@ -228,7 +228,13 @@ fn check_vault_permissions() -> Check {
         problems.push(error);
     }
 
-    for relative in ["vault.db", "session", "session-protector", "proxy.json"] {
+    for relative in [
+        "vault.db",
+        "session",
+        "session-protector",
+        "touch-id",
+        "proxy.json",
+    ] {
         let path = vault_dir.join(relative);
         if path.exists()
             && let Err(error) = secure_files::inspect_private_file(&path)

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use super::{Config, config_valid};
+use super::{Config, parse_config};
 use crate::operations::identity::{read_private_catalog, verify_private_path};
 
 pub(super) fn production_config() -> Result<(Config, PathBuf), ()> {
@@ -28,16 +28,19 @@ pub(super) fn production_config() -> Result<(Config, PathBuf), ()> {
     verify_private_path(root, true).map_err(|_| ())?;
     verify_private_path(&executable, false).map_err(|_| ())?;
     let raw = read_private_catalog(&root.join("helper.toml")).map_err(|_| ())?;
-    let config: Config = toml::from_str(&raw).map_err(|_| ())?;
-    if !config_valid(&config) {
-        return Err(());
-    }
-    let program = Path::new(&config.program);
-    verify_private_path(program, false).map_err(|_| ())?;
+    let config = parse_config(&raw)?;
     let root_canonical = root.canonicalize().map_err(|_| ())?;
-    let program_canonical = program.canonicalize().map_err(|_| ())?;
-    if program_canonical.parent() != Some(root_canonical.as_path()) {
-        return Err(());
+    let pinned = config
+        .credential_set
+        .iter()
+        .flat_map(|set| set.pinned_files());
+    for path in std::iter::once(&config.program).chain(pinned.map(|file| &file.path)) {
+        let path = Path::new(path);
+        verify_private_path(path, false).map_err(|_| ())?;
+        let canonical = path.canonicalize().map_err(|_| ())?;
+        if canonical.parent() != Some(root_canonical.as_path()) {
+            return Err(());
+        }
     }
     let store = root.join("attempts.db");
     verify_private_path(&store, false).map_err(|_| ())?;

@@ -377,7 +377,18 @@ jobs:
           PY
           cmp "target/${TARGET}/release/${BINARY}" "extracted/${BINARY}"
           cmp "target/${TARGET}/release/${TRAY}" "extracted/${TRAY}"
-          if [[ "$RUNNER_OS" == macOS ]]; then test -x "extracted/${TRAY}"; fi
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            for executable in "extracted/${BINARY}" "extracted/${TRAY}"; do
+              test -x "$executable"
+              libraries="$(otool -L "$executable")"
+              if [[ "$libraries" == *"@rpath/libswift"* ]]; then
+                otool -l "$executable" | grep -F 'path /usr/lib/swift (offset ' || {
+                  echo "::error::$executable cannot locate the system Swift runtime"
+                  exit 1
+                }
+              fi
+            done
+          fi
           grep -Fx "version: ${VERSION}" extracted/VERSION
           grep -Fx "commit: ${GITHUB_SHA}" extracted/VERSION
           output="$(./extracted/${BINARY} --version)"

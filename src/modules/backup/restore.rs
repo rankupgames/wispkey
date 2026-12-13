@@ -1527,6 +1527,7 @@ fn validate_replace_target(target: &Path, payload: &VaultBackupPayload) -> Resul
     for name in [
         "session",
         "session-protector",
+        "touch-id",
         "vault.db-wal",
         "vault.db-shm",
         "vault.db-journal",
@@ -1541,7 +1542,7 @@ fn validate_replace_target(target: &Path, payload: &VaultBackupPayload) -> Resul
             )));
         }
     }
-    if target == Vault::vault_dir() && Vault::protector_status().available {
+    if target == Vault::vault_dir() && Vault::checked_protector_status()?.available {
         return Err(VaultError::Backup(
             "replace refused while a remembered unlock protector is available for the target; run `wispkey lock --forget` first".into(),
         ));

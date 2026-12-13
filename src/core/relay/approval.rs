@@ -903,7 +903,7 @@ impl Vault {
         Ok(Ok(CredentialScope { id, revision, ring }))
     }
 
-    fn relay_scope_revision(
+    pub(super) fn relay_scope_revision(
         &self,
         project_id: &str,
         credential_id: &str,

@@ -213,8 +213,11 @@ impl Vault {
     }
 
     pub(crate) fn has_relay_device(&self) -> bool {
-        self.read_relay_device_public()
-            .is_ok_and(|device| device.is_some())
+        self.relay_device_configured().unwrap_or(false)
+    }
+
+    pub(crate) fn relay_device_configured(&self) -> Result<bool> {
+        Ok(super::schema_present(&self.db)? && self.read_relay_device_public()?.is_some())
     }
 
     fn read_relay_device_public(&self) -> Result<Option<RelayDevicePublic>> {

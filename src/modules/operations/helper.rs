@@ -19,6 +19,8 @@ use tokio::process::Command;
 use tokio::time::{Instant, timeout_at};
 use zeroize::Zeroizing;
 
+use credential_set::CredentialSet;
+
 #[cfg(unix)]
 const CONFIG_PATH: &str = "/etc/wispkey/helper.toml";
 #[cfg(unix)]
@@ -29,11 +31,18 @@ const MAX_SECRET: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
+pub(super) struct Config {
     version: u8,
     program: String,
     #[serde(default)]
     args: Vec<String>,
+    credential_set: Option<CredentialSet>,
+}
+
+/// The only values that reach the fixed child.
+struct ChildInput<'a> {
+    stdin: Zeroizing<Vec<u8>>,
+    environment: Vec<(&'a str, Zeroizing<String>)>,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +53,7 @@ struct Hello {
     phase: String,
     remaining_ms: u64,
     deadline_unix_ms: i64,
+    operation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +78,8 @@ struct Ready<'a> {
     version: u8,
     attempt_id: &'a str,
     phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_sha256: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -79,8 +91,29 @@ struct Completion<'a> {
     exit_code: Option<i32>,
 }
 
+/// Reads the private configuration and records the digest that a credential-set
+/// owner pins in the operation catalog.
+#[cfg(any(unix, windows))]
+pub(super) fn parse_config(raw: &str) -> Result<Config, ()> {
+    let mut config: Config = toml::from_str(raw).map_err(|_| ())?;
+    if !config_valid(&config) {
+        return Err(());
+    }
+    if let Some(set) = &mut config.credential_set {
+        set.config_sha256 = super::credential_set::sha256_hex(raw.as_bytes());
+    }
+    Ok(config)
+}
+
 fn config_valid(config: &Config) -> bool {
-    if config.version != 1 || config.args.len() > 16 || !absolute_program(&config.program) {
+    let set_valid = match &config.credential_set {
+        None => config.version == 1,
+        Some(set) => {
+            config.version == super::credential_set::PROTOCOL_VERSION
+                && set.valid(&config.program, &config.args)
+        }
+    };
+    if !set_valid || config.args.len() > 16 || !absolute_program(&config.program) {
         return false;
     }
     config.args.iter().all(|arg| {
@@ -90,6 +123,11 @@ fn config_valid(config: &Config) -> bool {
 
 #[cfg(not(windows))]
 fn absolute_program(path: &str) -> bool {
+    absolute_file(path)
+}
+
+#[cfg(not(windows))]
+fn absolute_file(path: &str) -> bool {
     path.starts_with('/')
         && path.len() <= 255
         && path.split('/').skip(1).all(|part| {
@@ -104,7 +142,12 @@ fn absolute_program(path: &str) -> bool {
 
 #[cfg(windows)]
 fn absolute_program(path: &str) -> bool {
-    path.ends_with(".exe") && super::catalog::valid_windows_path(path)
+    path.ends_with(".exe") && absolute_file(path)
+}
+
+#[cfg(windows)]
+fn absolute_file(path: &str) -> bool {
+    super::catalog::valid_windows_path(path)
 }
 
 fn canonical_attempt(id: &str) -> bool {
@@ -239,7 +282,7 @@ fn kill_group(child: &mut tokio::process::Child) {
 #[cfg(any(unix, windows))]
 async fn run_child<R: AsyncBufRead + Unpin>(
     config: &Config,
-    secret: &[u8],
+    input: &ChildInput<'_>,
     attempt_id: &str,
     reader: &mut R,
     deadline: Instant,
@@ -262,6 +305,13 @@ async fn run_child<R: AsyncBufRead + Unpin>(
             .env("TMP", directory);
     }
     #[cfg(unix)]
+    if config.credential_set.is_some() {
+        command.current_dir("/");
+    }
+    for (name, value) in &input.environment {
+        command.env(name, value.as_str());
+    }
+    #[cfg(unix)]
     let Ok(mut child) = command.spawn() else {
         return ("failed_child", 0, None);
     };
@@ -274,7 +324,7 @@ async fn run_child<R: AsyncBufRead + Unpin>(
         return ("outcome_unknown", 0, None);
     };
     if !matches!(
-        timeout_at(deadline, stdin.write_all(secret)).await,
+        timeout_at(deadline, stdin.write_all(&input.stdin)).await,
         Ok(Ok(()))
     ) {
         kill_group(&mut child);
@@ -304,7 +354,7 @@ async fn run_child<R: AsyncBufRead + Unpin>(
         },
         line = bounded_line(reader, MAX_HELLO, deadline) => {
             let _canceled = line.ok().and_then(|raw| serde_json::from_slice::<Cancel>(&raw).ok())
-                .is_some_and(|message| message.version == 1 && message.attempt_id == attempt_id && message.phase == "cancel");
+                .is_some_and(|message| message.version == config.version && message.attempt_id == attempt_id && message.phase == "cancel");
             kill_group(&mut child);
             let _ = timeout_at(deadline, child.wait()).await;
             ("outcome_unknown", 0, None)
@@ -320,7 +370,7 @@ async fn run_child<R: AsyncBufRead + Unpin>(
 #[cfg(not(any(unix, windows)))]
 async fn run_child<R: AsyncBufRead + Unpin>(
     _config: &Config,
-    _secret: &[u8],
+    _input: &ChildInput<'_>,
     _attempt_id: &str,
     _reader: &mut R,
     _deadline: Instant,
@@ -328,7 +378,28 @@ async fn run_child<R: AsyncBufRead + Unpin>(
     ("failed_child", 0, None)
 }
 
-async fn run_with<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+fn single_credential(attempt_id: &str, raw: &[u8]) -> Result<ChildInput<'static>, ()> {
+    let Delivery {
+        version,
+        attempt_id: delivered_attempt,
+        phase,
+        credential_b64,
+    } = serde_json::from_slice(raw).map_err(|_| ())?;
+    let encoded = Zeroizing::new(credential_b64);
+    if version != 1 || phase != "deliver" || delivered_attempt != attempt_id {
+        return Err(());
+    }
+    let secret = Zeroizing::new(STANDARD.decode(encoded.as_bytes()).map_err(|_| ())?);
+    if secret.is_empty() || secret.len() > MAX_SECRET {
+        return Err(());
+    }
+    Ok(ChildInput {
+        stdin: secret,
+        environment: Vec::new(),
+    })
+}
+
+pub(super) async fn run_with<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     config: &Config,
     store: &Path,
     input: R,
@@ -346,7 +417,9 @@ async fn run_with<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         return 1;
     };
     let now_ms = chrono::Utc::now().timestamp_millis();
-    if hello.version != 1
+    let set = config.credential_set.as_ref();
+    if hello.version != config.version
+        || hello.operation.as_deref() != set.map(|set| set.operation.as_str())
         || hello.phase != "hello"
         || !canonical_attempt(&hello.attempt_id)
         || hello.remaining_ms == 0
@@ -358,13 +431,16 @@ async fn run_with<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
     let wall_remaining = (hello.deadline_unix_ms - now_ms) as u64;
     let deadline = Instant::now() + Duration::from_millis(hello.remaining_ms.min(wall_remaining));
+    if set.is_some_and(|set| set.verified_stdin().is_err()) {
+        return 1;
+    }
     let mut db = match reserve(store, &hello.attempt_id) {
         Ok(db) => db,
         Err(_) => {
             let _ = emit(
                 &mut output,
                 Completion {
-                    version: 1,
+                    version: config.version,
                     attempt_id: &hello.attempt_id,
                     outcome: "outcome_unknown",
                     count: 0,
@@ -379,9 +455,10 @@ async fn run_with<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     if emit(
         &mut output,
         Ready {
-            version: 1,
+            version: config.version,
             attempt_id: &hello.attempt_id,
             phase: "ready",
+            config_sha256: set.map(|set| set.config_sha256.as_str()),
         },
         deadline,
     )
@@ -394,37 +471,37 @@ async fn run_with<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         Ok(raw) => Zeroizing::new(raw),
         Err(_) => return 1,
     };
-    let delivery: Delivery = match serde_json::from_slice(&raw) {
-        Ok(delivery) => delivery,
-        Err(_) => return 1,
+    // The operator can update a pinned program while the owner is releasing
+    // the credentials. Recheck after the network wait, before starting it.
+    let child_input = match set {
+        Some(set) => set
+            .verified_stdin()
+            .and_then(|stdin| set.child_input(config.version, &hello.attempt_id, &raw, stdin)),
+        None => single_credential(&hello.attempt_id, &raw),
     };
-    let Delivery {
-        version,
-        attempt_id,
-        phase,
-        credential_b64,
-    } = delivery;
-    let encoded = Zeroizing::new(credential_b64);
-    if version != 1 || phase != "deliver" || attempt_id != hello.attempt_id {
+    drop(raw);
+    let Ok(child_input) = child_input else {
         return 1;
-    }
-    let mut secret = match STANDARD.decode(encoded.as_bytes()) {
-        Ok(secret) if !secret.is_empty() && secret.len() <= MAX_SECRET => Zeroizing::new(secret),
-        _ => return 1,
     };
     if Instant::now() >= deadline {
         return 1;
     }
-    let (outcome, count, exit_code) =
-        run_child(config, &secret, &hello.attempt_id, &mut input, deadline).await;
-    secret.fill(0);
+    let (outcome, count, exit_code) = run_child(
+        config,
+        &child_input,
+        &hello.attempt_id,
+        &mut input,
+        deadline,
+    )
+    .await;
+    drop(child_input);
     if finish(&mut db, &hello.attempt_id, outcome).is_err() {
         return 1;
     }
     if emit(
         &mut output,
         Completion {
-            version: 1,
+            version: config.version,
             attempt_id: &hello.attempt_id,
             outcome,
             count,
@@ -472,13 +549,24 @@ fn production_config() -> Result<Config, ()> {
         return Err(());
     }
     let raw = super::identity::read_private_catalog(Path::new(CONFIG_PATH)).map_err(|_| ())?;
-    let config: Config = toml::from_str(&raw).map_err(|_| ())?;
-    if !config_valid(&config) {
-        return Err(());
+    let config = parse_config(&raw)?;
+    root_owned_file(Path::new(&config.program))?;
+    for file in config
+        .credential_set
+        .iter()
+        .flat_map(|set| set.pinned_files())
+    {
+        root_owned_file(Path::new(&file.path))?;
     }
-    let program = Path::new(&config.program);
+    Ok(config)
+}
+
+/// Only root can replace this file or any directory above it.
+#[cfg(unix)]
+fn root_owned_file(path: &Path) -> Result<(), ()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let mut prefix = PathBuf::new();
-    for component in program.components() {
+    for component in path.components() {
         prefix.push(component.as_os_str());
         let metadata = std::fs::symlink_metadata(&prefix).map_err(|_| ())?;
         if metadata.file_type().is_symlink()
@@ -487,11 +575,11 @@ fn production_config() -> Result<Config, ()> {
         {
             return Err(());
         }
-        if prefix == program && !metadata.is_file() {
+        if prefix == path && !metadata.is_file() {
             return Err(());
         }
     }
-    Ok(config)
+    Ok(())
 }
 
 /// Binary entry point. Fixed paths and root-owned local policy are mandatory.
@@ -525,6 +613,9 @@ pub async fn run() -> i32 {
         1
     }
 }
+
+#[path = "helper_credential_set.rs"]
+mod credential_set;
 
 #[cfg(windows)]
 #[path = "helper_windows.rs"]
@@ -655,6 +746,7 @@ mod tests {
                 "--ignored".into(),
                 "--nocapture".into(),
             ],
+            credential_set: None,
         };
         assert!(config_valid(&config));
         let id = uuid::Uuid::new_v4().to_string();
@@ -711,12 +803,14 @@ mod tests {
         assert!(!config_valid(&Config {
             version: 1,
             program: "/bin/../bin/sh".into(),
-            args: vec![]
+            args: vec![],
+            credential_set: None
         }));
         assert!(!config_valid(&Config {
             version: 1,
             program: "/bin/true".into(),
-            args: vec!["x\nsecret".into()]
+            args: vec!["x\nsecret".into()],
+            credential_set: None
         }));
         assert!(serde_json::from_slice::<Hello>(br#"{"version":2,"attempt_id":"5af05c13-1c0a-4394-a7a3-7f457ff74a40","phase":"hello","remaining_ms":10,"deadline_unix_ms":1,"extra":"x"}"#).is_err());
         assert!(serde_json::from_slice::<Delivery>(br#"{"version":1,"attempt_id":"5af05c13-1c0a-4394-a7a3-7f457ff74a40","phase":"deliver","credential_b64":"eA==","command":"sh"}"#).is_err());
@@ -738,6 +832,7 @@ mod tests {
             version: 1,
             program: program.to_string_lossy().into_owned(),
             args: Vec::new(),
+            credential_set: None,
         };
         (dir, config, store)
     }
@@ -790,6 +885,7 @@ mod tests {
                 version: 1,
                 program: "/bin/true".into(),
                 args: vec![],
+                credential_set: None,
             };
             async move { run_with(&config, &store, helper_input, helper_output).await }
         });
