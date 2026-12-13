@@ -90,7 +90,7 @@ To send selected values from an enrolled device, use the same vault path as the 
 wispkey cloud relay import --env-file .env.local --key DATABASE_URL --key SERVICE_TOKEN
 ```
 
-WispKey reads the selected assignments without changing the file. It accepts quoted values that span multiple lines. It encrypts the key names and values to the owner key saved at enrollment. The file path stays on the requester. The sealed request must fit in 8 KiB. Split larger sets into separate requests.
+WispKey reads the selected assignments without changing the file. It accepts a leading UTF-8 byte order mark and quoted values that span multiple lines. It encrypts the key names and values to the owner key saved at enrollment. The file path stays on the requester. The sealed request must fit in 8 KiB. Split larger sets into separate requests.
 
 In **Owner approvals**, check the device and key names. Choose an existing destination project and partition, then select **Approve import** or **Deny**. The destination can differ from the paired project. This does not grant the device access to that project. Daily approvals do not apply.
 

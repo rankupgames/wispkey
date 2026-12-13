@@ -1355,3 +1355,15 @@ fn relay_import_reads_complete_assignments_only() {
         assert!(read_relay_import(&path, &selected).is_err());
     }
 }
+
+#[test]
+fn relay_import_detects_first_assignment_after_bom() {
+    use crate::local_import::read_relay_import;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".env");
+    std::fs::write(&path, "\u{feff}export FIRST=one\r\nSECOND=two").unwrap();
+    let batch = read_relay_import(&path, &["FIRST".into()]).unwrap();
+    assert_eq!(batch.0, [("FIRST".into(), "one".into())]);
+    std::fs::write(&path, "\u{feff}FIRST=one\nFIRST=two").unwrap();
+    assert!(read_relay_import(&path, &["FIRST".into()]).is_err());
+}

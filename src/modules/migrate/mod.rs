@@ -643,7 +643,8 @@ pub(crate) fn selected_env_entries(
 
     let mut entries = Vec::with_capacity(selected.len());
     let mut found = HashSet::new();
-    let mut remaining = content;
+    // Ranges refer to the original file, including a possible UTF-8 signature.
+    let mut remaining = content.strip_prefix('\u{feff}').unwrap_or(content);
     while !remaining.is_empty() {
         let offset = content.len() - remaining.len();
         if let Some(entry) = parse_selected_assignment(&mut remaining, offset, &selected)? {
@@ -1167,9 +1168,9 @@ mod tests {
     }
 
     #[test]
-    fn selected_ranges_preserve_unselected_multiline_values() {
+    fn selected_ranges_preserve_bom_and_unselected_multiline_values() {
         let content =
-            "FIRST='one\r\ntwo'\r\nSKIP=\"x\\\"y\nLAST=hidden\nz\"\nLAST=real # end";
+            "\u{feff}FIRST='one\r\ntwo'\r\nSKIP=\"x\\\"y\nLAST=hidden\nz\"\nLAST=real # end";
         let entries = selected_env_entries(content, &["FIRST".into(), "LAST".into()]).unwrap();
         assert_eq!(entries.len(), 2);
         let mut updated = content.to_owned();
@@ -1178,7 +1179,7 @@ mod tests {
         }
         assert_eq!(
             updated,
-            "FIRST='token'\r\nSKIP=\"x\\\"y\nLAST=hidden\nz\"\nLAST=token # end"
+            "\u{feff}FIRST='token'\r\nSKIP=\"x\\\"y\nLAST=hidden\nz\"\nLAST=token # end"
         );
     }
 
