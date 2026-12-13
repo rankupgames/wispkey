@@ -1821,7 +1821,17 @@ fn approved_pairing_binds_one_project_and_rejects_replay() {
         rejected_reason(vault.relay_approve_pairing(&opened, "default", at)),
         "relay requester already paired"
     );
+    assert!(
+        vault
+            .relay_decide_enrollment(&opened, "other", RelayPairOutcome::Paired, at)
+            .is_err()
+    );
     vault.relay_revoke_pairing(&pairing.id).unwrap();
+    assert!(
+        vault
+            .relay_decide_enrollment(&opened, "default", RelayPairOutcome::Paired, at)
+            .is_err()
+    );
     assert!(
         vault
             .relay_seal_pair_result(&opened, RelayPairOutcome::Paired, at)

@@ -195,19 +195,36 @@ pub fn recover_partition(
 impl CloudClient {
     /// Recheck the saved account and OAuth bindings against the Cloud API.
     pub async fn refresh_account(&mut self) -> CloudResult<()> {
+        self.verified_account().await.map(|_| ())
+    }
+
+    /// Display name of the verified account. Never use it for authorization.
+    pub(crate) async fn verified_username(&mut self) -> CloudResult<Option<String>> {
+        let account = self.verified_account().await?;
+        Ok(account["username"]
+            .as_str()
+            .filter(|name| {
+                !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+            })
+            .map(str::to_owned))
+    }
+
+    async fn verified_account(&mut self) -> CloudResult<serde_json::Value> {
         let response = self
             .request(reqwest::Method::GET, "/api/v1/billing/status")?
             .send()
             .await
             .map_err(|error| network_error(error, "account_verification_failed"))?;
         Self::check_response(&response)?;
-        let envelope: serde_json::Value =
+        let mut envelope: serde_json::Value =
             serde_json::from_slice(&Self::response_bytes(response, 65536).await?)
                 .map_err(|_| invalid("invalid_account_response"))?;
         if envelope["success"] != true {
             return Err(invalid("invalid_account_response"));
         }
-        self.apply_verified_account(&envelope["data"])
+        let account = envelope["data"].take();
+        self.apply_verified_account(&account)?;
+        Ok(account)
     }
 
     pub(super) fn apply_verified_account(&mut self, data: &serde_json::Value) -> CloudResult<()> {

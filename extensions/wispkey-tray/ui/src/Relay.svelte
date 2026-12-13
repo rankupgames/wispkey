@@ -30,7 +30,7 @@
   </div>
 {:else if relay.stage === "prepare"}
   <form onsubmit={relay.prepareTransfer}>
-    <h1>Prepare this machine to become owner</h1>
+    <h1>Prepare this device to become owner</h1>
     {@render metadata([["Device", relay.transfer.device], ["Device code", relay.transfer.code, true]])}
     {@render passphrase("transfer-approval-passphrase", "Approval passphrase", "current-password", relay.secrets.passphrase, (value) => (relay.secrets.passphrase = value))}
     <div class="actions"><button type="button" disabled={busy} onclick={() => navigate("settings")}>Cancel</button><button class="primary" type="submit" disabled={busy}>Verify</button></div>
@@ -39,7 +39,7 @@
   <div class="relay-card">
     <h1>Transfer ownership</h1>
     {@render metadata([["From", relay.transfer.from], ["To", relay.transfer.to], ["Device code", relay.transfer.code, true]])}
-    <p class="muted">Match this code on the new owner machine. Keep both machines online.</p>
+    <p class="muted">Match this code on the new owner device. Keep both devices online.</p>
     <div class="actions"><button disabled={busy} onclick={() => navigate("settings")}>Cancel</button><button class="primary" disabled={busy} onclick={relay.confirmTransfer}>Transfer</button></div>
   </div>
 {:else if relay.stage === "approvals"}
@@ -60,7 +60,7 @@
       {#if item.tier === "critical"}
         {@render passphrase(`critical-${item.id}`, "Approval passphrase", "current-password", relay.secrets.critical.get(item.id) ?? "", (value) => relay.secrets.critical.set(item.id, value))}
       {/if}
-      <div class="actions">
+      <div class="actions" class:critical={item.tier === "critical"}>
         <button disabled={busy} onclick={() => relay.decide(item, "deny")}>Deny</button>
         {#if item.tier === "critical"}
           <button disabled={busy} onclick={() => relay.decide(item, "allow")}>Allow once</button>
@@ -77,7 +77,7 @@
       <ul class="unavailable-list">
         {#each relay.unavailable as item (item.id)}
           <li class="unavailable-row">
-            <span class="grow"><strong>{item.credential}</strong><span class="warning-text">{item.reason === "expired" ? "Expired" : "Unknown credential"}</span></span>
+            <span class="grow"><strong>{item.credential}</strong><span class="warning-text">{item.reason}</span></span>
             <button aria-label={`Remove metadata for ${item.credential}`} disabled={busy} onclick={() => relay.removeUnavailable(item)}>Remove</button>
           </li>
         {/each}
@@ -101,4 +101,5 @@
   .unavailable-row .grow { display: flex; flex-direction: column; gap: 2px; }
   .unavailable-row strong { font-size: 13px; line-height: 18px; font-weight: 400; }
   .actions { flex-wrap: wrap; }
+  .actions.critical button { padding-inline: 8px; }
 </style>

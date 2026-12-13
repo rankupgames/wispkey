@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
+use super::flow::PairCheckpoint;
 use super::{RequesterFlow, RequesterOutcome, RequesterSigner, store_error};
 use crate::cloud::CloudResult;
+use crate::cloud::oauth::ConfigLock;
 use crate::cloud::oauth::relay::relay_api_url;
 use crate::cloud::relay::{Owner, RelayClient, VaultOwnerSigner};
 use crate::core::Vault;
@@ -20,7 +22,7 @@ use crate::secure_files;
 const MAX_PRIVATE_BYTES: u64 = 4096;
 const PAIR_LIFETIME: Duration = Duration::from_secs(270);
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EnrollmentOwner {
     generation: u64,
@@ -36,7 +38,7 @@ impl EnrollmentOwner {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EnrollmentInvite {
     version: u8,
@@ -49,6 +51,13 @@ pub(crate) struct EnrollmentInvite {
 }
 
 impl EnrollmentInvite {
+    fn same_scope(&self, other: &Self) -> bool {
+        self.api_origin == other.api_origin
+            && self.account == other.account
+            && self.owner == other.owner
+            && self.project == other.project
+    }
+
     fn validate(&self) -> CloudResult<()> {
         let origin = url::Url::parse(&self.api_origin).ok();
         if self.version != 1
@@ -104,21 +113,96 @@ pub(super) fn load_enrollment() -> CloudResult<Option<(EnrollmentInvite, Request
     let Some(saved) = load_saved()? else {
         return Ok(None);
     };
-    let secret = Zeroizing::new(
-        URL_SAFE_NO_PAD
-            .decode(&saved.device_secret)
-            .map_err(|_| store_error("relay_enrollment_key_invalid"))?,
-    );
-    let keys = RequesterKeys::from_secret_bytes(&secret)
-        .map_err(|_| store_error("relay_enrollment_key_invalid"))?;
-    let signer = RequesterSigner::from_keys(keys)
-        .map_err(|_| store_error("relay_enrollment_key_invalid"))?;
-    // Keep the private key in the signer and drop the serialized copy.
+    let signer = saved.signer()?;
     Ok(Some((saved.invite.clone(), signer)))
+}
+
+impl SavedEnrollment {
+    fn signer(&self) -> CloudResult<RequesterSigner> {
+        let secret = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(&self.device_secret)
+                .map_err(|_| store_error("relay_enrollment_key_invalid"))?,
+        );
+        let keys = RequesterKeys::from_secret_bytes(&secret)
+            .map_err(|_| store_error("relay_enrollment_key_invalid"))?;
+        RequesterSigner::from_keys(keys).map_err(|_| store_error("relay_enrollment_key_invalid"))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingEnrollment {
+    device: SavedEnrollment,
+    attempt: PairCheckpoint,
+}
+
+fn pending_path() -> PathBuf {
+    Vault::vault_dir().join("cloud-relay-enrollment-pending.json")
+}
+
+fn load_pending() -> CloudResult<Option<PendingEnrollment>> {
+    let path = pending_path();
+    if !super::reject_link(&path)? {
+        return Ok(None);
+    }
+    let raw = Zeroizing::new(
+        secure_files::read_private_string(&path, 16384)
+            .map_err(|_| store_error("relay_enrollment_store_unreadable"))?,
+    );
+    let pending: PendingEnrollment =
+        serde_json::from_str(&raw).map_err(|_| store_error("relay_enrollment_invalid"))?;
+    pending.device.invite.validate()?;
+    Ok(Some(pending))
+}
+
+fn persist(path: &Path, value: &impl Serialize) -> CloudResult<()> {
+    super::reject_link(path)?;
+    let bytes = Zeroizing::new(
+        serde_json::to_vec(value).map_err(|_| store_error("relay_enrollment_store_failed"))?,
+    );
+    secure_files::replace_private(path, &bytes)
+        .map_err(|_| store_error("relay_enrollment_store_failed"))
+}
+
+pub(super) fn begin_interactive_pairing() -> CloudResult<impl Drop> {
+    let guard = ConfigLock::pairing()?;
+    if load_saved()?.is_some() || load_pending()?.is_some() {
+        return Err(store_error("relay_enrollment_already_started"));
+    }
+    Ok(guard)
+}
+
+/// Expose only the comparison code of a confirmed, unexpired submission.
+/// The pending key never authorizes a relay operation.
+pub(crate) fn pending_device_code() -> CloudResult<Option<String>> {
+    let Some(pending) = load_pending()? else {
+        return Ok(None);
+    };
+    let attempt = pending.attempt;
+    if attempt.server_id.is_none()
+        || attempt.expires_at_ms <= crate::cloud::relay::now_ms()
+        || load_saved()?.is_some_and(|saved| saved.invite == pending.device.invite)
+    {
+        return Ok(None);
+    }
+    let code = attempt.comparison_code;
+    if code.len() != 16
+        || !code
+            .bytes()
+            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit())
+    {
+        return Err(store_error("relay_enrollment_invalid"));
+    }
+    Ok(Some(code))
 }
 
 pub(crate) fn enrollment_summary() -> CloudResult<Option<String>> {
     Ok(load_saved()?.map(|saved| saved.invite.project.clone()))
+}
+
+fn invite_device_name(output: &Path) -> Option<&str> {
+    output.file_stem()?.to_str()
 }
 
 pub(crate) async fn create_enrollment_invite(project: &str, output: &Path) -> CloudResult<u64> {
@@ -151,8 +235,9 @@ pub(crate) async fn create_enrollment_invite(project: &str, output: &Path) -> Cl
         encryption_key: owner.encryption_public_key,
     };
     let id = Uuid::new_v4();
+    let device_name = invite_device_name(output);
     let response = client
-        .invite_requester(id, owner.generation, project, &signer)
+        .invite_requester(id, owner.generation, project, device_name, &signer)
         .await
         .map_err(|error| store_error(&error.to_string()))?;
     let invite = EnrollmentInvite {
@@ -176,54 +261,130 @@ pub(crate) async fn create_enrollment_invite(project: &str, output: &Path) -> Cl
     Ok(invite.expires_at_ms)
 }
 
-pub(crate) async fn enroll_requester(invite_file: &Path, label: &str) -> CloudResult<()> {
-    if load_saved()?.is_some() {
-        return Err(store_error("relay_enrollment_already_saved"));
-    }
+/// Serialize the entire approval, including the final save. A pending request
+/// is never used as an active grant, even if the process stops during a write.
+pub(crate) async fn enroll_requester(
+    invite_file: &Path,
+    label: &str,
+    renew: bool,
+) -> CloudResult<()> {
+    let _lock = ConfigLock::pairing()?;
     let invite = read_invite(invite_file)?;
     if !valid_text(label, 128) {
         return Err(store_error("relay_enrollment_label_invalid"));
     }
-    if invite.expires_at_ms <= crate::cloud::relay::now_ms() {
-        return Err(store_error("relay_enrollment_invite_expired"));
-    }
-    let keys =
-        RequesterKeys::generate().map_err(|_| store_error("relay_enrollment_key_unavailable"))?;
-    let device_secret = Zeroizing::new(URL_SAFE_NO_PAD.encode(keys.to_secret_bytes().as_slice()));
-    let signer = RequesterSigner::from_keys(keys)
-        .map_err(|_| store_error("relay_enrollment_key_invalid"))?;
-    let flow = RequesterFlow::for_enrollment(&invite, signer);
-    let receipt = flow
-        .submit_pairing(&invite.project, label, PAIR_LIFETIME)
+    let (device, attempt) = enrollment_attempt(invite, renew)?;
+    let flow = RequesterFlow::for_enrollment(&device.invite, device.signer()?);
+    let (receipt, attempt) = flow
+        .prepare_pairing(&device.invite.project, label, PAIR_LIFETIME, attempt)
         .await
         .map_err(|error| store_error(&error.to_string()))?;
+    let mut pending = PendingEnrollment { device, attempt };
+    persist(&pending_path(), &pending)?;
+    let receipt = flow
+        .submit_enrollment(receipt, &pending.attempt)
+        .await
+        .map_err(|error| store_error(&error.to_string()))?;
+    pending.attempt.server_id = receipt.server_id().map(|id| id.to_string());
+    persist(&pending_path(), &pending)?;
     if let Some(code) = receipt.comparison_code() {
-        eprintln!("Match device code {code} and approve enrollment in the Mac owner tray.");
+        eprintln!("Match device code {code} and approve enrollment in the owner tray.");
     }
     let result = flow
         .wait(&receipt, Duration::from_secs(2))
         .await
         .map_err(|error| store_error(&error.to_string()))?;
-    if result.outcome() != RequesterOutcome::Released {
-        return Err(store_error("relay_enrollment_not_approved"));
+    finish_enrollment(&mut pending, result.outcome())
+}
+
+fn finish_enrollment(
+    pending: &mut PendingEnrollment,
+    outcome: RequesterOutcome,
+) -> CloudResult<()> {
+    match outcome {
+        RequesterOutcome::Released => persist(&saved_path(), &pending.device)?,
+        RequesterOutcome::Expired => {
+            // Only a verified expiry retires the sealed attempt. Keep its key for
+            // a fresh invite, even if the local clock trails the Cloud clock.
+            pending.attempt.expires_at_ms = 0;
+            persist(&pending_path(), pending)?;
+            return Err(store_error(
+                "Pairing expired. Request a new invite and enroll with --renew.",
+            ));
+        }
+        RequesterOutcome::Denied | RequesterOutcome::Cancelled => {}
+        RequesterOutcome::Failed | RequesterOutcome::OutcomeUnknown => {
+            return Err(store_error("relay_enrollment_not_approved"));
+        }
     }
-    let path = saved_path();
-    super::reject_link(&path)?;
-    let saved = SavedEnrollment {
-        invite,
-        device_secret: device_secret.to_string(),
-    };
-    let bytes = Zeroizing::new(
-        serde_json::to_vec(&saved).map_err(|_| store_error("relay_enrollment_store_failed"))?,
-    );
-    secure_files::ensure_private_directory(&Vault::vault_dir())
-        .map_err(|_| store_error("relay_enrollment_store_failed"))?;
-    if !secure_files::publish_private(&path, &bytes)
-        .map_err(|_| store_error("relay_enrollment_store_failed"))?
-    {
-        return Err(store_error("relay_enrollment_already_saved"));
+    remove_private(&pending_path())?;
+    match outcome {
+        RequesterOutcome::Released => Ok(()),
+        RequesterOutcome::Cancelled => Err(store_error(
+            "Pairing was cancelled. Request a new invite to try again.",
+        )),
+        _ => Err(store_error("relay_enrollment_not_approved")),
     }
-    Ok(())
+}
+
+fn enrollment_attempt(
+    invite: EnrollmentInvite,
+    renew: bool,
+) -> CloudResult<(SavedEnrollment, Option<PairCheckpoint>)> {
+    let mut device = load_saved()?;
+    let pending = load_pending()?;
+    let now = crate::cloud::relay::now_ms();
+    if let Some(active) = &device {
+        if active.invite == invite || !renew {
+            return Err(store_error("relay_enrollment_already_saved"));
+        }
+        if !active.invite.same_scope(&invite) {
+            return Err(store_error("relay_enrollment_scope_changed"));
+        }
+    }
+    if let Some(pending) = pending {
+        if device
+            .as_ref()
+            .is_some_and(|active| active.device_secret != pending.device.device_secret)
+        {
+            return Err(store_error("relay_enrollment_key_changed"));
+        }
+        if pending.device.invite == invite {
+            if pending.attempt.expires_at_ms == 0 {
+                return Err(store_error("relay_enrollment_invite_expired"));
+            }
+            return Ok((pending.device, Some(pending.attempt)));
+        }
+        let committed = device
+            .as_ref()
+            .is_some_and(|active| active.invite == pending.device.invite);
+        if !renew || (!committed && pending.attempt.expires_at_ms > now) {
+            return Err(store_error("relay_enrollment_pending"));
+        }
+        device = Some(pending.device);
+    }
+    if invite.expires_at_ms <= now {
+        return Err(store_error("relay_enrollment_invite_expired"));
+    }
+    if let Some(mut device) = device {
+        if !device.invite.same_scope(&invite) {
+            return Err(store_error("relay_enrollment_scope_changed"));
+        }
+        device.invite = invite;
+        return Ok((device, None));
+    }
+    if renew {
+        return Err(store_error("relay_enrollment_missing"));
+    }
+    let keys =
+        RequesterKeys::generate().map_err(|_| store_error("relay_enrollment_key_unavailable"))?;
+    Ok((
+        SavedEnrollment {
+            invite,
+            device_secret: URL_SAFE_NO_PAD.encode(keys.to_secret_bytes().as_slice()),
+        },
+        None,
+    ))
 }
 
 fn read_invite(path: &Path) -> CloudResult<EnrollmentInvite> {
@@ -260,10 +421,147 @@ pub(crate) async fn revoke_enrollment(invite_file: &Path) -> CloudResult<()> {
 }
 
 pub(crate) fn clear_enrollment() -> CloudResult<bool> {
-    let path = saved_path();
-    if !super::reject_link(&path)? {
+    let _lock = ConfigLock::pairing()?;
+    let pending = remove_private(&pending_path())?;
+    Ok(remove_private(&saved_path())? || pending)
+}
+
+fn remove_private(path: &Path) -> CloudResult<bool> {
+    if !super::reject_link(path)? {
         return Ok(false);
     }
     std::fs::remove_file(path).map_err(|_| store_error("relay_enrollment_store_failed"))?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::relay::{RelaySigner, now_ms};
+
+    #[test]
+    fn invite_name_excludes_the_directory_and_final_extension() {
+        assert_eq!(
+            invite_device_name(Path::new("private/a/build.linux.invite")),
+            Some("build.linux")
+        );
+        assert_eq!(
+            invite_device_name(Path::new("private/build-linux")),
+            Some("build-linux")
+        );
+        assert_eq!(invite_device_name(Path::new("..")), None);
+    }
+
+    #[test]
+    fn one_identity_per_profile_survives_renewal_and_concurrent_starts() {
+        const CHILD: &str = "WISPKEY_ENROLLMENT_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("one_identity_per_profile_survives_renewal_and_concurrent_starts")
+                .env(CHILD, "1")
+                .env("WISPKEY_VAULT_PATH", dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let guard = ConfigLock::pairing().unwrap();
+        assert!(ConfigLock::pairing().is_err());
+        assert!(clear_enrollment().is_err());
+        assert!(ConfigLock::acquire().is_ok());
+        let invite = EnrollmentInvite {
+            version: 1,
+            id: Uuid::new_v4().to_string(),
+            api_origin: relay_api_url().unwrap(),
+            account: "user_synthetic".into(),
+            project: "default".into(),
+            owner: EnrollmentOwner {
+                generation: 1,
+                signing_key: [1; 32],
+                encryption_key: [2; 32],
+            },
+            expires_at_ms: now_ms() + 600_000,
+        };
+        assert!(enrollment_attempt(invite.clone(), true).is_err());
+        let (first, _) = enrollment_attempt(invite.clone(), false).unwrap();
+        let key = first.signer().unwrap().public_key();
+        let attempt = serde_json::from_value(serde_json::json!({
+            "client_request_id": Uuid::new_v4().to_string(), "expires_at_ms": now_ms()+60_000,
+            "sealed":"synthetic", "label":"office", "server_id":null,
+            "comparison_code":"ABCD2345EFGH6789"
+        }))
+        .unwrap();
+        persist(
+            &pending_path(),
+            &PendingEnrollment {
+                device: first,
+                attempt,
+            },
+        )
+        .unwrap();
+        assert!(load_enrollment().unwrap().is_none());
+        assert!(pending_device_code().unwrap().is_none());
+        let mut confirmed = load_pending().unwrap().unwrap();
+        confirmed.attempt.server_id = Some(Uuid::new_v4().to_string());
+        persist(&pending_path(), &confirmed).unwrap();
+        assert_eq!(
+            pending_device_code().unwrap().as_deref(),
+            Some("ABCD2345EFGH6789")
+        );
+        let mut fresh = invite.clone();
+        fresh.id = Uuid::new_v4().to_string();
+        assert!(enrollment_attempt(fresh.clone(), false).is_err());
+        assert!(enrollment_attempt(fresh.clone(), true).is_err());
+        drop(guard);
+        assert!(begin_interactive_pairing().is_err());
+        let (retry, attempt) = enrollment_attempt(invite.clone(), false).unwrap();
+        assert!(attempt.is_some());
+        assert_eq!(retry.signer().unwrap().public_key(), key);
+        assert!(finish_enrollment(&mut confirmed, RequesterOutcome::Expired).is_err());
+        assert!(load_enrollment().unwrap().is_none());
+        assert!(pending_device_code().unwrap().is_none());
+        assert!(enrollment_attempt(invite.clone(), false).is_err());
+        assert!(enrollment_attempt(fresh.clone(), false).is_err());
+        let mut other = fresh.clone();
+        other.project = "other".into();
+        assert!(enrollment_attempt(other, true).is_err());
+        let (retry, attempt) = enrollment_attempt(fresh.clone(), true).unwrap();
+        assert_eq!(retry.signer().unwrap().public_key(), key);
+        assert!(attempt.is_none());
+        let invite = fresh.clone();
+        fresh.id = Uuid::new_v4().to_string();
+        confirmed.device.invite = invite.clone();
+        confirmed.attempt.expires_at_ms = now_ms() + 60_000;
+        persist(&pending_path(), &confirmed).unwrap();
+        persist(&saved_path(), &retry).unwrap();
+        assert!(pending_device_code().unwrap().is_none());
+        assert!(enrollment_attempt(invite, false).is_err());
+        assert!(enrollment_attempt(fresh.clone(), false).is_err());
+        let (renewal, attempt) = enrollment_attempt(fresh.clone(), true).unwrap();
+        assert!(attempt.is_none());
+        assert_eq!(renewal.signer().unwrap().public_key(), key);
+        confirmed.device.invite = fresh.clone();
+        persist(&pending_path(), &confirmed).unwrap();
+        let failed = finish_enrollment(&mut confirmed, RequesterOutcome::OutcomeUnknown);
+        assert!(failed.is_err());
+        assert!(load_pending().unwrap().is_some());
+        let cancelled = finish_enrollment(&mut confirmed, RequesterOutcome::Cancelled).unwrap_err();
+        assert!(cancelled.to_string().contains("cancelled"));
+        assert!(load_pending().unwrap().is_none());
+        assert_eq!(load_saved().unwrap().unwrap().invite.id, retry.invite.id);
+        assert_eq!(load_enrollment().unwrap().unwrap().1.public_key(), key);
+        fresh.project = "other".into();
+        assert!(enrollment_attempt(fresh.clone(), true).is_err());
+        fresh.project = "default".into();
+        fresh.owner.generation += 1;
+        assert!(enrollment_attempt(fresh, true).is_err());
+        assert!(clear_enrollment().unwrap());
+        assert!(begin_interactive_pairing().is_ok());
+    }
 }

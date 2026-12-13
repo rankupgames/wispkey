@@ -2,6 +2,11 @@
   let { name, size = 16 } = $props();
 </script>
 
+{#if name === "log-out"}
+<svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="m16 17 5-5-5-5" /><path d="M21 12H9" /><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+</svg>
+{:else}
 <svg width={size} height={size} viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
   {#if name === "key"}<circle cx="6" cy="9" r="3.5" /><path d="M9.5 9H17M14 9v3" />
   {:else if name === "lock" || name === "unlock"}<rect x="4" y="9" width="12" height="8" rx="2" />{#if name === "lock"}<path d="M7 9V6a3 3 0 016 0v3" />{:else}<path d="M7 9V6a3 3 0 015.5-1.5" />{/if}
@@ -20,3 +25,4 @@
   {:else if name === "trash"}<path d="M3 5h14M7 5V2h6v3M5 5l1 13h8l1-13M8 8v7M12 8v7" />
   {/if}
 </svg>
+{/if}

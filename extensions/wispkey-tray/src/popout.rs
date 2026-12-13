@@ -20,8 +20,7 @@ use crate::owner_client::OwnerClient;
 
 const UI_HTML: &str = include_str!("../ui-dist/index.html");
 const WIDTH: f64 = 460.0;
-const INITIAL_HEIGHT: f64 = 528.0;
-const MAX_HEIGHT: f64 = 820.0;
+const HEIGHT: f64 = 370.0;
 
 pub(super) struct Popout {
     // Drop the webview before its native parent.
@@ -73,7 +72,7 @@ impl Popout {
     }
 
     fn show(&self, anchor: Option<Anchor>) {
-        self.resize(INITIAL_HEIGHT, anchor);
+        self.resize(HEIGHT, anchor);
         self.window.set_visible(true);
         self.focus();
         #[cfg(target_os = "macos")]
@@ -88,7 +87,7 @@ impl Popout {
     }
 
     pub(super) fn resize(&self, height: f64, anchor: Option<Anchor>) {
-        let height = height.min(MAX_HEIGHT);
+        let height = height.min(HEIGHT);
         let height = monitor_height(&self.window).map_or(height, |limit| height.min(limit));
         self.window.set_inner_size(LogicalSize::new(WIDTH, height));
         position_popout(&self.window, anchor, height);
@@ -178,7 +177,7 @@ pub(super) fn prepare_popout(
         .with_always_on_top(true)
         .with_resizable(false)
         .with_visible(false)
-        .with_inner_size(LogicalSize::new(WIDTH, INITIAL_HEIGHT))
+        .with_inner_size(LogicalSize::new(WIDTH, HEIGHT))
         .build(target)
         .ok()?;
     #[cfg(target_os = "windows")]
@@ -382,7 +381,7 @@ mod tests {
                 height: 24.0,
             },
             monitor,
-            (460.0, 600.0),
+            (WIDTH, HEIGHT),
             8.0,
         );
         assert_eq!(top, (-768.0, 32.0));
@@ -394,7 +393,7 @@ mod tests {
                 height: 24.0,
             },
             monitor,
-            (460.0, 600.0),
+            (WIDTH, HEIGHT),
             8.0,
         );
         assert_eq!(right_edge, (-468.0, 32.0));
@@ -406,9 +405,9 @@ mod tests {
                 height: 24.0,
             },
             monitor,
-            (460.0, 600.0),
+            (WIDTH, HEIGHT),
             8.0,
         );
-        assert_eq!(bottom, (-1912.0, 442.0));
+        assert_eq!(bottom, (-1912.0, 672.0));
     }
 }

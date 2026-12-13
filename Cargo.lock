@@ -6101,6 +6101,7 @@ version = "0.8.8"
 dependencies = [
  "arboard",
  "fs2",
+ "open",
  "png",
  "reqwest",
  "rfd",

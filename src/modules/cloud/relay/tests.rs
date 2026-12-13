@@ -415,6 +415,8 @@ async fn claim_signs_the_exact_body_and_reports_created_or_replayed() {
             .unwrap();
         seen.verify(OWNER_PROOF, "claim", OWNER_HEADER, "Signature", &signing);
         assert_eq!(body["mode"], "claim");
+        let hostname = owner_hostname().filter(|name| valid_device_name(name));
+        assert!(body["deviceName"].as_str() == hostname.as_deref());
         assert!(body.get("generation").is_none());
         let replay = seen.header("x-test-replay").is_some();
         ok(if replay { 200 } else { 201 }, owner_wire(1, &signing))
@@ -428,6 +430,40 @@ async fn claim_signs_the_exact_body_and_reports_created_or_replayed() {
         replay.client.claim("owner-device", &key, &[9; 32]).await,
         Ok(Write::Replayed(_))
     ));
+}
+
+#[tokio::test]
+async fn invite_signs_only_a_valid_device_name() {
+    let key = TestKey::new();
+    let public = key.public_key();
+    let id = uuid::Uuid::new_v4();
+    for name in [
+        Some("build-linux"),
+        Some("../private"),
+        Some(r"private\name"),
+        Some(" trailing "),
+        Some("bad\nname"),
+        Some(""),
+        None,
+    ] {
+        let server = Server::new(move |seen| {
+            seen.verify(OWNER_PROOF, "invite", OWNER_HEADER, "Signature", &public);
+            let mut expected = json!({"id": id.to_string(), "generation": 1, "project": "default"});
+            if name == Some("build-linux") {
+                expected["deviceName"] = json!("build-linux");
+            }
+            assert_eq!(seen.json(), expected);
+            expected["expiresAt"] = json!(now_ms() + 600_000);
+            ok(201, expected)
+        });
+        server
+            .client
+            .invite_requester(id, 1, "default", name, &key)
+            .await
+            .unwrap();
+    }
+    assert!(valid_device_name(&"é".repeat(32)));
+    assert!(!valid_device_name(&"é".repeat(33)));
 }
 
 #[tokio::test]
@@ -452,6 +488,7 @@ async fn transfer_sends_two_proofs_over_one_timestamp_and_body() {
         );
         let body = seen.json();
         assert_eq!(body["mode"], "transfer");
+        assert!(body.get("deviceName").is_none());
         assert_eq!(body["generation"], 4);
         assert_eq!(
             body["signingPublicKey"],

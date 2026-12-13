@@ -290,6 +290,79 @@ async fn complete_http_delivery(
     row.request.sealed_result = Some(URL_SAFE_NO_PAD.decode(sealed).unwrap());
 }
 
+#[test]
+fn only_the_cloud_limit_conflict_explains_how_to_free_a_device_slot() {
+    let limit = RequesterError::from(rejected(409, "machine_limit_reached"));
+    assert!(limit.to_string().contains("5 devices"));
+    assert!(limit.to_string().contains("Remove"));
+    for error in [
+        rejected(403, "machine_limit_reached"),
+        rejected(409, "device_key_revoked"),
+    ] {
+        assert!(
+            !RequesterError::from(error)
+                .to_string()
+                .contains("5 devices")
+        );
+    }
+}
+
+#[tokio::test]
+async fn lost_pairing_reply_replays_one_encrypted_request_after_restart() {
+    if !isolated("lost_pairing_reply_replays_one_encrypted_request_after_restart") {
+        return;
+    }
+    let keys = RequesterKeys::generate().unwrap();
+    let secret = keys.to_secret_bytes();
+    let cloud = FakeCloud::new(Some(owner([1; 32], [2; 32])));
+    *cloud.lose_next_create_reply.lock().unwrap() = true;
+    let first = flow(cloud, signer(keys));
+    let (receipt, attempt) = first
+        .prepare_pairing("default", "office", LIFETIME, None)
+        .await
+        .unwrap();
+    let code = receipt.comparison_code();
+    let saved = serde_json::to_vec(&attempt).unwrap();
+    assert!(first.submit_enrollment(receipt, &attempt).await.is_err());
+    let restarted = flow(
+        first.transport,
+        signer(RequesterKeys::from_secret_bytes(&secret).unwrap()),
+    );
+    let restore = || serde_json::from_slice(&saved).unwrap();
+    assert!(matches!(
+        restarted
+            .prepare_pairing("default", "changed", LIFETIME, Some(restore()))
+            .await,
+        Err(RequesterError::BindingChanged)
+    ));
+    let (receipt, mut attempt) = restarted
+        .prepare_pairing("default", "office", LIFETIME, Some(restore()))
+        .await
+        .unwrap();
+    assert_eq!(receipt.comparison_code(), code);
+    let receipt = restarted
+        .submit_enrollment(receipt, &attempt)
+        .await
+        .unwrap();
+    let id = receipt.server_id().unwrap();
+    assert_eq!(restarted.transport.rows().len(), 1);
+    assert_eq!(restarted.transport.rows()[0].request.id, id);
+    attempt.server_id = Some(id.to_string());
+    let (receipt, attempt) = restarted
+        .prepare_pairing("default", "office", LIFETIME, Some(attempt))
+        .await
+        .unwrap();
+    let receipt = restarted
+        .submit_enrollment(receipt, &attempt)
+        .await
+        .unwrap();
+    assert_eq!(receipt.server_id(), Some(id));
+    assert_eq!(
+        restarted.transport.create_attempts.load(Ordering::Relaxed),
+        2
+    );
+}
+
 #[tokio::test]
 async fn pairing_code_matches_and_terminal_result_binds_the_intent() {
     if !isolated("pairing_code_matches_and_terminal_result_binds_the_intent") {
