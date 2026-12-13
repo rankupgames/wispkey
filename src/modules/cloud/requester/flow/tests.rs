@@ -290,6 +290,23 @@ async fn complete_http_delivery(
     row.request.sealed_result = Some(URL_SAFE_NO_PAD.decode(sealed).unwrap());
 }
 
+#[test]
+fn only_the_cloud_limit_conflict_explains_how_to_free_a_device_slot() {
+    let limit = RequesterError::from(rejected(409, "machine_limit_reached"));
+    assert!(limit.to_string().contains("5 devices"));
+    assert!(limit.to_string().contains("Remove"));
+    for error in [
+        rejected(403, "machine_limit_reached"),
+        rejected(409, "device_key_revoked"),
+    ] {
+        assert!(
+            !RequesterError::from(error)
+                .to_string()
+                .contains("5 devices")
+        );
+    }
+}
+
 #[tokio::test]
 async fn lost_pairing_reply_replays_one_encrypted_request_after_restart() {
     if !isolated("lost_pairing_reply_replays_one_encrypted_request_after_restart") {

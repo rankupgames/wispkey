@@ -114,6 +114,10 @@ pub(crate) enum RequesterError {
     OwnerLocked,
     #[error("Cloud Relay owner sign-in expired. Sign in again from the owner tray")]
     OwnerSessionExpired,
+    #[error(
+        "This account already has 5 devices. Remove a paired device in WispKey Cloud before adding another."
+    )]
+    MachineLimitReached,
     #[error("relay sign-in changed during the request")]
     BindingChanged,
     #[error("relay request lifetime must be 1 ms to 5 minutes")]
@@ -143,6 +147,9 @@ impl From<RelayError> for RequesterError {
             }
             RelayError::Rejected { status: 409, code } if code == "owner_session_expired" => {
                 Self::OwnerSessionExpired
+            }
+            RelayError::Rejected { status: 409, code } if code == "machine_limit_reached" => {
+                Self::MachineLimitReached
             }
             _ => Self::Transport(error),
         }
@@ -174,7 +181,9 @@ impl RequesterError {
             Self::Unconfirmed | Self::Transport(RelayError::Unconfirmed) => "relay_unconfirmed",
             Self::DeadlinePassed => "relay_deadline_passed",
             Self::ResultMismatch => "relay_result_mismatch",
-            Self::Transport(RelayError::Rejected { .. }) => "relay_rejected",
+            Self::MachineLimitReached | Self::Transport(RelayError::Rejected { .. }) => {
+                "relay_rejected"
+            }
             Self::Transport(_) => "relay_transport_failed",
         }
     }

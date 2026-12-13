@@ -294,18 +294,25 @@ pub(crate) async fn enroll_requester(
         .wait(&receipt, Duration::from_secs(2))
         .await
         .map_err(|error| store_error(&error.to_string()))?;
-    if result.outcome() != RequesterOutcome::Released {
-        if matches!(
-            result.outcome(),
-            RequesterOutcome::Denied | RequesterOutcome::Cancelled | RequesterOutcome::Expired
-        ) {
-            remove_private(&pending_path())?;
+    finish_enrollment(&pending.device, result.outcome())
+}
+
+fn finish_enrollment(device: &SavedEnrollment, outcome: RequesterOutcome) -> CloudResult<()> {
+    match outcome {
+        RequesterOutcome::Released => persist(&saved_path(), device)?,
+        RequesterOutcome::Denied | RequesterOutcome::Cancelled | RequesterOutcome::Expired => {}
+        RequesterOutcome::Failed | RequesterOutcome::OutcomeUnknown => {
+            return Err(store_error("relay_enrollment_not_approved"));
         }
-        return Err(store_error("relay_enrollment_not_approved"));
     }
-    persist(&saved_path(), &pending.device)?;
     remove_private(&pending_path())?;
-    Ok(())
+    match outcome {
+        RequesterOutcome::Released => Ok(()),
+        RequesterOutcome::Cancelled => Err(store_error(
+            "Pairing was cancelled. Request a new invite to try again.",
+        )),
+        _ => Err(store_error("relay_enrollment_not_approved")),
+    }
 }
 
 fn enrollment_attempt(
@@ -508,6 +515,15 @@ mod tests {
         let (renewal, attempt) = enrollment_attempt(fresh.clone(), true).unwrap();
         assert!(attempt.is_none());
         assert_eq!(renewal.signer().unwrap().public_key(), key);
+        confirmed.device.invite = fresh.clone();
+        persist(&pending_path(), &confirmed).unwrap();
+        let failed = finish_enrollment(&renewal, RequesterOutcome::OutcomeUnknown);
+        assert!(failed.is_err());
+        assert!(load_pending().unwrap().is_some());
+        let cancelled = finish_enrollment(&renewal, RequesterOutcome::Cancelled).unwrap_err();
+        assert!(cancelled.to_string().contains("cancelled"));
+        assert!(load_pending().unwrap().is_none());
+        assert_eq!(load_saved().unwrap().unwrap().invite.id, retry.invite.id);
         assert_eq!(load_enrollment().unwrap().unwrap().1.public_key(), key);
         fresh.project = "other".into();
         assert!(enrollment_attempt(fresh.clone(), true).is_err());
