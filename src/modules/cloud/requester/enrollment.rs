@@ -294,13 +294,25 @@ pub(crate) async fn enroll_requester(
         .wait(&receipt, Duration::from_secs(2))
         .await
         .map_err(|error| store_error(&error.to_string()))?;
-    finish_enrollment(&pending.device, result.outcome())
+    finish_enrollment(&mut pending, result.outcome())
 }
 
-fn finish_enrollment(device: &SavedEnrollment, outcome: RequesterOutcome) -> CloudResult<()> {
+fn finish_enrollment(
+    pending: &mut PendingEnrollment,
+    outcome: RequesterOutcome,
+) -> CloudResult<()> {
     match outcome {
-        RequesterOutcome::Released => persist(&saved_path(), device)?,
-        RequesterOutcome::Denied | RequesterOutcome::Cancelled | RequesterOutcome::Expired => {}
+        RequesterOutcome::Released => persist(&saved_path(), &pending.device)?,
+        RequesterOutcome::Expired => {
+            // Only a verified expiry retires the sealed attempt. Keep its key for
+            // a fresh invite, even if the local clock trails the Cloud clock.
+            pending.attempt.expires_at_ms = 0;
+            persist(&pending_path(), pending)?;
+            return Err(store_error(
+                "Pairing expired. Request a new invite and enroll with --renew.",
+            ));
+        }
+        RequesterOutcome::Denied | RequesterOutcome::Cancelled => {}
         RequesterOutcome::Failed | RequesterOutcome::OutcomeUnknown => {
             return Err(store_error("relay_enrollment_not_approved"));
         }
@@ -338,6 +350,9 @@ fn enrollment_attempt(
             return Err(store_error("relay_enrollment_key_changed"));
         }
         if pending.device.invite == invite {
+            if pending.attempt.expires_at_ms == 0 {
+                return Err(store_error("relay_enrollment_invite_expired"));
+            }
             return Ok((pending.device, Some(pending.attempt)));
         }
         let committed = device
@@ -508,6 +523,22 @@ mod tests {
         let (retry, attempt) = enrollment_attempt(invite.clone(), false).unwrap();
         assert!(attempt.is_some());
         assert_eq!(retry.signer().unwrap().public_key(), key);
+        assert!(finish_enrollment(&mut confirmed, RequesterOutcome::Expired).is_err());
+        assert!(load_enrollment().unwrap().is_none());
+        assert!(pending_device_code().unwrap().is_none());
+        assert!(enrollment_attempt(invite.clone(), false).is_err());
+        assert!(enrollment_attempt(fresh.clone(), false).is_err());
+        let mut other = fresh.clone();
+        other.project = "other".into();
+        assert!(enrollment_attempt(other, true).is_err());
+        let (retry, attempt) = enrollment_attempt(fresh.clone(), true).unwrap();
+        assert_eq!(retry.signer().unwrap().public_key(), key);
+        assert!(attempt.is_none());
+        let invite = fresh.clone();
+        fresh.id = Uuid::new_v4().to_string();
+        confirmed.device.invite = invite.clone();
+        confirmed.attempt.expires_at_ms = now_ms() + 60_000;
+        persist(&pending_path(), &confirmed).unwrap();
         persist(&saved_path(), &retry).unwrap();
         assert!(pending_device_code().unwrap().is_none());
         assert!(enrollment_attempt(invite, false).is_err());
@@ -517,10 +548,10 @@ mod tests {
         assert_eq!(renewal.signer().unwrap().public_key(), key);
         confirmed.device.invite = fresh.clone();
         persist(&pending_path(), &confirmed).unwrap();
-        let failed = finish_enrollment(&renewal, RequesterOutcome::OutcomeUnknown);
+        let failed = finish_enrollment(&mut confirmed, RequesterOutcome::OutcomeUnknown);
         assert!(failed.is_err());
         assert!(load_pending().unwrap().is_some());
-        let cancelled = finish_enrollment(&renewal, RequesterOutcome::Cancelled).unwrap_err();
+        let cancelled = finish_enrollment(&mut confirmed, RequesterOutcome::Cancelled).unwrap_err();
         assert!(cancelled.to_string().contains("cancelled"));
         assert!(load_pending().unwrap().is_none());
         assert_eq!(load_saved().unwrap().unwrap().invite.id, retry.invite.id);
