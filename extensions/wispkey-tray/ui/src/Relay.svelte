@@ -30,7 +30,7 @@
   </div>
 {:else if relay.stage === "prepare"}
   <form onsubmit={relay.prepareTransfer}>
-    <h1>Prepare this machine to become owner</h1>
+    <h1>Prepare this device to become owner</h1>
     {@render metadata([["Device", relay.transfer.device], ["Device code", relay.transfer.code, true]])}
     {@render passphrase("transfer-approval-passphrase", "Approval passphrase", "current-password", relay.secrets.passphrase, (value) => (relay.secrets.passphrase = value))}
     <div class="actions"><button type="button" disabled={busy} onclick={() => navigate("settings")}>Cancel</button><button class="primary" type="submit" disabled={busy}>Verify</button></div>
@@ -39,7 +39,7 @@
   <div class="relay-card">
     <h1>Transfer ownership</h1>
     {@render metadata([["From", relay.transfer.from], ["To", relay.transfer.to], ["Device code", relay.transfer.code, true]])}
-    <p class="muted">Match this code on the new owner machine. Keep both machines online.</p>
+    <p class="muted">Match this code on the new owner device. Keep both devices online.</p>
     <div class="actions"><button disabled={busy} onclick={() => navigate("settings")}>Cancel</button><button class="primary" disabled={busy} onclick={relay.confirmTransfer}>Transfer</button></div>
   </div>
 {:else if relay.stage === "approvals"}

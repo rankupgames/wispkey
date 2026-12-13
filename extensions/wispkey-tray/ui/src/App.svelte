@@ -37,6 +37,8 @@
   let readRevision = 0;
   let settingsReadPending = $state(false);
   let settingsWritePending = $state(false);
+  let pauseFailed = $state(false);
+  let touchFailed = $state(false);
   let update = $state({ phase: "current", version: null });
   let sendingUpdate = $state(false);
   let updateNotice = $state(null);
@@ -71,12 +73,17 @@
   }
 
   function clearPrivateState() {
+    pauseFailed = false;
+    touchFailed = false;
     session.invalidate();
     clearSecrets();
     intake.clearPrivate();
     if (view === "scanning") session.abandonPreview();
     inventory.clearPrivate();
     relay.clearPrivate();
+    ++readRevision;
+    settingsReadPending = false;
+    settings = null;
   }
 
   function privateView() {
@@ -217,6 +224,7 @@
     clearSecrets();
     const response = await request(method, params);
     session.finish(owner);
+    if (method === "enroll_touch_id") touchFailed = !response.ok;
     if (!response.ok) { failure(response); return; }
     await refreshStatus();
     if (!unlocked) { feedback.message = "The vault is still locked"; return; }
@@ -323,6 +331,7 @@
       return;
     }
     settings = response.result;
+    if (!settings.relay?.enabled) pauseFailed = false;
   }
 
   async function updateSettings(method, params = {}) {
@@ -330,18 +339,29 @@
     ++readRevision;
     settingsReadPending = false;
     settingsWritePending = true;
+    pauseFailed = false;
     feedback.message = "";
     const response = await request(method, params);
     settingsWritePending = false;
     if (view !== "settings") return;
     await loadSettings();
     if (view !== "settings") return;
+    if (params.relay_enabled === false && settings?.relay?.enabled === true) {
+      pauseFailed = true;
+      return;
+    }
     if (!response.ok) { failure(response); return; }
     if ((method !== "set_settings" && response.result.accepted !== true) ||
         ("start_at_login" in params && settings?.start_at_login !== params.start_at_login) ||
         ("relay_enabled" in params && settings?.relay?.enabled !== params.relay_enabled)) {
       feedback.message = "Could not confirm the setting";
     }
+  }
+
+  async function viewAccount() {
+    feedback.message = "";
+    const response = await request("view_account");
+    if (!response.ok) failure(response);
   }
 
   async function signInOwner() {
@@ -403,7 +423,7 @@
       <button class="icon-button update-button" aria-label={`WispKey update ${update.version}`} title={`WispKey update ${update.version}`} disabled={busy} onclick={showUpdate}><Icon name="download" /></button>
     {/if}
     {#if unlocked}
-      <button type="button" class="icon-button" aria-label="Credentials" title="Credentials" aria-current={view === "credentials" ? "page" : undefined} onclick={() => navigate("credentials")}><Icon name="key" /></button>
+      <button type="button" class="icon-button" class:intake-key={view === "intake"} aria-label="Credentials" title="Credentials" aria-current={view === "credentials" ? "page" : undefined} onclick={() => navigate("credentials")}><Icon name="key" /></button>
     {/if}
     {#if vault}
       <button class="lock-control" class:unlocked class:locked={vault.initialized === true && !unlocked} disabled={!unlocked || busy} aria-label={unlocked ? "Lock vault" : vault.initialized === false ? "No vault" : "Vault locked"} title={unlocked ? "Lock vault" : undefined} onclick={lockVault}><Icon name={unlocked ? "unlock" : "lock"} />{#if !unlocked}{vault.initialized === false ? "No vault" : "Locked"}{/if}</button>
@@ -411,7 +431,7 @@
     <button type="button" class="icon-button" aria-label="Settings" title="Settings" aria-current={view === "settings" ? "page" : undefined} onclick={() => navigate("settings")}><Icon name="settings" /></button>
   </header>
   <section bind:this={content} class="content" aria-busy={busy}>
-    <div class="content-body" class:intake={view === "intake"} class:grouped={view === "settings"}>
+    <div class="content-body" class:grouped={view === "settings"}>
       {#if view === "settings"}
         <div class="title-row">
           <h1>Settings</h1>
@@ -439,7 +459,7 @@
       {:else if !vault}
         <div class="empty"><p>Connecting to vault</p><button onclick={refreshStatus}>Retry</button></div>
       {:else if view === "settings"}
-        <Settings {vault} {unlocked} {settings} {busy} {navigate} {relaySupported} {signInOwner}
+        <Settings {vault} {unlocked} {settings} {busy} {navigate} {relaySupported} {signInOwner} {viewAccount} {pauseFailed} {touchFailed}
           saving={settingsWritePending} save={(params) => updateSettings("set_settings", params)}
           syncAction={(action) => updateSettings("cloud_sync_" + action)}
           toggleTouch={(on) => on ? navigate("touch_setup") : disableTouchId()} />

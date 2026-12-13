@@ -292,7 +292,7 @@ pub(super) fn set_settings_response(params: &Value) -> Result<Value, Value> {
     if let Some(enabled) = params.get("relay_enabled").and_then(Value::as_bool) {
         require_unlocked_if_initialized()?;
         if !enabled && relay::owner_state()? == "connected" {
-            return Err(error_body("unsupported", "This machine handles approvals"));
+            return Err(error_body("unsupported", "This device handles approvals"));
         }
         let (key, _) = cloud::requester_settings()
             .map_err(|_| error_body("unavailable", "Cannot read pairing"))?

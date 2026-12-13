@@ -185,7 +185,7 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
     clearSecrets();
     if (status?.transfer?.stage !== "prepare") { feedback.message = "Invalid relay status"; return; }
     if (!params.approval_passphrase) { feedback.message = "Enter the approval passphrase"; return; }
-    await send("relay_prepare_transfer", params, "Machine verified");
+    await send("relay_prepare_transfer", params, "Device verified");
   }
 
   async function confirmTransfer() {
