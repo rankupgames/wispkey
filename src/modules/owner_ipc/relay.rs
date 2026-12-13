@@ -103,6 +103,25 @@ struct Completion {
     outcome: Outcome,
     sealed: Option<Vec<u8>>,
     enrollment_project: Option<String>,
+    created_pairing: Option<String>,
+}
+
+impl Completion {
+    // A refused initial grant must not leave local access. Existing pairings
+    // survive a refused renewal. A lost response is not proof of rejection.
+    fn rejected_pairing(&self, error: &RelayError) -> Option<&str> {
+        match error {
+            RelayError::Rejected { status: 409, code }
+                if matches!(
+                    code.as_str(),
+                    "enrollment_unavailable" | "device_key_in_use" | "device_key_revoked"
+                ) =>
+            {
+                self.created_pairing.as_deref()
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -609,18 +628,23 @@ fn decide_pairing(
     }
     let now = now_ms();
     let (outcome, result) = match decision {
-        "allow" => {
-            vault
-                .relay_approve_pairing(intent, intent.project(), now)
-                .map_err(relay_error)?;
-            (Outcome::Released, RelayPairOutcome::Paired)
-        }
+        "allow" => (Outcome::Released, RelayPairOutcome::Paired),
         "deny" => (Outcome::Denied, RelayPairOutcome::Denied),
         _ => return Err(error_body("invalid_input", "decision is not supported")),
     };
-    let sealed = vault
-        .relay_seal_pair_result(intent, result, now)
-        .map_err(relay_error)?;
+    let (sealed, created_pairing) = if let Some(project) = &staged.enrollment_project {
+        vault.relay_decide_enrollment(intent, project, result, now)
+    } else {
+        if result == RelayPairOutcome::Paired {
+            vault
+                .relay_approve_pairing(intent, intent.project(), now)
+                .map_err(relay_error)?;
+        }
+        vault
+            .relay_seal_pair_result(intent, result, now)
+            .map(|sealed| (sealed, None))
+    }
+    .map_err(relay_error)?;
     let sealed = URL_SAFE_NO_PAD
         .decode(sealed)
         .map_err(|_| error_body("unavailable", "relay result is invalid"))?;
@@ -631,6 +655,7 @@ fn decide_pairing(
         outcome,
         sealed: Some(sealed),
         enrollment_project: staged.enrollment_project.clone(),
+        created_pairing,
     };
     stage.pairings.remove(id);
     push_completion(stage, completion);
@@ -729,6 +754,7 @@ pub(super) fn confirm_transfer(params: &Value) -> Result<Value, Value> {
         outcome,
         sealed,
         enrollment_project: None,
+        created_pairing: None,
     });
     let _ = enqueue(Job::Drain);
     error.map_or_else(|| Ok(json!({ "accepted": true })), Err)
@@ -808,6 +834,7 @@ fn sealed_completion(
         outcome,
         sealed: Some(sealed),
         enrollment_project: None,
+        created_pairing: None,
     })
 }
 
@@ -1143,6 +1170,13 @@ async fn drain(
             )
             .await
         {
+            if let Some(id) = completion.rejected_pairing(&error)
+                && Vault::open_with_session()
+                    .and_then(|vault| vault.relay_revoke_pairing(id))
+                    .is_err()
+            {
+                tracing::error!("could not revoke a rejected relay pairing");
+            }
             // Never retry: an unconfirmed write may already be final in Cloud.
             tracing::warn!(code = network_code(error), "relay outcome not confirmed");
         }
@@ -1404,6 +1438,7 @@ fn apply_staging(stage: &mut Stage, request_id: uuid::Uuid, staging: Staging) {
                 outcome: Outcome::Failed,
                 sealed: None,
                 enrollment_project: None,
+                created_pairing: None,
             },
         ),
         Staging::Transfer(staged) if stage.transfer.is_none() => {
@@ -1419,6 +1454,7 @@ fn apply_staging(stage: &mut Stage, request_id: uuid::Uuid, staging: Staging) {
                 outcome: Outcome::Failed,
                 sealed: None,
                 enrollment_project: None,
+                created_pairing: None,
             },
         ),
         Staging::Release(staged) => push_release(stage, *staged),
@@ -1442,6 +1478,7 @@ impl Staged {
             outcome: Outcome::Failed,
             sealed: None,
             enrollment_project: None,
+            created_pairing: None,
         }
     }
 }
@@ -1464,6 +1501,7 @@ fn stage_delivered(
         outcome,
         sealed: None,
         enrollment_project: None,
+        created_pairing: None,
     };
     if generation != binding.generation || request.owner_generation != binding.generation {
         return Staging::Ignore;
