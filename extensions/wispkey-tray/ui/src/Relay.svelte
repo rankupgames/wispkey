@@ -60,7 +60,7 @@
       {#if item.tier === "critical"}
         {@render passphrase(`critical-${item.id}`, "Approval passphrase", "current-password", relay.secrets.critical.get(item.id) ?? "", (value) => relay.secrets.critical.set(item.id, value))}
       {/if}
-      <div class="actions">
+      <div class="actions" class:critical={item.tier === "critical"}>
         <button disabled={busy} onclick={() => relay.decide(item, "deny")}>Deny</button>
         {#if item.tier === "critical"}
           <button disabled={busy} onclick={() => relay.decide(item, "allow")}>Allow once</button>
@@ -101,4 +101,5 @@
   .unavailable-row .grow { display: flex; flex-direction: column; gap: 2px; }
   .unavailable-row strong { font-size: 13px; line-height: 18px; font-weight: 400; }
   .actions { flex-wrap: wrap; }
+  .actions.critical button { padding-inline: 8px; }
 </style>

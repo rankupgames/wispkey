@@ -1139,9 +1139,15 @@ test("the last action of each long view stays reachable by keyboard below the fi
     await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, ...relayRequests } });
     await page.getByRole("button", { name: /owner approvals/ }).click();
     const decisions = page.getByRole("region", { name: "Critical request" }).locator(".actions button");
+    await expect(decisions).toHaveCount(3);
     await expect(decisions.first()).toBeVisible();
-    const boxes = await decisions.evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().y));
-    expect(new Set(boxes).size).toBe(1);
+    const boxes = await decisions.evaluateAll((nodes) => nodes.map((node) => {
+      const { x, y, right } = node.getBoundingClientRect();
+      const row = node.parentElement.getBoundingClientRect();
+      return { y, fits: x >= row.left && right <= row.right && node.scrollWidth <= node.clientWidth };
+    }));
+    expect(new Set(boxes.map(({ y }) => y)).size).toBe(1);
+    expect(boxes.every(({ fits }) => fits)).toBe(true);
     await reachLast(page.getByRole("button", { name: "Back", exact: true }).last());
   }
 });
