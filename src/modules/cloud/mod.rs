@@ -23,6 +23,7 @@ mod requester;
 mod sync;
 #[cfg(feature = "experimental-sync")]
 pub mod watch;
+pub(crate) use oauth::ConfigLock;
 pub(crate) use oauth::refresh::{refresh_owner_relay_session, reseal_owner_relay_refresh};
 pub use oauth::relay::{RelayStatus, relay_status};
 pub(crate) use oauth::relay::{relay_diagnostics, relay_status_with_expiry};
@@ -34,7 +35,7 @@ pub(crate) use requester::{
 pub use requester::{RequesterIdentity, ensure_relay_requester, relay_requester_identity};
 pub(crate) use requester::{
     clear_enrollment, create_enrollment_invite, enroll_requester, enrollment_summary,
-    revoke_enrollment,
+    requester_settings, revoke_enrollment,
 };
 pub use sync::{PartitionState, SyncMode, recover_partition};
 

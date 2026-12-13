@@ -249,7 +249,7 @@ fn main() {
                     let _ = tray.set_tooltip(Some(text));
                 }
                 bridge.respond(
-                    popout.as_ref().filter(|dialog| dialog.id() == window_id),
+                    popout.as_mut().filter(|dialog| dialog.id() == window_id),
                     &id,
                     response,
                     copy_token,

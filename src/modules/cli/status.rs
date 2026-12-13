@@ -108,7 +108,9 @@ pub async fn handle_status() {
             }
             println!(
                 "Protector:   {}",
-                if protector.available {
+                if protector.available && protector.timeout_minutes.is_none() {
+                    "os (saved, expiry not checked)"
+                } else if protector.available {
                     protector
                         .backend
                         .map(|backend| backend.label())

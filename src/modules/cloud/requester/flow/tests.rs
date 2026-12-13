@@ -504,6 +504,11 @@ async fn stable_requester_receives_verified_owner_callback() {
             .iter()
             .all(|call| call.method == "GET" && call.path == "/v1")
     );
+    assert!(
+        calls.iter().all(|call| call.header("user-agent")
+            == Some(concat!("WispKey/", env!("CARGO_PKG_VERSION")))),
+        "each request sends only the product name and version"
+    );
 }
 
 #[tokio::test]
@@ -748,4 +753,62 @@ async fn references_require_live_confirmation_after_restart_and_revocation() {
         first.poll(&revoked).await.unwrap(),
         RequesterPoll::Waiting
     ));
+}
+
+#[tokio::test]
+async fn pause_blocks_new_requests_without_losing_pending_or_repaired_requests() {
+    use crate::core::desktop::DesktopPreferences;
+    if !isolated("pause_blocks_new_requests_without_losing_pending_or_repaired_requests") {
+        return;
+    }
+    let keys = RequesterKeys::generate().unwrap();
+    let owner = owner(
+        keys.signing_public_key_bytes().unwrap(),
+        key(&keys.reply_public_key().unwrap()),
+    );
+    let client = flow(
+        FakeCloud::new(Some(owner.clone())),
+        signer(RequesterKeys::generate().unwrap()),
+    );
+    let receipt = client.submit(&relay_request(), LIFETIME).await.unwrap();
+    let requester = client.signer.public_key();
+    assert_eq!(
+        client.owner_presence(requester).await.unwrap(),
+        OwnerPresence::Unlocked
+    );
+    assert_eq!(
+        client.owner_presence([0; 32]).await.unwrap_err(),
+        RequesterError::BindingChanged
+    );
+    let mut prefs = DesktopPreferences {
+        start_at_login: true,
+        paused_requester: Some(client.signer.public_key()),
+    };
+    prefs.save().unwrap();
+    assert_eq!(
+        client.owner_presence(requester).await.unwrap_err(),
+        RequesterError::Paused
+    );
+    assert_eq!(
+        client.submit(&relay_request(), LIFETIME).await.unwrap_err(),
+        RequesterError::Paused
+    );
+    assert_eq!(client.transport.create_attempts.load(Ordering::Relaxed), 1);
+    client.cancel(&receipt).await.unwrap();
+    let replacement = flow(
+        FakeCloud::new(Some(owner)),
+        signer(RequesterKeys::generate().unwrap()),
+    );
+    replacement
+        .submit(&relay_request(), LIFETIME)
+        .await
+        .unwrap();
+    prefs.paused_requester = None;
+    prefs.save().unwrap();
+    client.submit(&relay_request(), LIFETIME).await.unwrap();
+    crate::secure_files::write_private(&Vault::vault_dir().join("tray.json"), b"{").unwrap();
+    assert_eq!(
+        client.submit(&relay_request(), LIFETIME).await.unwrap_err(),
+        RequesterError::PreferencesUnavailable
+    );
 }

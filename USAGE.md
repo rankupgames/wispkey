@@ -35,13 +35,17 @@ Bind a Git repository with `wispkey env bind --project P --environment developme
 
 Use an identity-required listener and enroll each worker with the credentials it needs. Protect enrollment output as a secret. For cross-machine TCP, use authenticated encrypted transport. Bootstrap enrollment can limit scope, lifetime, and use count. Rotate instance secrets with a bounded rollout window. [Multi-instance deployment](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/multi-instance-deployment.md)
 
-One-use operations require an owner-reviewed catalog, a finite session, and a fresh grant for the exact request. The supported operation kinds in source cover a fixed SSH helper, a Kubernetes Secret adapter, and a scoped PostgreSQL password change. Check the destination before approval and reconcile an uncertain post-dispatch outcome before retrying. [Runtime and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-runtime.md) · [Catalog preflight](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-preflight.md) · [PostgreSQL issuer](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/postgres-issuer.md)
+One-use operations require an owner-reviewed catalog, a finite session, and a fresh grant for the exact request. The supported operation kinds in source cover a fixed SSH helper, a fixed SSH helper with a credential set, a Kubernetes Secret adapter, and a scoped PostgreSQL password change. Check the destination before approval and reconcile an uncertain post-dispatch outcome before retrying. [Runtime and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-runtime.md) · [Catalog preflight](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-preflight.md) · [PostgreSQL issuer](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/postgres-issuer.md)
 
 Webhook verification uses a noncritical credential in the owner vault. The calling receiver owns delivery deduplication. [Webhook verification](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/webhook-verification.md)
 
 ## Desktop and browser handoff
 
 Start owner IPC with `wispkey tray`. Use the native tray for credential entry, local imports, and approval prompts. The CLI remains the vault owner. Password unlock in the tray opens a 24-hour session. Locking the vault ends the session. [Tray setup and diagnostics](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/tray.md)
+
+On a Mac with Touch ID, select **Enable Touch ID** on the locked tray, enter the vault master password there and scan your finger. Next time, select **Unlock with Touch ID**. Cancelling leaves the vault locked. Use the master password if Touch ID is unavailable. To enroll again after a fingerprint change, unlock with the password, turn **Settings → Vault → Touch ID** off and set it up again. This unlocks the local vault only. Use **Settings → Cloud Sync** to check your sign-in, sign in or sign out. Signing in opens your browser. Sync runs when you start it. Your Cloud Relay session is separate.
+
+On a paired requester, turn off **Settings → Relay → Send requests to main Mac** to pause new requests. Existing requests can still be reviewed. Turn it back on to resume with the same pairing. This switch is disabled on the main Mac. Open **Owner approvals** there to review requests.
 
 Use `wispkey login generate` for a new login, or owner-only `login add-existing` and `login update-existing` for an account with a known password. Encrypted signup profiles supply reusable identity details when generating credentials. [Store an existing login](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/existing-website-login.md) · [Signup profiles](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/signup-profiles.md)
 
@@ -68,12 +72,47 @@ If the tool returns `relay_owner_locked`, unlock the vault in the owner tray. If
 
 `wispkey_relay_http_request` sends an HTTPS `GET` or `HEAD` and returns a request ID, outcome, and HTTP status. The owner checks the active pairing, credential revision, destination, and required approval each time. To read a native Jenkins console, use an approved owner-side route unless a scoped response-body capability is available. An HTTP 200 from the relay confirms the status only. [Requester setup](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-login.md#remote-requester)
 
-For an interactive requester, run `wispkey cloud relay login --requester`, then `wispkey cloud relay pair --project PROJECT --label DEVICE`. Cloud can hold a new pairing for up to five minutes while the owner is offline or locked. A running owner tray with a valid Cloud Relay session prompts for unlock. Open **Settings → Cloud Relay** to connect, then compare the pairing code and approve.
+For an interactive requester, run `wispkey cloud relay login --requester`, then `wispkey cloud relay pair --project PROJECT --label DEVICE`. Cloud can hold a new pairing for up to five minutes while the owner is offline or locked. A running owner tray with a valid Cloud Relay session prompts for unlock. Open **Settings → Relay → Owner approvals** to connect, then compare the pairing code and approve.
 
 Sign-in renewal uses a token encrypted with the owner's vault key. Older sign-ins may need one browser login to acquire that token.
 
 For a headless requester, use `wispkey cloud relay invite --project PROJECT --output INVITE` on the signed-in, unlocked owner. Deliver the private invite file through your trusted provisioning channel to the requester. The requester runs `wispkey cloud relay enroll --invite-file INVITE --label DEVICE`. Compare the code printed by the requester with the code in the owner tray, then approve there. The requester keeps its own private key and can start the relay proxy without a browser. An invite lasts ten minutes and admits one pairing. An approved device grant lasts seven days. Use `wispkey cloud relay revoke-enrollment --invite-file INVITE` on the owner to revoke it. The requester can clear its saved enrollment with `wispkey cloud relay logout`.
 
 For a named SSH helper operation, run `wispkey serve --relay` on the requester. The relay MCP tool `wispkey_relay_operation_request` uses that loopback proxy and returns only the request ID and outcome. The owner adds an `ssh-helper` entry to the private version 2 operation catalog with `requester_principal = "relay:<requester signing public key>"`. The catalog binds the operation ID, project ID, noncritical API-key ID and pinned SSH helper. Approve each request once in the owner tray. Only the fixed destination process receives the credential on stdin.
+
+Use an `ssh-credential-set` entry when one fixed process needs two bearer tokens and one basic login. Only a relay requester can use this kind. The first binding must be the operation's `credential_id`, and the requester names that credential. One tray approval covers the complete set and names each credential. WispKey checks every credential again at release and sends all three or none. Credentials must be noncritical and have no auth registry entry. As with `ssh-helper`, credential host limits do not apply to the SSH destination.
+
+```toml
+[operation.credential_set]
+helper_config_sha256 = "<sha256sum of the installed helper.toml>"
+[[operation.credential_set.binding]]
+name = "build-login"
+type = "basic_auth"
+credential_id = "<credential ID>"
+# Add two more bindings with type = "bearer_token".
+```
+
+The destination `helper.toml` uses version 2. It fixes the program, its arguments, its stdin and one environment variable for each credential:
+
+```toml
+version = 2
+program = "/usr/local/libexec/dispatch"
+args = ["dispatch"]
+
+[credential_set]
+operation = "<operation ID>"
+stdin_file = "/etc/wispkey/request.json"
+pinned_file = [
+  { path = "/usr/local/libexec/dispatch", sha256 = "<sha256>" },
+  { path = "/etc/wispkey/request.json", sha256 = "<sha256>" },
+]
+binding = [
+  { name = "build-login", type = "basic_auth", env = "BUILD_AUTH" },
+  { name = "read-token", type = "bearer_token", env = "READ_TOKEN" },
+  { name = "source-token", type = "bearer_token", env = "SOURCE_TOKEN" },
+]
+```
+
+Keep the bindings in the same order in both files. Pin the program, the stdin file and each absolute path in `args`. The same owner and permission rules apply to every pinned file as to `program`. The owner releases nothing until the helper proves the pinned configuration digest, and the helper stops if a pinned file changed. After an approved change to `helper.toml`, update `helper_config_sha256`. Pins do not cover other files that the program loads, so also pin a script's local modules. The child starts with only these variables, in `/` on Unix. Other processes of the same account or an administrator can read a process environment on the destination. Update the helper before you add this kind. An older helper or owner refuses it.
 
 On Windows, install the helper, fixed consumer, `helper.toml` and an empty `attempts.db` in the same private directory. Configure the existing SSH identity to force the helper. Use a drive-qualified path with forward slashes for `program` and `helper_path`. The helper keeps its child processes running only when startup succeeds.

@@ -24,6 +24,7 @@ pub(crate) mod audit;
 pub mod auth;
 pub(crate) mod cloud_sync;
 mod crypto;
+pub(crate) mod desktop;
 pub(crate) use crypto::CloudRelaySealKey;
 mod existing_login;
 mod instances;
@@ -52,6 +53,8 @@ pub mod signup;
 mod templates;
 #[cfg(test)]
 mod tests;
+#[cfg(target_os = "macos")]
+pub(crate) mod touch_id;
 pub(crate) mod webhook;
 pub(crate) mod webhook_signing;
 

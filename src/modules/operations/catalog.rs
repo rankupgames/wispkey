@@ -1,6 +1,7 @@
 //! Strict, secret-free configuration preflight for the first cross-node operation slice.
 //! Parsing does not authenticate a requester or contact a destination.
 
+use super::credential_set::{BindingType, valid_bindings, valid_sha256};
 use crate::core::relay::valid_operation_id as valid_slug;
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -40,6 +41,7 @@ pub struct Operation {
 #[derive(Clone, Serialize)]
 pub enum OperationKind {
     SshHelper(SshTarget),
+    SshCredentialSet(SshCredentialSet),
     KubernetesSecret(super::environment::KubernetesTarget),
     PostgresPassword(super::postgres::PostgresTarget),
 }
@@ -53,6 +55,23 @@ pub struct SshTarget {
     pub host_key_sha256: String,
     pub helper_path: String,
     pub identity_file: String,
+}
+
+/// One pinned helper that receives every listed credential or none of them.
+#[derive(Clone, Serialize)]
+pub struct SshCredentialSet {
+    pub ssh: SshTarget,
+    pub helper_config_sha256: String,
+    pub bindings: Vec<CredentialBinding>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialBinding {
+    pub name: String,
+    pub credential_id: String,
+    #[serde(rename = "type")]
+    pub binding_type: BindingType,
 }
 
 #[derive(Deserialize)]
@@ -78,8 +97,16 @@ struct RawOperation {
     connect_timeout_seconds: u32,
     max_concurrency: u32,
     ssh: Option<RawSshTarget>,
+    credential_set: Option<RawCredentialSet>,
     kubernetes: Option<super::environment::KubernetesTarget>,
     postgres: Option<super::postgres::PostgresTarget>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCredentialSet {
+    helper_config_sha256: String,
+    binding: Vec<CredentialBinding>,
 }
 
 #[derive(Deserialize)]
@@ -122,7 +149,7 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
             && !(parsed.version == 2
                 && matches!(
                     operation.kind.as_str(),
-                    "kubernetes-secret" | "postgres-password"
+                    "kubernetes-secret" | "postgres-password" | "ssh-credential-set"
                 ))
         {
             return Err("unsupported operation kind");
@@ -133,15 +160,17 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
         if !canonical_uuid(&operation.credential_id) {
             return Err("invalid credential id");
         }
-        let instance_principal = operation
-            .requester_principal
-            .strip_prefix("instance:")
-            .is_some_and(canonical_uuid);
-        let relay_principal = operation.kind == "ssh-helper"
+        let instance_principal = operation.kind != "ssh-credential-set"
             && operation
                 .requester_principal
-                .strip_prefix("relay:")
-                .is_some_and(valid_relay_key);
+                .strip_prefix("instance:")
+                .is_some_and(canonical_uuid);
+        let relay_principal =
+            matches!(operation.kind.as_str(), "ssh-helper" | "ssh-credential-set")
+                && operation
+                    .requester_principal
+                    .strip_prefix("relay:")
+                    .is_some_and(valid_relay_key);
         if (parsed.version == 1 && !valid_principal(&operation.requester_principal))
             || (parsed.version == 2 && !instance_principal && !relay_principal)
         {
@@ -169,13 +198,21 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
         let kind = match (
             operation.kind.as_str(),
             operation.ssh,
+            operation.credential_set,
             operation.kubernetes,
             operation.postgres,
         ) {
-            ("ssh-helper", Some(ssh), None, None) => {
+            ("ssh-helper", Some(ssh), None, None, None) => {
                 OperationKind::SshHelper(parse_ssh_target(ssh)?)
             }
-            ("kubernetes-secret", None, Some(target), None) if parsed.version == 2 => {
+            ("ssh-credential-set", Some(ssh), Some(set), None, None) if parsed.version == 2 => {
+                OperationKind::SshCredentialSet(parse_credential_set(
+                    ssh,
+                    set,
+                    &operation.credential_id,
+                )?)
+            }
+            ("kubernetes-secret", None, None, Some(target), None) if parsed.version == 2 => {
                 target.validate()?;
                 if target.environment_id != operation.environment_id
                     || target.provider_credential_id == operation.credential_id
@@ -184,7 +221,7 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
                 }
                 OperationKind::KubernetesSecret(target)
             }
-            ("postgres-password", None, None, Some(target)) if parsed.version == 2 => {
+            ("postgres-password", None, None, None, Some(target)) if parsed.version == 2 => {
                 target.validate()?;
                 if target.environment_id != operation.environment_id
                     || target.provider_credential_id == operation.credential_id
@@ -214,6 +251,32 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
     Ok(Catalog {
         version: parsed.version,
         operations,
+    })
+}
+
+fn parse_credential_set(
+    ssh: RawSshTarget,
+    set: RawCredentialSet,
+    primary_credential_id: &str,
+) -> Result<SshCredentialSet, &'static str> {
+    if !valid_sha256(&set.helper_config_sha256) {
+        return Err("invalid helper configuration digest");
+    }
+    let mut credential_ids = HashSet::new();
+    if !valid_bindings(
+        set.binding
+            .iter()
+            .map(|binding| (binding.name.as_str(), binding.binding_type)),
+    ) || !set.binding.iter().all(|binding| {
+        canonical_uuid(&binding.credential_id) && credential_ids.insert(&binding.credential_id)
+    }) || set.binding[0].credential_id != primary_credential_id
+    {
+        return Err("invalid credential bindings");
+    }
+    Ok(SshCredentialSet {
+        ssh: parse_ssh_target(ssh)?,
+        helper_config_sha256: set.helper_config_sha256,
+        bindings: set.binding,
     })
 }
 
@@ -433,6 +496,71 @@ identity_file = "/home/runner/.ssh/restricted_key"
                 parse_catalog(&raw.replace("instance:5af05c13-1c0a-4394-a7a3-7f457ff74a40", bad))
                     .is_err()
             );
+        }
+    }
+
+    fn valid_credential_set() -> String {
+        let raw = valid()
+            .replace("version = 1", "version = 2")
+            .replace("\"ssh-helper\"", "\"ssh-credential-set\"")
+            .replace(
+                "unix-uid:1000",
+                &format!("relay:{}", URL_SAFE_NO_PAD.encode([0x5au8; 32])),
+            );
+        let mut set = format!(
+            "{raw}[operation.credential_set]\nhelper_config_sha256 = \"{}\"\n",
+            "5a".repeat(32)
+        );
+        for (index, (name, binding_type)) in [
+            ("build-login", "basic_auth"),
+            ("read-token", "bearer_token"),
+            ("source-token", "bearer_token"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            set.push_str(&format!(
+                "[[operation.credential_set.binding]]\nname = \"{name}\"\ntype = \"{binding_type}\"\ncredential_id = \"00000000-0000-4000-8000-00000000000{}\"\n",
+                index + 1
+            ));
+        }
+        set
+    }
+
+    #[test]
+    fn credential_set_requires_three_distinct_typed_bindings_for_a_relay_device() {
+        let valid = valid_credential_set();
+        let catalog = parse_catalog(&valid).unwrap();
+        let OperationKind::SshCredentialSet(set) = &catalog.operations[0].kind else {
+            panic!("expected a credential set");
+        };
+        assert_eq!(set.bindings.len(), 3);
+        let relay = format!("relay:{}", URL_SAFE_NO_PAD.encode([0x5au8; 32]));
+        let (two_bindings, _) = valid
+            .rsplit_once("[[operation.credential_set.binding]]")
+            .unwrap();
+        let (no_set, _) = valid.split_once("[operation.credential_set]").unwrap();
+        for bad in [
+            replace(&valid, "version = 2", "version = 1"),
+            replace(
+                &valid,
+                &relay,
+                "instance:5af05c13-1c0a-4394-a7a3-7f457ff74a40",
+            ),
+            replace(&valid, "\"ssh-credential-set\"", "\"ssh-helper\""),
+            replace(&valid, "\"bearer_token\"", "\"basic_auth\""),
+            replace(&valid, "\"basic_auth\"", "\"bearer_token\""),
+            replace(&valid, "\"bearer_token\"", "\"api_key\""),
+            replace(&valid, "\"read-token\"", "\"source-token\""),
+            replace(&valid, "000000000003", "000000000002"),
+            replace(&valid, "000000000001", "000000000004"),
+            replace(&valid, &"5a".repeat(32), "5a"),
+            replace(&valid, &"5a".repeat(32), &"5A".repeat(32)),
+            replace(&valid, "name = \"read", "command = \"sh\"\nname = \"read"),
+            two_bindings.to_string(),
+            no_set.to_string(),
+        ] {
+            assert!(parse_catalog(&bad).is_err(), "accepted:\n{bad}");
         }
     }
 
