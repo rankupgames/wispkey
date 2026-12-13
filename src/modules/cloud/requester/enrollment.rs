@@ -10,7 +10,9 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::flow::PairCheckpoint;
-use super::{RequesterFlow, RequesterOutcome, RequesterSigner, store_error};
+use super::{
+    RequesterError, RequesterFlow, RequesterOutcome, RequesterReceipt, RequesterSigner, store_error,
+};
 use crate::cloud::CloudResult;
 use crate::cloud::oauth::ConfigLock;
 use crate::cloud::oauth::relay::relay_api_url;
@@ -300,12 +302,8 @@ pub(crate) async fn enroll_requester(
         .map_err(|error| store_error(&error.to_string()))?;
     let mut pending = PendingEnrollment { device, attempt };
     persist(&pending_path(), &pending)?;
-    let receipt = flow
-        .submit_enrollment(receipt, &pending.attempt)
-        .await
-        .map_err(|error| store_error(&error.to_string()))?;
-    pending.attempt.server_id = receipt.server_id().map(|id| id.to_string());
-    persist(&pending_path(), &pending)?;
+    let submission = flow.submit_enrollment(receipt, &pending.attempt).await;
+    let receipt = record_submission(&mut pending, submission)?;
     if let Some(code) = receipt.comparison_code() {
         eprintln!("Match device code {code} and approve enrollment in the owner tray.");
     }
@@ -316,6 +314,28 @@ pub(crate) async fn enroll_requester(
     finish_enrollment(&mut pending, result.outcome())
 }
 
+fn record_submission(
+    pending: &mut PendingEnrollment,
+    submission: Result<RequesterReceipt, RequesterError>,
+) -> CloudResult<RequesterReceipt> {
+    // Cloud checks for an exact replay before reporting the device limit. A
+    // limit refusal therefore leaves the invite unused. Uncertain writes must
+    // retain the original sealed request for reconciliation.
+    if matches!(submission, Err(RequesterError::MachineLimitReached)) {
+        retire_attempt(pending)?;
+    }
+    let receipt = submission.map_err(|error| store_error(&error.to_string()))?;
+    pending.attempt.server_id = receipt.server_id().map(|id| id.to_string());
+    persist(&pending_path(), pending)?;
+    Ok(receipt)
+}
+
+fn retire_attempt(pending: &mut PendingEnrollment) -> CloudResult<()> {
+    // Keep the device key for the next attempt, including a first enrollment.
+    pending.attempt.expires_at_ms = 0;
+    persist(&pending_path(), pending)
+}
+
 fn finish_enrollment(
     pending: &mut PendingEnrollment,
     outcome: RequesterOutcome,
@@ -323,10 +343,7 @@ fn finish_enrollment(
     match outcome {
         RequesterOutcome::Released => persist(&saved_path(), &pending.device)?,
         RequesterOutcome::Expired => {
-            // Only a verified expiry retires the sealed attempt. Keep its key for
-            // a fresh invite, even if the local clock trails the Cloud clock.
-            pending.attempt.expires_at_ms = 0;
-            persist(&pending_path(), pending)?;
+            retire_attempt(pending)?;
             return Err(store_error(
                 "Pairing expired. Request a new invite and enroll with --renew.",
             ));
@@ -370,6 +387,11 @@ fn enrollment_attempt(
         }
         if pending.device.invite == invite {
             if pending.attempt.expires_at_ms == 0 {
+                // A refused create has no request ID. Unlike an expired
+                // submission, it has not consumed the invite.
+                if pending.attempt.server_id.is_none() && invite.expires_at_ms > now {
+                    return Ok((pending.device, None));
+                }
                 return Err(store_error("relay_enrollment_invite_expired"));
             }
             return Ok((pending.device, Some(pending.attempt)));
@@ -529,14 +551,32 @@ mod tests {
         assert!(load_enrollment().unwrap().is_none());
         assert!(pending_device_code().unwrap().is_none());
         let mut confirmed = load_pending().unwrap().unwrap();
+        let mut fresh = invite.clone();
+        fresh.id = Uuid::new_v4().to_string();
+        let original = std::fs::read(pending_path()).unwrap();
+        let uncertain = RequesterError::Transport(crate::cloud::relay::RelayError::Unconfirmed);
+        assert!(record_submission(&mut confirmed, Err(uncertain)).is_err());
+        assert!(std::fs::read(pending_path()).unwrap() == original);
+        assert!(attempt_for(fresh.clone(), true).is_err());
+
+        let mut refused = load_pending().unwrap().unwrap();
+        let limit = Err(RequesterError::MachineLimitReached);
+        let error = record_submission(&mut refused, limit).err().unwrap();
+        assert!(error.to_string().contains("5 devices"));
+        let (same, attempt) = attempt_for(invite.clone(), false).unwrap();
+        assert!(attempt.is_none());
+        assert_eq!(same.signer().unwrap().public_key(), key);
+        let (replacement, attempt) = attempt_for(fresh.clone(), true).unwrap();
+        assert!(attempt.is_none());
+        assert_eq!(replacement.signer().unwrap().public_key(), key);
+        assert!(load_saved().unwrap().is_none());
+
         confirmed.attempt.server_id = Some(Uuid::new_v4().to_string());
         persist(&pending_path(), &confirmed).unwrap();
         assert_eq!(
             pending_device_code().unwrap().as_deref(),
             Some("ABCD2345EFGH6789")
         );
-        let mut fresh = invite.clone();
-        fresh.id = Uuid::new_v4().to_string();
         assert!(attempt_for(fresh.clone(), false).is_err());
         assert!(attempt_for(fresh.clone(), true).is_err());
         drop(guard);
@@ -588,6 +628,15 @@ mod tests {
         assert!(attempt.is_none());
         assert_eq!(renewal.signer().unwrap().public_key(), key);
         confirmed.device.invite = fresh.clone();
+        refused.device.invite = fresh.clone();
+        refused.attempt.expires_at_ms = now_ms() + 60_000;
+        persist(&pending_path(), &refused).unwrap();
+        assert!(record_submission(&mut refused, Err(RequesterError::MachineLimitReached)).is_err());
+        assert_eq!(load_saved().unwrap().unwrap().invite.id, retry.invite.id);
+        assert_eq!(load_enrollment().unwrap().unwrap().1.public_key(), key);
+        let mut next = fresh.clone();
+        next.id = Uuid::new_v4().to_string();
+        assert!(attempt_for(next, true).is_ok());
         persist(&pending_path(), &confirmed).unwrap();
         let failed = finish_enrollment(&mut confirmed, RequesterOutcome::OutcomeUnknown);
         assert!(failed.is_err());
