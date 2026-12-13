@@ -114,12 +114,50 @@ impl Completion {
             RelayError::Rejected { status: 409, code }
                 if matches!(
                     code.as_str(),
-                    "enrollment_unavailable" | "device_key_in_use" | "device_key_revoked"
+                    "enrollment_unavailable"
+                        | "device_key_in_use"
+                        | "device_key_revoked"
+                        | "machine_limit_reached"
+                        | "request_not_completable"
                 ) =>
             {
                 self.created_pairing.as_deref()
             }
             _ => None,
+        }
+    }
+
+    fn handle_rejection(&self, epoch: u64, error: &RelayError) {
+        if let Some(id) = self.rejected_pairing(error)
+            && Vault::open_with_session()
+                .and_then(|vault| vault.relay_revoke_pairing(id))
+                .is_err()
+        {
+            tracing::error!("could not revoke a rejected relay pairing");
+        }
+        // A refused renewal still needs a notice, even though its original grant survives.
+        if self.enrollment_project.is_none() || self.outcome != Outcome::Released {
+            return;
+        }
+        let RelayError::Rejected { status: 409, code } = error else {
+            return;
+        };
+        let reason = match code.as_str() {
+            "machine_limit_reached" => "machine_limit_reached",
+            "request_not_completable" => "request_not_completable",
+            _ => return,
+        };
+        if let Ok(mut stage) = stage()
+            && stage.epoch == epoch
+            && stage.unavailable.len() < MAX_STAGED
+        {
+            stage.unavailable.insert(
+                self.request_id.to_string(),
+                Unavailable {
+                    credential: "Device pairing".into(),
+                    reason,
+                },
+            );
         }
     }
 }
@@ -1170,13 +1208,7 @@ async fn drain(
             )
             .await
         {
-            if let Some(id) = completion.rejected_pairing(&error)
-                && Vault::open_with_session()
-                    .and_then(|vault| vault.relay_revoke_pairing(id))
-                    .is_err()
-            {
-                tracing::error!("could not revoke a rejected relay pairing");
-            }
+            completion.handle_rejection(epoch, &error);
             // Never retry: an unconfirmed write may already be final in Cloud.
             tracing::warn!(code = network_code(error), "relay outcome not confirmed");
         }

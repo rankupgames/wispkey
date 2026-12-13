@@ -765,6 +765,7 @@ test("the owner can approve a headless device for the displayed project", async 
   await device.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.poll(async () => (await operations(page, "relay_decide_approval")).map(call => call.params))
     .toEqual([{ id: enrollment.id, decision: "allow" }]);
+  await expect(page.getByRole("status")).toHaveText("Pairing approval submitted");
 });
 
 test("an offline owner can open Cloud Relay and unlock before accessing approvals", async ({ page }) => {
@@ -927,6 +928,18 @@ test("approval decisions send exact request IDs and clear the critical passphras
     { id: "synthetic-critical-request", decision: "allow_24h", approval_passphrase: "synthetic-passphrase" },
     { id: "synthetic-critical-request", decision: "deny" },
   ]);
+});
+
+test("Cloud pairing refusals explain the device limit and closed requests", async ({ page }) => {
+  const unavailable = [
+    { id: "limit", credential: "Device pairing", reason: "machine_limit_reached" },
+    { id: "closed", credential: "Device pairing", reason: "request_not_completable" },
+  ];
+  await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, unavailable } });
+  await openApprovals(page);
+  const list = page.getByRole("region", { name: "Unavailable requests" });
+  await expect(list.getByText(/5 devices/)).toBeVisible();
+  await expect(list.getByText("This pairing request is closed.")).toBeVisible();
 });
 
 test("removing unavailable request metadata never removes a credential", async ({ page }) => {

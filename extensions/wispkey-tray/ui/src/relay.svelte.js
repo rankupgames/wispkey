@@ -3,7 +3,12 @@ import { SvelteMap } from "svelte/reactivity";
 // Relay approvals are public metadata. Passphrases stay in this controller only
 // until their request is sent, and every reply is checked against the epoch.
 const tiers = new Map([["device", ["deny", "allow"]], ["critical", ["deny", "allow_24h", "allow"]], ["operation", ["deny", "allow"]]]);
-const reasons = ["expired", "unknown_credential"];
+const reasons = new Map([
+  ["expired", "Expired"],
+  ["unknown_credential", "Unknown credential"],
+  ["machine_limit_reached", "This account already has 5 devices. Remove a paired device in WispKey Cloud before adding another."],
+  ["request_not_completable", "This pairing request is closed."],
+]);
 const signInNotice = "Waiting for Cloud sign-in.";
 const text = (value) => typeof value === "string" && value.length > 0;
 const fields = (value, names) => value && typeof value === "object" && names.every((name) => text(value[name]));
@@ -37,7 +42,7 @@ function projectApproval(item) {
 }
 
 function projectUnavailable(item) {
-  return fields(item, ["id", "credential"]) && reasons.includes(item.reason) ? { id: item.id, credential: item.credential, reason: item.reason } : null;
+  return fields(item, ["id", "credential"]) && reasons.has(item.reason) ? { id: item.id, credential: item.credential, reason: reasons.get(item.reason) } : null;
 }
 
 function stageFor(status) {
@@ -171,7 +176,8 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
       if (!passphrase) { feedback.message = "Enter the approval passphrase"; return; }
       params.approval_passphrase = passphrase;
     }
-    await send("relay_decide_approval", params, decision === "deny" ? "Request denied" : "Request allowed");
+    const notice = decision === "deny" ? "Request denied" : item.headless ? "Pairing approval submitted" : "Request allowed";
+    await send("relay_decide_approval", params, notice);
   }
 
   async function removeUnavailable(item) {

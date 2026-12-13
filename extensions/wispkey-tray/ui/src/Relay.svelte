@@ -77,7 +77,7 @@
       <ul class="unavailable-list">
         {#each relay.unavailable as item (item.id)}
           <li class="unavailable-row">
-            <span class="grow"><strong>{item.credential}</strong><span class="warning-text">{item.reason === "expired" ? "Expired" : "Unknown credential"}</span></span>
+            <span class="grow"><strong>{item.credential}</strong><span class="warning-text">{item.reason}</span></span>
             <button aria-label={`Remove metadata for ${item.credential}`} disabled={busy} onclick={() => relay.removeUnavailable(item)}>Remove</button>
           </li>
         {/each}
