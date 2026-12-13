@@ -146,13 +146,13 @@ test("the fitted tray keeps its frame across navigation", async ({ page }) => {
   });
   await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
   await expect.poll(aligned).toEqual([0, 0]);
-  await expect.poll(() => page.viewportSize().height).toBe(528);
-  expect((await page.locator(".dropzone").boundingBox()).height).toBe(452);
+  await expect.poll(() => page.viewportSize().height).toBe(370);
+  expect(await page.locator(".dropzone").boundingBox()).toMatchObject({ width: 424, height: 294 });
   const intakeHeight = page.viewportSize().height;
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
-  await expect.poll(aligned).toEqual([0, 0]);
-  expect(page.viewportSize().height).toBe(528);
+  await expect.poll(async () => (await aligned())[0]).toBe(0);
+  expect(page.viewportSize().height).toBe(370);
   await page.getByRole("button", { name: "Intake", exact: true }).click();
   await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
   await expect.poll(() => page.viewportSize().height).toBe(intakeHeight);
@@ -765,6 +765,7 @@ test("the owner can approve a headless device for the displayed project", async 
   await device.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.poll(async () => (await operations(page, "relay_decide_approval")).map(call => call.params))
     .toEqual([{ id: enrollment.id, decision: "allow" }]);
+  await expect(page.getByRole("status")).toHaveText("Pairing approval submitted");
 });
 
 test("an offline owner can open Cloud Relay and unlock before accessing approvals", async ({ page }) => {
@@ -929,6 +930,18 @@ test("approval decisions send exact request IDs and clear the critical passphras
   ]);
 });
 
+test("Cloud pairing refusals explain the device limit and closed requests", async ({ page }) => {
+  const unavailable = [
+    { id: "limit", credential: "Device pairing", reason: "machine_limit_reached" },
+    { id: "closed", credential: "Device pairing", reason: "request_not_completable" },
+  ];
+  await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, unavailable } });
+  await openApprovals(page);
+  const list = page.getByRole("region", { name: "Unavailable requests" });
+  await expect(list.getByText(/5 devices/)).toBeVisible();
+  await expect(list.getByText("This pairing request is closed.")).toBeVisible();
+});
+
 test("removing unavailable request metadata never removes a credential", async ({ page }) => {
   await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, ...relayRequests } });
   await openApprovals(page);
@@ -944,14 +957,14 @@ test("ownership transfer prepares with a passphrase and confirms by exact ID", a
   await fixture(page, "settings", { status: relayCapable, settings: { relay: { role: "owner", state: "replacement" } }, relay: { status: { ...relayReady, transfer: { id: "synthetic-transfer", stage: "prepare", device: "synthetic-desktop", code: "SYN-0002" } } } });
   await expect(page.getByText("Ownership transfer is pending.")).toBeVisible();
   await openApprovals(page);
-  await expect(page.getByRole("heading", { name: "Prepare this machine to become owner" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Prepare this device to become owner" })).toBeVisible();
   await page.getByLabel("Approval passphrase", { exact: true }).fill("synthetic-passphrase");
   await page.evaluate(() => { window.fixtureRelay.status = { ...window.fixtureRelay.status, transfer: { id: "synthetic-transfer", stage: "confirm", from: "synthetic-laptop", to: "synthetic-desktop", code: "SYN-0002" } }; });
   await page.getByRole("button", { name: "Verify", exact: true }).click();
-  await expect(page.getByRole("status")).toHaveText("Machine verified");
+  await expect(page.getByRole("status")).toHaveText("Device verified");
   expect((await operations(page, "relay_prepare_transfer")).map((call) => call.params)).toEqual([{ id: "synthetic-transfer", approval_passphrase: "synthetic-passphrase" }]);
   await expect(page.getByRole("heading", { name: "Transfer ownership" })).toBeVisible();
-  await expect(page.getByText("Match this code on the new owner machine. Keep both machines online.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Match this code on the new owner device. Keep both devices online.", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Transfer", exact: true }).click();
   await expect(page.getByRole("status")).toHaveText("Transfer approved");
   expect((await operations(page, "relay_confirm_transfer")).map((call) => call.params)).toEqual([{ id: "synthetic-transfer" }]);
@@ -1042,13 +1055,13 @@ test("the expired owner session opens sign-in and the relay view refreshes after
 
 test("Sync sign-in, cancellation and sign-out never change owner approval routing", async ({ page }) => {
   await page.clock.install();
-  await page.setViewportSize({width:460,height:528});
+  await page.setViewportSize({width:460,height:370});
   await page.addInitScript(() => { window.__WISPKEY_DESKTOP_VERSION = "0.0.1"; });
   await fixture(page,"settings",{status:{...relayCapable,touch_id_supported:true}});
   await expect(page.getByText("Version 0.0.1")).toBeVisible();
   await expect(page.locator("header button")).toHaveCount(4);
   expect(await page.locator("header button").evaluateAll(nodes => nodes.map(node => node.ariaLabel))).toEqual(["Intake","Credentials","Lock vault","Settings"]);
-  await expect(page.getByRole("switch",{name:"Send requests to main Mac"})).toBeDisabled();
+  await expect(page.getByRole("switch",{name:"Send requests to main device"})).toBeDisabled();
   await expect(page.getByText("Signed in to Cloud Relay.")).toBeVisible();
   expect(await operations(page,"cloud_sync_sign_in")).toHaveLength(0);
   await page.getByRole("button",{name:"Sign in to Cloud Sync"}).click();
@@ -1069,15 +1082,98 @@ test("Sync sign-in, cancellation and sign-out never change owner approval routin
   expect((await page.locator("header").boundingBox()).y).toBe(2);
 });
 
+test("the Cloud Sync row names the current account and opens the fixed account link", async ({ page }) => {
+  await page.clock.install();
+  await page.setViewportSize({ width: 460, height: 370 });
+  const name = "synthetic-account-name-".repeat(6);
+  const other = "other-account";
+  await fixture(page, "settings", { settings: { cloud_sync: { state: "signed_in" } } });
+  const row = page.getByRole("region", { name: "Cloud Sync" });
+  const show = async (cloud_sync) => {
+    await page.evaluate((value) => { window.fixtureSettings.cloud_sync = value; }, cloud_sync);
+    await page.clock.runFor(2100);
+  };
+  await expect(row.getByText("Signed in", { exact: true })).toBeVisible();
+
+  await show({ state: "signed_in", username: name });
+  const label = row.getByTitle(name, { exact: true });
+  await expect(label).toHaveText(name);
+  expect(await label.evaluate((node) => [node.scrollWidth > node.clientWidth, node.clientHeight])).toEqual([true, 18]);
+  const view = row.getByRole("button", { name: "View account", exact: true });
+  const signOut = row.getByRole("button", { name: "Sign out of Cloud Sync", exact: true });
+  await view.focus();
+  await page.keyboard.press("Enter");
+  expect((await operations(page, "view_account")).map((call) => call.params)).toEqual([{}]);
+  await page.keyboard.press("Tab");
+  await expect(signOut).toBeFocused();
+  const tooltip = signOut.getByText("Sign out of Cloud Sync", { exact: true });
+  await expect(tooltip).toBeVisible();
+  const [tip, body] = [await tooltip.boundingBox(), await page.locator(".content").boundingBox()];
+  expect(tip.y).toBeGreaterThanOrEqual(body.y);
+  expect(tip.x + tip.width).toBeLessThanOrEqual(body.x + body.width);
+
+  await show({ state: "signed_in" });
+  await expect(row.getByText(name)).toHaveCount(0);
+  await show({ state: "signed_in", username: other });
+  await expect(row.getByText(other)).toBeVisible();
+  await signOut.click();
+  await expect(row.getByText("Signed out", { exact: true })).toBeVisible();
+  await expect(page.getByText(other)).toHaveCount(0);
+});
+
+test("a name read before a vault lock does not return after unlock", async ({ page }) => {
+  await fixture(page, "settings", { holdMethods: ["get_settings"], settings: { cloud_sync: { state: "signed_in", username: "old-account" } } });
+  await page.evaluate(() => window.releaseReply("get_settings"));
+  await expect(page.getByText("old-account")).toBeVisible();
+  await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+  await expect(page.getByText("old-account")).toHaveCount(0);
+  await page.getByLabel("Master password", { exact: true }).fill("synthetic-master-password");
+  await page.getByRole("button", { name: "Unlock", exact: true }).click();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(page.getByText("Checking sign-in…")).toBeVisible();
+  await expect(page.getByText("old-account")).toHaveCount(0);
+});
+
+test("the last action of each long view stays reachable by keyboard below the fixed header", async ({ page }) => {
+  const reachLast = async (locator) => {
+    await locator.focus();
+    await expect(locator).toBeInViewport({ ratio: 1 });
+    expect((await page.locator("header").boundingBox()).y).toBe(2);
+  };
+  for (const height of [370, 260]) {
+    await page.setViewportSize({ width: 460, height });
+    await fixture(page, "settings", { autostartSupported: true, status: { ...relayCapable, touch_id_supported: true } });
+    await reachLast(page.getByRole("switch", { name: "Start at login" }));
+    await fixture(page, "settings");
+    await page.getByRole("button", { name: "Change vault password" }).click();
+    const content = page.locator(".content");
+    if (height === 370) expect(await content.evaluate((node) => node.scrollHeight - node.clientHeight)).toBe(0);
+    await reachLast(page.getByRole("button", { name: "Cancel", exact: true }));
+    await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, ...relayRequests } });
+    await page.getByRole("button", { name: /owner approvals/ }).click();
+    const decisions = page.getByRole("region", { name: "Critical request" }).locator(".actions button");
+    await expect(decisions).toHaveCount(3);
+    await expect(decisions.first()).toBeVisible();
+    const boxes = await decisions.evaluateAll((nodes) => nodes.map((node) => {
+      const { x, y, right } = node.getBoundingClientRect();
+      const row = node.parentElement.getBoundingClientRect();
+      return { y, fits: x >= row.left && right <= row.right && node.scrollWidth <= node.clientWidth };
+    }));
+    expect(new Set(boxes.map(({ y }) => y)).size).toBe(1);
+    expect(boxes.every(({ fits }) => fits)).toBe(true);
+    await reachLast(page.getByRole("button", { name: "Back", exact: true }).last());
+  }
+});
+
 test("owner availability changes do not disable the paired requester", async ({ page }) => {
   await page.clock.install();
   await fixture(page, "settings", { settings: { relay: { role: "requester", enabled: true, project: "demo" } } });
-  for (const [presence, message] of [["offline", /Main Mac is offline/], ["expired", /Main Mac is signed out/],
-    ["locked", /Unlock the main Mac/], ["unavailable", /Cannot verify/], ["online", /Paired for demo/]]) {
+  for (const [presence, message] of [["offline", /Main device is offline/], ["expired", /Main device is signed out/],
+    ["locked", /Unlock the main device/], ["unavailable", /Cannot verify/], ["online", /Paired for demo/]]) {
     await page.evaluate(value => { window.fixtureSettings.relay.presence = value; }, presence);
     await page.clock.runFor(2100);
     await expect(page.getByText(message)).toBeVisible();
-    await expect(page.getByRole("switch", { name: "Send requests to main Mac" })).toBeChecked();
+    await expect(page.getByRole("switch", { name: "Send requests to main device" })).toBeChecked();
   }
   expect(await operations(page, "set_settings")).toHaveLength(0);
 });
@@ -1085,14 +1181,14 @@ test("owner availability changes do not disable the paired requester", async ({ 
 test("interactive requester keys alone do not claim a pairing", async ({ page }) => {
   await fixture(page, "settings", { settings: { relay: { role: "requester", enabled: true, project: null } } });
   await expect(page.getByText(/Pairing not confirmed/)).toBeVisible();
-  await page.getByRole("switch", { name: "Send requests to main Mac" }).click();
+  await page.getByRole("switch", { name: "Send requests to main device" }).click();
   await expect(page.getByText("Paused. Pairing not confirmed.")).toBeVisible();
   await expect(page.getByText(/Still paired/)).toHaveCount(0);
 });
 
 test("a paired device can pause and resume without a local vault or Cloud Sync login",async({page})=>{
   await fixture(page,"settings",{status:{initialized:false,session_active:false},settings:{relay:{role:"requester",enabled:true,project:"demo"}}});
-  const toggle=page.getByRole("switch",{name:"Send requests to main Mac"});
+  const toggle=page.getByRole("switch",{name:"Send requests to main device"});
   await expect(toggle).toBeChecked();
   await toggle.click();
   await expect(page.getByText(/Still paired/)).toBeVisible();
@@ -1116,4 +1212,48 @@ test("the Touch ID switch asks for setup before changing enrollment",async({page
   await toggle.click();
   await expect(toggle).not.toBeChecked();
   expect(await operations(page,"disable_touch_id")).toHaveLength(1);
+});
+
+test("an in-progress enrollment displays a comparison code and cannot route", async ({ page }) => {
+  await fixture(page, "settings", { status: { initialized: false, session_active: false },
+    settings: { relay: { role: "pairing", code: "ABCD2345EFGH6789" } } });
+  await expect(page.getByText("ABCD-2345-EFGH-6789")).toBeVisible();
+  await expect(page.getByRole("switch", { name: "Send requests to main device" })).toBeDisabled();
+  await expect(page.getByText("Owner approvals")).toHaveCount(0);
+});
+
+test("renewal keeps the current relay switch and comparison code together", async ({ page }) => {
+  await fixture(page, "settings", { settings: {
+    relay: { role: "requester", enabled: true, project: "demo", code: "ABCD2345EFGH6789" },
+  } });
+  const toggle = page.getByRole("switch", { name: "Send requests to main device" });
+  const code = page.getByText("ABCD-2345-EFGH-6789");
+  await expect(code).toBeVisible();
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await expect(page.getByText(/Still paired/)).toBeVisible();
+  await expect(code).toBeVisible();
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  await expect(page.getByText(/Turns on after approval/)).toHaveCount(0);
+});
+
+test("a failed pause shows the confirmed routing state", async ({ page }) => {
+  await fixture(page, "settings", { failMethod: "set_settings",
+    settings: { relay: { role: "requester", enabled: true, project: "demo" } } });
+  const toggle = page.getByRole("switch", { name: "Send requests to main device" });
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  await expect(page.getByText("Could not pause. Requests still go to the main device.")).toBeVisible();
+});
+
+test("failed Touch ID setup stays off when returning to settings", async ({ page }) => {
+  await fixture(page, "settings", { failMethod: "enroll_touch_id", status: { touch_id_supported: true } });
+  const toggle = page.getByRole("switch", { name: "Touch ID" });
+  await toggle.click();
+  await page.getByLabel("Master password", { exact: true }).fill("synthetic-only");
+  await page.getByRole("button", { name: "Enable Touch ID" }).click();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(toggle).not.toBeChecked();
+  await expect(page.getByText("Setup did not finish. Touch ID is off.")).toBeVisible();
 });

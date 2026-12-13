@@ -239,7 +239,7 @@ mod flow;
 pub(crate) use enrollment::{EnrollmentInvite, EnrollmentOwner};
 pub(crate) use enrollment::{
     clear_enrollment, create_enrollment_invite, enroll_requester, enrollment_summary,
-    revoke_enrollment,
+    pending_device_code, revoke_enrollment,
 };
 
 pub(crate) use flow::{

@@ -3,11 +3,15 @@
 
 Platform: web (marketing site) and desktop (460px tray window, Svelte in a native shell).
 
-Assumptions: inferred from the project brief, `AGENTS.md`, [desktop design](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/design.md), the tray UI source and the wispkey-cloud landing page. No interview channel was available.
+## Product intent
+
+I want to store credentials once and use them from any paired machine. An agent can request an action without seeing the secret. When my approval is required, I want to unlock and approve it in the owner tray. Updates should preserve pairings.
+
+My CI and deployed services must keep working when my computer is off. Infrastructure manages its own runtime credentials. I can use WispKey to investigate a failed job or provision a credential without making the job depend on my vault.
 
 ## What it is
 
-A local-first credential firewall for AI agents. Secrets live in a local encrypted vault. Agents get opaque `wk_*` wisp tokens. The proxy and MCP server swap tokens for real values at the network boundary, subject to host scope, lifecycle and access rings. The unlocked proxy and MCP can release routine and restricted credentials within policy. Critical credentials require an approved Cloud relay.
+A local encrypted vault for reusable credentials. For local HTTP requests, the proxy checks policy and replaces opaque `wk_*` tokens at the network boundary. Paired devices send requests through Cloud Relay to the registered owner. They can use current credentials without syncing a copy of the vault. Critical credentials require an approved Cloud relay.
 
 ## Who uses it
 

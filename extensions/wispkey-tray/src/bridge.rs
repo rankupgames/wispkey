@@ -8,6 +8,7 @@ use crate::popout::{Anchor, Popout};
 use crate::update::Updater;
 
 const MAX_RENDERER_BYTES: usize = 1024 * 1024;
+const ACCOUNT_URL: &str = "https://app.wispkey.com/";
 
 #[derive(Default)]
 pub(super) struct RendererBridge {
@@ -21,6 +22,7 @@ enum HostCommand {
     UpdateStatus,
     UpdateDownload,
     UpdateInstall,
+    ViewAccount,
     ResizeWindow(Option<f64>),
     ChooseImportFiles,
     ChooseImportDirectory,
@@ -55,6 +57,13 @@ impl RendererBridge {
             HostCommand::UpdateStatus => deliver(dialog, &id, &self.update.status()),
             HostCommand::UpdateDownload => deliver(dialog, &id, &self.update.download()),
             HostCommand::UpdateInstall => deliver(dialog, &id, &self.update.install()),
+            HostCommand::ViewAccount => {
+                let response = match open::that_detached(ACCOUNT_URL) {
+                    Ok(()) => json!({"ok":true,"result":{"opened":true}}),
+                    Err(_) => failure("unavailable", "Could not open your browser"),
+                };
+                deliver(dialog, &id, &response);
+            }
             HostCommand::ResizeWindow(height) => {
                 match height.filter(|height| height.is_finite() && *height > 0.0) {
                     Some(height) => {
@@ -147,7 +156,7 @@ fn decode(body: &str) -> Option<(Value, HostCommand)> {
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let command = match method {
         "close_window" => HostCommand::CloseWindow,
-        "update_status" | "update_download" | "update_install"
+        "update_status" | "update_download" | "update_install" | "view_account"
             if request["params"]
                 .as_object()
                 .is_some_and(|params| params.is_empty()) =>
@@ -155,7 +164,8 @@ fn decode(body: &str) -> Option<(Value, HostCommand)> {
             match method {
                 "update_status" => HostCommand::UpdateStatus,
                 "update_download" => HostCommand::UpdateDownload,
-                _ => HostCommand::UpdateInstall,
+                "update_install" => HostCommand::UpdateInstall,
+                _ => HostCommand::ViewAccount,
             }
         }
         "resize_window" => HostCommand::ResizeWindow(request["params"]["height"].as_f64()),
@@ -410,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn updater_accepts_no_renderer_urls_or_paths() {
+    fn updater_and_account_link_accept_no_renderer_urls_or_paths() {
         for method in ["update_status", "update_download", "update_install"] {
             let (_, command) = decode(&json!({"method":method,"params":{}}).to_string()).unwrap();
             assert!(matches!(
@@ -424,5 +434,14 @@ mod tests {
                     .unwrap();
             assert!(matches!(command, HostCommand::Unavailable));
         }
+        let view = |params: Value| {
+            let request = json!({"method":"view_account","params":params});
+            decode(&request.to_string()).unwrap().1
+        };
+        assert!(matches!(view(json!({})), HostCommand::ViewAccount));
+        for params in [Value::Null, json!({"url":"https://other.example/"})] {
+            assert!(matches!(view(params), HostCommand::Unavailable));
+        }
+        assert!(!owner_method_allowed("view_account"));
     }
 }

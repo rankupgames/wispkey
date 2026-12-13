@@ -249,6 +249,10 @@ struct InboxWire {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ClaimBody<'a> {
     mode: &'a str,
+    // Only the device making a first claim can supply its own name. An
+    // incoming transfer offer must not name the replacement on its behalf.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    device_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     generation: Option<u64>,
     device_id: &'a str,
@@ -465,12 +469,16 @@ impl RelayClient {
         id: uuid::Uuid,
         generation: u64,
         project: &str,
+        device_name: Option<&str>,
         signer: &dyn RelaySigner,
     ) -> Result<EnrollmentInviteResponse, RelayError> {
         let id = id.hyphenated().to_string();
-        let body = json_bytes(
-            &serde_json::json!({ "id": id, "generation": generation, "project": project }),
-        )?;
+        let mut invite =
+            serde_json::json!({ "id": id, "generation": generation, "project": project });
+        if let Some(name) = device_name.filter(|name| valid_device_name(name)) {
+            invite["deviceName"] = name.into();
+        }
+        let body = json_bytes(&invite)?;
         let proofs = [owner_proof("invite", "Signature", signer)];
         let (_, response) = self
             .send(
@@ -1026,6 +1034,26 @@ fn proof_message(
     .into_bytes()
 }
 
+fn valid_device_name(name: &str) -> bool {
+    crate::core::relay::valid_text(name, 64) && !name.contains(['/', '\\'])
+}
+
+#[cfg(unix)]
+fn owner_hostname() -> Option<String> {
+    let mut bytes = [0u8; 256];
+    // SAFETY: gethostname writes at most the supplied buffer length.
+    if unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+        return None;
+    }
+    let end = bytes.iter().position(|&b| b == 0)?;
+    std::str::from_utf8(&bytes[..end]).ok().map(str::to_owned)
+}
+
+#[cfg(windows)]
+fn owner_hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
+}
+
 fn claim_body(
     generation: Option<u64>,
     device_id: &str,
@@ -1036,6 +1064,11 @@ fn claim_body(
         return Err(RelayError::InvalidInput("device_id"));
     }
     json_bytes(&ClaimBody {
+        device_name: if generation.is_none() {
+            owner_hostname().filter(|name| valid_device_name(name))
+        } else {
+            None
+        },
         mode: if generation.is_some() {
             "transfer"
         } else {

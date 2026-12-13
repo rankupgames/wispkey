@@ -114,6 +114,10 @@ pub(crate) enum RequesterError {
     OwnerLocked,
     #[error("Cloud Relay owner sign-in expired. Sign in again from the owner tray")]
     OwnerSessionExpired,
+    #[error(
+        "This account already has 5 devices. Remove a paired device in WispKey Cloud before adding another."
+    )]
+    MachineLimitReached,
     #[error("relay sign-in changed during the request")]
     BindingChanged,
     #[error("relay request lifetime must be 1 ms to 5 minutes")]
@@ -143,6 +147,9 @@ impl From<RelayError> for RequesterError {
             }
             RelayError::Rejected { status: 409, code } if code == "owner_session_expired" => {
                 Self::OwnerSessionExpired
+            }
+            RelayError::Rejected { status: 409, code } if code == "machine_limit_reached" => {
+                Self::MachineLimitReached
             }
             _ => Self::Transport(error),
         }
@@ -174,7 +181,9 @@ impl RequesterError {
             Self::Unconfirmed | Self::Transport(RelayError::Unconfirmed) => "relay_unconfirmed",
             Self::DeadlinePassed => "relay_deadline_passed",
             Self::ResultMismatch => "relay_result_mismatch",
-            Self::Transport(RelayError::Rejected { .. }) => "relay_rejected",
+            Self::MachineLimitReached | Self::Transport(RelayError::Rejected { .. }) => {
+                "relay_rejected"
+            }
             Self::Transport(_) => "relay_transport_failed",
         }
     }
@@ -184,6 +193,19 @@ impl RequesterError {
 struct OwnerBinding {
     generation: u64,
     signing_public_key: [u8; 32],
+}
+
+/// Only the encrypted pairing request and its public binding are replayable.
+/// Delivery requests never use this checkpoint.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PairCheckpoint {
+    client_request_id: String,
+    pub(super) expires_at_ms: u64,
+    sealed: String,
+    pub(super) label: String,
+    pub(super) server_id: Option<String>,
+    pub(super) comparison_code: String,
 }
 
 /// Opaque handle for one submitted request. It holds public binding data and,
@@ -290,6 +312,11 @@ pub(crate) struct RequesterFlow<T> {
 }
 
 impl RequesterFlow<RelayClient> {
+    pub(crate) fn load_for_pairing() -> CloudResult<(Self, impl Drop)> {
+        let guard = super::enrollment::begin_interactive_pairing()?;
+        Ok((Self::load()?, guard))
+    }
+
     /// Binds the flow to the checked relay sign-in and its requester keys.
     pub(crate) fn load() -> CloudResult<Self> {
         if let Some((invite, signer)) = super::enrollment::load_enrollment()? {
@@ -393,7 +420,36 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         label: &str,
         lifetime: Duration,
     ) -> Result<RequesterReceipt, RequesterError> {
+        let (receipt, attempt) = self.prepare_pairing(project, label, lifetime, None).await?;
+        self.submit_sealed(receipt, &attempt.sealed).await
+    }
+
+    pub(super) async fn prepare_pairing(
+        &self,
+        project: &str,
+        label: &str,
+        lifetime: Duration,
+        saved: Option<PairCheckpoint>,
+    ) -> Result<(RequesterReceipt, PairCheckpoint), RequesterError> {
         let (mut receipt, owner) = self.prepare_receipt(lifetime).await?;
+        if let Some(attempt) = &saved {
+            if attempt.label != label
+                || uuid::Uuid::parse_str(&attempt.client_request_id).is_err()
+                || attempt.expires_at_ms > receipt.expires_at_ms
+            {
+                return Err(RequesterError::BindingChanged);
+            }
+            receipt
+                .client_request_id
+                .clone_from(&attempt.client_request_id);
+            receipt.expires_at_ms = attempt.expires_at_ms;
+            receipt.server_id = attempt
+                .server_id
+                .as_deref()
+                .map(uuid::Uuid::parse_str)
+                .transpose()
+                .map_err(|_| RequesterError::InvalidRequest)?;
+        }
         let device = owner.device_public();
         let pairing = self
             .signer
@@ -406,9 +462,37 @@ impl<T: RequesterTransport> RequesterFlow<T> {
                 label,
             )
             .map_err(|_| RequesterError::InvalidRequest)?;
-        let sealed = pairing.sealed().to_owned();
+        // The comparison code and signed result bind the deterministic transcript.
+        // A retry must send the original randomized ciphertext byte for byte.
+        let attempt = saved.unwrap_or_else(|| PairCheckpoint {
+            client_request_id: receipt.client_request_id.clone(),
+            expires_at_ms: receipt.expires_at_ms,
+            sealed: pairing.sealed().to_owned(),
+            comparison_code: pairing.comparison_code(),
+            label: label.to_owned(),
+            server_id: None,
+        });
+        if attempt.comparison_code != pairing.comparison_code() {
+            return Err(RequesterError::BindingChanged);
+        }
         receipt.pairing = Some(pairing);
-        self.submit_sealed(receipt, &sealed).await
+        Ok((receipt, attempt))
+    }
+
+    pub(super) async fn submit_enrollment(
+        &self,
+        mut receipt: RequesterReceipt,
+        attempt: &PairCheckpoint,
+    ) -> Result<RequesterReceipt, RequesterError> {
+        if receipt.server_id.is_none() {
+            receipt.unconfirmed_create = Some(
+                URL_SAFE_NO_PAD
+                    .decode(&attempt.sealed)
+                    .map_err(|_| RequesterError::InvalidRequest)?,
+            );
+            self.reconcile(&mut receipt).await?;
+        }
+        Ok(receipt)
     }
 
     async fn prepare_receipt(
@@ -458,7 +542,6 @@ impl<T: RequesterTransport> RequesterFlow<T> {
 
     /// Replays an unconfirmed create once with the exact same body. A
     /// confirmed receipt is unchanged. Never call it after the deadline.
-    #[allow(dead_code)] // An interactive caller must choose to replay.
     pub(crate) async fn reconcile(
         &self,
         receipt: &mut RequesterReceipt,

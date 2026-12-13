@@ -248,8 +248,8 @@ pub async fn handle_cloud_relay_invite(project: &str, output: &std::path::Path) 
     }
 }
 
-pub async fn handle_cloud_relay_enroll(invite_file: &std::path::Path, label: &str) {
-    exit_on_cloud_error(cloud::enroll_requester(invite_file, label).await);
+pub async fn handle_cloud_relay_enroll(invite_file: &std::path::Path, label: &str, renew: bool) {
+    exit_on_cloud_error(cloud::enroll_requester(invite_file, label, renew).await);
     if json_output() {
         print_json(serde_json::json!({ "enrolled": true }));
     } else {
@@ -269,7 +269,7 @@ pub async fn handle_cloud_relay_revoke_enrollment(invite_file: &std::path::Path)
 
 /// Requests approval for this requester identity to use one project.
 pub async fn handle_cloud_relay_pair(project: &str, label: &str) {
-    let flow = exit_on_cloud_error(cloud::RequesterFlow::load());
+    let (flow, _lock) = exit_on_cloud_error(cloud::RequesterFlow::load_for_pairing());
     let receipt = exit_on_requester_error(
         flow.submit_pairing(project, label, RELAY_CLI_LIFETIME)
             .await,
