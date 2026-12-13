@@ -203,7 +203,7 @@ pub(super) struct PairCheckpoint {
     client_request_id: String,
     pub(super) expires_at_ms: u64,
     sealed: String,
-    label: String,
+    pub(super) label: String,
     pub(super) server_id: Option<String>,
     pub(super) comparison_code: String,
 }
