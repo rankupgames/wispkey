@@ -1379,6 +1379,9 @@ fn relay_import_reads_complete_assignments_only() {
     let selected = ["REAL".into()];
     for prefix in [
         "",
+        "plain",
+        "plain:",
+        "plain:\"first\":'second'#",
         "\"first\":\\\n",
         "\"first\":\\\r\n",
         "plain:\\\n",

@@ -783,9 +783,7 @@ fn skip_unselected_value(source: &str) -> crate::core::Result<&str> {
     let bytes = source.as_bytes();
     let mut cursor = 0;
     let mut comment_allowed = true;
-    // Plain dotenv values can contain literal apostrophes. Only quoted or
-    // continued settings require scanning concatenated shell segments.
-    let mut segments = matches!(bytes.first(), Some(b'\'' | b'"' | b'`'));
+    let mut plain = true;
     while let Some(&byte) = bytes.get(cursor) {
         match byte {
             b'\n' => return Ok(&source[cursor + 1..]),
@@ -798,12 +796,23 @@ fn skip_unselected_value(source: &str) -> crate::core::Result<&str> {
                 let suffix = &bytes[cursor + 1..];
                 if suffix.starts_with(b"\n") || suffix.starts_with(b"\r\n") {
                     cursor += if suffix[0] == b'\r' { 3 } else { 2 };
-                    segments = true;
+                    plain = false;
                     continue;
                 }
                 cursor += 1;
             }
-            b'\'' | b'"' | b'`' if segments => cursor = quoted_value_end(source, cursor)?,
+            // Keep a lone apostrophe in a plain word such as don't. A matching
+            // quote can close a multiline segment even after an unquoted prefix.
+            b'\''
+                if plain
+                    && cursor > 0
+                    && bytes[cursor - 1].is_ascii_alphabetic()
+                    && bytes.get(cursor + 1).is_some_and(u8::is_ascii_alphabetic)
+                    && !bytes[cursor + 1..].contains(&b'\'') => {}
+            b'\'' | b'"' | b'`' => {
+                cursor = quoted_value_end(source, cursor)?;
+                plain = false;
+            }
             _ => {}
         }
         // A quote or an escaped space is part of the current word. A line

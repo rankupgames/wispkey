@@ -302,6 +302,7 @@ fn attach_skips_unselected_shell_concatenation() {
         "PATH=\"$HOME/bin\":$PATH\n",
         "OTHER=\"first\":'second\nAPI_TOKEN=hidden\nlast':$OTHER # don't parse comments\n",
         "HASH=\"first\":'second'#'third\nAPI_TOKEN=hidden\nlast'\n",
+        "MIXED=plain:\"first\":'second'#'third\nAPI_TOKEN=hidden\nlast'\n",
     );
     let original = format!("{prefix}API_TOKEN=synthetic-value\n");
     let attach = |key: &str| {
