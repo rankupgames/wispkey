@@ -130,10 +130,15 @@ impl Completion {
     fn handle_rejection(&self, epoch: u64, error: &RelayError) {
         if let Some(id) = self.rejected_pairing(error)
             && Vault::open_with_session()
-                .and_then(|vault| vault.relay_revoke_pairing(id))
+                .and_then(|vault| match error {
+                    RelayError::Rejected { code, .. } if code == "device_key_revoked" => {
+                        vault.relay_revoke_pairing(id)
+                    }
+                    _ => vault.relay_rollback_enrollment(id),
+                })
                 .is_err()
         {
-            tracing::error!("could not revoke a rejected relay pairing");
+            tracing::error!("could not roll back a rejected relay pairing");
         }
         // A refused renewal still needs a notice, even though its original grant survives.
         if self.enrollment_project.is_none() || self.outcome != Outcome::Released {

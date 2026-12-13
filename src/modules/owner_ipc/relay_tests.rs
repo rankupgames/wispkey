@@ -910,26 +910,30 @@ fn cloud_refusal_rolls_back_only_a_new_enrollment_and_notifies_the_owner() {
         return;
     }
     let fixture = fixture();
-    let before = fixture.vault.relay_pairings().unwrap();
     let epoch = bound_stage(&fixture).epoch;
-    for code in ["machine_limit_reached", "request_not_completable"] {
-        let keys = RequesterKeys::generate().unwrap();
-        let request = cloud_request("pair-refusal-0001");
+    let approve = |keys: &RequesterKeys, request_id: &str| {
+        let request = cloud_request(request_id);
         let id = request.id;
         let intent = keys
             .seal_pair_intent(
                 &fixture.device,
                 &fixture.binding.origin,
-                &context(&keys, &request),
+                &context(keys, &request),
                 "default",
                 "laptop",
             )
             .unwrap();
-        let mut delivered = delivered_with(&keys, request, intent.sealed());
+        let mut delivered = delivered_with(keys, request, intent.sealed());
         delivered.enrollment_project = Some("default".into());
         apply_staging(&mut stage().unwrap(), id, fixture.stage(&delivered));
         decide_approval(&json!({"id":id.to_string(),"decision":"allow"})).unwrap();
-        let completion = stage().unwrap().completions.pop_front().unwrap();
+        stage().unwrap().completions.pop_front().unwrap()
+    };
+    for code in ["machine_limit_reached", "request_not_completable"] {
+        let before = fixture.vault.relay_pairings().unwrap();
+        let keys = RequesterKeys::generate().unwrap();
+        let completion = approve(&keys, "pair-refusal-0001");
+        let id = completion.request_id;
         let created = completion.created_pairing.as_ref().unwrap();
         completion.handle_rejection(epoch, &RelayError::Unconfirmed);
         assert!(
@@ -948,16 +952,33 @@ fn cloud_refusal_rolls_back_only_a_new_enrollment_and_notifies_the_owner() {
                 code: code.into(),
             },
         );
-        let active: Vec<_> = fixture
-            .vault
-            .relay_pairings()
-            .unwrap()
-            .into_iter()
-            .filter(|p| p.active)
-            .collect();
-        assert_eq!(active, before);
         assert_eq!(list_approvals().unwrap()["unavailable"][0]["reason"], code);
         remove_unavailable(&json!({"id":id.to_string()})).unwrap();
+        let retry = approve(&keys, "pair-refusal-0002");
+        assert_ne!(retry.created_pairing.as_ref().unwrap(), created);
+        let renewal = approve(&keys, "pair-refusal-0003");
+        assert!(renewal.created_pairing.is_none());
+        let refused = RelayError::Rejected {
+            status: 409,
+            code: code.into(),
+        };
+        renewal.handle_rejection(epoch, &refused);
+        remove_unavailable(&json!({"id":renewal.request_id.to_string()})).unwrap();
+        let pairings = fixture.vault.relay_pairings().unwrap();
+        assert_eq!(pairings.len(), before.len() + 1);
+        let retried = retry.created_pairing.as_ref().unwrap();
+        assert!(pairings.iter().any(|p| p.id == *retried && p.active));
+        fixture.vault.relay_revoke_pairing(retried).unwrap();
+        retry.handle_rejection(epoch, &refused);
+        assert!(
+            fixture
+                .vault
+                .relay_pairings()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == *retried && !p.active)
+        );
+        remove_unavailable(&json!({"id":retry.request_id.to_string()})).unwrap();
     }
 }
 
