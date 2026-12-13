@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::core::local_import::ImportWrite;
+use crate::core::local_import::{ImportWrite, normalize_name};
 use crate::core::{Credential, Vault, VaultError};
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
@@ -884,18 +884,6 @@ fn parse_source(
         });
     }
     Ok(())
-}
-
-fn normalize_name(value: &str) -> String {
-    let mut name = String::new();
-    for ch in value.chars() {
-        if ch.is_ascii_alphanumeric() {
-            name.push(ch.to_ascii_lowercase());
-        } else if !name.is_empty() && !name.ends_with('-') {
-            name.push('-');
-        }
-    }
-    name.trim_end_matches('-').to_owned()
 }
 
 fn http_value(key: &str, value: &str) -> bool {

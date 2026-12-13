@@ -20,6 +20,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::audit;
+use crate::core::local_import::is_valid_env_key;
 use crate::core::{AddCredentialRequest, CredentialType, Vault, VaultError};
 use crate::secure_files;
 
@@ -492,7 +493,7 @@ fn is_skipped_directory(name: &OsStr) -> bool {
     SKIPPED_DIRECTORIES.contains(&name.as_ref())
 }
 
-fn is_attachable_env_file(name: &OsStr) -> bool {
+pub(crate) fn is_attachable_env_file(name: &OsStr) -> bool {
     let name = name.to_string_lossy();
     (name == ".env" || name.starts_with(".env."))
         && !name.ends_with(".previous")
@@ -988,12 +989,6 @@ fn parse_env(content: &str) -> Vec<EnvEntry> {
     }
 
     entries
-}
-
-fn is_valid_env_key(key: &str) -> bool {
-    let mut characters = key.chars();
-    matches!(characters.next(), Some(first) if first == '_' || first.is_ascii_alphabetic())
-        && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
 }
 
 fn env_key_to_credential_name(key: &str) -> String {
