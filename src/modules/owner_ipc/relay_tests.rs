@@ -1349,6 +1349,29 @@ fn relay_import_preserves_single_quoted_trailing_backslash() {
 }
 
 #[test]
+fn relay_import_decodes_escaped_apostrophes_before_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".env.local");
+    for (source, expected) in [
+        (r"API_TOKEN='can\' # wait' # outside", "can' # wait"),
+        (r"API_TOKEN='can\'#wait'", "can'#wait"),
+        (r"API_TOKEN='Let\'s go!'", "Let's go!"),
+        (r"API_TOKEN='C:\cache\' # outside", "C:\\cache\\"),
+        (r"API_TOKEN='C:\users\O\'Brien\'", "C:\\users\\O'Brien\\"),
+        ("OTHER='Let\\'s go!'\r\nAPI_TOKEN=synthetic", "synthetic"),
+        (
+            "OTHER='it\\'s multiline\nAPI_TOKEN=hidden\nend'\nAPI_TOKEN=real",
+            "real",
+        ),
+    ] {
+        std::fs::write(&path, source).unwrap();
+        let batch = crate::local_import::read_relay_import(&path, &["API_TOKEN".into()]).unwrap();
+        assert_eq!(batch.0, [("API_TOKEN".into(), expected.into())]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    }
+}
+
+#[test]
 fn relay_import_reads_complete_assignments_only() {
     use crate::local_import::read_relay_import;
     let dir = tempfile::tempdir().unwrap();

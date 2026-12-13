@@ -731,7 +731,11 @@ fn parse_selected_assignment(
         let bytes = source.as_bytes();
         let mut value_end = value_start;
         while value_end < bytes.len() && bytes[value_end] != quote {
-            let escape = quote != b'\'' && bytes[value_end] == b'\\';
+            let escape = bytes[value_end] == b'\\'
+                && (quote != b'\''
+                    || source[value_end + 1..]
+                        .strip_prefix('\'')
+                        .is_some_and(escaped_apostrophe));
             value_end += if escape { 2 } else { 1 };
         }
         if value_end >= bytes.len() {
@@ -754,10 +758,10 @@ fn parse_selected_assignment(
         }
         let raw_value = &source[value_start..value_end];
         (
-            if quote == b'"' {
-                decode_double_quoted_value(raw_value)
-            } else {
-                raw_value.to_string()
+            match quote {
+                b'"' => decode_double_quoted_value(raw_value),
+                b'\'' => raw_value.replace("\\'", "'"),
+                _ => raw_value.to_string(),
             },
             line_offset + value_start..line_offset + value_end,
         )
@@ -789,6 +793,18 @@ fn parse_selected_assignment(
         value,
         value_range: range,
     }))
+}
+
+/// After a backslash and apostrophe, a line ending closes a literal path.
+/// Before a possible comment, prefer a later quote on the same line so that
+/// embedded hash signs stay in the value. Never look into the next assignment.
+fn escaped_apostrophe(tail: &str) -> bool {
+    let tail = tail.trim_start_matches([' ', '\t']);
+    match tail.as_bytes().first() {
+        None | Some(b'\n' | b'\r') => false,
+        Some(b'#') => tail.bytes().find(|b| matches!(b, b'\'' | b'\n' | b'\r')) == Some(b'\''),
+        _ => true,
+    }
 }
 
 fn decode_double_quoted_value(value: &str) -> String {
