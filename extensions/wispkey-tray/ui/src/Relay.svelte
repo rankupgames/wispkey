@@ -1,6 +1,7 @@
 <script>
-  let { relay, busy, navigate } = $props();
-  const titles = { device: "Approve device", critical: "Critical request", operation: "Operation request" };
+  import ImportApproval from "./ImportApproval.svelte";
+  let { relay, busy, navigate, projects } = $props();
+  const titles = { import: "Import credentials", device: "Approve device", critical: "Critical request", operation: "Operation request" };
 </script>
 
 {#snippet metadata(rows)}
@@ -49,26 +50,31 @@
   {#each relay.approvals as item (item.id)}
     <section class="relay-card" aria-label={item.headless ? "Approve headless device" : titles[item.tier]}>
       <h1>{item.headless ? "Approve headless device" : titles[item.tier]}</h1>
-      {#if item.tier === "device"}
-        {@render metadata(item.headless
-          ? [["Device", item.device], ["Project", item.project], ["Device code", item.code, true]]
-          : [["Device", item.device], ["Device code", item.code, true]])}
-        <p class="muted">{item.headless ? "Match this code with the agent before approving." : "Match this code on the device before approving."}</p>
+      {#if item.tier === "import"}
+        {@render metadata([["Device", item.agent + " · " + item.device], ["Paired project", item.project], ["Keys", item.keys.join(", "), true]])}
+        <ImportApproval {item} {relay} {busy} {projects} />
       {:else}
-        {@render metadata([["Credential", item.credential], ["Agent", `${item.agent} · ${item.device}`], ["Action", item.action], ["Destination", item.destination, true]])}
-      {/if}
-      {#if item.tier === "critical"}
-        {@render passphrase(`critical-${item.id}`, "Approval passphrase", "current-password", relay.secrets.critical.get(item.id) ?? "", (value) => relay.secrets.critical.set(item.id, value))}
-      {/if}
-      <div class="actions" class:critical={item.tier === "critical"}>
-        <button disabled={busy} onclick={() => relay.decide(item, "deny")}>Deny</button>
-        {#if item.tier === "critical"}
-          <button disabled={busy} onclick={() => relay.decide(item, "allow")}>Allow once</button>
-          <button class="primary" disabled={busy} onclick={() => relay.decide(item, "allow_24h")}>Allow paired agents for 24 hours</button>
+        {#if item.tier === "device"}
+          {@render metadata(item.headless
+            ? [["Device", item.device], ["Project", item.project], ["Device code", item.code, true]]
+            : [["Device", item.device], ["Device code", item.code, true]])}
+          <p class="muted">{item.headless ? "Match this code with the agent before approving." : "Match this code on the device before approving."}</p>
         {:else}
-          <button class="primary" disabled={busy} onclick={() => relay.decide(item, "allow")}>Approve</button>
+          {@render metadata([["Credential", item.credential], ["Agent", `${item.agent} · ${item.device}`], ["Action", item.action], ["Destination", item.destination, true]])}
         {/if}
-      </div>
+        {#if item.tier === "critical"}
+          {@render passphrase(`critical-${item.id}`, "Approval passphrase", "current-password", relay.secrets.critical.get(item.id) ?? "", (value) => relay.secrets.critical.set(item.id, value))}
+        {/if}
+        <div class="actions" class:critical={item.tier === "critical"}>
+          <button disabled={busy} onclick={() => relay.decide(item, "deny")}>Deny</button>
+          {#if item.tier === "critical"}
+            <button disabled={busy} onclick={() => relay.decide(item, "allow")}>Allow once</button>
+            <button class="primary" disabled={busy} onclick={() => relay.decide(item, "allow_24h")}>Allow paired agents for 24 hours</button>
+          {:else}
+            <button class="primary" disabled={busy} onclick={() => relay.decide(item, "allow")}>Approve</button>
+          {/if}
+        </div>
+      {/if}
     </section>
   {/each}
   {#if relay.unavailable.length}
