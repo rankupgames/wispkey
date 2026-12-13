@@ -1148,6 +1148,28 @@ fn device_pairing_stages_code_and_seals_owner_decision() {
     ));
 }
 
+fn import_offer(f: &Fixture, id: &str, project: &str) -> DeliveredRequest {
+    let file = Vault::vault_dir().join(".env.local");
+    let request = cloud_request(id);
+    let batch =
+        crate::local_import::read_relay_import(&file, &["FIRST_KEY".into(), "PASSWORD".into()])
+            .unwrap();
+    assert!(!format!("{batch:?}").contains("synthetic-value"));
+    let sealed = f
+        .keys
+        .seal_import(
+            &f.device.encryption_public_key,
+            &context(&f.keys, &request),
+            project,
+            batch,
+        )
+        .unwrap();
+    let mut delivery = delivered_with(&f.keys, request, &sealed);
+    assert!(!String::from_utf8_lossy(&delivery.sealed_request).contains("synthetic-value"));
+    delivery.enrollment_project = Some(project.into());
+    delivery
+}
+
 #[test]
 fn enrolled_import_is_private_atomic_and_requires_one_owner_decision() {
     if !isolated("enrolled_import_is_private_atomic_and_requires_one_owner_decision") {
@@ -1162,26 +1184,7 @@ fn enrolled_import_is_private_atomic_and_requires_one_owner_decision() {
     let content =
         "FIRST_KEY=synthetic-value-1\nUNSELECTED=sentinel-never-sent\nPASSWORD=synthetic-value-2\n";
     std::fs::write(&file, content).unwrap();
-    let offer = |id: &str, project: &str| {
-        let request = cloud_request(id);
-        let batch =
-            crate::local_import::read_relay_import(&file, &["FIRST_KEY".into(), "PASSWORD".into()])
-                .unwrap();
-        assert!(!format!("{batch:?}").contains("synthetic-value"));
-        let sealed = f
-            .keys
-            .seal_import(
-                &f.device.encryption_public_key,
-                &context(&f.keys, &request),
-                project,
-                batch,
-            )
-            .unwrap();
-        let mut delivery = delivered_with(&f.keys, request, &sealed);
-        assert!(!String::from_utf8_lossy(&delivery.sealed_request).contains("synthetic-value"));
-        delivery.enrollment_project = Some(project.into());
-        delivery
-    };
+    let offer = |id: &str, project: &str| import_offer(&f, id, project);
     failed_without_result(f.stage(&offer("wrong-project", "destination")));
     let mut delivery = offer("import-0001", "default");
     delivery.enrollment_project = None;
@@ -1366,4 +1369,38 @@ fn relay_import_detects_first_assignment_after_bom() {
     assert_eq!(batch.0, [("FIRST".into(), "one".into())]);
     std::fs::write(&path, "\u{feff}FIRST=one\nFIRST=two").unwrap();
     assert!(read_relay_import(&path, &["FIRST".into()]).is_err());
+}
+
+#[test]
+fn relay_import_pins_a_nonexpiring_session() {
+    if !isolated("relay_import_pins_a_nonexpiring_session") {
+        return;
+    }
+    let mut f = fixture();
+    f.vault.unlock_with_timeout(MASTER, Some(0)).unwrap();
+    assert!(f.vault.operation_session_binding().is_err());
+    std::fs::write(
+        Vault::vault_dir().join(".env.local"),
+        "FIRST_KEY=a\nPASSWORD=b",
+    )
+    .unwrap();
+    let offer = import_offer(&f, "zero-timeout", "default");
+    apply_staging(&mut bound_stage(&f), offer.request.id, f.stage(&offer));
+    let allow = |id: uuid::Uuid| json!({"id":id.to_string(),"decision":"allow","project":"default","partition":"personal","destination_confirmed":true});
+    assert_eq!(
+        list_approvals().unwrap()["approvals"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    Vault::lock_session().unwrap();
+    f.vault.unlock_with_timeout(MASTER, Some(0)).unwrap();
+    assert!(decide_approval(&allow(offer.request.id)).is_err());
+    let fresh = import_offer(&f, "zero-timeout-fresh", "default");
+    apply_staging(&mut bound_stage(&f), fresh.request.id, f.stage(&fresh));
+    assert_eq!(
+        decide_approval(&allow(fresh.request.id)).unwrap()["accepted"],
+        true
+    );
 }

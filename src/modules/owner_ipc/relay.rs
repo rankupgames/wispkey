@@ -1677,7 +1677,7 @@ fn stage_delivered(
         }
         let (Ok(agent), Ok(session)) = (
             vault.inspect_relay_import(&opened),
-            vault.operation_session_binding(),
+            vault.import_session_revision(),
         ) else {
             return Staging::Complete(failure(Outcome::Failed));
         };
@@ -1690,7 +1690,7 @@ fn stage_delivered(
             operation: None,
             ring: AccessRing::Restricted,
             opened,
-            import_session: Some(session.revision),
+            import_session: Some(session),
         }));
     }
     if opened.request().validate_delivery_input().is_err()

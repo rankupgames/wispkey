@@ -53,7 +53,7 @@ impl Vault {
         kept_ids: &[&str],
         check_sources: impl Fn() -> Result<()>,
     ) -> Result<Vec<Credential>> {
-        self.with_current_operation_session(session_revision, || {
+        self.with_current_import_session(session_revision, || {
             if self.local_import_fingerprint(project)? != fingerprint {
                 return Err(VaultError::AuthRejected(
                     "vault changed after import review",

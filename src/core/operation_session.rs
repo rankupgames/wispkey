@@ -23,9 +23,28 @@ pub(super) struct OwnerPasswordConfirmation {
 }
 
 impl Vault {
+    /// An import has its own deadline. Even an unbounded unlock must match the
+    /// same vault key, issue time and timeout at review and at commit.
+    pub(crate) fn import_session_revision(&self) -> Result<String> {
+        self.import_revision_from_record(session_store().load()?)
+    }
+
+    fn import_revision_from_record(
+        &self,
+        record: super::session_store::SessionRecord,
+    ) -> Result<String> {
+        super::session::validate_session_key(self, &record)?;
+        super::session_store::validate_timeout_minutes(record.timeout_minutes)?;
+        Ok(session_revision(
+            &record.key,
+            record.issued_at,
+            record.timeout_minutes,
+        ))
+    }
+
     /// Runs an owner-reviewed write while the current session is pinned. Database
     /// and session lock ordering matches guarded whole-value replacement.
-    pub(crate) fn with_current_operation_session<T>(
+    pub(crate) fn with_current_import_session<T>(
         &self,
         revision: &str,
         action: impl FnOnce() -> Result<T>,
@@ -36,14 +55,13 @@ impl Vault {
         )?;
         let store = session_store();
         let _guard = store.lock()?;
-        let binding = self.operation_session_binding_from_record(store.load_locked()?)?;
-        if binding.revision != revision {
+        if self.import_revision_from_record(store.load_locked()?)? != revision {
             return Err(VaultError::AuthRejected(
                 "owner session changed before credential use",
             ));
         }
         let result = action()?;
-        if self.operation_session_binding_from_record(store.load_locked()?)? != binding {
+        if self.import_revision_from_record(store.load_locked()?)? != revision {
             return Err(VaultError::AuthRejected(
                 "owner session changed during credential use",
             ));
@@ -155,6 +173,13 @@ fn binding_from_record(
         return Err(VaultError::SessionExpired);
     }
 
+    Ok(OperationSessionBinding {
+        revision: session_revision(key, issued_at, timeout_minutes),
+        expires_at,
+    })
+}
+
+fn session_revision(key: &[u8; 32], issued_at: DateTime<Utc>, timeout_minutes: i64) -> String {
     let key = hmac::Key::new(hmac::HMAC_SHA256, key);
     let mut context = hmac::Context::with_key(&key);
     context.update(REVISION_DOMAIN);
@@ -164,11 +189,7 @@ fn binding_from_record(
             .as_bytes(),
     );
     context.update(&timeout_minutes.to_be_bytes());
-    let revision = base64::engine::general_purpose::STANDARD_NO_PAD.encode(context.sign().as_ref());
-    Ok(OperationSessionBinding {
-        revision,
-        expires_at,
-    })
+    base64::engine::general_purpose::STANDARD_NO_PAD.encode(context.sign().as_ref())
 }
 
 #[cfg(test)]
