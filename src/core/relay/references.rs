@@ -104,6 +104,10 @@ impl Vault {
                 continue;
             }
             if !credential.hosts.is_empty()
+                && !credential
+                    .hosts
+                    .iter()
+                    .any(|host| host == super::NO_HTTP_HOST)
                 && super::execute::credential_header(&credential.credential_type).is_ok()
             {
                 data.credentials.push(credential.name.clone());

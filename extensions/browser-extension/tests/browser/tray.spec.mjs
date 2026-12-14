@@ -1257,3 +1257,30 @@ test("failed Touch ID setup stays off when returning to settings", async ({ page
   await expect(toggle).not.toBeChecked();
   await expect(page.getByText("Setup did not finish. Touch ID is off.")).toBeVisible();
 });
+
+test("a relay import needs an explicit owner destination and one decision", async ({ page }) => {
+  const offer = { id: "offer", tier: "import", agent: "Build device", device: "abc123", project: "source", keys: ["DB_URL", "API_KEY"], value: "must-not-render" };
+  await fixture(page, "intake", {
+    status: { ...relayCapable, relay_pending: true },
+    projects: [{ name: "destination" }, { name: "other" }],
+    relay: { status: relayReady, approvals: [offer] },
+  });
+  const card = page.getByRole("region", { name: "Import credentials" });
+  await expect(card).toContainText("Build device · abc123");
+  await expect(card).toContainText("source");
+  await expect(card).toContainText("DB_URL, API_KEY");
+  await expect(card).not.toContainText("must-not-render");
+  const approve = card.getByRole("button", { name: "Approve import" });
+  await expect(approve).toBeDisabled();
+  const project = card.getByLabel("Save to project");
+  const partition = card.getByLabel("Partition", { exact: true });
+  await project.selectOption("other");
+  await partition.selectOption("default");
+  await project.selectOption("destination");
+  await expect(approve).toBeDisabled();
+  await partition.selectOption("default");
+  await approve.click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).map(call => call.params))
+    .toEqual([{ id: "offer", decision: "allow", project: "destination", partition: "default", destination_confirmed: true }]);
+  await expect(page.getByRole("status")).toHaveText("Import saved");
+});

@@ -20,6 +20,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::audit;
+use crate::core::local_import::is_valid_env_key;
 use crate::core::{AddCredentialRequest, CredentialType, Vault, VaultError};
 use crate::secure_files;
 
@@ -492,7 +493,7 @@ fn is_skipped_directory(name: &OsStr) -> bool {
     SKIPPED_DIRECTORIES.contains(&name.as_ref())
 }
 
-fn is_attachable_env_file(name: &OsStr) -> bool {
+pub(crate) fn is_attachable_env_file(name: &OsStr) -> bool {
     let name = name.to_string_lossy();
     (name == ".env" || name.starts_with(".env."))
         && !name.ends_with(".previous")
@@ -642,26 +643,27 @@ pub(crate) fn selected_env_entries(
 
     let mut entries = Vec::with_capacity(selected.len());
     let mut found = HashSet::new();
-    let mut offset = 0;
-    for segment in content.split_inclusive('\n') {
-        let line = segment.strip_suffix('\n').unwrap_or(segment);
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if let Some(entry) = parse_selected_assignment(line, offset, &selected)? {
-            if !found.insert(entry.key.clone()) {
-                return Err(VaultError::InvalidEnvFile(format!(
-                    "selected key '{}' is defined more than once",
-                    entry.key
-                )));
-            }
-            if entry.value.is_empty() {
-                return Err(VaultError::InvalidEnvFile(format!(
-                    "selected key '{}' has an empty value",
-                    entry.key
-                )));
-            }
-            entries.push(entry);
+    for key in find_selected_keys(content, &selected)? {
+        let Some(value_start) = key.value_start else {
+            return Err(VaultError::InvalidEnvFile(format!(
+                "selected key '{}' has an unsupported value",
+                key.name
+            )));
+        };
+        let entry = parse_selected_value(content, key.name, value_start)?;
+        if !found.insert(entry.key.clone()) {
+            return Err(VaultError::InvalidEnvFile(format!(
+                "selected key '{}' is defined more than once",
+                entry.key
+            )));
         }
-        offset += segment.len();
+        if entry.value.is_empty() {
+            return Err(VaultError::InvalidEnvFile(format!(
+                "selected key '{}' has an empty value",
+                entry.key
+            )));
+        }
+        entries.push(entry);
     }
 
     let mut missing: Vec<&str> = selected
@@ -679,121 +681,477 @@ pub(crate) fn selected_env_entries(
     Ok(entries)
 }
 
-fn parse_selected_assignment(
-    line: &str,
-    line_offset: usize,
-    selected: &HashSet<&str>,
-) -> crate::core::Result<Option<SelectedEnvEntry>> {
+/// A selected key found by one reading. A start of `None` marks a key whose
+/// value or form cannot be attached.
+struct SelectedKey<'a> {
+    name: &'a str,
+    value_start: Option<usize>,
+    previous: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Position {
+    LineStart,
+    Value { plain: bool, comment_allowed: bool },
+    Quoted { quote: u8, starts_value: bool },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ValueKind {
+    Unselected,
+    SelectedQuoted,
+    /// Only checks whether a selected unquoted value continues on another line.
+    SelectedContinuation,
+}
+
+/// One way to read the file. Some apostrophes are either text or quotes, so
+/// readings split there and merge again when they reach the same position.
+#[derive(Clone, Copy)]
+struct Reading {
+    at: usize,
+    position: Position,
+    kind: ValueKind,
+    last_key: Option<usize>,
+    /// Selected a key that another live reading does not select.
+    disputed_key: bool,
+    /// Left a quote on a line that is not a setting.
+    stray_quote: bool,
+}
+
+impl Reading {
+    fn merge(self, other: Self) -> crate::core::Result<Self> {
+        if self.last_key == other.last_key {
+            return Ok(Self {
+                stray_quote: self.stray_quote && other.stray_quote,
+                disputed_key: self.disputed_key || other.disputed_key,
+                ..self
+            });
+        }
+        match (self.stray_quote, other.stray_quote) {
+            (true, false) if !other.disputed_key => Ok(other),
+            (false, true) if !self.disputed_key => Ok(self),
+            _ => Err(ambiguous_quotes()),
+        }
+    }
+}
+
+fn ambiguous_quotes() -> VaultError {
+    VaultError::InvalidEnvFile("ambiguous quotes near a selected key; quote the full value".into())
+}
+
+struct EnvScanner<'a> {
+    content: &'a str,
+    selected: &'a HashSet<&'a str>,
+    keys: Vec<SelectedKey<'a>>,
+    readings: Vec<Reading>,
+}
+
+/// Find selected keys in one pass without evaluating other values. Quoted text
+/// can contain lines that look like separate settings.
+fn find_selected_keys<'a>(
+    content: &'a str,
+    selected: &'a HashSet<&'a str>,
+) -> crate::core::Result<Vec<SelectedKey<'a>>> {
+    // Offsets refer to the original file, including a possible UTF-8 signature.
+    let start = if content.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let mut scanner = EnvScanner {
+        content,
+        selected,
+        keys: Vec::new(),
+        readings: vec![Reading {
+            at: start,
+            position: Position::LineStart,
+            kind: ValueKind::Unselected,
+            last_key: None,
+            disputed_key: false,
+            stray_quote: false,
+        }],
+    };
+    while let Some(next) = (0..scanner.readings.len())
+        .min_by_key(|&index| scanner.readings[index].at)
+        .filter(|&index| scanner.readings[index].at < content.len())
+    {
+        let alone = scanner.readings.len() == 1;
+        let reading = scanner.readings.swap_remove(next);
+        match reading.position {
+            Position::LineStart => scanner.read_line_start(reading, alone)?,
+            Position::Value {
+                plain,
+                comment_allowed,
+            } => scanner.read_value(reading, plain, comment_allowed)?,
+            Position::Quoted {
+                quote,
+                starts_value,
+            } => scanner.read_quoted(reading, quote, starts_value)?,
+        }
+        if let [only] = scanner.readings.as_mut_slice() {
+            only.disputed_key = false;
+            only.stray_quote = false;
+        }
+    }
+    scanner.finish()
+}
+
+impl<'a> EnvScanner<'a> {
+    fn push(&mut self, reading: Reading) -> crate::core::Result<()> {
+        for existing in &mut self.readings {
+            if existing.at == reading.at
+                && existing.position == reading.position
+                && existing.kind == reading.kind
+            {
+                *existing = existing.merge(reading)?;
+                return Ok(());
+            }
+        }
+        self.readings.push(reading);
+        Ok(())
+    }
+
+    fn select(&mut self, reading: &mut Reading, name: &'a str, value_start: Option<usize>) {
+        self.keys.push(SelectedKey {
+            name,
+            value_start,
+            previous: reading.last_key,
+        });
+        reading.last_key = Some(self.keys.len() - 1);
+    }
+
+    /// Record that this reading gives the current selected key an unsupported value.
+    fn reject_value(&mut self, reading: &mut Reading) {
+        let name = reading.last_key.map_or("", |key| self.keys[key].name);
+        self.select(reading, name, None);
+        reading.disputed_key = true;
+        reading.kind = ValueKind::Unselected;
+    }
+
+    fn next_line(&self, at: usize) -> usize {
+        self.content[at..]
+            .find('\n')
+            .map_or(self.content.len(), |length| at + length + 1)
+    }
+
+    fn read_line_start(&mut self, mut reading: Reading, alone: bool) -> crate::core::Result<()> {
+        let next_line = self.next_line(reading.at);
+        let line = self.content[reading.at..next_line].trim_end_matches(['\r', '\n']);
+        let mut setting = line.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if let Some(exported) = setting
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
+        {
+            setting = exported.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        }
+        let is_comment = line.trim_start().starts_with('#');
+        let (name, value) = match setting.split_once('=') {
+            Some((name, value)) if !is_comment => (name.trim_end(), Some(value)),
+            _ => (setting.trim_end(), None),
+        };
+        reading.stray_quote |= !is_comment && name.contains(['\'', '"', '`']);
+        let is_selected = !is_comment && self.selected.contains(name);
+        reading.disputed_key |= is_selected && !alone;
+
+        let Some(value) = value else {
+            if is_selected {
+                self.select(&mut reading, name, None);
+            }
+            reading.at = next_line;
+            return self.push(reading);
+        };
+        let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let value_start = reading.at + line.len() - value.len();
+        if is_selected {
+            self.select(&mut reading, name, Some(value_start));
+        }
+        if let Some(&quote @ (b'\'' | b'"' | b'`')) = value.as_bytes().first() {
+            if is_selected {
+                reading.kind = ValueKind::SelectedQuoted;
+            }
+            reading.at = value_start + 1;
+            reading.position = Position::Quoted {
+                quote,
+                starts_value: true,
+            };
+            return self.push(reading);
+        }
+        if is_selected {
+            self.push(Reading {
+                at: next_line,
+                ..reading
+            })?;
+            reading.kind = ValueKind::SelectedContinuation;
+        }
+        reading.at = value_start;
+        reading.position = Position::Value {
+            plain: true,
+            comment_allowed: true,
+        };
+        self.push(reading)
+    }
+
+    fn read_value(
+        &mut self,
+        mut reading: Reading,
+        plain: bool,
+        comment_allowed: bool,
+    ) -> crate::core::Result<()> {
+        let bytes = self.content.as_bytes();
+        let at = reading.at;
+        let byte = bytes[at];
+        reading.at += 1;
+        match byte {
+            b'\n' | b'#' if byte == b'\n' || comment_allowed => {
+                if reading.kind == ValueKind::SelectedContinuation {
+                    // The value ends on its own line, as its literal reading assumes.
+                    return Ok(());
+                }
+                reading.at = self.next_line(at);
+                reading.position = Position::LineStart;
+                return self.push(reading);
+            }
+            b'\\' => {
+                let rest = &bytes[at + 1..];
+                if rest.starts_with(b"\n") || rest.starts_with(b"\r\n") {
+                    if reading.kind == ValueKind::SelectedContinuation {
+                        self.reject_value(&mut reading);
+                    }
+                    reading.at += if rest[0] == b'\r' { 2 } else { 1 };
+                    // A continuation keeps the comment boundary of the current word.
+                    reading.position = Position::Value {
+                        plain: false,
+                        comment_allowed,
+                    };
+                    return self.push(reading);
+                }
+                reading.at += 1;
+            }
+            b'\'' | b'"' | b'`' => {
+                if byte == b'\''
+                    && plain
+                    && bytes[at - 1].is_ascii_alphabetic()
+                    && bytes.get(at + 1).is_some_and(u8::is_ascii_alphabetic)
+                    && !self.word_has_closing_quote(at)
+                {
+                    // This can be an apostrophe in a word such as don't.
+                    self.push(Reading {
+                        position: Position::Value {
+                            plain,
+                            comment_allowed: false,
+                        },
+                        ..reading
+                    })?;
+                }
+                reading.position = Position::Quoted {
+                    quote: byte,
+                    starts_value: false,
+                };
+                return self.push(reading);
+            }
+            _ => {}
+        }
+        reading.position = Position::Value {
+            plain,
+            comment_allowed: byte.is_ascii_whitespace(),
+        };
+        self.push(reading)
+    }
+
+    // A paired quote on the same word as the opening quote is a segment,
+    // not two independent contractions. Stop at the first non-word byte.
+    fn word_has_closing_quote(&self, at: usize) -> bool {
+        let rest = self.content[at + 1..].trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+        rest.strip_prefix('\'')
+            .is_some_and(|after| !after.starts_with(|c: char| c.is_ascii_alphanumeric()))
+    }
+
+    fn read_quoted(
+        &mut self,
+        mut reading: Reading,
+        quote: u8,
+        starts_value: bool,
+    ) -> crate::core::Result<()> {
+        let bytes = self.content.as_bytes();
+        let at = reading.at;
+        if bytes[at] == quote {
+            return self.close_quote(reading);
+        }
+        reading.at += 1;
+        if bytes[at] == b'\\' {
+            if quote != b'\'' {
+                reading.at += 1;
+            } else if self.content[at + 1..]
+                .strip_prefix('\'')
+                .is_some_and(escaped_apostrophe)
+            {
+                // In a joined value the next quote can open another segment.
+                let tail = &self.content[at + 2..];
+                let in_word = bytes[at - 1].is_ascii_alphabetic()
+                    && tail.starts_with(|c: char| c.is_ascii_alphabetic());
+                let before_hash = tail.trim_start_matches([' ', '\t']).starts_with('#');
+                let complete_escape = starts_value
+                    && (in_word || before_hash)
+                    && tail
+                        .find(['\'', '\r', '\n'])
+                        .and_then(|i| tail[i..].strip_prefix('\''))
+                        .is_some_and(|rest| {
+                            let rest = rest.trim_start_matches([' ', '\t']);
+                            rest.is_empty() || rest.starts_with(['#', '\r', '\n'])
+                        });
+                if !complete_escape {
+                    let mut closed = reading;
+                    if closed.kind == ValueKind::SelectedQuoted {
+                        self.reject_value(&mut closed);
+                    }
+                    self.close_quote(closed)?;
+                }
+                reading.at += 1;
+            }
+        }
+        if reading.kind == ValueKind::SelectedContinuation
+            && bytes[at..reading.at.min(bytes.len())].contains(&b'\n')
+        {
+            self.reject_value(&mut reading);
+        }
+        self.push(reading)
+    }
+
+    fn close_quote(&mut self, mut reading: Reading) -> crate::core::Result<()> {
+        reading.at += 1;
+        reading.position = Position::Value {
+            plain: false,
+            comment_allowed: false,
+        };
+        if reading.kind == ValueKind::SelectedQuoted {
+            reading.kind = ValueKind::Unselected;
+            let next_line = self.next_line(reading.at);
+            // A directly adjacent hash can also continue the shell word.
+            // Reject that form if it carries the setting onto another line.
+            let suffix = &self.content[reading.at..next_line];
+            if suffix.starts_with('#') {
+                self.push(Reading {
+                    kind: ValueKind::SelectedContinuation,
+                    ..reading
+                })?;
+            }
+            if suffix.trim_start().starts_with('#') {
+                reading.at = next_line;
+                reading.position = Position::LineStart;
+            }
+        }
+        self.push(reading)
+    }
+
+    /// Readings inside a quote at the end of the file are invalid.
+    fn finish(mut self) -> crate::core::Result<Vec<SelectedKey<'a>>> {
+        let mut result: Option<Reading> = None;
+        for reading in std::mem::take(&mut self.readings) {
+            if matches!(reading.position, Position::Quoted { .. })
+                || reading.kind == ValueKind::SelectedContinuation
+            {
+                continue;
+            }
+            result = Some(match result {
+                Some(existing) => existing.merge(reading)?,
+                None => reading,
+            });
+        }
+        let Some(reading) = result else {
+            return Err(VaultError::InvalidEnvFile(
+                "unterminated quoted value".into(),
+            ));
+        };
+        if reading.stray_quote {
+            return Err(ambiguous_quotes());
+        }
+        let mut used = HashSet::new();
+        let mut key = reading.last_key;
+        while let Some(index) = key {
+            used.insert(index);
+            key = self.keys[index].previous;
+        }
+        Ok(self
+            .keys
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, key)| used.contains(&index).then_some(key))
+            .collect())
+    }
+}
+
+fn parse_selected_value(
+    content: &str,
+    key: &str,
+    value_start: usize,
+) -> crate::core::Result<SelectedEnvEntry> {
+    let source = &content[value_start..];
+    let line = source.split('\n').next().unwrap_or_default();
+    let line = line.strip_suffix('\r').unwrap_or(line);
     let bytes = line.as_bytes();
-    let mut cursor = 0;
-    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-        cursor += 1;
-    }
-    if cursor == bytes.len() || bytes[cursor] == b'#' {
-        return Ok(None);
-    }
-
-    if line[cursor..].starts_with("export")
-        && bytes
-            .get(cursor + "export".len())
-            .is_some_and(u8::is_ascii_whitespace)
-    {
-        cursor += "export".len();
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-    }
-
-    let key_start = cursor;
-    if bytes
-        .get(cursor)
-        .is_none_or(|byte| *byte != b'_' && !byte.is_ascii_alphabetic())
-    {
-        return Ok(None);
-    }
-    cursor += 1;
-    while cursor < bytes.len() && (bytes[cursor] == b'_' || bytes[cursor].is_ascii_alphanumeric()) {
-        cursor += 1;
-    }
-    let key = &line[key_start..cursor];
-    if !selected.contains(key) {
-        return Ok(None);
-    }
-
-    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-        cursor += 1;
-    }
-    if bytes.get(cursor) != Some(&b'=') {
-        return Err(VaultError::InvalidEnvFile(format!(
-            "selected key '{key}' is not a KEY=value assignment"
-        )));
-    }
-    cursor += 1;
-    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-        cursor += 1;
-    }
-
-    let (value, range) = if matches!(bytes.get(cursor), Some(b'\'' | b'"')) {
-        let quote = bytes[cursor];
-        let value_start = cursor + 1;
-        let mut value_end = value_start;
-        let mut closed = false;
-        while value_end < bytes.len() {
-            if bytes[value_end] == quote {
-                closed = true;
-                break;
-            }
-            if quote == b'"' && bytes[value_end] == b'\\' && value_end + 1 < bytes.len() {
-                value_end += 2;
-            } else {
-                value_end += 1;
-            }
-        }
-        if !closed {
-            return Err(VaultError::InvalidEnvFile(format!(
-                "selected key '{key}' has an unterminated quoted value"
-            )));
-        }
-        let trailing = line[value_end + 1..].trim_start();
+    let (value, range) = if let Some(&quote @ (b'\'' | b'"' | b'`')) = bytes.first() {
+        let value_end = quoted_value_end(source, 1, quote)?;
+        let tail = source[value_end + 1..].split('\n').next();
+        let trailing = tail.unwrap_or_default().trim_start();
         if !trailing.is_empty() && !trailing.starts_with('#') {
-            return Err(VaultError::InvalidEnvFile(format!(
-                "selected key '{key}' has invalid content after its quoted value"
-            )));
+            return Err(VaultError::InvalidEnvFile(
+                "invalid content after quoted value".into(),
+            ));
         }
-        let raw_value = &line[value_start..value_end];
+        let raw_value = &source[1..value_end];
         (
-            if quote == b'"' {
-                decode_double_quoted_value(raw_value)
-            } else {
-                raw_value.to_string()
+            match quote {
+                b'"' => decode_double_quoted_value(raw_value),
+                b'\'' => raw_value.replace("\\'", "'"),
+                _ => raw_value.to_string(),
             },
-            line_offset + value_start..line_offset + value_end,
+            value_start + 1..value_start + value_end,
         )
     } else {
-        let value_start = cursor;
-        let mut value_end = bytes.len();
-        for index in value_start..bytes.len() {
-            if bytes[index] == b'#'
-                && (index == value_start || bytes[index - 1].is_ascii_whitespace())
-            {
-                value_end = index;
-                break;
-            }
-        }
-        while value_end > value_start && bytes[value_end - 1].is_ascii_whitespace() {
-            value_end -= 1;
-        }
-        (
-            line[value_start..value_end].to_string(),
-            line_offset + value_start..line_offset + value_end,
-        )
+        let comment = (0..bytes.len()).find(|&index| {
+            bytes[index] == b'#' && (index == 0 || bytes[index - 1].is_ascii_whitespace())
+        });
+        let value = line[..comment.unwrap_or(line.len())]
+            .trim_end_matches(|c: char| c.is_ascii_whitespace());
+        (value.to_string(), value_start..value_start + value.len())
     };
 
-    Ok(Some(SelectedEnvEntry {
+    Ok(SelectedEnvEntry {
         key: key.to_string(),
         value,
         value_range: range,
-    }))
+    })
+}
+
+/// Find the closing quote at or after `cursor`, which is inside the quoted value.
+fn quoted_value_end(source: &str, mut cursor: usize, quote: u8) -> crate::core::Result<usize> {
+    let bytes = source.as_bytes();
+    while cursor < bytes.len() && bytes[cursor] != quote {
+        let escape = bytes[cursor] == b'\\'
+            && (quote != b'\''
+                || source[cursor + 1..]
+                    .strip_prefix('\'')
+                    .is_some_and(escaped_apostrophe));
+        cursor += if escape { 2 } else { 1 };
+    }
+    if cursor >= bytes.len() {
+        return Err(VaultError::InvalidEnvFile(
+            "unterminated quoted value".into(),
+        ));
+    }
+    Ok(cursor)
+}
+
+/// After a backslash and apostrophe, a line ending closes a literal path.
+/// Before a possible comment, prefer a later quote on the same line so that
+/// embedded hash signs stay in the value. Never look into the next assignment.
+fn escaped_apostrophe(tail: &str) -> bool {
+    let tail = tail.trim_start_matches([' ', '\t']);
+    match tail.as_bytes().first() {
+        None | Some(b'\n' | b'\r') => false,
+        Some(b'#') => tail.bytes().find(|b| matches!(b, b'\'' | b'\n' | b'\r')) == Some(b'\''),
+        _ => true,
+    }
 }
 
 fn decode_double_quoted_value(value: &str) -> String {
@@ -990,12 +1348,6 @@ fn parse_env(content: &str) -> Vec<EnvEntry> {
     entries
 }
 
-fn is_valid_env_key(key: &str) -> bool {
-    let mut characters = key.chars();
-    matches!(characters.next(), Some(first) if first == '_' || first.is_ascii_alphabetic())
-        && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
-}
-
 fn env_key_to_credential_name(key: &str) -> String {
     let mut result = String::with_capacity(key.len() + 8);
     let chars: Vec<char> = key.chars().collect();
@@ -1177,6 +1529,180 @@ mod tests {
         let entries = parse_env(content);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].key, "SAFE_KEY");
+    }
+
+    #[test]
+    fn selected_ranges_preserve_bom_and_unselected_multiline_values() {
+        let content =
+            "\u{feff}FIRST='one\r\ntwo'\r\nSKIP=\"x\\\"y\nLAST=hidden\nz\"\nLAST=real # end";
+        let entries = selected_env_entries(content, &["FIRST".into(), "LAST".into()]).unwrap();
+        assert_eq!(entries.len(), 2);
+        let mut updated = content.to_owned();
+        for entry in entries.iter().rev() {
+            updated.replace_range(entry.value_range.clone(), "token");
+        }
+        assert_eq!(
+            updated,
+            "\u{feff}FIRST='token'\r\nSKIP=\"x\\\"y\nLAST=hidden\nz\"\nLAST=token # end"
+        );
+    }
+
+    /// Read selected keys with LF and CRLF endings and check each source range.
+    fn select_values(content: &str, keys: &[&str]) -> Result<Vec<String>, String> {
+        let keys: Vec<String> = keys.iter().map(ToString::to_string).collect();
+        let select = |content: &str| {
+            selected_env_entries(content, &keys)
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(|entry| {
+                            assert_eq!(&content[entry.value_range], entry.value);
+                            entry.value
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|error| error.to_string())
+        };
+        let result = select(content);
+        assert_eq!(
+            select(&content.replace('\n', "\r\n")),
+            result,
+            "{content:?}"
+        );
+        if let Err(error) = &result {
+            assert!(!error.contains("hidden") && !error.contains("top"));
+        }
+        result
+    }
+
+    #[test]
+    fn literal_apostrophes_keep_later_selected_keys() {
+        for source in [
+            "A='Let\\'s go'\nREAL=top\nB=won't\n",
+            "A=don't\nREAL=top\n",
+            "A=don't\nREAL=top",
+            "REAL=top\nA=don't\nB=won't\n",
+            "A=don't or won't or can't\nREAL=top\nB='quoted'\n",
+            "A=\\'don't\nREAL=top\nB=x:'quoted'\n",
+            "A=don't\nREAL=top\n# OLD='value'\n",
+            "A=don't\nREAL=top\nB=\"it's\"\n",
+            "A=don't\nREAL=top\nB=\"one\nit's\"\n",
+            "A=plain'x'\nREAL=top\n# it's\n",
+            "A=plain'x':$B\nREAL=top\nB=won't\n",
+            "A='Let\\'s go'\nB='can\\' # wait' # tail\nREAL=top\n",
+            "A='C:\\'\nREAL=top\nB=won't\n",
+            "it's not a setting\nREAL=top\n",
+        ] {
+            assert_eq!(
+                select_values(source, &["REAL"]),
+                Ok(vec!["top".into()]),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_values_never_expose_selected_keys() {
+        for hidden in [
+            "A=don't\nB='x\nREAL=hidden\ny'\n",
+            "A=don't 'x\nREAL=hidden\ny'\n",
+            "A=don't\nB='\nREAL=hidden\n'\n",
+            "A=don't\nB=\"one\nit's\"\nC=\"x\nREAL=hidden\ny\"\n",
+            "A=plain'x\nREAL=hidden\ny'\n",
+            "A=plain'x\nREAL=hidden\ny' # tail\n",
+            "A=plain'x\nREAL=hidden\ny'suffix\n",
+            "A=plain'x\nREAL=hidden\ny'\"more\"\n",
+            "A=plain'x\nREAL=hidden\nB=y'\n",
+            "A=plain'x'y'z\nREAL=hidden\nlast'\n",
+            "O='C:\\':'x\nREAL=hidden\ny'\n",
+            "O='C:\\'#'x\nREAL=hidden\ny'\n",
+            "O='C:\\':'\nREAL=hidden\ny'\n",
+            "O='C:\\'suffix'x\nREAL=hidden\ny'\n",
+            "O='C:\\':x\nB='y\nREAL=hidden\nz'\n",
+            "OTHER=\"first\":'C:\\'#'\nREAL=hidden\nlast'\n",
+            "OTHER=\"first\":'dir\\'p'\nREAL=hidden\nlast'\n",
+            "O='Let\\'s\nREAL=hidden\ngo'\n",
+        ] {
+            let error = select_values(hidden, &["REAL"]).unwrap_err();
+            assert!(error.contains("not found"), "{hidden:?}: {error}");
+            for real in ["REAL=top", "REAL='top'"] {
+                let source = format!("{hidden}{real}\n");
+                assert_eq!(
+                    select_values(&source, &["REAL"]),
+                    Ok(vec!["top".into()]),
+                    "{source:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_quotes_near_selected_keys_are_rejected() {
+        for source in [
+            "A='the users\\''\nREAL=top\n# it's\n",
+            "A=don't\nREAL=top\nB=won't\n",
+            "A=don't\nREAL=top\n# the users' notes\n",
+            "A=plain'x\nREAL=hidden\nB=y'suffix\n",
+            "A=plain'x\nREAL=hidden\n# it's both\n",
+            "A=don't\nB=plain'x\nREAL=hidden\nC=y'z\n",
+            "A=don't 'x\nREAL=hidden\n# y'\n",
+            "A=plain'x\nREAL=hidden\nB='z\nit's\n",
+            "O='C:\\':'x\nREAL=hidden\nB=y'z\n",
+            "O='C:\\':'\nREAL=hidden\nB=y'z\n",
+            "O='C:\\''\nREAL=hidden\nB=y'z\n",
+            "REAL=don't\nB=won't\n",
+        ] {
+            let error = select_values(source, &["REAL"]).unwrap_err();
+            assert!(error.contains("ambiguous"), "{source:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn selected_values_that_continue_on_another_line_are_rejected() {
+        for source in [
+            "A=plain:'x\nREAL=hidden\ny'\n",
+            "A=plain:\"x\nREAL=hidden\ny\"\n",
+            "A=plain'x\nREAL=hidden\nB=y'\n",
+            "A=plain\\\nREAL=hidden\n",
+            "A='first':'x\nREAL=hidden\ny'\n",
+            "A='first'#'x\nREAL=hidden\ny'\n",
+            "A='C:\\':'x\nREAL=hidden\ny'\n",
+            "A='C:\\':'\nREAL=hidden\ny'\n",
+        ] {
+            for keys in [&["A"][..], &["A", "REAL"]] {
+                assert!(select_values(source, keys).is_err(), "{source:?}");
+            }
+        }
+        for value in [
+            "don't",
+            "{\"key\":'value'}",
+            "pass\"word",
+            "C:\\new\\path",
+            "x#y",
+        ] {
+            let source = format!("A={value} # it's\nREAL=top\nB='x'\nC=\"y\"\n");
+            assert_eq!(
+                select_values(&source, &["A", "REAL"]),
+                Ok(vec![value.into(), "top".into()]),
+                "{source:?}"
+            );
+        }
+        let escaped = "B='Let\\'s go'\nA='can\\' # wait' # tail\n";
+        let entries = selected_env_entries(escaped, &["A".into()]).unwrap();
+        assert_eq!(entries[0].value, "can' # wait");
+        let content = "A='x'#it's\nREAL=top\n";
+        assert_eq!(
+            selected_env_entries(content, &["A".into()]).unwrap()[0].value,
+            "x"
+        );
+    }
+
+    #[test]
+    fn scanning_many_ambiguous_quotes_stays_bounded() {
+        for repeated in ["A=a'a\n", "a'", "'\\'", "\\'", "'\\' #", "REAL=a'b\n"] {
+            let source = format!("X='{}", repeated.repeat(40_000));
+            let _ = selected_env_entries(&source, &["REAL".into()]);
+        }
     }
 
     #[test]
