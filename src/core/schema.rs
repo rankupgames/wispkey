@@ -131,6 +131,7 @@ impl Vault {
             db,
             master_key: Some(master_key),
             session_timeout_override: None,
+            loaded_session: None.into(),
             _lifecycle_lease: Some(lifecycle_lease),
         };
         vault.write_session()?;
@@ -157,6 +158,7 @@ impl Vault {
             db,
             master_key: None,
             session_timeout_override: None,
+            loaded_session: None.into(),
             _lifecycle_lease: Some(lifecycle_lease),
         })
     }

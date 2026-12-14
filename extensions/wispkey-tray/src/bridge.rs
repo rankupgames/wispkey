@@ -28,6 +28,10 @@ enum HostCommand {
     ChooseImportDirectory,
     ClipboardImport(Value),
     CopyToken(Value),
+    #[cfg(target_os = "macos")]
+    ChangeAccessRing(crate::ring_prompt::RingChange),
+    #[cfg(target_os = "macos")]
+    RingRequestExpired,
     Owner(Value),
     Unavailable,
 }
@@ -108,6 +112,43 @@ impl RendererBridge {
                 }
             }
             HostCommand::CopyToken(request) => queue(dialog, owner, &id, request, true),
+            #[cfg(target_os = "macos")]
+            HostCommand::ChangeAccessRing(change) => {
+                if !dialog
+                    .evaluate_script(&format!(r#"window.__wispkeyProgress?.({id},"prompt");"#))
+                {
+                    return false;
+                }
+                match dialog.confirm_access_ring(change, &id) {
+                    Ok(Some(mut request)) => {
+                        if dialog.evaluate_script(&format!(
+                            r#"window.__wispkeyProgress?.({id},"dispatch");"#
+                        )) {
+                            queue(dialog, owner, &id, request, false);
+                        } else {
+                            clear_json(&mut request);
+                            deliver(
+                                dialog,
+                                &id,
+                                &failure("unavailable", "Could not send the access ring change"),
+                            );
+                        }
+                    }
+                    Ok(None) => {
+                        deliver(dialog, &id, &json!({"ok":true,"result":{"cancelled":true}}))
+                    }
+                    Err(error) => deliver(dialog, &id, &error),
+                }
+            }
+            #[cfg(target_os = "macos")]
+            HostCommand::RingRequestExpired => deliver(
+                dialog,
+                &id,
+                &failure(
+                    "timeout",
+                    "The operation timed out before the desktop could accept it.",
+                ),
+            ),
             HostCommand::Owner(request) => queue(dialog, owner, &id, request, false),
             HostCommand::Unavailable => deliver(
                 dialog,
@@ -175,6 +216,19 @@ fn decode(body: &str) -> Option<(Value, HostCommand)> {
         "copy_token" => {
             request["method"] = json!("get_token");
             return Some((id, HostCommand::CopyToken(request)));
+        }
+        #[cfg(target_os = "macos")]
+        "change_access_ring" => {
+            let now = std::time::UNIX_EPOCH.elapsed().ok()?.as_millis();
+            if request["accept_by"]
+                .as_u64()
+                .is_some_and(|deadline| u128::from(deadline) > now)
+            {
+                crate::ring_prompt::RingChange::parse(&mut request["params"])
+                    .map_or(HostCommand::Unavailable, HostCommand::ChangeAccessRing)
+            } else {
+                HostCommand::RingRequestExpired
+            }
         }
         method if owner_method_allowed(method) => return Some((id, HostCommand::Owner(request))),
         _ => HostCommand::Unavailable,
@@ -331,6 +385,52 @@ fn deliver(dialog: &Popout, id: &Value, response: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_renderer_requests_above_the_byte_limit() {
+        let envelope = r#"{"id":"test","method":"status","params":{}}"#;
+        let mut body = envelope.to_owned();
+        body.push_str(&" ".repeat(MAX_RENDERER_BYTES - envelope.len()));
+        assert!(matches!(decode(&body), Some((_, HostCommand::Owner(_)))));
+        body.push(' ');
+        assert!(decode(&body).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn access_ring_prompt_requires_a_current_acceptance_deadline() {
+        let mut request = json!({
+            "id": "test",
+            "method": "change_access_ring",
+            "params": {"review": {
+                "id": "fixture-id", "name": "fixture", "project": "fixture-project",
+                "project_id": "fixture-project-id", "updated_at": "fixture-date",
+                "access_ring": "routine",
+            }, "ring": "critical"},
+        });
+        assert!(matches!(
+            decode(&request.to_string()),
+            Some((_, HostCommand::RingRequestExpired))
+        ));
+        request["accept_by"] = json!(1);
+        assert!(matches!(
+            decode(&request.to_string()),
+            Some((_, HostCommand::RingRequestExpired))
+        ));
+        request["accept_by"] = json!(u64::MAX);
+        assert!(matches!(
+            decode(&request.to_string()),
+            Some((_, HostCommand::ChangeAccessRing(_)))
+        ));
+    }
+
+    #[test]
+    fn renderer_cannot_call_access_ring_owner_ipc_directly() {
+        assert!(!owner_method_allowed("set_access_ring"));
+        let (_, command) =
+            decode(r#"{"id":"test","method":"set_access_ring","params":{}}"#).unwrap();
+        assert!(matches!(command, HostCommand::Unavailable));
+    }
 
     #[test]
     fn touch_id_actions_are_only_routed_to_the_macos_owner() {

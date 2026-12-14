@@ -214,6 +214,7 @@ mod schema_tests {
             db,
             master_key: Some([1; 32]),
             session_timeout_override: None,
+            loaded_session: None.into(),
             _lifecycle_lease: None,
         };
         let mut r = FillRequest {

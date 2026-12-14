@@ -131,7 +131,9 @@ ul { list-style: none; padding: 0; margin: 0; }
 .credential-row .icon-button { width: 26px; }
 .danger { color: var(--error); }
 .icon-button.danger:hover:not(:disabled) { color: var(--error); }
-.delete-review { display: flex; flex-direction: column; gap: 6px; padding: 12px; background: var(--danger-surface); color: var(--ink); font-size: 12px; }
+.delete-review, .ring-review { display: flex; flex-direction: column; gap: 6px; padding: 12px; color: var(--ink); font-size: 12px; }
+.delete-review { background: var(--danger-surface); }
+.ring-review { background: var(--raised); }
 .import-list > li { padding: 8px 12px; display: flex; flex-direction: column; gap: 8px; background: var(--raised); }
 .import-list > li.conflict { background: var(--danger-surface); }
 .import-row { display: flex; align-items: center; gap: 8px; min-height: 28px; }

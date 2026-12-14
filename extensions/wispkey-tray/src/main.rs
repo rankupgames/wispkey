@@ -10,6 +10,8 @@
 mod bridge;
 mod owner_client;
 mod popout;
+#[cfg(target_os = "macos")]
+mod ring_prompt;
 mod update;
 
 use std::path::PathBuf;
