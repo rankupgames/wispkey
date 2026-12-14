@@ -283,6 +283,30 @@ pub async fn handle_cloud_relay_pair(project: &str, label: &str) {
     print_requester_outcome(request_id, &result, true);
 }
 
+pub async fn handle_cloud_relay_import(path: &std::path::Path, keys: &[String]) {
+    let (flow, project) = exit_on_cloud_error(cloud::RequesterFlow::load_for_import());
+    let batch = crate::local_import::read_relay_import(path, keys).unwrap_or_else(|error| {
+        eprintln!("Error: {error}");
+        std::process::exit(1);
+    });
+    let receipt = exit_on_requester_error(
+        flow.submit_import(&project, batch, RELAY_CLI_LIFETIME)
+            .await,
+    );
+    let id = confirmed_relay_request_id(&receipt);
+    if !json_output() {
+        eprintln!("Review import {id} in the owner tray.");
+    }
+    let result = exit_on_requester_error(flow.wait(&receipt, RELAY_CLI_POLL).await);
+    if result.outcome() != cloud::RequesterOutcome::Released {
+        print_requester_outcome(id, &result, false);
+    } else if json_output() {
+        print_json(serde_json::json!({"request_id":id.to_string(),"outcome":"imported"}));
+    } else {
+        println!("Import saved by owner.");
+    }
+}
+
 /// Sends one approved HTTPS read using the remote owner vault.
 pub async fn handle_cloud_relay_request(project: &str, credential: &str, method: &str, url: &str) {
     let action = match method {

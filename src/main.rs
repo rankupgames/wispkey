@@ -1250,6 +1250,13 @@ enum CloudRelayCommands {
         #[arg(long)]
         label: String,
     },
+    /// Offer selected .env keys to the owner tray using this device's saved enrollment
+    Import {
+        #[arg(long)]
+        env_file: std::path::PathBuf,
+        #[arg(long = "key", required = true)]
+        keys: Vec<String>,
+    },
     /// Request an HTTPS read and return its status
     Request {
         #[arg(long)]
@@ -2197,6 +2204,9 @@ async fn dispatch_cloud(command: CloudCommands) {
             }
             CloudRelayCommands::Pair { project, label } => {
                 cli::handle_cloud_relay_pair(&project, &label).await
+            }
+            CloudRelayCommands::Import { env_file, keys } => {
+                Box::pin(cli::handle_cloud_relay_import(&env_file, &keys)).await
             }
             CloudRelayCommands::Request {
                 project,

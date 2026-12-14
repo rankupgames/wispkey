@@ -294,6 +294,113 @@ fn token_lookup_waits_for_writer_before_reading_and_updates_last_use() {
 }
 
 #[test]
+fn attach_skips_unselected_shell_concatenation() {
+    let vault = test_vault("pw");
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join(".env.local");
+    let prefix = concat!(
+        "PATH=\"$HOME/bin\":$PATH\n",
+        "CONTINUED=\"first\":\\\n'second\nAPI_TOKEN=hidden\nlast'\n",
+        "OTHER=\"first\":'second\nAPI_TOKEN=hidden\nlast':$OTHER # don't parse comments\n",
+        "HASH=\"first\":'second'#'third\nAPI_TOKEN=hidden\nlast'\n",
+        "MIXED=plain:\"first\":'second'#'third\nAPI_TOKEN=hidden\nlast'\n",
+    );
+    let original = format!("{prefix}API_TOKEN=synthetic-value\n");
+    let attach = |keys: &[String]| {
+        crate::migrate::attach_env_file(
+            &vault,
+            path.to_str().unwrap(),
+            keys,
+            "attach-concat",
+            None,
+            Some("api.example.com"),
+        )
+    };
+    let token = ["API_TOKEN".into()];
+    let both = ["OTHER".into(), "API_TOKEN".into()];
+    for (source, keys) in [
+        (
+            "WORD=don't\nOTHER='first\nAPI_TOKEN=hidden\nlast'\n",
+            &token[..],
+        ),
+        ("OTHER=plain'x\nAPI_TOKEN=hidden\nB=y'suffix\n", &token),
+        ("OTHER=plain'x\nAPI_TOKEN=hidden\n# it's\n", &token),
+        ("OTHER='C:\\':'x\nAPI_TOKEN=hidden\ny'\n", &token),
+        ("OTHER='C:\\'#'x\nAPI_TOKEN=hidden\ny'\n", &token),
+        (
+            "OTHER=\"first\":'C:\\'#'\nAPI_TOKEN=hidden\nlast'\n",
+            &token,
+        ),
+        (
+            "OTHER=\"first\":'dir\\'p'\nAPI_TOKEN=hidden\nlast'\n",
+            &token,
+        ),
+        ("OTHER=plain:'x\nAPI_TOKEN=hidden\ny'\n", &both),
+        ("OTHER=plain\\\nAPI_TOKEN=hidden\n", &both),
+    ] {
+        fs::write(&path, source).unwrap();
+        assert!(matches!(attach(keys), Err(VaultError::InvalidEnvFile(_))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        assert_eq!(vault.credential_count().unwrap(), 0);
+        assert_eq!(vault.list_projects().unwrap().len(), 1);
+    }
+    fs::write(&path, prefix).unwrap();
+    assert!(
+        matches!(attach(&token), Err(VaultError::InvalidEnvFile(message)) if message.contains("not found"))
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), prefix);
+    fs::write(&path, &original).unwrap();
+    assert!(matches!(
+        attach(&["PATH".into()]),
+        Err(VaultError::InvalidEnvFile(_))
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let result = attach(&token).unwrap();
+    assert_eq!(result.updated, 1);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("{prefix}API_TOKEN={}\n", result.credentials[0].wisp_token)
+    );
+    assert_eq!(
+        vault
+            .decrypt_credential_value_in_project("attach-concat", "local-api-token")
+            .unwrap(),
+        "synthetic-value"
+    );
+}
+
+#[test]
+fn attach_preserves_single_quoted_paths_and_escaped_apostrophes() {
+    let vault = test_vault("pw");
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join(".env.production");
+    let prefix = "CACHE_DIR='C:\\cache\\'\r\nDISPLAY_NAME='Let\\'s go!'\r\nAPI_TOKEN='";
+    let suffix = "' # outside\r\n";
+    fs::write(&path, format!("{prefix}can\\' # wait{suffix}")).unwrap();
+    let result = crate::migrate::attach_env_file(
+        &vault,
+        path.to_str().unwrap(),
+        &["API_TOKEN".into()],
+        "attach-literal",
+        None,
+        Some("api.example.com"),
+    )
+    .unwrap();
+    assert_eq!(result.updated, 1);
+    let updated = fs::read_to_string(path).unwrap();
+    assert_eq!(
+        updated,
+        format!("{prefix}{}{suffix}", result.credentials[0].wisp_token)
+    );
+    assert_eq!(
+        vault
+            .decrypt_credential_value_in_project("attach-literal", "production-api-token")
+            .unwrap(),
+        "can' # wait"
+    );
+}
+
+#[test]
 fn attach_source_failure_reports_committed_credentials_and_can_retry() {
     let mut vault = test_vault("pw");
     let workspace = tempfile::tempdir().unwrap();

@@ -2,7 +2,7 @@ import { SvelteMap } from "svelte/reactivity";
 
 // Relay approvals are public metadata. Passphrases stay in this controller only
 // until their request is sent, and every reply is checked against the epoch.
-const tiers = new Map([["device", ["deny", "allow"]], ["critical", ["deny", "allow_24h", "allow"]], ["operation", ["deny", "allow"]]]);
+const tiers = new Map([["import", ["deny", "allow"]], ["device", ["deny", "allow"]], ["critical", ["deny", "allow_24h", "allow"]], ["operation", ["deny", "allow"]]]);
 const reasons = new Map([
   ["expired", "Expired"],
   ["unknown_credential", "Unknown credential"],
@@ -32,6 +32,10 @@ function projectStatus(value) {
 
 function projectApproval(item) {
   if (!fields(item, ["id"]) || !tiers.has(item.tier)) return null;
+  if (item.tier === "import") {
+    if (!fields(item, ["agent", "device", "project"]) || !Array.isArray(item.keys) || !item.keys.length || !item.keys.every(text)) return null;
+    return { id: item.id, tier: "import", agent: item.agent, device: item.device, project: item.project, keys: item.keys };
+  }
   if (item.tier === "device") {
     if (!fields(item, ["device", "code"]) || (item.headless !== undefined && typeof item.headless !== "boolean")) return null;
     if (item.headless && !text(item.project)) return null;
@@ -166,12 +170,26 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
     if (start()) await send("relay_owner_sign_in", {}, signInNotice);
   }
 
-  async function decide(item, decision) {
+  async function partitions(project) {
+    const epoch = session.generation;
+    const response = await request("list_partitions", { project });
+    if (epoch !== session.generation) return [];
+    if (!response.ok) { fail(response); return []; }
+    if (!Array.isArray(response.result.partitions)) { feedback.message = "Invalid partition list"; return []; }
+    return response.result.partitions.map((part) => part.name);
+  }
+
+  async function decide(item, decision, destination) {
     if (!start()) return;
     const passphrase = secrets.critical.get(item.id) ?? "";
     clearSecrets();
     if (!tiers.get(item.tier)?.includes(decision)) { feedback.message = "Invalid decision"; return; }
     const params = { id: item.id, decision };
+    if (item.tier === "import" && decision === "allow") {
+      if (!fields(destination, ["project", "partition"])) { feedback.message = "Choose a destination"; return; }
+      await send("relay_decide_approval", { ...params, project: destination.project, partition: destination.partition, destination_confirmed: true }, "Import saved");
+      return;
+    }
     if (item.tier === "critical" && decision !== "deny") {
       if (!passphrase) { feedback.message = "Enter the approval passphrase"; return; }
       params.approval_passphrase = passphrase;
@@ -208,6 +226,6 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
     get approvals() { return approvals; },
     get unavailable() { return unavailable; },
     secrets,
-    load, clearSecrets, clearPrivate, setPassphrase, signIn, decide, removeUnavailable, prepareTransfer, confirmTransfer,
+    load, partitions, clearSecrets, clearPrivate, setPassphrase, signIn, decide, removeUnavailable, prepareTransfer, confirmTransfer,
   };
 }

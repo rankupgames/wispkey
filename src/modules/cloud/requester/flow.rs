@@ -221,7 +221,7 @@ pub(crate) struct RequesterReceipt {
     server_id: Option<uuid::Uuid>,
     unconfirmed_create: Option<Vec<u8>>,
     pairing: Option<RequesterPairIntent>,
-    ssh_operation: bool,
+    expected_body: Option<&'static [u8]>,
     references: Option<(String, Option<String>)>,
 }
 
@@ -333,6 +333,14 @@ impl RequesterFlow<RelayClient> {
         })
     }
 
+    // An interactive lookup cannot pin the owner's encryption key for an import.
+    pub(crate) fn load_for_import() -> CloudResult<(Self, String)> {
+        let (invite, signer) = super::enrollment::load_enrollment()?.ok_or_else(|| {
+            crate::cloud::CloudError::ApiError("import requires a saved device enrollment".into())
+        })?;
+        Ok((Self::for_enrollment(&invite, signer), invite.project))
+    }
+
     pub(super) fn for_enrollment(
         invite: &super::enrollment::EnrollmentInvite,
         signer: RequesterSigner,
@@ -375,6 +383,42 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         Ok(self.lookup_owner().await?.presence)
     }
 
+    async fn ready_owner(
+        &self,
+        lifetime: Duration,
+    ) -> Result<(RequesterReceipt, Owner), RequesterError> {
+        let (receipt, owner) = self.prepare_receipt(lifetime).await?;
+        match owner.presence {
+            OwnerPresence::Locked => return Err(RequesterError::OwnerLocked),
+            OwnerPresence::Unavailable => return Err(RequesterError::OwnerUnavailable),
+            OwnerPresence::SessionExpired => return Err(RequesterError::OwnerSessionExpired),
+            _ => {}
+        }
+        Ok((receipt, owner))
+    }
+
+    pub(crate) async fn submit_import(
+        &self,
+        project: &str,
+        batch: crate::core::relay::RelayImport,
+        lifetime: Duration,
+    ) -> Result<RequesterReceipt, RequesterError> {
+        self.check_routing()?;
+        let (mut receipt, owner) = self.ready_owner(lifetime).await?;
+        receipt.expected_body = Some(crate::core::relay::IMPORTED);
+        let sealed = self
+            .signer
+            .keys
+            .seal_import(
+                &URL_SAFE_NO_PAD.encode(owner.encryption_public_key),
+                &receipt.context(),
+                project,
+                batch,
+            )
+            .map_err(|_| RequesterError::InvalidRequest)?;
+        self.submit_sealed(receipt, &sealed).await
+    }
+
     /// Seals `request` to the bound owner and creates it once. An unconfirmed
     /// create returns a receipt without a server ID; call `reconcile`.
     pub(crate) async fn submit(
@@ -386,13 +430,7 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         request
             .validate_delivery_input()
             .map_err(|_| RequesterError::InvalidRequest)?;
-        let (mut receipt, owner) = self.prepare_receipt(lifetime).await?;
-        match owner.presence {
-            OwnerPresence::Locked => return Err(RequesterError::OwnerLocked),
-            OwnerPresence::Unavailable => return Err(RequesterError::OwnerUnavailable),
-            OwnerPresence::SessionExpired => return Err(RequesterError::OwnerSessionExpired),
-            _ => {}
-        }
+        let (mut receipt, owner) = self.ready_owner(lifetime).await?;
         let lookup;
         let request = if request.is_references() {
             lookup = self.prepare_references(&mut receipt, request.project.clone());
@@ -400,7 +438,9 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         } else {
             request
         };
-        receipt.ssh_operation = request.is_ssh_operation();
+        receipt.expected_body = request
+            .is_ssh_operation()
+            .then_some(crate::operations::relay::SUCCESS_BODY);
         let sealed = self
             .signer
             .keys
@@ -516,7 +556,7 @@ impl<T: RequesterTransport> RequesterFlow<T> {
             server_id: None,
             unconfirmed_create: None,
             pairing: None,
-            ssh_operation: false,
+            expected_body: None,
             references: None,
         };
         Ok((receipt, owner))
@@ -719,8 +759,8 @@ impl<T: RequesterTransport> RequesterFlow<T> {
                         &sealed,
                     )?);
                     None
-                } else if expected == RelayOutcome::Allowed && receipt.ssh_operation {
-                    if opened.body() != Some(crate::operations::relay::SUCCESS_BODY) {
+                } else if expected == RelayOutcome::Allowed && receipt.expected_body.is_some() {
+                    if opened.body() != receipt.expected_body {
                         return Err(RequesterError::ResultMismatch);
                     }
                     None
