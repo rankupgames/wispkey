@@ -693,7 +693,7 @@ struct SelectedKey<'a> {
 enum Position {
     LineStart,
     Value { plain: bool, comment_allowed: bool },
-    Quoted(u8),
+    Quoted { quote: u8, starts_value: bool },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -783,7 +783,10 @@ fn find_selected_keys<'a>(
                 plain,
                 comment_allowed,
             } => scanner.read_value(reading, plain, comment_allowed)?,
-            Position::Quoted(quote) => scanner.read_quoted(reading, quote)?,
+            Position::Quoted {
+                quote,
+                starts_value,
+            } => scanner.read_quoted(reading, quote, starts_value)?,
         }
         if let [only] = scanner.readings.as_mut_slice() {
             only.disputed_key = false;
@@ -861,15 +864,24 @@ impl<'a> EnvScanner<'a> {
         let value_start = reading.at + line.len() - value.len();
         if is_selected {
             self.select(&mut reading, name, Some(value_start));
-            if value.starts_with(['\'', '"', '`']) {
+        }
+        if let Some(&quote @ (b'\'' | b'"' | b'`')) = value.as_bytes().first() {
+            if is_selected {
                 reading.kind = ValueKind::SelectedQuoted;
-            } else {
-                self.push(Reading {
-                    at: next_line,
-                    ..reading
-                })?;
-                reading.kind = ValueKind::SelectedContinuation;
             }
+            reading.at = value_start + 1;
+            reading.position = Position::Quoted {
+                quote,
+                starts_value: true,
+            };
+            return self.push(reading);
+        }
+        if is_selected {
+            self.push(Reading {
+                at: next_line,
+                ..reading
+            })?;
+            reading.kind = ValueKind::SelectedContinuation;
         }
         reading.at = value_start;
         reading.position = Position::Value {
@@ -931,7 +943,10 @@ impl<'a> EnvScanner<'a> {
                         ..reading
                     })?;
                 }
-                reading.position = Position::Quoted(byte);
+                reading.position = Position::Quoted {
+                    quote: byte,
+                    starts_value: false,
+                };
                 return self.push(reading);
             }
             _ => {}
@@ -951,7 +966,12 @@ impl<'a> EnvScanner<'a> {
             .is_some_and(|after| !after.starts_with(|c: char| c.is_ascii_alphanumeric()))
     }
 
-    fn read_quoted(&mut self, mut reading: Reading, quote: u8) -> crate::core::Result<()> {
+    fn read_quoted(
+        &mut self,
+        mut reading: Reading,
+        quote: u8,
+        starts_value: bool,
+    ) -> crate::core::Result<()> {
         let bytes = self.content.as_bytes();
         let at = reading.at;
         if bytes[at] == quote {
@@ -965,13 +985,13 @@ impl<'a> EnvScanner<'a> {
                 .strip_prefix('\'')
                 .is_some_and(escaped_apostrophe)
             {
-                // Trust an escape only if the next quote ends the value.
-                // Otherwise the backslash could end a literal path segment.
+                // In a joined value the next quote can open another segment.
                 let tail = &self.content[at + 2..];
                 let in_word = bytes[at - 1].is_ascii_alphabetic()
                     && tail.starts_with(|c: char| c.is_ascii_alphabetic());
                 let before_hash = tail.trim_start_matches([' ', '\t']).starts_with('#');
-                let complete_escape = (in_word || before_hash)
+                let complete_escape = starts_value
+                    && (in_word || before_hash)
                     && tail
                         .find(['\'', '\r', '\n'])
                         .and_then(|i| tail[i..].strip_prefix('\''))
@@ -1027,7 +1047,7 @@ impl<'a> EnvScanner<'a> {
     fn finish(mut self) -> crate::core::Result<Vec<SelectedKey<'a>>> {
         let mut result: Option<Reading> = None;
         for reading in std::mem::take(&mut self.readings) {
-            if matches!(reading.position, Position::Quoted(_))
+            if matches!(reading.position, Position::Quoted { .. })
                 || reading.kind == ValueKind::SelectedContinuation
             {
                 continue;
@@ -1599,6 +1619,8 @@ mod tests {
             "O='C:\\':'\nREAL=hidden\ny'\n",
             "O='C:\\'suffix'x\nREAL=hidden\ny'\n",
             "O='C:\\':x\nB='y\nREAL=hidden\nz'\n",
+            "OTHER=\"first\":'C:\\'#'\nREAL=hidden\nlast'\n",
+            "OTHER=\"first\":'dir\\'p'\nREAL=hidden\nlast'\n",
             "O='Let\\'s\nREAL=hidden\ngo'\n",
         ] {
             let error = select_values(hidden, &["REAL"]).unwrap_err();

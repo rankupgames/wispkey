@@ -1417,6 +1417,8 @@ fn relay_import_reads_complete_assignments_only() {
     for source in [
         "OTHER=\"first\"\\\nREAL=hidden\n",
         "OTHER='C:\\':'x\nREAL=hidden\ny'\n",
+        "OTHER=\"first\":'C:\\'#'\nREAL=hidden\nlast'\n",
+        "OTHER=\"first\":'dir\\'p'\nREAL=hidden\nlast'\n",
         "OTHER=plain'x\nREAL=hidden\nB=y'suffix\n",
         "OTHER=plain'x\nREAL=hidden\n# it's\n",
         "OTHER='unclosed\nREAL=hidden\n",

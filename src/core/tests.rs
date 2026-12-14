@@ -327,6 +327,14 @@ fn attach_skips_unselected_shell_concatenation() {
         ("OTHER=plain'x\nAPI_TOKEN=hidden\n# it's\n", &token),
         ("OTHER='C:\\':'x\nAPI_TOKEN=hidden\ny'\n", &token),
         ("OTHER='C:\\'#'x\nAPI_TOKEN=hidden\ny'\n", &token),
+        (
+            "OTHER=\"first\":'C:\\'#'\nAPI_TOKEN=hidden\nlast'\n",
+            &token,
+        ),
+        (
+            "OTHER=\"first\":'dir\\'p'\nAPI_TOKEN=hidden\nlast'\n",
+            &token,
+        ),
         ("OTHER=plain:'x\nAPI_TOKEN=hidden\ny'\n", &both),
         ("OTHER=plain\\\nAPI_TOKEN=hidden\n", &both),
     ] {
