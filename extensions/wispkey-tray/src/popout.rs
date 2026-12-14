@@ -141,10 +141,12 @@ impl Popout {
         false
     }
 
-    pub(super) fn evaluate_script(&self, script: &str) {
-        if self.webview.evaluate_script(script).is_err() {
+    pub(super) fn evaluate_script(&self, script: &str) -> bool {
+        let sent = self.webview.evaluate_script(script).is_ok();
+        if !sent {
             tracing::error!("could not deliver desktop event");
         }
+        sent
     }
 }
 
