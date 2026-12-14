@@ -5,7 +5,6 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use super::operation_session::OWNER_CONFIRMATION_FAILED;
 use super::{Result, Vault, VaultError};
 
 pub(crate) const ACCESS_RING_POLICY_KEY: &str = "access_ring_policy";
@@ -180,7 +179,21 @@ impl Vault {
         } else {
             None
         };
+        // Reserve the writer before locking the session, as other guarded
+        // writes do. The guard stays held through the ring and audit commit.
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let store = super::session_store::session_store();
+        let _session_guard = store.lock()?;
+        let revalidate_session = || -> Result<()> {
+            let record = store.load_locked()?;
+            self.validate_loaded_session(&record)?;
+            if let Some(proof) = confirmation.as_ref() {
+                self.revalidate_owner_password_confirmation(proof, record)
+                    .map_err(rejected)?;
+            }
+            Ok(())
+        };
+        revalidate_session()?;
         let current = self.read_access_ring_review(&review.project, &review.name)?;
         if &current != review {
             return Err(rejected(STALE_RING_REVIEW));
@@ -188,22 +201,6 @@ impl Vault {
         if current.access_ring == Some(ring) {
             return Ok(previous);
         }
-        let store = super::session_store::session_store();
-        let _session_guard = if let Some(proof) = confirmation.as_ref() {
-            let guard = store
-                .lock()
-                .map_err(|_| rejected(OWNER_CONFIRMATION_FAILED))?;
-            self.revalidate_owner_password_confirmation(
-                proof,
-                store
-                    .load_locked()
-                    .map_err(|_| rejected(OWNER_CONFIRMATION_FAILED))?,
-            )
-            .map_err(rejected)?;
-            Some(guard)
-        } else {
-            None
-        };
         self.db.execute(
             "UPDATE credentials SET access_ring=?1, updated_at=?2 WHERE id=?3",
             params![ring.as_str(), Utc::now().to_rfc3339(), current.id],
@@ -214,15 +211,7 @@ impl Vault {
             ring.as_str(),
             &current.project,
         )?;
-        if let Some(proof) = confirmation.as_ref() {
-            self.revalidate_owner_password_confirmation(
-                proof,
-                store
-                    .load_locked()
-                    .map_err(|_| rejected(OWNER_CONFIRMATION_FAILED))?,
-            )
-            .map_err(rejected)?;
-        }
+        revalidate_session()?;
         tx.commit()?;
         Ok(previous)
     }
