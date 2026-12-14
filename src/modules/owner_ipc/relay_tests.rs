@@ -1377,21 +1377,64 @@ fn relay_import_reads_complete_assignments_only() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(".env.local");
     let selected = ["REAL".into()];
-    for quote in ["'", "\"", "`"] {
-        let hidden = format!("export OTHER = {quote}start\r\nREAL=hidden\r\nend{quote} # tail\r\n");
-        std::fs::write(&path, &hidden).unwrap();
-        assert!(read_relay_import(&path, &selected).is_err());
-        std::fs::write(&path, format!("{hidden}REAL={quote}one\r\ntwo{quote}\r\n")).unwrap();
-        let batch = read_relay_import(&path, &selected).unwrap();
-        assert_eq!(batch.0, [("REAL".into(), "one\r\ntwo".into())]);
+    for prefix in [
+        "",
+        "plain",
+        "plain:",
+        "plain:\"first\":'second'#",
+        "\"first\":\\\n",
+        "\"first\":\\\r\n",
+        "plain:\\\n",
+        "\"first\":'second'#",
+        "'C:\\'#",
+        "\"first\"\\\n#",
+        "\"first\"\\ #",
+    ] {
+        for quote in ["'", "\"", "`"] {
+            let hidden = format!(
+                "export OTHER = {prefix}{quote}start\r\nREAL=hidden\r\nend{quote} # tail\r\n"
+            );
+            std::fs::write(&path, &hidden).unwrap();
+            assert!(read_relay_import(&path, &selected).is_err());
+            std::fs::write(&path, format!("{hidden}REAL={quote}one\r\ntwo{quote}\r\n")).unwrap();
+            let batch = read_relay_import(&path, &selected).unwrap();
+            assert_eq!(batch.0, [("REAL".into(), "one\r\ntwo".into())]);
+        }
+    }
+    for other in [
+        "OTHER=\"first\"\\\\",
+        "OTHER=\"first\" # don't continue\\",
+        "OTHER=\"first\" \\\n# don't continue\\",
+        "OTHER=don't",
+        "OTHER='C:\\'#'x'",
+    ] {
+        std::fs::write(&path, format!("{other}\nREAL=top")).unwrap();
+        assert_eq!(
+            read_relay_import(&path, &selected).unwrap().0,
+            [("REAL".into(), "top".into())]
+        );
     }
     for source in [
+        "OTHER=\"first\"\\\nREAL=hidden\n",
+        "OTHER='C:\\':'x\nREAL=hidden\ny'\n",
+        "OTHER=\"first\":'C:\\'#'\nREAL=hidden\nlast'\n",
+        "OTHER=\"first\":'dir\\'p'\nREAL=hidden\nlast'\n",
+        "OTHER=plain'x\nREAL=hidden\nB=y'suffix\n",
+        "OTHER=plain'x\nREAL=hidden\n# it's\n",
         "OTHER='unclosed\nREAL=hidden\n",
         "OTHER=\"unclosed\\\"\nREAL=hidden\n",
         "REAL='one\ntwo'\nREAL=duplicate",
     ] {
         std::fs::write(&path, source).unwrap();
         assert!(read_relay_import(&path, &selected).is_err());
+    }
+    for source in [
+        "OTHER=plain:'x\nREAL=hidden\ny'\n",
+        "OTHER=plain\\\nREAL=hidden\n",
+    ] {
+        std::fs::write(&path, source).unwrap();
+        assert!(read_relay_import(&path, &["OTHER".into(), "REAL".into()]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     }
 }
 

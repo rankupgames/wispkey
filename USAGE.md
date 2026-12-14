@@ -92,6 +92,8 @@ wispkey cloud relay import --env-file .env.local --key DATABASE_URL --key SERVIC
 
 WispKey reads the selected assignments without changing the file. It accepts a leading UTF-8 byte order mark and quoted values that span multiple lines. It encrypts the key names and values to the owner key saved at enrollment. The file path stays on the requester. The sealed request must fit in 8 KiB. Split larger sets into separate requests.
 
+Both `env attach` and relay import skip keys inside multiline values. If quotes make a selected key ambiguous, WispKey stops before saving or changing the file. Put double quotes around the full value that contains a literal apostrophe and try again.
+
 Inside single quotes, `\'` represents an apostrophe. At the end of a line, the backslash stays literal and the quote closes the value. Before `#`, WispKey treats the apostrophe as escaped if another single quote follows on the same line. For example, `'can\' # wait'` imports as `can' # wait`.
 
 In **Owner approvals**, check the device and key names. Choose an existing destination project and partition, then select **Approve import** or **Deny**. The destination can differ from the paired project. This does not grant the device access to that project. Daily approvals do not apply.
