@@ -965,11 +965,13 @@ impl<'a> EnvScanner<'a> {
                 .strip_prefix('\'')
                 .is_some_and(escaped_apostrophe)
             {
-                // Keep documented escapes within a word or before a hash.
+                // Trust an escape only if the next quote ends the value.
                 // Otherwise the backslash could end a literal path segment.
                 let tail = &self.content[at + 2..];
                 let in_word = bytes[at - 1].is_ascii_alphabetic()
-                    && tail.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && tail.starts_with(|c: char| c.is_ascii_alphabetic());
+                let before_hash = tail.trim_start_matches([' ', '\t']).starts_with('#');
+                let complete_escape = (in_word || before_hash)
                     && tail
                         .find(['\'', '\r', '\n'])
                         .and_then(|i| tail[i..].strip_prefix('\''))
@@ -977,7 +979,7 @@ impl<'a> EnvScanner<'a> {
                             let rest = rest.trim_start_matches([' ', '\t']);
                             rest.is_empty() || rest.starts_with(['#', '\r', '\n'])
                         });
-                if !in_word && !tail.trim_start_matches([' ', '\t']).starts_with('#') {
+                if !complete_escape {
                     let mut closed = reading;
                     if closed.kind == ValueKind::SelectedQuoted {
                         self.reject_value(&mut closed);
@@ -1593,6 +1595,7 @@ mod tests {
             "A=plain'x\nREAL=hidden\nB=y'\n",
             "A=plain'x'y'z\nREAL=hidden\nlast'\n",
             "O='C:\\':'x\nREAL=hidden\ny'\n",
+            "O='C:\\'#'x\nREAL=hidden\ny'\n",
             "O='C:\\':'\nREAL=hidden\ny'\n",
             "O='C:\\'suffix'x\nREAL=hidden\ny'\n",
             "O='C:\\':x\nB='y\nREAL=hidden\nz'\n",

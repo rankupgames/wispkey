@@ -1386,6 +1386,7 @@ fn relay_import_reads_complete_assignments_only() {
         "\"first\":\\\r\n",
         "plain:\\\n",
         "\"first\":'second'#",
+        "'C:\\'#",
         "\"first\"\\\n#",
         "\"first\"\\ #",
     ] {
@@ -1405,6 +1406,7 @@ fn relay_import_reads_complete_assignments_only() {
         "OTHER=\"first\" # don't continue\\",
         "OTHER=\"first\" \\\n# don't continue\\",
         "OTHER=don't",
+        "OTHER='C:\\'#'x'",
     ] {
         std::fs::write(&path, format!("{other}\nREAL=top")).unwrap();
         assert_eq!(
