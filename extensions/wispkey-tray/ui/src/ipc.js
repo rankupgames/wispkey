@@ -21,7 +21,8 @@ export function request(method, params = {}) {
         resolve({ ok: false, error: { code: "invalid_response", message: "Invalid owner response" } });
       }
     };
-    const timer = setTimeout(() => finish({ ok: false, error: { code: "timeout", message: "The operation timed out. Check its result before retrying." } }), 30000);
+    // The native dialog waits for the owner. The desktop bounds the IPC that follows.
+    const timer = method === "change_access_ring" ? null : setTimeout(() => finish({ ok: false, error: { code: "timeout", message: "The operation timed out. Check its result before retrying." } }), 30000);
     pending[id] = finish;
     if (typeof window.ipc?.postMessage !== "function") {
       finish(unavailable);

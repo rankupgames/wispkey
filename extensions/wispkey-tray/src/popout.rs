@@ -26,7 +26,7 @@ pub(super) struct Popout {
     // Drop the webview before its native parent.
     webview: wry::WebView,
     window: Window,
-    returning_from_picker: bool,
+    returning_from_native_dialog: bool,
     pub(super) touch_id_request: Option<String>,
     activity: u64,
 }
@@ -94,7 +94,7 @@ impl Popout {
     }
 
     pub(super) fn choose_import_paths(&mut self, directory: bool) -> Option<Vec<PathBuf>> {
-        self.returning_from_picker = true;
+        self.returning_from_native_dialog = true;
         let picker = rfd::FileDialog::new()
             .set_parent(&self.window)
             .set_title("Import into WispKey");
@@ -105,10 +105,22 @@ impl Popout {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn confirm_access_ring(
+        &mut self,
+        change: crate::ring_prompt::RingChange,
+        id: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, serde_json::Value> {
+        self.returning_from_native_dialog = true;
+        let result = change.confirm(id);
+        self.focus();
+        result
+    }
+
     pub(super) fn focus_changed(&mut self, focused: bool, owner: &OwnerClient) -> bool {
         if focused {
-            self.returning_from_picker = false;
-        } else if !self.returning_from_picker {
+            self.returning_from_native_dialog = false;
+        } else if !self.returning_from_native_dialog {
             if cfg!(target_os = "macos") {
                 // LocalAuthentication can take focus from the locked popout.
                 if self.touch_id_request.is_some() {
@@ -255,7 +267,7 @@ pub(super) fn prepare_popout(
     Some(Popout {
         webview,
         window,
-        returning_from_picker: false,
+        returning_from_native_dialog: false,
         touch_id_request: None,
         activity: 0,
     })

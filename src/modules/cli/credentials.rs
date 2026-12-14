@@ -377,13 +377,13 @@ pub fn handle_ring(name: &str, project: Option<&str>, set: Option<&str>) {
     let project = project
         .map(String::from)
         .unwrap_or_else(core::resolve_active_project);
-    let current = vault
-        .access_ring_in_project(&project, name)
-        .unwrap_or_else(|e| {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        });
     let Some(requested) = set.map(parse_ring_or_exit) else {
+        let current = vault
+            .access_ring_in_project(&project, name)
+            .unwrap_or_else(|e| {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            });
         if json_output() {
             print_json(serde_json::json!({
                 "credential": name,
@@ -395,7 +395,13 @@ pub fn handle_ring(name: &str, project: Option<&str>, set: Option<&str>) {
         }
         return;
     };
-    let password = if requested < current {
+    let review = vault
+        .review_access_ring(&project, name)
+        .unwrap_or_else(|e| {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        });
+    let password = if requested < review.effective_ring() {
         use std::io::IsTerminal;
         if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
             eprintln!("Error: broadening an access ring requires an interactive terminal");
@@ -411,12 +417,7 @@ pub fn handle_ring(name: &str, project: Option<&str>, set: Option<&str>) {
         None
     };
     let previous = vault
-        .set_access_ring(
-            &project,
-            name,
-            requested,
-            password.as_deref().map(String::as_str),
-        )
+        .set_reviewed_access_ring(&review, requested, password.as_deref().map(String::as_str))
         .unwrap_or_else(|e| {
             eprintln!("Error: {}", e);
             std::process::exit(1);

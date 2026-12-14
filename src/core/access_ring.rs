@@ -1,7 +1,7 @@
 //! Local access rings: an owner classification that limits which release paths
 //! may decrypt a credential. Rings are orthogonal to project, instance, host,
 //! auth registry and policy checks. They never establish identity.
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +10,8 @@ use super::{Result, Vault, VaultError};
 
 pub(crate) const ACCESS_RING_POLICY_KEY: &str = "access_ring_policy";
 pub(crate) const ACCESS_RING_POLICY_VERSION: &str = "1";
+pub(crate) const STALE_RING_REVIEW: &str = "access ring review is stale";
+pub(crate) const RING_PASSWORD_REQUIRED: &str = "broadening an access ring requires owner password";
 
 /// Records the ring policy for a new or migrated vault. An existing row is kept,
 /// so an unsupported stored policy still fails closed.
@@ -58,8 +60,26 @@ fn ring_label(ring: Option<AccessRing>) -> &'static str {
     ring.map_or("unclassified", AccessRing::as_str)
 }
 
+/// The exact credential and classification presented to the owner.
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AccessRingReview {
+    pub(crate) project: String,
+    project_id: String,
+    pub(crate) name: String,
+    id: String,
+    updated_at: DateTime<Utc>,
+    access_ring: Option<AccessRing>,
+}
+
+impl AccessRingReview {
+    pub(crate) fn effective_ring(&self) -> AccessRing {
+        self.access_ring.unwrap_or(AccessRing::Restricted)
+    }
+}
+
 impl Vault {
-    fn ensure_access_ring_policy(&self) -> Result<()> {
+    pub(crate) fn ensure_access_ring_policy(&self) -> Result<()> {
         let policy: Option<String> = self
             .db
             .query_row(
@@ -116,15 +136,43 @@ impl Vault {
         ring: AccessRing,
         owner_password: Option<&str>,
     ) -> Result<AccessRing> {
+        let review = self.review_access_ring(project, name)?;
+        self.set_reviewed_access_ring(&review, ring, owner_password)
+    }
+
+    pub(crate) fn review_access_ring(&self, project: &str, name: &str) -> Result<AccessRingReview> {
+        let snapshot = self.db.unchecked_transaction()?;
+        let review = self.read_access_ring_review(project, name)?;
+        snapshot.commit()?;
+        Ok(review)
+    }
+
+    fn read_access_ring_review(&self, project: &str, name: &str) -> Result<AccessRingReview> {
         self.ensure_access_ring_policy()?;
-        let reviewed_credential = self.get_credential_in_project(project, name)?;
-        let reviewed_ring = self.explicit_access_ring(&reviewed_credential.id)?;
-        let confirmation = if reviewed_ring != Some(ring)
-            && ring < reviewed_ring.unwrap_or(AccessRing::Restricted)
-        {
-            let password = owner_password.ok_or(rejected(
-                "broadening an access ring requires owner password",
-            ))?;
+        let project_id = self.resolve_project_id(project)?;
+        let credential = self.get_credential_in_project(project, name)?;
+        let access_ring = self.explicit_access_ring(&credential.id)?;
+        Ok(AccessRingReview {
+            project: project.to_owned(),
+            project_id,
+            name: credential.name,
+            id: credential.id,
+            updated_at: credential.updated_at,
+            access_ring,
+        })
+    }
+
+    pub(crate) fn set_reviewed_access_ring(
+        &self,
+        review: &AccessRingReview,
+        ring: AccessRing,
+        owner_password: Option<&str>,
+    ) -> Result<AccessRing> {
+        let previous = review.effective_ring();
+        let confirmation = if ring < previous {
+            let password = owner_password
+                .filter(|password| !password.is_empty())
+                .ok_or(rejected(RING_PASSWORD_REQUIRED))?;
             Some(
                 self.confirm_operation_owner_password(password)
                     .map_err(rejected)?,
@@ -133,23 +181,15 @@ impl Vault {
             None
         };
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        self.ensure_access_ring_policy()?;
-        let credential = self.get_credential_in_project(project, name)?;
-        let previous = self.stored_access_ring(&credential.id)?;
-        if self.explicit_access_ring(&credential.id)? == Some(ring) {
+        let current = self.read_access_ring_review(&review.project, &review.name)?;
+        if &current != review {
+            return Err(rejected(STALE_RING_REVIEW));
+        }
+        if current.access_ring == Some(ring) {
             return Ok(previous);
         }
         let store = super::session_store::session_store();
-        let _session_guard = if ring < previous {
-            let proof = confirmation.as_ref().ok_or(rejected(
-                "broadening an access ring requires owner password",
-            ))?;
-            if credential.id != reviewed_credential.id
-                || credential.updated_at != reviewed_credential.updated_at
-                || self.explicit_access_ring(&credential.id)? != reviewed_ring
-            {
-                return Err(rejected("access ring changed during owner confirmation"));
-            }
+        let _session_guard = if let Some(proof) = confirmation.as_ref() {
             let guard = store
                 .lock()
                 .map_err(|_| rejected(OWNER_CONFIRMATION_FAILED))?;
@@ -166,10 +206,15 @@ impl Vault {
         };
         self.db.execute(
             "UPDATE credentials SET access_ring=?1, updated_at=?2 WHERE id=?3",
-            params![ring.as_str(), Utc::now().to_rfc3339(), credential.id],
+            params![ring.as_str(), Utc::now().to_rfc3339(), current.id],
         )?;
-        self.log_access_ring_change(&credential.name, previous.as_str(), ring.as_str(), project)?;
-        if let Some(proof) = confirmation.as_ref().filter(|_| ring < previous) {
+        self.log_access_ring_change(
+            &current.name,
+            previous.as_str(),
+            ring.as_str(),
+            &current.project,
+        )?;
+        if let Some(proof) = confirmation.as_ref() {
             self.revalidate_owner_password_confirmation(
                 proof,
                 store

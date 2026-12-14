@@ -28,6 +28,8 @@ enum HostCommand {
     ChooseImportDirectory,
     ClipboardImport(Value),
     CopyToken(Value),
+    #[cfg(target_os = "macos")]
+    ChangeAccessRing(crate::ring_prompt::RingChange),
     Owner(Value),
     Unavailable,
 }
@@ -108,6 +110,16 @@ impl RendererBridge {
                 }
             }
             HostCommand::CopyToken(request) => queue(dialog, owner, &id, request, true),
+            #[cfg(target_os = "macos")]
+            HostCommand::ChangeAccessRing(change) => {
+                match dialog.confirm_access_ring(change, &id) {
+                    Ok(Some(request)) => queue(dialog, owner, &id, request, false),
+                    Ok(None) => {
+                        deliver(dialog, &id, &json!({"ok":true,"result":{"cancelled":true}}))
+                    }
+                    Err(error) => deliver(dialog, &id, &error),
+                }
+            }
             HostCommand::Owner(request) => queue(dialog, owner, &id, request, false),
             HostCommand::Unavailable => deliver(
                 dialog,
@@ -176,6 +188,9 @@ fn decode(body: &str) -> Option<(Value, HostCommand)> {
             request["method"] = json!("get_token");
             return Some((id, HostCommand::CopyToken(request)));
         }
+        #[cfg(target_os = "macos")]
+        "change_access_ring" => crate::ring_prompt::RingChange::parse(&mut request["params"])
+            .map_or(HostCommand::Unavailable, HostCommand::ChangeAccessRing),
         method if owner_method_allowed(method) => return Some((id, HostCommand::Owner(request))),
         _ => HostCommand::Unavailable,
     };
@@ -331,6 +346,14 @@ fn deliver(dialog: &Popout, id: &Value, response: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renderer_cannot_call_access_ring_owner_ipc_directly() {
+        assert!(!owner_method_allowed("set_access_ring"));
+        let (_, command) =
+            decode(r#"{"id":"test","method":"set_access_ring","params":{}}"#).unwrap();
+        assert!(matches!(command, HostCommand::Unavailable));
+    }
 
     #[test]
     fn touch_id_actions_are_only_routed_to_the_macos_owner() {

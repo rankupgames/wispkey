@@ -6,6 +6,7 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
   let search = $state("");
   let removeTarget = $state(null);
   let rotateTarget = $state(null);
+  let ringTarget = $state(null);
   const filteredCredentials = $derived.by(() => {
     const rows = credentials.filter((item) => item.name.toLowerCase().includes(search.toLowerCase()));
     if (filter !== "recent") return rows;
@@ -24,33 +25,53 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
     credentials = response.result.credentials;
   }
 
-  async function credentialAction(method, credential) {
+  async function credentialAction(method, credential, ring) {
     if (session.busy) return;
     feedback.message = "";
     const owner = session.begin();
     const epoch = session.generation;
-    const response = await request(method, { name: credential.name, project: credential.project || project, ...(["remove_credential", "rotate_credential"].includes(method) ? { destination_confirmed: true } : {}) });
+    const isRingChange = method === "change_access_ring";
+    const { id, name, project_id, updated_at, access_ring } = credential;
+    const scope = { name, project: credential.project || project };
+    const params = isRingChange
+      ? { review: { ...scope, id, project_id, updated_at, access_ring }, ring }
+      : { ...scope, ...(["remove_credential", "rotate_credential"].includes(method) ? { destination_confirmed: true } : {}) };
+    const response = await request(method, params);
     session.finish(owner);
-    if (epoch === session.generation) {
-      removeTarget = null;
-      rotateTarget = null;
+    if (epoch === session.generation) dismissReview();
+    if (!response.ok) {
+      if (epoch === session.generation) {
+        fail(response);
+        if (response.error.code === "stale_review") await loadCredentials();
+      } else {
+        feedback.message = "The credential operation failed. Check its result before retrying.";
+      }
+      return;
     }
-    if (!response.ok) { if (epoch === session.generation) fail(response); else feedback.message = "The credential operation failed. Check its result before retrying."; return; }
-    feedback.notice = method === "copy_token" ? "Token copied" : method === "rotate_credential" ? "Token rotated" : "Credential removed";
+    if (isRingChange) {
+      if (response.result.cancelled === true) return;
+      if (response.result.access_ring !== ring) {
+        feedback.message = "Could not confirm the access ring change. Check the credential before retrying.";
+        return;
+      }
+      feedback.notice = "Access ring changed";
+    } else {
+      feedback.notice = method === "copy_token" ? "Token copied" : method === "rotate_credential" ? "Token rotated" : "Credential removed";
+    }
     if (method !== "copy_token") feedback.mutationNotice = feedback.notice;
     if (method !== "copy_token" && epoch === session.generation) await loadCredentials();
   }
 
   function clearPrivate() {
     credentials = [];
-    removeTarget = null;
-    rotateTarget = null;
+    dismissReview();
   }
 
   function dismissReview() {
-    if (!removeTarget && !rotateTarget) return false;
+    if (!removeTarget && !rotateTarget && !ringTarget) return false;
     removeTarget = null;
     rotateTarget = null;
+    ringTarget = null;
     return true;
   }
 
@@ -61,6 +82,7 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
     get search() { return search; }, set search(value) { search = value; },
     get removeTarget() { return removeTarget; }, set removeTarget(value) { removeTarget = value; },
     get rotateTarget() { return rotateTarget; }, set rotateTarget(value) { rotateTarget = value; },
+    get ringTarget() { return ringTarget; }, set ringTarget(value) { ringTarget = value; },
     get filteredCredentials() { return filteredCredentials; },
     loadCredentials, credentialAction, clearPrivate, dismissReview,
   };

@@ -6,10 +6,16 @@ use super::protocol::{
 };
 use super::{imports, relay, settings};
 use crate::audit;
+#[cfg(target_os = "macos")]
+use crate::core::access_ring::{
+    AccessRing, AccessRingReview, RING_PASSWORD_REQUIRED, STALE_RING_REVIEW,
+};
 use crate::core::{
     self, AddCredentialRequest, CredentialType, OvhApiTemplate, Vault, VaultError,
     expand_credential_template,
 };
+#[cfg(target_os = "macos")]
+use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -47,6 +53,8 @@ pub(super) fn handle_request(mut request: Value) -> Value {
         }
         "change_master_password" => change_master_password_response(params),
         "list_credentials" => list_credentials_response(params),
+        #[cfg(target_os = "macos")]
+        "set_access_ring" => set_access_ring_response(params),
         "list_projects" => list_projects_response(),
         "list_partitions" => list_partitions_response(params),
         "add_credential" => add_credential_response(params),
@@ -279,23 +287,92 @@ fn list_credentials_response(params: &Value) -> Result<Value, Value> {
     };
     let partitions = vault.list_partitions().map_err(vault_error)?;
     let projects = vault.list_projects().map_err(vault_error)?;
+    #[cfg(target_os = "macos")]
+    let ring_policy_supported = vault.ensure_access_ring_policy().is_ok();
+    let credentials = credentials
+        .iter()
+        .map(|credential| {
+            let mut metadata = credential_metadata(credential);
+            let partition = partitions
+                .iter()
+                .find(|partition| Some(&partition.id) == credential.partition_id.as_ref())
+                .ok_or_else(|| error_body("unavailable", "credential partition is unavailable"))?;
+            let project = projects
+                .iter()
+                .find(|project| Some(&project.id) == partition.project_id.as_ref())
+                .ok_or_else(|| error_body("unavailable", "credential project is unavailable"))?;
+            metadata["partition"] = json!(partition.name);
+            metadata["project"] = json!(project.name);
+            // Keep existing inventory controls usable if a ring cannot be edited.
+            #[cfg(target_os = "macos")]
+            if ring_policy_supported && let Ok(ring) = vault.explicit_access_ring(&credential.id) {
+                metadata["access_ring"] = json!(ring);
+                metadata["project_id"] = json!(project.id);
+            }
+            Ok(metadata)
+        })
+        .collect::<Result<Vec<_>, Value>>()?;
     snapshot
         .commit()
         .map_err(VaultError::from)
         .map_err(vault_error)?;
     Ok(json!({
-        "project": if all_projects { "*".to_string() } else { project.clone() },
-        "credentials": credentials.iter().map(|credential| {
-            let mut metadata = credential_metadata(credential);
-            let partition = partitions.iter().find(|partition| Some(&partition.id) == credential.partition_id.as_ref())
-                .ok_or_else(|| error_body("unavailable", "credential partition is unavailable"))?;
-            let project = projects.iter().find(|project| Some(&project.id) == partition.project_id.as_ref())
-                .ok_or_else(|| error_body("unavailable", "credential project is unavailable"))?;
-            metadata["partition"] = json!(partition.name);
-            metadata["project"] = json!(project.name);
-            Ok(metadata)
-        }).collect::<Result<Vec<_>, Value>>()?,
+        "project": if all_projects { "*" } else { &project },
+        "credentials": credentials,
     }))
+}
+
+#[cfg(target_os = "macos")]
+fn set_access_ring_response(params: &Value) -> Result<Value, Value> {
+    let invalid = || {
+        error_body(
+            "invalid_input",
+            "Invalid access ring change. Select the credential again.",
+        )
+    };
+    if params.as_object().is_none_or(|fields| {
+        fields
+            .keys()
+            .any(|key| !matches!(key.as_str(), "review" | "ring" | "password"))
+    }) || params["review"].get("access_ring").is_none()
+    {
+        return Err(invalid());
+    }
+    let review = AccessRingReview::deserialize(&params["review"]).map_err(|_| invalid())?;
+    let ring = AccessRing::deserialize(&params["ring"]).map_err(|_| invalid())?;
+    let password = params
+        .get("password")
+        .map(|value| value.as_str().ok_or_else(invalid))
+        .transpose()?;
+    let sanitized_error = |error| match error {
+        VaultError::CredentialNotFound(_)
+        | VaultError::ProjectNotFound(_)
+        | VaultError::AuthRejected(STALE_RING_REVIEW) => error_body(
+            "stale_review",
+            "The credential changed. Review its current access ring.",
+        ),
+        VaultError::AuthRejected(RING_PASSWORD_REQUIRED) => error_body(
+            "password_required",
+            "Enter the vault master password in the tray.",
+        ),
+        VaultError::AuthRejected(_) => error_body(
+            "unauthorized",
+            "Owner confirmation failed. Check the vault session and try again.",
+        ),
+        VaultError::Locked | VaultError::SessionInvalid | VaultError::SessionExpired => error_body(
+            "locked",
+            "The vault is locked. Unlock it and review the access ring again.",
+        ),
+        _ => error_body(
+            "unavailable",
+            "Could not change the access ring. Check the credential before retrying.",
+        ),
+    };
+    let vault = Vault::open_with_session().map_err(sanitized_error)?;
+    vault
+        .set_reviewed_access_ring(&review, ring, password)
+        .map_err(sanitized_error)?;
+    Ok(json!({ "access_ring": ring }))
 }
 
 fn list_projects_response() -> Result<Value, Value> {
