@@ -65,7 +65,7 @@ class CiContractTests(unittest.TestCase):
                 self.assertEqual(lane['status'], 'jenkins/wispkey/' + LANE_COMMANDS[name])
                 self.assertEqual(lane['command'], 'bash ci/jenkins/check.sh ' + LANE_COMMANDS[name])
                 self.assertEqual(lane['pullRequests'], 'same-repository')
-                execution = {'rust': 'instabox-only', 'browser': 'instabox-only', 'linux-tray': 'local-first'}.get(name, 'jenkins-only')
+                execution = 'instabox-only' if name in ('rust', 'browser') else 'jenkins-only'
                 profile = 'default-4' if name == 'postgres' else 'small-web'
                 self.assertEqual(lane['execution'], execution)
                 self.assertEqual(lane['runner'], {'os': 'linux', 'profile': profile})
