@@ -546,17 +546,22 @@ identity_file = "/home/runner/.ssh/restricted_key"
     }
 
     #[test]
-    fn credential_set_requires_three_distinct_typed_bindings_for_a_relay_device() {
+    fn credential_set_requires_one_login_and_up_to_two_tokens_for_a_relay_device() {
         let valid = valid_credential_set();
-        let catalog = parse_catalog(&valid).unwrap();
-        let OperationKind::SshCredentialSet(set) = &catalog.operations[0].kind else {
-            panic!("expected a credential set");
-        };
-        assert_eq!(set.bindings.len(), 3);
         let relay = format!("relay:{}", URL_SAFE_NO_PAD.encode([0x5au8; 32]));
-        let (two_bindings, _) = valid
-            .rsplit_once("[[operation.credential_set.binding]]")
-            .unwrap();
+        let marker = "[[operation.credential_set.binding]]";
+        let (two, last) = valid.rsplit_once(marker).unwrap();
+        let (one, _) = two.rsplit_once(marker).unwrap();
+        for (raw, count) in [(one, 1), (two, 2), (valid.as_str(), 3)] {
+            let catalog = parse_catalog(raw).unwrap();
+            let OperationKind::SshCredentialSet(set) = &catalog.operations[0].kind else {
+                panic!("expected a credential set");
+            };
+            assert_eq!(set.bindings.len(), count);
+        }
+        let fourth = last
+            .replace("source-token", "extra-token")
+            .replace("000000000003", "000000000004");
         let (no_set, _) = valid.split_once("[operation.credential_set]").unwrap();
         for bad in [
             replace(&valid, "version = 2", "version = 1"),
@@ -575,7 +580,10 @@ identity_file = "/home/runner/.ssh/restricted_key"
             replace(&valid, &"5a".repeat(32), "5a"),
             replace(&valid, &"5a".repeat(32), &"5A".repeat(32)),
             replace(&valid, "name = \"read", "command = \"sh\"\nname = \"read"),
-            two_bindings.to_string(),
+            format!("{valid}{marker}{fourth}"),
+            replace(one, "basic_auth", "bearer_token"),
+            replace(two, "bearer_token", "basic_auth"),
+            format!("{}binding = []", one.split_once(marker).unwrap().0),
             no_set.to_string(),
         ] {
             assert!(parse_catalog(&bad).is_err(), "accepted:\n{bad}");

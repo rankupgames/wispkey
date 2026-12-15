@@ -769,9 +769,12 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     impl HelperFixture {
-        /// The credential values that the fixed child received, one per line.
-        pub(crate) fn observed(&self) -> Option<String> {
-            std::fs::read_to_string(self.directory.path().join("observed")).ok()
+        pub(crate) fn dispatched(&self) -> bool {
+            self.directory.path().join("observed").try_exists().unwrap()
+        }
+
+        pub(crate) fn change_request(&self) {
+            std::fs::write(self.directory.path().join("request.json"), b"{}").unwrap();
         }
 
         pub(crate) fn clear_observed(&self) {
@@ -835,30 +838,49 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
-    pub(crate) async fn spawn_helper_fixture() -> HelperFixture {
+    pub(crate) async fn spawn_helper_fixture(binding_count: usize) -> HelperFixture {
         use std::os::unix::fs::PermissionsExt;
-        const CHILD: &str = "#!/bin/sh\nprintf '%s\\n' \"$BUILD_AUTH\" \"$READ_TOKEN\" \"$SOURCE_TOKEN\" > \"${0%/*}/observed\"\n";
+        const REQUEST: &str = "{\"repository\":\"fixture/image\",\"revision\":\"abc1234\"}\n";
+        // Compare synthetic inputs in the child. Persist only the dispatch marker.
+        const CHILD: &str = r#"#!/bin/sh
+set -e
+IFS= read -r request
+test "$request" = '{"repository":"fixture/image","revision":"abc1234"}'
+test "$BUILD_AUTH" = "synthetic-owner:synthetic-password"
+if test "$1" -ge 2; then test "$READ_TOKEN" = "synthetic-token-one"; else test -z "${READ_TOKEN+x}"; fi
+if test "$1" -ge 3; then test "$SOURCE_TOKEN" = "synthetic-token-two"; else test -z "${SOURCE_TOKEN+x}"; fi
+: > "${0%/*}/observed"
+"#;
         let directory = tempfile::tempdir().unwrap();
+        let request = directory.path().join("request.json");
+        std::fs::write(&request, REQUEST).unwrap();
         let program = directory.path().join("fixed-child");
         std::fs::write(&program, CHILD).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let store = directory.path().join("attempts.db");
         rusqlite::Connection::open(&store).unwrap();
-        let raw_config = format!(
-            r#"version = 2
-program = "{program}"
-[credential_set]
-operation = "fixture-dispatch"
-pinned_file = [{{ path = "{program}", sha256 = "{digest}" }}]
-binding = [
-  {{ name = "build-login", type = "basic_auth", env = "BUILD_AUTH" }},
-  {{ name = "read-token", type = "bearer_token", env = "READ_TOKEN" }},
-  {{ name = "source-token", type = "bearer_token", env = "SOURCE_TOKEN" }},
-]
-"#,
-            program = program.display(),
-            digest = credential_set::sha256_hex(CHILD.as_bytes()),
-        );
+        let bindings = [
+            ("build-login", "basic_auth", "BUILD_AUTH"),
+            ("read-token", "bearer_token", "READ_TOKEN"),
+            ("source-token", "bearer_token", "SOURCE_TOKEN"),
+        ];
+        let bindings: Vec<_> = bindings[..binding_count]
+            .iter()
+            .map(|(name, kind, env)| serde_json::json!({"name":name, "type":kind, "env":env}))
+            .collect();
+        let raw_config = toml::to_string(&serde_json::json!({
+            "version": 2, "program": program, "args": [binding_count.to_string()],
+            "credential_set": {
+                "operation": "fixture-dispatch",
+                "stdin_file": request,
+                "pinned_file": [
+                    {"path": program, "sha256": credential_set::sha256_hex(CHILD.as_bytes())},
+                    {"path": request, "sha256": credential_set::sha256_hex(REQUEST.as_bytes())}
+                ],
+                "binding": bindings
+            }
+        }))
+        .unwrap();
         let config_sha256 = credential_set::sha256_hex(raw_config.as_bytes());
         let (target, server_task, identity, client_key_openssh) =
             serve_fixture(move |client_key| HelperServer {
