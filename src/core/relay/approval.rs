@@ -2,8 +2,8 @@
 //! key to its reply key, the Cloud account, the owner generation and one
 //! project. HTTP reads with a noncritical credential can proceed immediately.
 //! Critical reads require the owner passphrase or a live daily approval for
-//! the same owner session. Named operations require a noncritical credential
-//! and an explicit owner decision for each request.
+//! the same owner session. Named operations require an explicit owner decision
+//! for each request, and the passphrase when the credential is critical.
 //!
 //! A pending decision row binds the request digest. Only a pending row can
 //! change, and only to a final outcome. Unknown, revoked, mismatched, expired
@@ -94,7 +94,7 @@ pub struct RelayPairing {
 /// passphrase cannot reach logs.
 #[derive(Clone, Copy)]
 pub enum RelayResolution<'a> {
-    /// Critical only: allows this exact request.
+    /// Critical only: allows this exact request, including a named operation.
     AllowCritical { passphrase: &'a str },
     /// Allows one named operation with a noncritical credential.
     AllowOperation,
@@ -599,6 +599,9 @@ impl Vault {
         passphrase: &str,
         now: DateTime<Utc>,
     ) -> Result<RelayApprovalDay> {
+        if opened.request().is_ssh_operation() {
+            return Err(rejected("relay approval tier unsupported"));
+        }
         self.relay_resolve_inner(
             opened,
             RelayResolution::AllowCritical { passphrase },
@@ -960,18 +963,17 @@ impl Vault {
             Err(reason) => return Ok((decision(RelayOutcome::Denied, reason), None)),
         };
         let result = match (opened.request().is_ssh_operation(), scope.ring) {
-            (true, AccessRing::Critical) => decision(
-                RelayOutcome::Denied,
-                "operation requires noncritical credential",
-            ),
-            (true, _) => decision(RelayOutcome::NeedsApproval, "operation needs approval"),
+            (true, AccessRing::Routine | AccessRing::Restricted) => {
+                decision(RelayOutcome::NeedsApproval, "operation needs approval")
+            }
             (false, AccessRing::Routine | AccessRing::Restricted) => {
                 decision(RelayOutcome::Allowed, "noncritical")
             }
             (false, AccessRing::Critical) if daily => {
                 decision(RelayOutcome::Allowed, DAILY_APPROVAL_REASON)
             }
-            (false, AccessRing::Critical) => {
+            // A daily approval never covers a named operation.
+            (_, AccessRing::Critical) => {
                 decision(RelayOutcome::NeedsApproval, "critical needs passphrase")
             }
         };

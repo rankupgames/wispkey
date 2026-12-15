@@ -47,11 +47,11 @@ impl BindingType {
     }
 }
 
-/// Exactly two bearer tokens and one basic login, each with its own name.
+/// One basic login and up to two bearer tokens, each with its own name.
 pub(super) fn valid_bindings<'a>(
     bindings: impl ExactSizeIterator<Item = (&'a str, BindingType)>,
 ) -> bool {
-    if bindings.len() != 3 {
+    if !(1..=3).contains(&bindings.len()) {
         return false;
     }
     let mut names = HashSet::new();
