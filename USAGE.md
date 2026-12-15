@@ -31,6 +31,21 @@ Bind a Git repository with `wispkey env bind --project P --environment developme
 
 `wispkey run --credential NAME=CREDENTIAL -- <command>` injects one or more credentials without a manifest file or repository binding. Repeat `--credential` for each variable. It cannot be combined with `--manifest` or `--env`.
 
+### GitHub HTTPS on the owner
+
+For a trusted checkout, verify the HTTPS destination and use a routine or restricted GitHub token. This example limits injection to the GitHub CLI credential helper. Git and its hooks do not inherit the injected environment variable. Replace the project, credential and repository names. Keep tracing off.
+
+```sh
+env -u GH_TOKEN -u GITHUB_TOKEN -u GH_DEBUG -u GIT_TRACE -u GIT_TRACE_CURL -u GIT_CURL_VERBOSE \
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1 \
+  git -c credential.helper= \
+    -c 'credential.https://github.com.helper=!f() { if test "$1" = get; then wispkey exec --project PROJECT --credential CREDENTIAL --env GH_TOKEN -- gh auth git-credential get; fi; }; f' \
+    -c http.followRedirects=false -c http.extraHeader= \
+    push --dry-run https://github.com/OWNER/REPO.git HEAD:refs/heads/BRANCH
+```
+
+Git consumes the helper response directly. Never run the credential helper by itself. Remove `--dry-run` only for an authorized push.
+
 ## Worker instances and scoped operations
 
 Use an identity-required listener and enroll each worker with the credentials it needs. Protect enrollment output as a secret. For cross-machine TCP, use authenticated encrypted transport. Bootstrap enrollment can limit scope, lifetime, and use count. Rotate instance secrets with a bounded rollout window. [Multi-instance deployment](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/multi-instance-deployment.md)
