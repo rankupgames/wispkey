@@ -38,7 +38,9 @@ use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use zeroize::Zeroizing;
 
-use super::approval::{DAILY_REVISION_PREFIX, RelayApprovalDay, expired, request_digest};
+use super::approval::{
+    ActivePairing, DAILY_REVISION_PREFIX, RelayApprovalDay, StoredDecision, expired, request_digest,
+};
 use super::envelope::{OpenedRelayRequest, RelayOutcome, RelayRequest};
 use super::rejected;
 use crate::core::access_ring::AccessRing;
@@ -478,6 +480,41 @@ impl Vault {
         Ok(Zeroizing::new(self.decrypt_bytes(key, &ciphertext)?))
     }
 
+    /// The active pairing and its stored Allowed decision for exactly this
+    /// request, inside the caller's transaction.
+    fn relay_allowed_decision(
+        &self,
+        opened: &OpenedRelayRequest,
+        ledger: &RelayDeliveryLedger,
+        max_age: Option<chrono::Duration>,
+        now: DateTime<Utc>,
+    ) -> Result<(ActivePairing, StoredDecision)> {
+        let context = opened.context();
+        if self.relay_release_paused_for_transfer(&context.account, context.owner_generation)? {
+            return Err(rejected("relay releases paused for owner transfer"));
+        }
+        let pairing = self
+            .relay_active_pairing(opened)?
+            .ok_or(rejected("requester not paired"))?;
+        let decision = self
+            .relay_stored_decision(&pairing.id, &context.client_request_id)?
+            .ok_or(rejected("relay decision unavailable"))?;
+        if decision.outcome != RelayOutcome::Allowed.as_str()
+            || decision.digest != request_digest(opened)
+        {
+            return Err(rejected("relay decision unavailable"));
+        }
+        let decided_at = DateTime::parse_from_rfc3339(&decision.decided_at)
+            .map_err(|_| rejected("relay decision unavailable"))?;
+        if decided_at < ledger.started_at {
+            return Err(rejected("relay request already delivered"));
+        }
+        if max_age.is_some_and(|age| now >= decided_at + age) {
+            return Err(rejected("relay operation approval expired"));
+        }
+        Ok((pairing, decision))
+    }
+
     fn relay_prepare_delivery<T, Prepare, Convert>(
         &self,
         opened: &OpenedRelayRequest,
@@ -499,31 +536,8 @@ impl Vault {
         let context = opened.context();
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let session = self.pin_current_session()?;
-        if self.relay_release_paused_for_transfer(&context.account, context.owner_generation)? {
-            return Err(rejected("relay releases paused for owner transfer"));
-        }
-        let pairing = self
-            .relay_active_pairing(opened)?
-            .ok_or(rejected("requester not paired"))?;
-        let decision = self
-            .relay_stored_decision(&pairing.id, &context.client_request_id)?
-            .ok_or(rejected("relay decision unavailable"))?;
-        if decision.outcome != RelayOutcome::Allowed.as_str()
-            || decision.digest != request_digest(opened)
-        {
-            return Err(rejected("relay decision unavailable"));
-        }
-        let decided_at = DateTime::parse_from_rfc3339(&decision.decided_at)
-            .map_err(|_| rejected("relay decision unavailable"))?;
-        if decided_at < ledger.started_at {
-            return Err(rejected("relay request already delivered"));
-        }
-        if target
-            .max_approval_age
-            .is_some_and(|age| now >= decided_at + age)
-        {
-            return Err(rejected("relay operation approval expired"));
-        }
+        let (pairing, decision) =
+            self.relay_allowed_decision(opened, ledger, target.max_approval_age, now)?;
         let scope = self
             .relay_credential_scope(opened, &pairing, now)?
             .map_err(rejected)?;
