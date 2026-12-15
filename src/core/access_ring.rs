@@ -118,6 +118,50 @@ impl Vault {
         Ok(())
     }
 
+    /// Checks an SSH identity for in-process authentication only. Any ring is
+    /// accepted because the key never leaves this process; the caller enforces
+    /// the confirmation a critical ring needs. Returns the name and stored ring.
+    pub(crate) fn operation_identity(
+        &self,
+        project_id: &str,
+        credential_id: &str,
+    ) -> Result<(String, AccessRing)> {
+        self.ensure_access_ring_policy()?;
+        let (name, kind): (String, String) = self
+            .db
+            .query_row(
+                "SELECT c.name, c.credential_type FROM credentials c JOIN partitions p ON p.id=c.partition_id
+                 WHERE c.id=?1 AND p.project_id=?2 AND c.lifecycle_state != 'archived'",
+                rusqlite::params![credential_id, project_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(rejected("operation identity unavailable"))?;
+        if !matches!(
+            super::rows::parse_credential_type_column(0, &kind),
+            Ok(super::CredentialType::ApiKey)
+        ) {
+            return Err(rejected("operation identity unavailable"));
+        }
+        self.ensure_auth_lifecycle(credential_id, true, None)?;
+        Ok((name, self.stored_access_ring(credential_id)?))
+    }
+
+    /// Ciphertext of a checked SSH identity, for in-process decryption.
+    pub(crate) fn operation_identity_ciphertext(
+        &self,
+        project_id: &str,
+        credential_id: &str,
+    ) -> Result<Vec<u8>> {
+        self.operation_identity(project_id, credential_id)?;
+        let encoded: String = self.db.query_row(
+            "SELECT encrypted_value FROM credentials WHERE id=?1",
+            [credential_id],
+            |row| row.get(0),
+        )?;
+        self.decode_auth_ciphertext(credential_id, &encoded)
+    }
+
     pub fn access_ring_in_project(&self, project: &str, name: &str) -> Result<AccessRing> {
         let credential = self.get_credential_in_project(project, name)?;
         self.stored_access_ring(&credential.id)

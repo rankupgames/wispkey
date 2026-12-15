@@ -38,7 +38,8 @@ async fn disposable_openssh_pin_delivery_and_replay() {
         host_key_algorithm: "ssh-ed25519".into(),
         host_key_sha256: value["ssh_fingerprint"].as_str().unwrap().into(),
         helper_path: "/usr/local/libexec/wispkey-operation-helper".into(),
-        identity_file: value["ssh_identity"].as_str().unwrap().into(),
+        identity_file: Some(value["ssh_identity"].as_str().unwrap().into()),
+        identity_credential_id: None,
     };
     let mut wrong = target.clone();
     wrong.host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
@@ -50,6 +51,7 @@ async fn disposable_openssh_pin_delivery_and_replay() {
         Instant::now() + Duration::from_secs(20),
         Duration::from_secs(5),
         cancel,
+        ssh::tests::no_identity,
         || {
             released.store(true, Ordering::SeqCst);
             Ok(SECRET.to_vec())
@@ -66,6 +68,7 @@ async fn disposable_openssh_pin_delivery_and_replay() {
         Instant::now() + Duration::from_secs(20),
         Duration::from_secs(5),
         cancel,
+        ssh::tests::no_identity,
         || Ok(SECRET.to_vec()),
     )
     .await;
@@ -78,6 +81,7 @@ async fn disposable_openssh_pin_delivery_and_replay() {
         Instant::now() + Duration::from_secs(20),
         Duration::from_secs(5),
         cancel,
+        ssh::tests::no_identity,
         || {
             released.store(true, Ordering::SeqCst);
             Ok(SECRET.to_vec())

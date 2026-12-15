@@ -1,7 +1,8 @@
 <script>
+  import { needsPassphrase } from "./relay.svelte.js";
   import ImportApproval from "./ImportApproval.svelte";
   let { relay, busy, navigate, projects } = $props();
-  const titles = { import: "Import credentials", device: "Approve device", critical: "Critical request", operation: "Operation request" };
+  const titles = { import: "Import credentials", device: "Approve device", critical: "Critical request", operation: "Operation request", critical_operation: "Critical key operation" };
 </script>
 
 {#snippet metadata(rows)}
@@ -62,7 +63,7 @@
         {:else}
           {@render metadata([["Credential", item.credential], ["Agent", `${item.agent} · ${item.device}`], ["Action", item.action], ["Destination", item.destination, true]])}
         {/if}
-        {#if item.tier === "critical"}
+        {#if needsPassphrase(item.tier)}
           {@render passphrase(`critical-${item.id}`, "Approval passphrase", "current-password", relay.secrets.critical.get(item.id) ?? "", (value) => relay.secrets.critical.set(item.id, value))}
         {/if}
         <div class="actions" class:critical={item.tier === "critical"}>

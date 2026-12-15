@@ -54,7 +54,13 @@ pub struct SshTarget {
     pub host_key_algorithm: String,
     pub host_key_sha256: String,
     pub helper_path: String,
-    pub identity_file: String,
+    /// Dedicated client key on disk. Exactly one identity source is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<String>,
+    /// Vault-held client key. WispKey uses it in process for public-key
+    /// authentication to the pinned host and never delivers or exports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_credential_id: Option<String>,
 }
 
 /// One pinned helper that receives every listed credential or none of them.
@@ -118,7 +124,8 @@ struct RawSshTarget {
     host_key_algorithm: String,
     host_key_sha256: String,
     helper_path: String,
-    identity_file: String,
+    identity_file: Option<String>,
+    identity_credential_id: Option<String>,
 }
 
 /// Parses bounded v1 preflight or v2 runtime catalogs. Errors never contain input text.
@@ -203,7 +210,7 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
             operation.postgres,
         ) {
             ("ssh-helper", Some(ssh), None, None, None) => {
-                OperationKind::SshHelper(parse_ssh_target(ssh)?)
+                OperationKind::SshHelper(parse_ssh_target(ssh, &[&operation.credential_id])?)
             }
             ("ssh-credential-set", Some(ssh), Some(set), None, None) if parsed.version == 2 => {
                 OperationKind::SshCredentialSet(parse_credential_set(
@@ -273,14 +280,21 @@ fn parse_credential_set(
     {
         return Err("invalid credential bindings");
     }
+    let released: Vec<&str> = set
+        .binding
+        .iter()
+        .map(|binding| binding.credential_id.as_str())
+        .collect();
     Ok(SshCredentialSet {
-        ssh: parse_ssh_target(ssh)?,
+        ssh: parse_ssh_target(ssh, &released)?,
         helper_config_sha256: set.helper_config_sha256,
         bindings: set.binding,
     })
 }
 
-fn parse_ssh_target(raw: RawSshTarget) -> Result<SshTarget, &'static str> {
+/// `released` lists the credentials this operation delivers. The identity is
+/// never delivered, so it cannot also be one of them.
+fn parse_ssh_target(raw: RawSshTarget, released: &[&str]) -> Result<SshTarget, &'static str> {
     if !bounded_ascii(&raw.address) || raw.address.contains('%') || raw.port == 0 {
         return Err("invalid ssh destination");
     }
@@ -313,8 +327,11 @@ fn parse_ssh_target(raw: RawSshTarget) -> Result<SshTarget, &'static str> {
     if !valid_helper_path(&raw.helper_path) {
         return Err("invalid helper path");
     }
-    if !valid_identity_path(&raw.identity_file) {
-        return Err("invalid identity file path");
+    match (&raw.identity_file, &raw.identity_credential_id) {
+        (Some(path), None) if valid_identity_path(path) => {}
+        (Some(_), None) => return Err("invalid identity file path"),
+        (None, Some(id)) if canonical_uuid(id) && !released.contains(&id.as_str()) => {}
+        _ => return Err("invalid ssh identity"),
     }
     Ok(SshTarget {
         address,
@@ -324,6 +341,7 @@ fn parse_ssh_target(raw: RawSshTarget) -> Result<SshTarget, &'static str> {
         host_key_sha256: raw.host_key_sha256,
         helper_path: raw.helper_path,
         identity_file: raw.identity_file,
+        identity_credential_id: raw.identity_credential_id,
     })
 }
 
@@ -739,6 +757,59 @@ identity_file = "/home/runner/.ssh/restricted_key"
             format!("{valid}{}", "#".repeat(MAX_CATALOG_BYTES)),
         ] {
             assert!(parse_catalog(&bad).is_err());
+        }
+    }
+
+    const PRIMARY: &str = "00000000-0000-4000-8000-000000000001";
+    const IDENTITY: &str = "00000000-0000-4000-8000-000000000009";
+    const FILE_IDENTITY: &str = "identity_file = \"/home/runner/.ssh/restricted_key\"";
+
+    fn vault_identity(raw: &str, id: &str) -> String {
+        replace(
+            raw,
+            FILE_IDENTITY,
+            &format!("identity_credential_id = \"{id}\""),
+        )
+    }
+
+    #[test]
+    fn accepts_one_vault_identity_and_keeps_legacy_encoding() {
+        let legacy = serde_json::to_string(&parse_catalog(&valid()).unwrap()).unwrap();
+        assert!(legacy.contains("\"identity_file\":\"/home/runner/.ssh/restricted_key\""));
+        assert!(!legacy.contains("identity_credential_id"));
+        for raw in [
+            vault_identity(&valid(), IDENTITY),
+            vault_identity(&valid_credential_set(), IDENTITY),
+        ] {
+            let catalog = parse_catalog(&raw).unwrap();
+            let target = match &catalog.operations[0].kind {
+                OperationKind::SshHelper(target) => target,
+                OperationKind::SshCredentialSet(set) => &set.ssh,
+                _ => unreachable!(),
+            };
+            assert_eq!(target.identity_file, None);
+            assert_eq!(target.identity_credential_id.as_deref(), Some(IDENTITY));
+        }
+    }
+
+    #[test]
+    fn denies_ambiguous_or_delivered_identities() {
+        let identity = vault_identity(&valid(), IDENTITY);
+        for bad in [
+            replace(
+                &identity,
+                "[operation.ssh]",
+                &format!("[operation.ssh]\n{FILE_IDENTITY}"),
+            ),
+            replace(&valid(), &format!("{FILE_IDENTITY}\n"), ""),
+            vault_identity(&valid(), PRIMARY),
+            vault_identity(&valid(), "not-a-uuid"),
+            vault_identity(
+                &valid_credential_set(),
+                "00000000-0000-4000-8000-000000000002",
+            ),
+        ] {
+            assert!(parse_catalog(&bad).is_err(), "accepted:\n{bad}");
         }
     }
 
