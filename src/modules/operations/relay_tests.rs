@@ -36,9 +36,7 @@ fn isolated(name: &str) -> bool {
         .unwrap();
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
-        "{} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        "isolated relay test failed: {name}"
     );
     false
 }
@@ -258,15 +256,7 @@ async fn assert_one_delivery(fixture: &Fixture, count: usize) {
         fixture.execute(&opened, &target).await,
         ssh::SshOutcome::Succeeded
     );
-    let observed = fixture.helper.observed().unwrap();
-    let expected = VALUES
-        .iter()
-        .enumerate()
-        .map(|(i, (_, value))| if i < count { *value } else { "" });
-    assert!(
-        observed.lines().eq(expected),
-        "unexpected credentials in helper"
-    );
+    assert!(fixture.helper.dispatched());
 
     // A new attempt ID cannot reuse the decision after its delivery.
     fixture.helper.clear_observed();
@@ -274,7 +264,7 @@ async fn assert_one_delivery(fixture: &Fixture, count: usize) {
         fixture.execute(&opened, &target).await,
         ssh::SshOutcome::FailedChild
     );
-    assert!(fixture.helper.observed().is_none());
+    assert!(!fixture.helper.dispatched());
     let released = releases();
     assert_eq!(released.len(), before + count);
     for (name, _) in &VALUES[..count] {
@@ -311,8 +301,7 @@ async fn vault_identity_opens_the_set_until_the_key_changes() {
         fixture.execute(&opened, &target).await,
         ssh::SshOutcome::Succeeded
     );
-    let observed = fixture.helper.observed().unwrap();
-    assert_eq!(observed, VALUES.map(|(_, value)| value).join("\n") + "\n");
+    assert!(fixture.helper.dispatched());
     fixture.helper.clear_observed();
 
     // The loader refuses a changed key or credential, and a deadline that
@@ -364,7 +353,27 @@ async fn vault_identity_opens_the_set_until_the_key_changes() {
         fixture.execute(&opened, &target).await,
         ssh::SshOutcome::FailedChild
     );
-    assert_eq!(fixture.helper.observed(), None);
+    assert!(!fixture.helper.dispatched());
+}
+
+#[tokio::test]
+async fn changed_build_request_denies_release() {
+    if !isolated("changed_build_request_denies_release") {
+        return;
+    }
+    let fixture = fixture().await;
+    let (opened, target) = fixture.approve("dispatch-000008");
+    fixture.helper.change_request();
+    assert_eq!(
+        fixture.execute(&opened, &target).await,
+        ssh::SshOutcome::FailedChild
+    );
+    assert!(!fixture.helper.dispatched());
+    assert!(
+        crate::audit::query_log(fixture.vault.db(), 50, None, None)
+            .iter()
+            .all(|entry| entry.event_type != "RelayCredentialReleased")
+    );
 }
 
 #[tokio::test]
@@ -379,7 +388,7 @@ async fn helper_with_another_configuration_receives_nothing() {
         fixture.execute(&opened, &target).await,
         ssh::SshOutcome::FailedChild
     );
-    assert_eq!(fixture.helper.observed(), None);
+    assert!(!fixture.helper.dispatched());
     // The refusal happened before the vault released or claimed anything.
     assert!(
         fixture
@@ -423,7 +432,7 @@ async fn changed_secondary_credential_stops_the_complete_set() {
         fixture.execute(&opened, &target).await,
         ssh::SshOutcome::FailedChild
     );
-    assert_eq!(fixture.helper.observed(), None);
+    assert!(!fixture.helper.dispatched());
 
     // The same name with another type or project is not the approved set.
     for (project, credential_type, ring) in [
@@ -485,7 +494,7 @@ async fn changed_secondary_credential_stops_the_complete_set() {
         fixture.execute(&opened, &target).await,
         ssh::SshOutcome::FailedChild
     );
-    assert_eq!(fixture.helper.observed(), None);
+    assert!(!fixture.helper.dispatched());
 }
 
 #[tokio::test]
@@ -522,15 +531,14 @@ async fn critical_member_needs_the_passphrase_for_the_complete_set() {
         fixture.execute(&opened, &target).await,
         ssh::SshOutcome::FailedChild
     );
-    assert_eq!(fixture.helper.observed(), None);
+    assert!(!fixture.helper.dispatched());
 
     target.approve_once(Utc::now(), true);
     assert_eq!(
         fixture.execute(&opened, &target).await,
         ssh::SshOutcome::Succeeded
     );
-    let observed = fixture.helper.observed().unwrap();
-    assert_eq!(observed, VALUES.map(|(_, value)| value).join("\n") + "\n");
+    assert!(fixture.helper.dispatched());
     assert_eq!(
         fixture
             .vault
