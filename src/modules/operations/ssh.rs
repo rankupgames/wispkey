@@ -366,18 +366,19 @@ where
     };
     // Only the catalog's dedicated identity is used. No SSH agent or password
     // fallback. Connecting above already verified the pinned host key.
-    let pem = match &target.identity_file {
-        Some(path) => super::identity::read_private_catalog(std::path::Path::new(path)).ok(),
+    let key = match &target.identity_file {
+        Some(path) => super::identity::read_private_catalog(std::path::Path::new(path))
+            .ok()
+            .map(Zeroizing::new)
+            .and_then(|pem| russh::keys::decode_secret_key(&pem, None).ok()),
+        // Parsed from the wiped buffer, without another plaintext copy here.
         None => load_identity()
             .ok()
-            .and_then(|mut bytes| String::from_utf8(std::mem::take(&mut *bytes)).ok()),
+            .and_then(|pem| russh::keys::PrivateKey::from_openssh(&*pem).ok())
+            .filter(|key| !key.is_encrypted()),
     };
-    let Some(pem) = pem.map(Zeroizing::new) else {
+    let Some(key) = key.map(Arc::new) else {
         return SshResult::new(SshOutcome::FailedChild);
-    };
-    let key = match russh::keys::decode_secret_key(&pem, None) {
-        Ok(key) => Arc::new(key),
-        Err(_) => return SshResult::new(SshOutcome::FailedChild),
     };
     let auth = guarded(
         session.authenticate_publickey(&target.account, PrivateKeyWithHashAlg::new(key, None)),

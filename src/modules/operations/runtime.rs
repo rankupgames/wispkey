@@ -94,14 +94,20 @@ pub(crate) fn load_operation(
     Ok((entry, binding))
 }
 
+/// What the owner saw before the approval prompt.
+pub(crate) struct Reviewed {
+    pub(crate) catalog_revision: String,
+    pub(crate) credential_revision: String,
+}
+
 pub(crate) fn authorize(
     vault: &Vault,
     operation: &str,
     seconds: u32,
-    reviewed_revision: Option<&str>,
+    reviewed: Option<&Reviewed>,
 ) -> Result<grants::GrantStatus> {
     let (entry, binding) = load_operation(&catalog_path(), operation)?;
-    if reviewed_revision.is_some_and(|revision| revision != binding.catalog_revision) {
+    if reviewed.is_some_and(|reviewed| reviewed.catalog_revision != binding.catalog_revision) {
         return Err("catalog changed during owner approval");
     }
     if seconds == 0 || seconds > binding.max_grant_seconds {
@@ -137,7 +143,12 @@ pub(crate) fn authorize(
             .operation_identity(&binding.project_id, identity)
             .map_err(|_| "identity unavailable")?;
     }
-    grants::issue_grant(vault, &binding, expires)
+    grants::issue_grant(
+        vault,
+        &binding,
+        expires,
+        reviewed.map(|reviewed| reviewed.credential_revision.as_str()),
+    )
 }
 
 fn authenticate(id: &str, secret: &str) -> Result<AuthenticatedRequester> {

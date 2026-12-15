@@ -277,6 +277,41 @@ async fn vault_identity_opens_the_set_until_the_key_changes() {
     assert_eq!(observed, VALUES.map(|(_, value)| value).join("\n") + "\n");
     fixture.helper.clear_observed();
 
+    // The loader refuses a changed key or credential, and a deadline that
+    // passed while it waited, without the caller's own recheck.
+    let now = Utc::now();
+    let load = |opened: &OpenedRelayRequest, target: &ApprovedTarget| {
+        fixture
+            .vault
+            .relay_load_ssh_identity(opened, &fixture.ledger, target, now)
+            .map(|_| ())
+            .map_err(release_error)
+    };
+    let (opened, mut target) = fixture.approve("dispatch-000006");
+    assert_eq!(load(&opened, &target), Ok(()));
+    let approved_until = target.approved_until.replace(Utc::now());
+    assert_eq!(
+        load(&opened, &target),
+        Err("relay operation approval expired")
+    );
+    target.approved_until = approved_until;
+    for (name, reason) in [
+        ("ssh-identity", "relay operation identity changed"),
+        ("build-login", "relay credential changed"),
+    ] {
+        let (opened, target) = fixture.approve(&format!("changed-{name}"));
+        assert_eq!(load(&opened, &target), Ok(()));
+        fixture
+            .vault
+            .set_access_ring("default", name, AccessRing::Critical, None)
+            .unwrap();
+        assert_eq!(load(&opened, &target), Err(reason));
+        fixture
+            .vault
+            .set_access_ring("default", name, AccessRing::Restricted, Some(MASTER))
+            .unwrap();
+    }
+
     // A changed key is not the approved one.
     let (opened, target) = fixture.approve("dispatch-000005");
     fixture

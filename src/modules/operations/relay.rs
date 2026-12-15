@@ -10,6 +10,7 @@ use super::{catalog, identity, runtime, ssh};
 use crate::core::access_ring::AccessRing;
 use crate::core::relay::{
     OpenedRelayRequest, RelayApprovalView, RelayCredentialBinding, RelayDeliveryLedger,
+    RelaySshIdentity,
 };
 use crate::core::{CredentialType, Vault, VaultError};
 
@@ -55,8 +56,7 @@ pub(crate) struct ApprovedTarget {
     ssh: catalog::SshTarget,
     credential_set: Option<ApprovedCredentialSet>,
     credential_id: String,
-    /// Name and ring of a vault-held SSH identity.
-    identity: Option<(String, AccessRing)>,
+    identity: Option<ReviewedIdentity>,
     identity_confirmed: bool,
     target_id: String,
     expires_at: DateTime<Utc>,
@@ -64,6 +64,14 @@ pub(crate) struct ApprovedTarget {
     approved_until: Option<DateTime<Utc>>,
     runtime: Duration,
     connect_timeout: Duration,
+}
+
+/// The vault-held SSH key as the owner reviewed it.
+struct ReviewedIdentity {
+    credential_id: String,
+    name: String,
+    ring: AccessRing,
+    revision: String,
 }
 
 /// The helper pin and the binding facts that the owner reviews and approves.
@@ -83,11 +91,14 @@ impl crate::core::relay::RelaySshTarget for ApprovedTarget {
     fn credential_id(&self) -> &str {
         &self.credential_id
     }
-    fn identity(&self) -> Option<(&str, bool)> {
-        self.ssh
-            .identity_credential_id
-            .as_deref()
-            .map(|id| (id, self.identity_confirmed))
+    fn identity(&self) -> Option<RelaySshIdentity<'_>> {
+        let identity = self.identity.as_ref()?;
+        Some(RelaySshIdentity {
+            credential_id: &identity.credential_id,
+            revision: &identity.revision,
+            confirmed: self.identity_confirmed,
+            valid_until: self.expires_at.min(self.approved_until?),
+        })
     }
 }
 
@@ -154,11 +165,15 @@ impl ApprovedTarget {
             .map_err(|_| "relay operation identity unavailable")?;
             revision.update(b"\0identity\0");
             revision.update(current.as_bytes());
-            identity = Some(
-                vault
-                    .operation_identity(&project_id, id)
-                    .map_err(|_| "relay operation identity unavailable")?,
-            );
+            let (name, ring) = vault
+                .operation_identity(&project_id, id)
+                .map_err(|_| "relay operation identity unavailable")?;
+            identity = Some(ReviewedIdentity {
+                credential_id: id.clone(),
+                name,
+                ring,
+                revision: current,
+            });
         }
         Ok(Self {
             revision: revision.finish(),
@@ -184,8 +199,8 @@ impl ApprovedTarget {
             self.ssh.account,
             std::net::SocketAddr::new(self.ssh.address, self.ssh.port)
         );
-        if let Some((name, _)) = &self.identity {
-            target.push_str(&format!(", SSH key: {name}"));
+        if let Some(identity) = &self.identity {
+            target.push_str(&format!(", SSH key: {}", identity.name));
         }
         let Some(set) = &self.credential_set else {
             return target;
@@ -200,7 +215,9 @@ impl ApprovedTarget {
 
     /// A critical SSH identity needs the owner's approval passphrase.
     pub(crate) fn identity_critical(&self) -> bool {
-        matches!(self.identity, Some((_, AccessRing::Critical)))
+        self.identity
+            .as_ref()
+            .is_some_and(|identity| identity.ring == AccessRing::Critical)
     }
 
     pub(crate) fn approve_once(&mut self, now: DateTime<Utc>, identity_confirmed: bool) {

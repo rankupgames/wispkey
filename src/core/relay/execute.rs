@@ -44,6 +44,7 @@ use super::approval::{
 use super::envelope::{OpenedRelayRequest, RelayOutcome, RelayRequest};
 use super::rejected;
 use crate::core::access_ring::AccessRing;
+use crate::core::operation_grants::credential_revision_at;
 use crate::core::rows::credential_from_row;
 use crate::core::{Credential, CredentialType, Result, Vault};
 
@@ -241,9 +242,16 @@ pub(crate) trait RelaySshTarget {
     fn address(&self) -> std::net::IpAddr;
     fn max_grant_seconds(&self) -> u32;
     fn credential_id(&self) -> &str;
-    /// The vault-held SSH identity, and whether the owner confirmed a
-    /// critical one with the approval passphrase for this request.
-    fn identity(&self) -> Option<(&str, bool)>;
+    fn identity(&self) -> Option<RelaySshIdentity<'_>>;
+}
+
+/// The vault-held SSH key that the owner approved for one request.
+pub(crate) struct RelaySshIdentity<'a> {
+    pub(crate) credential_id: &'a str,
+    pub(crate) revision: &'a str,
+    /// The owner entered the approval passphrase for a critical key.
+    pub(crate) confirmed: bool,
+    pub(crate) valid_until: DateTime<Utc>,
 }
 
 /// One member of a fixed credential set, as the owner reviewed it.
@@ -504,33 +512,53 @@ impl Vault {
         now: DateTime<Utc>,
     ) -> Result<Zeroizing<Vec<u8>>> {
         let request = opened.request();
-        let (identity, confirmed) = operation
+        let identity = operation
             .identity()
             .ok_or(rejected("relay operation identity unavailable"))?;
         if !request.is_ssh_operation() {
             return Err(rejected("relay action unsupported"));
         }
         let _ = self.ensure_unlocked()?;
-        if expired(opened, now) {
-            return Err(rejected("relay request expired"));
-        }
         let context = opened.context();
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let session = self.pin_current_session()?;
+        // The wait for the writer and session locks can cross a deadline.
+        let now = now.max(Utc::now());
+        if expired(opened, now) {
+            return Err(rejected("relay request expired"));
+        }
+        if now >= identity.valid_until {
+            return Err(rejected("relay operation approval expired"));
+        }
         let max_age = chrono::Duration::seconds(operation.max_grant_seconds().into());
         let (pairing, decision) =
             self.relay_allowed_decision(opened, ledger, Some(max_age), now)?;
-        if decision.credential_id.as_deref() != Some(operation.credential_id()) {
-            return Err(rejected("relay decision unavailable"));
+        let scope = self
+            .relay_credential_scope(opened, &pairing, now)?
+            .map_err(rejected)?;
+        if scope.id != operation.credential_id()
+            || decision.credential_id.as_deref() != Some(scope.id.as_str())
+            || decision.revision.as_deref() != Some(scope.revision.as_str())
+        {
+            return Err(rejected("relay credential changed"));
         }
         if ledger.delivered(&pairing.id, &context.client_request_id)? {
             return Err(rejected("relay request already delivered"));
         }
-        let (name, ring) = self.operation_identity(&pairing.project_id, identity)?;
-        if ring == AccessRing::Critical && !confirmed {
+        // Compare in this transaction: a replaced key or a raised ring is not
+        // the key that the owner approved.
+        let current =
+            credential_revision_at(&self.db, &pairing.project_id, identity.credential_id, now)
+                .map_err(rejected)?;
+        if current != identity.revision {
+            return Err(rejected("relay operation identity changed"));
+        }
+        let (name, ring) = self.operation_identity(&pairing.project_id, identity.credential_id)?;
+        if ring == AccessRing::Critical && !identity.confirmed {
             return Err(rejected("relay critical identity needs passphrase"));
         }
-        let ciphertext = self.operation_identity_ciphertext(&pairing.project_id, identity)?;
+        let ciphertext =
+            self.operation_identity_ciphertext(&pairing.project_id, identity.credential_id)?;
         let key = self.ensure_unlocked()?;
         let plaintext = Zeroizing::new(self.decrypt_bytes(key, &ciphertext)?);
         crate::core::audit::try_log_event(

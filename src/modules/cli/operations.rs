@@ -68,6 +68,9 @@ pub fn handle_operation_authorize(operation: &str, seconds: u32) {
     if seconds == 0 || seconds > reviewed.max_grant_seconds {
         fail("invalid grant lifetime");
     }
+    // Read before the details below, so the grant covers what the owner saw.
+    let credential_revision = crate::core::operation_grants::review_revision(&vault, &reviewed)
+        .unwrap_or_else(|error| fail(error));
     let identity = match &reviewed.identity_credential_id {
         Some(id) => {
             let (name, ring) = vault
@@ -99,7 +102,10 @@ pub fn handle_operation_authorize(operation: &str, seconds: u32) {
         &vault,
         operation,
         seconds,
-        Some(&reviewed.catalog_revision),
+        Some(&operations::runtime::Reviewed {
+            catalog_revision: reviewed.catalog_revision,
+            credential_revision,
+        }),
     )
     .unwrap_or_else(|error| fail(error));
     print_json(serde_json::json!(status));
