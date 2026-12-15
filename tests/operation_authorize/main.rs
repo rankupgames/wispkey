@@ -97,7 +97,10 @@ fn authorize(vault_dir: &Path, typed: &str) -> (ExitStatus, String) {
             let mut chunk = [0; 4096];
             match owner.read(&mut chunk) {
                 // Linux reports EIO when the child closes the terminal.
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => panic!("read approval terminal: {error}"),
                 Ok(read) => output.extend_from_slice(&chunk[..read]),
             }
         }
@@ -108,7 +111,13 @@ fn authorize(vault_dir: &Path, typed: &str) -> (ExitStatus, String) {
         assert!(Instant::now() < deadline, "owner approval did not finish");
     }
     let output = String::from_utf8(output).unwrap();
-    assert!(answered, "no password prompt: {output}");
+    assert!(answered, "no password prompt");
+    for private in [KEY, PASSWORD, typed] {
+        assert!(
+            !output.contains(private),
+            "approval disclosed a private value"
+        );
+    }
     (child.0.wait().unwrap(), output)
 }
 
@@ -131,23 +140,39 @@ fn grant_events(vault_dir: &Path) -> Vec<Value> {
 fn critical_ssh_key_needs_the_typed_owner_password() {
     let directory = tempfile::tempdir().unwrap();
     let vault_dir = directory.path().canonicalize().unwrap();
-    let run = |args: &[&str]| {
-        let output = run_wispkey(&vault_dir, args);
-        assert!(
-            output.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-    run(&["init"]);
-    run(&["unlock"]);
+    common::init_vault(&vault_dir);
+    assert!(run_wispkey(&vault_dir, &["unlock"]).status.success());
     for (name, value, ring) in [
         ("release-token", "synthetic-release-token", "routine"),
         ("deploy-ssh-key", KEY, "critical"),
     ] {
-        run(&[
-            "add", name, "--type", "api_key", "--value", value, "--ring", ring,
-        ]);
+        let mut child = ChildGuard(
+            wispkey_bin()
+                .args([
+                    "add",
+                    name,
+                    "--type",
+                    "api_key",
+                    "--value-file",
+                    "-",
+                    "--ring",
+                    ring,
+                ])
+                .env("WISPKEY_VAULT_PATH", &vault_dir)
+                .env("WISPKEY_PROTECTOR", "file")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        child
+            .0
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(value.as_bytes())
+            .unwrap();
+        assert!(child.0.wait().unwrap().success(), "add {name}");
     }
     let worker = run_wispkey_json(
         &vault_dir,
@@ -184,20 +209,13 @@ fn critical_ssh_key_needs_the_typed_owner_password() {
     let before = grant_events(&vault_dir);
 
     let (refused, output) = authorize(&vault_dir, "wrong-password");
-    assert!(!refused.success(), "{output}");
-    assert!(
-        output.contains("SSH key deploy-ssh-key (critical)"),
-        "{output}"
-    );
-    assert!(!output.contains("wrong-password"), "{output}");
+    assert!(!refused.success());
+    assert!(output.contains("SSH key deploy-ssh-key (critical)"));
     assert_eq!(grant_events(&vault_dir), before);
 
     let (approved, output) = authorize(&vault_dir, PASSWORD);
-    assert!(approved.success(), "{output}");
-    assert!(output.contains("grant_id"), "{output}");
-    for private in [KEY, PASSWORD] {
-        assert!(!output.contains(private), "{output}");
-    }
+    assert!(approved.success());
+    assert!(output.contains("grant_id"));
     assert_eq!(grant_events(&vault_dir).len(), before.len() + 1);
     let ring = run_wispkey(&vault_dir, &["ring", "deploy-ssh-key"]);
     assert!(String::from_utf8_lossy(&ring.stdout).contains("critical"));
