@@ -387,11 +387,10 @@ async fn changed_secondary_credential_stops_the_complete_set() {
     );
     assert_eq!(fixture.helper.observed(), None);
 
-    // The same name with another type, project or ring is not the approved set.
+    // The same name with another type or project is not the approved set.
     for (project, credential_type, ring) in [
         ("default", CredentialType::ApiKey, AccessRing::Restricted),
         ("other", CredentialType::BearerToken, AccessRing::Restricted),
-        ("default", CredentialType::BearerToken, AccessRing::Critical),
     ] {
         if project == "other" {
             fixture.vault.create_project("other", "").unwrap();
@@ -449,4 +448,56 @@ async fn changed_secondary_credential_stops_the_complete_set() {
         ssh::SshOutcome::FailedChild
     );
     assert_eq!(fixture.helper.observed(), None);
+}
+
+#[tokio::test]
+async fn critical_member_needs_the_passphrase_for_the_complete_set() {
+    if !isolated("critical_member_needs_the_passphrase_for_the_complete_set") {
+        return;
+    }
+    let fixture = fixture().await;
+    assert!(
+        !fixture
+            .load(&fixture.open("noncritical-01"))
+            .unwrap()
+            .needs_passphrase()
+    );
+    fixture
+        .vault
+        .set_access_ring("default", "source-token", AccessRing::Critical, None)
+        .unwrap();
+    let (opened, mut target) = fixture.approve("dispatch-000007");
+    assert!(target.needs_passphrase());
+    let refused = fixture
+        .vault
+        .relay_prepare_ssh_credential_set(
+            &opened,
+            &fixture.ledger,
+            &target,
+            &target.credential_set.as_ref().unwrap().reviewed,
+            Utc::now(),
+        )
+        .map(|_| ())
+        .map_err(release_error);
+    assert_eq!(refused, Err("relay critical credential needs passphrase"));
+    assert_eq!(
+        fixture.execute(&opened, &target).await,
+        ssh::SshOutcome::FailedChild
+    );
+    assert_eq!(fixture.helper.observed(), None);
+
+    target.approve_once(Utc::now(), true);
+    assert_eq!(
+        fixture.execute(&opened, &target).await,
+        ssh::SshOutcome::Succeeded
+    );
+    let observed = fixture.helper.observed().unwrap();
+    assert_eq!(observed, VALUES.map(|(_, value)| value).join("\n") + "\n");
+    assert_eq!(
+        fixture
+            .vault
+            .access_ring_in_project("default", "source-token")
+            .unwrap(),
+        AccessRing::Critical
+    );
 }

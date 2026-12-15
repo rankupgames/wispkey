@@ -243,14 +243,14 @@ pub(crate) trait RelaySshTarget {
     fn max_grant_seconds(&self) -> u32;
     fn credential_id(&self) -> &str;
     fn identity(&self) -> Option<RelaySshIdentity<'_>>;
+    /// The owner entered the approval passphrase for this one request.
+    fn passphrase_confirmed(&self) -> bool;
 }
 
 /// The vault-held SSH key that the owner approved for one request.
 pub(crate) struct RelaySshIdentity<'a> {
     pub(crate) credential_id: &'a str,
     pub(crate) revision: &'a str,
-    /// The owner entered the approval passphrase for a critical key.
-    pub(crate) confirmed: bool,
     pub(crate) valid_until: DateTime<Utc>,
 }
 
@@ -260,6 +260,7 @@ pub(crate) struct RelayCredentialBinding {
     pub(crate) credential_id: String,
     pub(crate) credential_name: String,
     pub(crate) credential_type: CredentialType,
+    pub(crate) ring: AccessRing,
     revision: String,
 }
 
@@ -370,8 +371,8 @@ impl Vault {
     }
 
     /// Reads the current release facts of one credential-set member. It refuses
-    /// a foreign project, another type, the Critical ring, an unusable
-    /// lifecycle and registry policy that a fixed helper cannot enforce.
+    /// a foreign project, another type, an unusable lifecycle and registry
+    /// policy that a fixed helper cannot enforce.
     pub(crate) fn relay_credential_binding(
         &self,
         project_id: &str,
@@ -381,17 +382,17 @@ impl Vault {
     ) -> Result<RelayCredentialBinding> {
         let (ring, revision) = self.relay_scope_revision(project_id, credential_id, now)?;
         let credential = self.relay_credential_metadata(project_id, credential_id)?;
-        if ring == AccessRing::Critical
-            || credential.credential_type != credential_type
+        if credential.credential_type != credential_type
             || self.auth_metadata_for_id(credential_id)?.is_some()
         {
             return Err(rejected("relay operation credential unavailable"));
         }
-        self.ensure_auth_usable(credential_id, true, None)?;
+        self.ensure_auth_lifecycle(credential_id, true, None)?;
         Ok(RelayCredentialBinding {
             credential_id: credential.id,
             credential_name: credential.name,
             credential_type,
+            ring,
             revision,
         })
     }
@@ -414,6 +415,13 @@ impl Vault {
         let (primary, others) = approved
             .split_first()
             .ok_or(rejected("relay operation credential unavailable"))?;
+        if !operation.passphrase_confirmed()
+            && approved
+                .iter()
+                .any(|binding| binding.ring == AccessRing::Critical)
+        {
+            return Err(rejected("relay critical credential needs passphrase"));
+        }
         let host = operation.address().to_string();
         let project_id = self.resolve_project_id(&request.project)?;
         let check_all = || -> Result<()> {
@@ -554,7 +562,7 @@ impl Vault {
             return Err(rejected("relay operation identity changed"));
         }
         let (name, ring) = self.operation_identity(&pairing.project_id, identity.credential_id)?;
-        if ring == AccessRing::Critical && !identity.confirmed {
+        if ring == AccessRing::Critical && !operation.passphrase_confirmed() {
             return Err(rejected("relay critical identity needs passphrase"));
         }
         let ciphertext =
@@ -579,9 +587,9 @@ impl Vault {
         Ok(plaintext)
     }
 
-    /// Owner confirmation of a critical SSH identity in the tray. The key
-    /// stays critical; this only checks the approval passphrase.
-    pub(crate) fn relay_confirm_critical_identity(&self, passphrase: &str) -> Result<()> {
+    /// Owner confirmation of an operation that uses a critical credential. The
+    /// ring stays critical; this only checks the approval passphrase.
+    pub(crate) fn relay_confirm_critical_operation(&self, passphrase: &str) -> Result<()> {
         self.relay_verify_critical_passphrase(passphrase)
             .map(|_| ())
     }
@@ -675,12 +683,7 @@ impl Vault {
                 self.ensure_auth_usable(&scope.id, true, target.origin)
             }
             // Only the passphrase path can write Allowed for this Critical revision.
-            AccessRing::Critical if target.origin.is_some() => {
-                self.ensure_auth_lifecycle(&scope.id, true, target.origin)
-            }
-            AccessRing::Critical => {
-                Err(rejected("relay operation requires noncritical credential"))
-            }
+            AccessRing::Critical => self.ensure_auth_lifecycle(&scope.id, true, target.origin),
         };
         release()?;
         let credential = self.relay_credential_metadata(&pairing.project_id, &scope.id)?;

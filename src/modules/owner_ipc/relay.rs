@@ -449,7 +449,7 @@ pub(super) fn list_approvals() -> Result<Value, Value> {
             json!({
                 "id": id,
                 "tier": match &staged.operation {
-                    Some(operation) if operation.identity_critical() => "critical_operation",
+                    Some(operation) if operation.needs_passphrase() => "critical_operation",
                     Some(_) => "operation",
                     None => staged.ring.as_str(),
                 },
@@ -608,24 +608,24 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
         return Err(error_body("busy", "relay release queue is full"));
     }
     let now = Utc::now();
-    let mut identity_confirmed = false;
+    let mut passphrase_confirmed = false;
     if let Some(operation) = &staged.operation {
         match decision.as_str() {
             "allow" => {
                 operation
                     .recheck(&vault, &staged.opened)
                     .map_err(|reason| error_body("unavailable", reason))?;
-                // A critical SSH key stays critical. The owner confirms its
-                // in-process use for this one request with the passphrase.
-                if operation.identity_critical() {
+                // A critical credential or SSH key stays critical. The owner
+                // confirms this one request with the passphrase.
+                if operation.needs_passphrase() {
                     let passphrase =
                         passphrase.as_deref().map(String::as_str).ok_or_else(|| {
                             error_body("invalid_input", "approval_passphrase is required")
                         })?;
                     vault
-                        .relay_confirm_critical_identity(passphrase)
+                        .relay_confirm_critical_operation(passphrase)
                         .map_err(relay_error)?;
-                    identity_confirmed = true;
+                    passphrase_confirmed = true;
                 }
             }
             "deny" => {}
@@ -651,7 +651,11 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
     } else {
         let resolution = match (decision.as_str(), staged.ring) {
             ("deny", _) => RelayResolution::Deny,
-            ("allow", _) if staged.operation.is_some() => RelayResolution::AllowOperation,
+            ("allow", AccessRing::Routine | AccessRing::Restricted)
+                if staged.operation.is_some() =>
+            {
+                RelayResolution::AllowOperation
+            }
             ("allow", AccessRing::Critical) => RelayResolution::AllowCritical {
                 passphrase: passphrase.as_deref().map(String::as_str).ok_or_else(|| {
                     error_body("invalid_input", "approval_passphrase is required")
@@ -673,7 +677,7 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
             .remove(&id)
             .expect("approval under stage lock");
         if let Some(operation) = &mut staged.operation {
-            operation.approve_once(now, identity_confirmed);
+            operation.approve_once(now, passphrase_confirmed);
         }
         push_release(&mut stage, staged);
     }

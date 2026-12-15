@@ -57,7 +57,9 @@ pub(crate) struct ApprovedTarget {
     credential_set: Option<ApprovedCredentialSet>,
     credential_id: String,
     identity: Option<ReviewedIdentity>,
-    identity_confirmed: bool,
+    /// The operation uses a critical credential or SSH key.
+    critical: bool,
+    passphrase_confirmed: bool,
     target_id: String,
     expires_at: DateTime<Utc>,
     max_grant_seconds: u32,
@@ -70,7 +72,6 @@ pub(crate) struct ApprovedTarget {
 struct ReviewedIdentity {
     credential_id: String,
     name: String,
-    ring: AccessRing,
     revision: String,
 }
 
@@ -96,9 +97,11 @@ impl crate::core::relay::RelaySshTarget for ApprovedTarget {
         Some(RelaySshIdentity {
             credential_id: &identity.credential_id,
             revision: &identity.revision,
-            confirmed: self.identity_confirmed,
             valid_until: self.expires_at.min(self.approved_until?),
         })
+    }
+    fn passphrase_confirmed(&self) -> bool {
+        self.passphrase_confirmed
     }
 }
 
@@ -150,6 +153,12 @@ impl ApprovedTarget {
             }
             _ => return Err("relay operation unavailable"),
         };
+        let mut critical = view.ring == AccessRing::Critical
+            || credential_set.as_ref().is_some_and(|set| {
+                set.reviewed
+                    .iter()
+                    .any(|binding| binding.ring == AccessRing::Critical)
+            });
         // The approval binds the entry and the current identity key, so a
         // later change to either needs a new approval.
         let mut revision = ring::digest::Context::new(&ring::digest::SHA256);
@@ -168,10 +177,10 @@ impl ApprovedTarget {
             let (name, ring) = vault
                 .operation_identity(&project_id, id)
                 .map_err(|_| "relay operation identity unavailable")?;
+            critical |= ring == AccessRing::Critical;
             identity = Some(ReviewedIdentity {
                 credential_id: id.clone(),
                 name,
-                ring,
                 revision: current,
             });
         }
@@ -182,7 +191,8 @@ impl ApprovedTarget {
             credential_set,
             credential_id: entry.credential_id,
             identity,
-            identity_confirmed: false,
+            critical,
+            passphrase_confirmed: false,
             target_id: entry.target_id,
             expires_at: entry.expires_at,
             max_grant_seconds: entry.max_grant_seconds,
@@ -213,16 +223,14 @@ impl ApprovedTarget {
         format!("{target}, credentials: {}", names.join(", "))
     }
 
-    /// A critical SSH identity needs the owner's approval passphrase.
-    pub(crate) fn identity_critical(&self) -> bool {
-        self.identity
-            .as_ref()
-            .is_some_and(|identity| identity.ring == AccessRing::Critical)
+    /// The owner must enter the approval passphrase for each request.
+    pub(crate) fn needs_passphrase(&self) -> bool {
+        self.critical
     }
 
-    pub(crate) fn approve_once(&mut self, now: DateTime<Utc>, identity_confirmed: bool) {
+    pub(crate) fn approve_once(&mut self, now: DateTime<Utc>, passphrase_confirmed: bool) {
         self.approved_until = Some(now + chrono::Duration::seconds(self.max_grant_seconds.into()));
-        self.identity_confirmed = identity_confirmed;
+        self.passphrase_confirmed = passphrase_confirmed;
     }
 
     pub(crate) fn recheck(

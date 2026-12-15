@@ -2,7 +2,7 @@
   import { needsPassphrase } from "./relay.svelte.js";
   import ImportApproval from "./ImportApproval.svelte";
   let { relay, busy, navigate, projects } = $props();
-  const titles = { import: "Import credentials", device: "Approve device", critical: "Critical request", operation: "Operation request", critical_operation: "Critical key operation" };
+  const titles = { import: "Import credentials", device: "Approve device", critical: "Critical request", operation: "Operation request", critical_operation: "Critical operation" };
 </script>
 
 {#snippet metadata(rows)}

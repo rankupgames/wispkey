@@ -1,9 +1,6 @@
 //! A project inventory is metadata only. It never grants a delivery.
 use super::{OpenedRelayRequest, RelayRequest, decode_key32, rejected, valid_text};
-use crate::core::{
-    CredentialType, Result, Vault, access_ring::AccessRing,
-    operation_grants::credential_revision_at,
-};
+use crate::core::{CredentialType, Result, Vault, operation_grants::credential_revision_at};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -118,10 +115,7 @@ impl Vault {
                     *id == credential.id && *required == credential.credential_type
                 })
                 .peekable();
-            if named.peek().is_some()
-                && self.transport_access_ring(&credential.id)? != AccessRing::Critical
-                && self.auth_metadata_for_id(&credential.id)?.is_none()
-            {
+            if named.peek().is_some() && self.auth_metadata_for_id(&credential.id)?.is_none() {
                 data.operations
                     .extend(named.map(|(_, operation, _)| OperationReference {
                         credential: credential.name.clone(),

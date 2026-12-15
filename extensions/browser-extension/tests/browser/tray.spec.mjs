@@ -986,6 +986,27 @@ test("approval decisions send exact request IDs and clear the critical passphras
   ]);
 });
 
+test("a critical operation needs the passphrase and offers one request only", async ({ page }) => {
+  const operation = {
+    id: "synthetic-operation-request", tier: "critical_operation", credential: "synthetic-deploy-key",
+    agent: "synthetic-agent", device: "synthetic-laptop", action: "operation.ssh-helper",
+    destination: "deploy on build-host (runner@192.0.2.10:22), SSH key: synthetic-ssh-key",
+  };
+  await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, approvals: [operation] } });
+  await openApprovals(page);
+  const card = page.getByRole("region", { name: "Critical operation" });
+  await expect(card.getByText(operation.destination, { exact: true })).toBeVisible();
+  await expect(card.getByRole("button")).toHaveText(["Deny", "Approve"]);
+  await card.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
+  expect(await operations(page, "relay_decide_approval")).toHaveLength(0);
+  await card.getByLabel("Approval passphrase", { exact: true }).fill("synthetic-passphrase");
+  await card.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).map((call) => call.params)).toEqual([
+    { id: operation.id, decision: "allow", approval_passphrase: "synthetic-passphrase" },
+  ]);
+});
+
 test("Cloud pairing refusals explain the device limit and closed requests", async ({ page }) => {
   const unavailable = [
     { id: "limit", credential: "Device pairing", reason: "machine_limit_reached" },
