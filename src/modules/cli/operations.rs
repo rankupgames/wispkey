@@ -42,6 +42,21 @@ pub fn handle_operation_check(config: Option<&Path>, operation: Option<&str>) {
     }
 }
 
+pub fn handle_operation_helper_check(config: &Path) {
+    match operations::helper::check_config(config) {
+        Ok(report) if json_output() => {
+            print_json(serde_json::to_value(report).expect("fixed helper schema"));
+        }
+        Ok(report) => {
+            println!("Helper configuration is valid.");
+            if let Some(digest) = report.helper_config_sha256 {
+                println!("helper_config_sha256 = \"{digest}\"");
+            }
+        }
+        Err(error) => fail(error),
+    }
+}
+
 fn fail(error: &'static str) -> ! {
     if json_output() {
         print_json(serde_json::json!({

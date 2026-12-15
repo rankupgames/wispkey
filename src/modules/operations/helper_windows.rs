@@ -2,7 +2,7 @@
 //! supply the fixed executable and arguments. No network listener is added.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr::null;
 use tokio::process::{Child, Command};
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE};
@@ -30,12 +30,7 @@ pub(super) fn production_config() -> Result<(Config, PathBuf), ()> {
     let raw = read_private_catalog(&root.join("helper.toml")).map_err(|_| ())?;
     let config = parse_config(&raw)?;
     let root_canonical = root.canonicalize().map_err(|_| ())?;
-    let pinned = config
-        .credential_set
-        .iter()
-        .flat_map(|set| set.pinned_files());
-    for path in std::iter::once(&config.program).chain(pinned.map(|file| &file.path)) {
-        let path = Path::new(path);
+    for path in config.required_files() {
         verify_private_path(path, false).map_err(|_| ())?;
         let canonical = path.canonicalize().map_err(|_| ())?;
         if canonical.parent() != Some(root_canonical.as_path()) {
