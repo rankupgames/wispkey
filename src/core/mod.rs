@@ -398,6 +398,7 @@ pub struct Vault {
     db: Connection,
     master_key: Option<[u8; 32]>,
     session_timeout_override: Option<i64>,
+    loaded_session: std::cell::Cell<Option<(DateTime<Utc>, i64)>>,
     // Declared after db so the connection closes before restore can acquire
     // exclusive access. Unbacked internal fixtures do not need a file lease.
     _lifecycle_lease: Option<fs::File>,

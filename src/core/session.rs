@@ -195,16 +195,19 @@ impl Vault {
     }
 
     pub(super) fn write_session(&self) -> Result<DateTime<Utc>> {
+        self.loaded_session.set(None);
         let key = self.ensure_unlocked()?;
         let timeout = self
             .session_timeout_override
             .unwrap_or_else(Self::session_timeout_minutes);
         let issued_at = Utc::now();
         session_store().save(key, issued_at, timeout)?;
+        self.loaded_session.set(Some((issued_at, timeout)));
         Ok(issued_at)
     }
 
     pub(super) fn load_session(&mut self) -> Result<()> {
+        self.loaded_session.set(None);
         let store = session_store();
         // Keep legacy-format upgrades in the same lock interval as the read so
         // an intervening lock cannot be undone by rewriting an old session.
@@ -234,6 +237,18 @@ impl Vault {
         if store.should_upgrade(&record) {
             store.save_locked(&record.key, record.issued_at, record.timeout_minutes)?;
         }
+        self.loaded_session
+            .set(Some((record.issued_at, record.timeout_minutes)));
+        Ok(())
+    }
+
+    /// Identifies the session that unlocked this handle, even after the same
+    /// password creates a replacement session.
+    pub(super) fn validate_loaded_session(&self, record: &SessionRecord) -> Result<()> {
+        validate_session_key(self, record)?;
+        if self.loaded_session.get() != Some((record.issued_at, record.timeout_minutes)) {
+            return Err(VaultError::SessionInvalid);
+        }
         Ok(())
     }
 
@@ -247,6 +262,7 @@ impl Vault {
     pub fn lock(&mut self) -> Result<()> {
         session_store().clear()?;
         self.master_key = None;
+        self.loaded_session.set(None);
         Ok(())
     }
 

@@ -762,6 +762,7 @@ mod tests {
             db,
             master_key: Some([42; 32]),
             session_timeout_override: None,
+            loaded_session: None.into(),
             _lifecycle_lease: None,
         }
     }

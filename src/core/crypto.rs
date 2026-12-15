@@ -44,7 +44,7 @@ impl Vault {
         let opening_key = LessSafeKey::new(unbound_key);
         let nonce = Nonce::assume_unique_for_key(nonce_arr);
 
-        let mut in_out = encrypted.to_vec();
+        let mut in_out = Zeroizing::new(encrypted.to_vec());
         let plaintext = opening_key
             .open_in_place(nonce, Aad::empty(), &mut in_out)
             .map_err(|_| VaultError::Encryption("decryption failed -- wrong password?".into()))?;

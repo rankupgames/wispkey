@@ -38,10 +38,13 @@ use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use zeroize::Zeroizing;
 
-use super::approval::{DAILY_REVISION_PREFIX, RelayApprovalDay, expired, request_digest};
+use super::approval::{
+    ActivePairing, DAILY_REVISION_PREFIX, RelayApprovalDay, StoredDecision, expired, request_digest,
+};
 use super::envelope::{OpenedRelayRequest, RelayOutcome, RelayRequest};
 use super::rejected;
 use crate::core::access_ring::AccessRing;
+use crate::core::operation_grants::credential_revision_at;
 use crate::core::rows::credential_from_row;
 use crate::core::{Credential, CredentialType, Result, Vault};
 
@@ -134,6 +137,14 @@ impl RelayDeliveryLedger {
         }
         claimed.insert(key, expires_at_ms);
         Ok(())
+    }
+
+    fn delivered(&self, pairing_id: &str, client_request_id: &str) -> Result<bool> {
+        let key = (pairing_id.to_owned(), client_request_id.to_owned());
+        self.claimed
+            .lock()
+            .map(|claimed| claimed.contains_key(&key))
+            .map_err(|_| rejected("relay delivery ledger unavailable"))
     }
 }
 
@@ -231,6 +242,16 @@ pub(crate) trait RelaySshTarget {
     fn address(&self) -> std::net::IpAddr;
     fn max_grant_seconds(&self) -> u32;
     fn credential_id(&self) -> &str;
+    fn identity(&self) -> Option<RelaySshIdentity<'_>>;
+    /// The owner entered the approval passphrase for this one request.
+    fn passphrase_confirmed(&self) -> bool;
+}
+
+/// The vault-held SSH key that the owner approved for one request.
+pub(crate) struct RelaySshIdentity<'a> {
+    pub(crate) credential_id: &'a str,
+    pub(crate) revision: &'a str,
+    pub(crate) valid_until: DateTime<Utc>,
 }
 
 /// One member of a fixed credential set, as the owner reviewed it.
@@ -239,6 +260,7 @@ pub(crate) struct RelayCredentialBinding {
     pub(crate) credential_id: String,
     pub(crate) credential_name: String,
     pub(crate) credential_type: CredentialType,
+    pub(crate) ring: AccessRing,
     revision: String,
 }
 
@@ -349,8 +371,8 @@ impl Vault {
     }
 
     /// Reads the current release facts of one credential-set member. It refuses
-    /// a foreign project, another type, the Critical ring, an unusable
-    /// lifecycle and registry policy that a fixed helper cannot enforce.
+    /// a foreign project, another type, an unusable lifecycle and registry
+    /// policy that a fixed helper cannot enforce.
     pub(crate) fn relay_credential_binding(
         &self,
         project_id: &str,
@@ -360,17 +382,17 @@ impl Vault {
     ) -> Result<RelayCredentialBinding> {
         let (ring, revision) = self.relay_scope_revision(project_id, credential_id, now)?;
         let credential = self.relay_credential_metadata(project_id, credential_id)?;
-        if ring == AccessRing::Critical
-            || credential.credential_type != credential_type
+        if credential.credential_type != credential_type
             || self.auth_metadata_for_id(credential_id)?.is_some()
         {
             return Err(rejected("relay operation credential unavailable"));
         }
-        self.ensure_auth_usable(credential_id, true, None)?;
+        self.ensure_auth_lifecycle(credential_id, true, None)?;
         Ok(RelayCredentialBinding {
             credential_id: credential.id,
             credential_name: credential.name,
             credential_type,
+            ring,
             revision,
         })
     }
@@ -393,6 +415,13 @@ impl Vault {
         let (primary, others) = approved
             .split_first()
             .ok_or(rejected("relay operation credential unavailable"))?;
+        if !operation.passphrase_confirmed()
+            && approved
+                .iter()
+                .any(|binding| binding.ring == AccessRing::Critical)
+        {
+            return Err(rejected("relay critical credential needs passphrase"));
+        }
         let host = operation.address().to_string();
         let project_id = self.resolve_project_id(&request.project)?;
         let check_all = || -> Result<()> {
@@ -478,6 +507,128 @@ impl Vault {
         Ok(Zeroizing::new(self.decrypt_bytes(key, &ciphertext)?))
     }
 
+    /// Decrypts the operation's vault-held SSH key for in-process use, after
+    /// the caller has verified the pinned host key. The key never goes to the
+    /// helper, so its ring is not lowered. A critical key needs the owner's
+    /// passphrase confirmation on this decision. The later credential delivery
+    /// claims the request, and a claimed request cannot load the key again.
+    pub(crate) fn relay_load_ssh_identity(
+        &self,
+        opened: &OpenedRelayRequest,
+        ledger: &RelayDeliveryLedger,
+        operation: &impl RelaySshTarget,
+        now: DateTime<Utc>,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let request = opened.request();
+        let identity = operation
+            .identity()
+            .ok_or(rejected("relay operation identity unavailable"))?;
+        if !request.is_ssh_operation() {
+            return Err(rejected("relay action unsupported"));
+        }
+        let _ = self.ensure_unlocked()?;
+        let context = opened.context();
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let session = self.pin_current_session()?;
+        // The wait for the writer and session locks can cross a deadline.
+        let now = now.max(Utc::now());
+        if expired(opened, now) {
+            return Err(rejected("relay request expired"));
+        }
+        if now >= identity.valid_until {
+            return Err(rejected("relay operation approval expired"));
+        }
+        let max_age = chrono::Duration::seconds(operation.max_grant_seconds().into());
+        let (pairing, decision) =
+            self.relay_allowed_decision(opened, ledger, Some(max_age), now)?;
+        let scope = self
+            .relay_credential_scope(opened, &pairing, now)?
+            .map_err(rejected)?;
+        if scope.id != operation.credential_id()
+            || decision.credential_id.as_deref() != Some(scope.id.as_str())
+            || decision.revision.as_deref() != Some(scope.revision.as_str())
+        {
+            return Err(rejected("relay credential changed"));
+        }
+        if ledger.delivered(&pairing.id, &context.client_request_id)? {
+            return Err(rejected("relay request already delivered"));
+        }
+        // Compare in this transaction: a replaced key or a raised ring is not
+        // the key that the owner approved.
+        let current =
+            credential_revision_at(&self.db, &pairing.project_id, identity.credential_id, now)
+                .map_err(rejected)?;
+        if current != identity.revision {
+            return Err(rejected("relay operation identity changed"));
+        }
+        let (name, ring) = self.operation_identity(&pairing.project_id, identity.credential_id)?;
+        if ring == AccessRing::Critical && !operation.passphrase_confirmed() {
+            return Err(rejected("relay critical identity needs passphrase"));
+        }
+        let ciphertext =
+            self.operation_identity_ciphertext(&pairing.project_id, identity.credential_id)?;
+        let key = self.ensure_unlocked()?;
+        let plaintext = Zeroizing::new(self.decrypt_bytes(key, &ciphertext)?);
+        crate::core::audit::try_log_event(
+            &self.db,
+            "RelayOperationIdentityUsed",
+            Some(&name),
+            None,
+            Some(&operation.address().to_string()),
+            Some(&request.target),
+            Some(super::SSH_OPERATION_ACTION),
+            None,
+            false,
+            Some(&format!("pairing={}", pairing.id)),
+            Some(&request.project),
+        )?;
+        session.validate(self)?;
+        tx.commit()?;
+        Ok(plaintext)
+    }
+
+    /// Owner confirmation of an operation that uses a critical credential. The
+    /// ring stays critical; this only checks the approval passphrase.
+    pub(crate) fn relay_confirm_critical_operation(&self, passphrase: &str) -> Result<()> {
+        self.relay_verify_critical_passphrase(passphrase)
+            .map(|_| ())
+    }
+
+    /// The active pairing and its stored Allowed decision for exactly this
+    /// request, inside the caller's transaction.
+    fn relay_allowed_decision(
+        &self,
+        opened: &OpenedRelayRequest,
+        ledger: &RelayDeliveryLedger,
+        max_age: Option<chrono::Duration>,
+        now: DateTime<Utc>,
+    ) -> Result<(ActivePairing, StoredDecision)> {
+        let context = opened.context();
+        if self.relay_release_paused_for_transfer(&context.account, context.owner_generation)? {
+            return Err(rejected("relay releases paused for owner transfer"));
+        }
+        let pairing = self
+            .relay_active_pairing(opened)?
+            .ok_or(rejected("requester not paired"))?;
+        let decision = self
+            .relay_stored_decision(&pairing.id, &context.client_request_id)?
+            .ok_or(rejected("relay decision unavailable"))?;
+        if decision.outcome != RelayOutcome::Allowed.as_str()
+            || decision.digest != request_digest(opened)
+        {
+            return Err(rejected("relay decision unavailable"));
+        }
+        let decided_at = DateTime::parse_from_rfc3339(&decision.decided_at)
+            .map_err(|_| rejected("relay decision unavailable"))?;
+        if decided_at < ledger.started_at {
+            return Err(rejected("relay request already delivered"));
+        }
+        if max_age.is_some_and(|age| now >= decided_at + age) {
+            return Err(rejected("relay operation approval expired"));
+        }
+        Ok((pairing, decision))
+    }
+
     fn relay_prepare_delivery<T, Prepare, Convert>(
         &self,
         opened: &OpenedRelayRequest,
@@ -499,31 +650,8 @@ impl Vault {
         let context = opened.context();
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let session = self.pin_current_session()?;
-        if self.relay_release_paused_for_transfer(&context.account, context.owner_generation)? {
-            return Err(rejected("relay releases paused for owner transfer"));
-        }
-        let pairing = self
-            .relay_active_pairing(opened)?
-            .ok_or(rejected("requester not paired"))?;
-        let decision = self
-            .relay_stored_decision(&pairing.id, &context.client_request_id)?
-            .ok_or(rejected("relay decision unavailable"))?;
-        if decision.outcome != RelayOutcome::Allowed.as_str()
-            || decision.digest != request_digest(opened)
-        {
-            return Err(rejected("relay decision unavailable"));
-        }
-        let decided_at = DateTime::parse_from_rfc3339(&decision.decided_at)
-            .map_err(|_| rejected("relay decision unavailable"))?;
-        if decided_at < ledger.started_at {
-            return Err(rejected("relay request already delivered"));
-        }
-        if target
-            .max_approval_age
-            .is_some_and(|age| now >= decided_at + age)
-        {
-            return Err(rejected("relay operation approval expired"));
-        }
+        let (pairing, decision) =
+            self.relay_allowed_decision(opened, ledger, target.max_approval_age, now)?;
         let scope = self
             .relay_credential_scope(opened, &pairing, now)?
             .map_err(rejected)?;
@@ -555,12 +683,7 @@ impl Vault {
                 self.ensure_auth_usable(&scope.id, true, target.origin)
             }
             // Only the passphrase path can write Allowed for this Critical revision.
-            AccessRing::Critical if target.origin.is_some() => {
-                self.ensure_auth_lifecycle(&scope.id, true, target.origin)
-            }
-            AccessRing::Critical => {
-                Err(rejected("relay operation requires noncritical credential"))
-            }
+            AccessRing::Critical => self.ensure_auth_lifecycle(&scope.id, true, target.origin),
         };
         release()?;
         let credential = self.relay_credential_metadata(&pairing.project_id, &scope.id)?;

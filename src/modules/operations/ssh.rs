@@ -217,18 +217,22 @@ fn stopped(stop: Stop, released: bool) -> SshResult {
     }
 }
 
-/// Run one already-authorized attempt. `load_secret` is invoked only after the
-/// pinned host, fixed account, and versioned helper-ready message are verified.
+/// Run one already-authorized attempt. `load_identity` is invoked only for a
+/// vault-held identity, after the pinned host key is verified; the key stays in
+/// this process. `load_secret` is invoked only after the pinned host, fixed
+/// account, and versioned helper-ready message are verified.
 /// Its error must be a fixed code; neither it nor SSH diagnostics are returned.
-pub(crate) async fn execute<F>(
+pub(crate) async fn execute<I, F>(
     target: &SshTarget,
     attempt_id: &str,
     deadline: Instant,
     connect_timeout: Duration,
     cancel: watch::Receiver<bool>,
+    load_identity: I,
     load_secret: F,
 ) -> SshResult
 where
+    I: FnOnce() -> Result<Zeroizing<Vec<u8>>, &'static str>,
     F: FnOnce() -> Result<Vec<u8>, &'static str>,
 {
     run(
@@ -238,6 +242,7 @@ where
         deadline,
         connect_timeout,
         cancel,
+        load_identity,
         || {
             let secret = Zeroizing::new(load_secret().ok()?);
             if secret.is_empty() || secret.len() > MAX_SECRET {
@@ -259,16 +264,19 @@ where
 
 /// Run one already-authorized credential-set attempt. `load_credentials` is
 /// invoked only after the helper also proves the pinned configuration digest.
-pub(crate) async fn execute_credential_set<'a, F>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_credential_set<'a, I, F>(
     target: &SshTarget,
     helper: &PinnedHelper<'_>,
     attempt_id: &str,
     deadline: Instant,
     connect_timeout: Duration,
     cancel: watch::Receiver<bool>,
+    load_identity: I,
     load_credentials: F,
 ) -> SshResult
 where
+    I: FnOnce() -> Result<Zeroizing<Vec<u8>>, &'static str>,
     F: FnOnce() -> Result<Vec<ReleasedCredential<'a>>, &'static str>,
 {
     run(
@@ -278,6 +286,7 @@ where
         deadline,
         connect_timeout,
         cancel,
+        load_identity,
         || {
             let mut released = Vec::new();
             for credential in load_credentials().ok()? {
@@ -313,16 +322,19 @@ where
 
 /// Runs the pinned transport. `load_delivery` returns the complete delivery
 /// line without its newline, or nothing when the release is refused.
-async fn run<F>(
+#[allow(clippy::too_many_arguments)]
+async fn run<I, F>(
     target: &SshTarget,
     helper: Option<&PinnedHelper<'_>>,
     attempt_id: &str,
     deadline: Instant,
     connect_timeout: Duration,
     mut cancel: watch::Receiver<bool>,
+    load_identity: I,
     load_delivery: F,
 ) -> SshResult
 where
+    I: FnOnce() -> Result<Zeroizing<Vec<u8>>, &'static str>,
     F: FnOnce() -> Option<Zeroizing<Vec<u8>>>,
 {
     let version = helper.map_or(1, |_| credential_set::PROTOCOL_VERSION);
@@ -331,6 +343,7 @@ where
         || !target.host_key_sha256.starts_with("SHA256:")
         || connect_timeout.is_zero()
         || Instant::now() >= deadline
+        || target.identity_file.is_some() == target.identity_credential_id.is_some()
     {
         return SshResult::new(SshOutcome::FailedChild);
     }
@@ -351,15 +364,21 @@ where
         Ok(Err(_)) => return SshResult::new(SshOutcome::FailedChild),
         Err(stop) => return stopped(stop, false),
     };
-    // Only the catalog's dedicated identity is read. No SSH agent or password fallback.
-    let pem =
-        match super::identity::read_private_catalog(std::path::Path::new(&target.identity_file)) {
-            Ok(pem) => Zeroizing::new(pem),
-            Err(_) => return SshResult::new(SshOutcome::FailedChild),
-        };
-    let key = match russh::keys::decode_secret_key(&pem, None) {
-        Ok(key) => Arc::new(key),
-        Err(_) => return SshResult::new(SshOutcome::FailedChild),
+    // Only the catalog's dedicated identity is used. No SSH agent or password
+    // fallback. Connecting above already verified the pinned host key.
+    let key = match &target.identity_file {
+        Some(path) => super::identity::read_private_catalog(std::path::Path::new(path))
+            .ok()
+            .map(Zeroizing::new)
+            .and_then(|pem| russh::keys::decode_secret_key(&pem, None).ok()),
+        // Parsed from the wiped buffer, without another plaintext copy here.
+        None => load_identity()
+            .ok()
+            .and_then(|pem| russh::keys::PrivateKey::from_openssh(&*pem).ok())
+            .filter(|key| !key.is_encrypted()),
+    };
+    let Some(key) = key.map(Arc::new) else {
+        return SshResult::new(SshOutcome::FailedChild);
     };
     let auth = guarded(
         session.authenticate_publickey(&target.account, PrivateKeyWithHashAlg::new(key, None)),
@@ -585,6 +604,27 @@ pub(crate) mod tests {
         expected_secret: Vec<u8>,
         child_outcome: &'static str,
         child_exit_code: Option<i32>,
+        /// When set, the only client key this server accepts.
+        client_key: Option<russh::keys::PublicKey>,
+    }
+
+    pub(crate) fn no_identity() -> Result<Zeroizing<Vec<u8>>, &'static str> {
+        Err("identity not configured")
+    }
+
+    /// Accepts only the fixture's client key on the fixed account.
+    fn fixture_auth(
+        expected: Option<&russh::keys::PublicKey>,
+        account: &str,
+        key: &server::VerifiedPublicKey<'_>,
+    ) -> server::Auth {
+        if account == "restricted"
+            && expected.is_none_or(|expected| expected.key_data() == key.public_key.key_data())
+        {
+            server::Auth::Accept
+        } else {
+            server::Auth::reject()
+        }
     }
 
     #[test]
@@ -606,6 +646,8 @@ pub(crate) mod tests {
         pub received: Arc<AtomicUsize>,
         pub saw_secret: Arc<AtomicBool>,
         pub server_task: tokio::task::JoinHandle<()>,
+        /// The only client key the server accepts, for vault-identity tests.
+        pub client_key_openssh: Zeroizing<String>,
         _directory: tempfile::TempDir,
     }
 
@@ -622,7 +664,7 @@ pub(crate) mod tests {
         let saw_secret = Arc::new(AtomicBool::new(false));
         let handler = {
             let (received, saw_secret) = (received.clone(), saw_secret.clone());
-            move || FixtureServer {
+            move |client_key| FixtureServer {
                 received: received.clone(),
                 helper_ready: false,
                 pending: Vec::new(),
@@ -631,22 +673,29 @@ pub(crate) mod tests {
                 expected_secret: expected_secret.clone(),
                 child_outcome,
                 child_exit_code,
+                client_key: Some(client_key),
             }
         };
-        let (target, server_task, directory) = serve_fixture(handler).await;
+        let (target, server_task, directory, client_key_openssh) = serve_fixture(handler).await;
         SuccessFixture {
             target,
             received,
             saw_secret,
             server_task,
+            client_key_openssh,
             _directory: directory,
         }
     }
 
     /// Serves one connection after another on a pinned synthetic host.
     async fn serve_fixture<H>(
-        handler: impl Fn() -> H + Send + 'static,
-    ) -> (SshTarget, tokio::task::JoinHandle<()>, tempfile::TempDir)
+        handler: impl Fn(russh::keys::PublicKey) -> H + Send + 'static,
+    ) -> (
+        SshTarget,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+        Zeroizing<String>,
+    )
     where
         H: server::Handler<Error = russh::Error> + Send + 'static,
     {
@@ -666,15 +715,12 @@ pub(crate) mod tests {
             .canonicalize()
             .unwrap()
             .join("restricted_key");
-        std::fs::write(
-            &identity,
-            client_key
-                .to_openssh(russh::keys::ssh_key::LineEnding::LF)
-                .unwrap()
-                .as_bytes(),
-        )
-        .unwrap();
+        let client_key_openssh = client_key
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap();
+        std::fs::write(&identity, client_key_openssh.as_bytes()).unwrap();
         private_test_file(&identity);
+        let client_public = client_key.public_key().clone();
         let mut server_config = server::Config::default();
         server_config.keys.push(host_key);
         // Force receive-window adjustments during the hello/ready exchange,
@@ -686,9 +732,13 @@ pub(crate) mod tests {
         let server_task = tokio::spawn(async move {
             loop {
                 let (socket, _) = listener.accept().await.unwrap();
-                let session = server::run_stream(server_config.clone(), socket, handler())
-                    .await
-                    .unwrap();
+                let session = server::run_stream(
+                    server_config.clone(),
+                    socket,
+                    handler(client_public.clone()),
+                )
+                .await
+                .unwrap();
                 let _ = session.await;
             }
         });
@@ -699,9 +749,10 @@ pub(crate) mod tests {
             host_key_algorithm: "ssh-ed25519".into(),
             host_key_sha256: fingerprint,
             helper_path: "/usr/local/libexec/wispkey-helper".into(),
-            identity_file: identity.to_string_lossy().into_owned(),
+            identity_file: Some(identity.to_string_lossy().into_owned()),
+            identity_credential_id: None,
         };
-        (target, server_task, directory)
+        (target, server_task, directory, client_key_openssh)
     }
 
     /// Runs the real helper, with a synthetic credential set, behind SSH.
@@ -709,6 +760,8 @@ pub(crate) mod tests {
     pub(crate) struct HelperFixture {
         pub target: SshTarget,
         pub config_sha256: String,
+        /// The only client key the server accepts, for vault-identity tests.
+        pub client_key_openssh: Zeroizing<String>,
         directory: tempfile::TempDir,
         _identity: tempfile::TempDir,
         server_task: tokio::task::JoinHandle<()>,
@@ -716,9 +769,12 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     impl HelperFixture {
-        /// The credential values that the fixed child received, one per line.
-        pub(crate) fn observed(&self) -> Option<String> {
-            std::fs::read_to_string(self.directory.path().join("observed")).ok()
+        pub(crate) fn dispatched(&self) -> bool {
+            self.directory.path().join("observed").try_exists().unwrap()
+        }
+
+        pub(crate) fn change_request(&self) {
+            std::fs::write(self.directory.path().join("request.json"), b"{}").unwrap();
         }
 
         pub(crate) fn clear_observed(&self) {
@@ -737,6 +793,7 @@ pub(crate) mod tests {
     struct HelperServer {
         raw_config: String,
         store: std::path::PathBuf,
+        client_key: russh::keys::PublicKey,
     }
 
     #[cfg(unix)]
@@ -745,10 +802,10 @@ pub(crate) mod tests {
 
         async fn auth_publickey(
             &mut self,
-            _: &str,
-            _: server::VerifiedPublicKey<'_>,
+            account: &str,
+            key: server::VerifiedPublicKey<'_>,
         ) -> Result<server::Auth, Self::Error> {
-            Ok(server::Auth::Accept)
+            Ok(fixture_auth(Some(&self.client_key), account, &key))
         }
 
         async fn channel_open_session(
@@ -781,39 +838,61 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
-    pub(crate) async fn spawn_helper_fixture() -> HelperFixture {
+    pub(crate) async fn spawn_helper_fixture(binding_count: usize) -> HelperFixture {
         use std::os::unix::fs::PermissionsExt;
-        const CHILD: &str = "#!/bin/sh\nprintf '%s\\n' \"$BUILD_AUTH\" \"$READ_TOKEN\" \"$SOURCE_TOKEN\" > \"${0%/*}/observed\"\n";
+        const REQUEST: &str = "{\"repository\":\"fixture/image\",\"revision\":\"abc1234\"}\n";
+        // Compare synthetic inputs in the child. Persist only the dispatch marker.
+        const CHILD: &str = r#"#!/bin/sh
+set -e
+IFS= read -r request
+test "$request" = '{"repository":"fixture/image","revision":"abc1234"}'
+test "$BUILD_AUTH" = "synthetic-owner:synthetic-password"
+if test "$1" -ge 2; then test "$READ_TOKEN" = "synthetic-token-one"; else test -z "${READ_TOKEN+x}"; fi
+if test "$1" -ge 3; then test "$SOURCE_TOKEN" = "synthetic-token-two"; else test -z "${SOURCE_TOKEN+x}"; fi
+: > "${0%/*}/observed"
+"#;
         let directory = tempfile::tempdir().unwrap();
+        let request = directory.path().join("request.json");
+        std::fs::write(&request, REQUEST).unwrap();
         let program = directory.path().join("fixed-child");
         std::fs::write(&program, CHILD).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let store = directory.path().join("attempts.db");
         rusqlite::Connection::open(&store).unwrap();
-        let raw_config = format!(
-            r#"version = 2
-program = "{program}"
-[credential_set]
-operation = "fixture-dispatch"
-pinned_file = [{{ path = "{program}", sha256 = "{digest}" }}]
-binding = [
-  {{ name = "build-login", type = "basic_auth", env = "BUILD_AUTH" }},
-  {{ name = "read-token", type = "bearer_token", env = "READ_TOKEN" }},
-  {{ name = "source-token", type = "bearer_token", env = "SOURCE_TOKEN" }},
-]
-"#,
-            program = program.display(),
-            digest = credential_set::sha256_hex(CHILD.as_bytes()),
-        );
+        let bindings = [
+            ("build-login", "basic_auth", "BUILD_AUTH"),
+            ("read-token", "bearer_token", "READ_TOKEN"),
+            ("source-token", "bearer_token", "SOURCE_TOKEN"),
+        ];
+        let bindings: Vec<_> = bindings[..binding_count]
+            .iter()
+            .map(|(name, kind, env)| serde_json::json!({"name":name, "type":kind, "env":env}))
+            .collect();
+        let raw_config = toml::to_string(&serde_json::json!({
+            "version": 2, "program": program, "args": [binding_count.to_string()],
+            "credential_set": {
+                "operation": "fixture-dispatch",
+                "stdin_file": request,
+                "pinned_file": [
+                    {"path": program, "sha256": credential_set::sha256_hex(CHILD.as_bytes())},
+                    {"path": request, "sha256": credential_set::sha256_hex(REQUEST.as_bytes())}
+                ],
+                "binding": bindings
+            }
+        }))
+        .unwrap();
         let config_sha256 = credential_set::sha256_hex(raw_config.as_bytes());
-        let (target, server_task, identity) = serve_fixture(move || HelperServer {
-            raw_config: raw_config.clone(),
-            store: store.clone(),
-        })
-        .await;
+        let (target, server_task, identity, client_key_openssh) =
+            serve_fixture(move |client_key| HelperServer {
+                raw_config: raw_config.clone(),
+                store: store.clone(),
+                client_key,
+            })
+            .await;
         HelperFixture {
             target,
             config_sha256,
+            client_key_openssh,
             directory,
             _identity: identity,
             server_task,
@@ -836,6 +915,7 @@ binding = [
             Instant::now() + Duration::from_secs(10),
             Duration::from_secs(5),
             cancel_rx,
+            no_identity,
             || {
                 loaded.store(true, Ordering::SeqCst);
                 Err("not released")
@@ -854,13 +934,9 @@ binding = [
         async fn auth_publickey(
             &mut self,
             account: &str,
-            _: server::VerifiedPublicKey<'_>,
+            key: server::VerifiedPublicKey<'_>,
         ) -> Result<server::Auth, Self::Error> {
-            Ok(if account == "restricted" {
-                server::Auth::Accept
-            } else {
-                server::Auth::reject()
-            })
+            Ok(fixture_auth(self.client_key.as_ref(), account, &key))
         }
 
         async fn channel_open_session(
@@ -971,6 +1047,7 @@ binding = [
                     expected_secret: b"synthetic-secret-canary".to_vec(),
                     child_outcome: "succeeded",
                     child_exit_code: Some(0),
+                    client_key: None,
                 },
             )
             .await
@@ -987,7 +1064,8 @@ binding = [
                 .fingerprint(HashAlg::Sha256)
                 .to_string(),
             helper_path: "/usr/local/libexec/wispkey-helper".into(),
-            identity_file: "/not/read/when/host/rejected".into(),
+            identity_file: Some("/not/read/when/host/rejected".into()),
+            identity_credential_id: None,
         };
         let called = AtomicBool::new(false);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
@@ -997,6 +1075,7 @@ binding = [
             Instant::now() + Duration::from_secs(5),
             Duration::from_secs(3),
             cancel_rx,
+            no_identity,
             || {
                 called.store(true, Ordering::SeqCst);
                 Ok(b"synthetic-secret-canary".to_vec())
@@ -1057,6 +1136,7 @@ binding = [
                     expected_secret: b"synthetic-secret-canary".to_vec(),
                     child_outcome: "succeeded",
                     child_exit_code: Some(0),
+                    client_key: None,
                 },
             )
             .await
@@ -1070,7 +1150,8 @@ binding = [
             host_key_algorithm: "ssh-ed25519".into(),
             host_key_sha256: fingerprint,
             helper_path: "/usr/local/libexec/wispkey-helper".into(),
-            identity_file: identity.to_string_lossy().into_owned(),
+            identity_file: Some(identity.to_string_lossy().into_owned()),
+            identity_credential_id: None,
         };
         let called = AtomicBool::new(false);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
@@ -1080,6 +1161,7 @@ binding = [
             Instant::now() + Duration::from_secs(10),
             Duration::from_secs(5),
             cancel_rx,
+            no_identity,
             || {
                 called.store(true, Ordering::SeqCst);
                 Ok(b"synthetic-secret-canary".to_vec())
@@ -1128,6 +1210,7 @@ binding = [
                 Instant::now() + Duration::from_secs(10),
                 Duration::from_secs(5),
                 cancel_rx,
+                no_identity,
                 || Ok(b"synthetic-secret-canary".to_vec()),
             )
             .await;
@@ -1180,6 +1263,7 @@ binding = [
                     expected_secret: b"synthetic-secret-canary".to_vec(),
                     child_outcome: "succeeded",
                     child_exit_code: Some(0),
+                    client_key: None,
                 },
             )
             .await
@@ -1193,7 +1277,8 @@ binding = [
             host_key_algorithm: "ssh-ed25519".into(),
             host_key_sha256: fingerprint,
             helper_path: "/usr/local/libexec/wispkey-helper".into(),
-            identity_file: identity.to_string_lossy().into_owned(),
+            identity_file: Some(identity.to_string_lossy().into_owned()),
+            identity_credential_id: None,
         };
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let result = execute(
@@ -1202,12 +1287,98 @@ binding = [
             Instant::now() + Duration::from_secs(10),
             Duration::from_secs(5),
             cancel_rx,
+            no_identity,
             || Ok(b"synthetic-secret-canary".to_vec()),
         )
         .await;
         assert_eq!(result.outcome, SshOutcome::OutcomeUnknown);
         assert!(!format!("{result:?}").contains("canary"));
         let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
+    }
+
+    fn vault_target(fixture: &SuccessFixture) -> SshTarget {
+        SshTarget {
+            identity_file: None,
+            identity_credential_id: Some("00000000-0000-4000-8000-000000000009".into()),
+            ..fixture.target.clone()
+        }
+    }
+
+    /// Runs one attempt with `key` as the vault identity. Returns the outcome
+    /// and whether the identity and then the credential were loaded.
+    async fn run_vault_attempt(target: &SshTarget, key: &str) -> (SshOutcome, bool, bool) {
+        let (identity, secret) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let result = execute(
+            target,
+            "5af05c13-1c0a-4394-a7a3-7f457ff74a40",
+            Instant::now() + Duration::from_secs(10),
+            Duration::from_secs(5),
+            cancel_rx,
+            || {
+                identity.store(true, Ordering::SeqCst);
+                Ok(Zeroizing::new(key.as_bytes().to_vec()))
+            },
+            || {
+                secret.store(true, Ordering::SeqCst);
+                Ok(b"synthetic-secret-canary".to_vec())
+            },
+        )
+        .await;
+        (
+            result.outcome,
+            identity.load(Ordering::SeqCst),
+            secret.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn vault_identity_authenticates_without_a_key_file() {
+        let fixture = spawn_success_fixture(b"synthetic-secret-canary".to_vec()).await;
+        assert_eq!(
+            run_vault_attempt(&vault_target(&fixture), &fixture.client_key_openssh).await,
+            (SshOutcome::Succeeded, true, true)
+        );
+        assert!(fixture.saw_secret.load(Ordering::SeqCst));
+        fixture.server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn refused_vault_identity_releases_nothing() {
+        let fixture = spawn_success_fixture(b"synthetic-secret-canary".to_vec()).await;
+        let other = PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519)
+            .unwrap()
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap();
+        for key in [other.as_str(), "not a private key"] {
+            assert_eq!(
+                run_vault_attempt(&vault_target(&fixture), key).await,
+                (SshOutcome::FailedChild, true, false)
+            );
+        }
+        assert_eq!(fixture.received.load(Ordering::SeqCst), 0);
+        fixture.server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn vault_identity_is_not_loaded_for_an_unpinned_host_or_with_a_file() {
+        let fixture = spawn_success_fixture(Vec::new()).await;
+        let mut unpinned = vault_target(&fixture);
+        unpinned.host_key_sha256 =
+            PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519)
+                .unwrap()
+                .public_key()
+                .fingerprint(HashAlg::Sha256)
+                .to_string();
+        let mut ambiguous = vault_target(&fixture);
+        ambiguous.identity_file = fixture.target.identity_file.clone();
+        for target in [unpinned, ambiguous] {
+            assert_eq!(
+                run_vault_attempt(&target, &fixture.client_key_openssh).await,
+                (SshOutcome::FailedChild, false, false)
+            );
+        }
+        fixture.server_task.abort();
     }
 
     #[cfg(unix)]

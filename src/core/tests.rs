@@ -44,6 +44,7 @@ pub(super) fn test_vault(password: &str) -> Vault {
         db,
         master_key: Some(master_key),
         session_timeout_override: None,
+        loaded_session: None.into(),
         _lifecycle_lease: None,
     }
 }
@@ -2219,10 +2220,100 @@ fn broadening_access_ring_requires_fresh_owner_password() {
     assert_eq!(stored_ring(&vault, "unclassified"), None);
 }
 
+fn isolated_ring_vault(test: &str) -> Option<Vault> {
+    const FIXTURE: &str = "WISPKEY_CORE_RING_TEST";
+    if std::env::var(FIXTURE).as_deref() == Ok("1") {
+        return Some(Vault::init("synthetic-core-ring-password").unwrap());
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("core::tests::{test}")])
+        .env(FIXTURE, "1")
+        .env("WISPKEY_VAULT_PATH", directory.path())
+        .env("WISPKEY_SESSION_TIMEOUT", "0")
+        .env_remove("WISPKEY_SESSION_PLAINTEXT")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    None
+}
+
+#[test]
+fn access_ring_write_rejects_a_revoked_or_replaced_session() {
+    use access_ring::AccessRing;
+    let Some(mut owner) =
+        isolated_ring_vault("access_ring_write_rejects_a_revoked_or_replaced_session")
+    else {
+        return;
+    };
+    owner
+        .add_classified_credential(ring_request("session-fixture"), Some(AccessRing::Routine))
+        .unwrap();
+    let writer = Vault::open_with_session().unwrap();
+    let review = writer
+        .review_access_ring("default", "session-fixture")
+        .unwrap();
+    let state = || {
+        writer
+            .db
+            .query_row(
+                "SELECT access_ring, updated_at, (SELECT count(*) FROM audit_log)
+             FROM credentials WHERE name='session-fixture'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let before = state();
+    owner.lock().unwrap();
+    let while_locked = writer.set_reviewed_access_ring(&review, AccessRing::Critical, None);
+    assert_eq!(
+        state(),
+        before,
+        "a locked vault must keep the ring, revision and audit"
+    );
+    assert!(matches!(while_locked, Err(VaultError::Locked)));
+
+    owner.unlock("synthetic-core-ring-password").unwrap();
+    let after_unlock = writer.set_reviewed_access_ring(&review, AccessRing::Critical, None);
+    assert_eq!(
+        state(),
+        before,
+        "a replacement session must keep the ring, revision and audit"
+    );
+    assert!(matches!(after_unlock, Err(VaultError::SessionInvalid)));
+
+    assert_eq!(
+        owner
+            .set_access_ring("default", "session-fixture", AccessRing::Critical, None)
+            .unwrap(),
+        AccessRing::Routine
+    );
+    let after = state();
+    assert_eq!(after.0, "critical");
+    assert_ne!(after.1, before.1);
+    assert_eq!(after.2, before.2 + 1);
+}
+
 #[test]
 fn narrowing_access_ring_needs_no_password_and_invalidates_revision() {
     use access_ring::AccessRing;
-    let vault = test_vault("pw");
+    let Some(vault) =
+        isolated_ring_vault("narrowing_access_ring_needs_no_password_and_invalidates_revision")
+    else {
+        return;
+    };
     let created = vault
         .add_classified_credential(ring_request("narrow"), Some(AccessRing::Routine))
         .unwrap();
@@ -2264,7 +2355,9 @@ fn narrowing_access_ring_needs_no_password_and_invalidates_revision() {
 #[test]
 fn access_ring_audit_records_metadata_only() {
     use access_ring::AccessRing;
-    let vault = test_vault("pw");
+    let Some(vault) = isolated_ring_vault("access_ring_audit_records_metadata_only") else {
+        return;
+    };
     let created = vault
         .add_classified_credential(ring_request("audited"), Some(AccessRing::Routine))
         .unwrap();

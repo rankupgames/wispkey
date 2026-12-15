@@ -7,8 +7,10 @@ use tokio::sync::watch;
 use tokio::time::{Instant, interval};
 
 use super::{catalog, identity, runtime, ssh};
+use crate::core::access_ring::AccessRing;
 use crate::core::relay::{
     OpenedRelayRequest, RelayApprovalView, RelayCredentialBinding, RelayDeliveryLedger,
+    RelaySshIdentity,
 };
 use crate::core::{CredentialType, Vault, VaultError};
 
@@ -54,12 +56,23 @@ pub(crate) struct ApprovedTarget {
     ssh: catalog::SshTarget,
     credential_set: Option<ApprovedCredentialSet>,
     credential_id: String,
+    identity: Option<ReviewedIdentity>,
+    /// The operation uses a critical credential or SSH key.
+    critical: bool,
+    passphrase_confirmed: bool,
     target_id: String,
     expires_at: DateTime<Utc>,
     max_grant_seconds: u32,
     approved_until: Option<DateTime<Utc>>,
     runtime: Duration,
     connect_timeout: Duration,
+}
+
+/// The vault-held SSH key as the owner reviewed it.
+struct ReviewedIdentity {
+    credential_id: String,
+    name: String,
+    revision: String,
 }
 
 /// The helper pin and the binding facts that the owner reviews and approves.
@@ -78,6 +91,17 @@ impl crate::core::relay::RelaySshTarget for ApprovedTarget {
     }
     fn credential_id(&self) -> &str {
         &self.credential_id
+    }
+    fn identity(&self) -> Option<RelaySshIdentity<'_>> {
+        let identity = self.identity.as_ref()?;
+        Some(RelaySshIdentity {
+            credential_id: &identity.credential_id,
+            revision: &identity.revision,
+            valid_until: self.expires_at.min(self.approved_until?),
+        })
+    }
+    fn passphrase_confirmed(&self) -> bool {
+        self.passphrase_confirmed
     }
 }
 
@@ -129,12 +153,46 @@ impl ApprovedTarget {
             }
             _ => return Err("relay operation unavailable"),
         };
+        let mut critical = view.ring == AccessRing::Critical
+            || credential_set.as_ref().is_some_and(|set| {
+                set.reviewed
+                    .iter()
+                    .any(|binding| binding.ring == AccessRing::Critical)
+            });
+        // The approval binds the entry and the current identity key, so a
+        // later change to either needs a new approval.
+        let mut revision = ring::digest::Context::new(&ring::digest::SHA256);
+        revision.update(&encoded);
+        let mut identity = None;
+        if let Some(id) = &ssh.identity_credential_id {
+            let current = crate::core::operation_grants::credential_revision_at(
+                vault.db(),
+                &project_id,
+                id,
+                Utc::now(),
+            )
+            .map_err(|_| "relay operation identity unavailable")?;
+            revision.update(b"\0identity\0");
+            revision.update(current.as_bytes());
+            let (name, ring) = vault
+                .operation_identity(&project_id, id)
+                .map_err(|_| "relay operation identity unavailable")?;
+            critical |= ring == AccessRing::Critical;
+            identity = Some(ReviewedIdentity {
+                credential_id: id.clone(),
+                name,
+                revision: current,
+            });
+        }
         Ok(Self {
-            revision: ring::digest::digest(&ring::digest::SHA256, &encoded),
+            revision: revision.finish(),
             operation_id: entry.id,
             ssh,
             credential_set,
             credential_id: entry.credential_id,
+            identity,
+            critical,
+            passphrase_confirmed: false,
             target_id: entry.target_id,
             expires_at: entry.expires_at,
             max_grant_seconds: entry.max_grant_seconds,
@@ -145,12 +203,15 @@ impl ApprovedTarget {
     }
 
     pub(crate) fn destination(&self) -> String {
-        let target = format!(
+        let mut target = format!(
             "{} ({}@{})",
             self.target_id,
             self.ssh.account,
             std::net::SocketAddr::new(self.ssh.address, self.ssh.port)
         );
+        if let Some(identity) = &self.identity {
+            target.push_str(&format!(", SSH key: {}", identity.name));
+        }
         let Some(set) = &self.credential_set else {
             return target;
         };
@@ -162,8 +223,14 @@ impl ApprovedTarget {
         format!("{target}, credentials: {}", names.join(", "))
     }
 
-    pub(crate) fn approve_once(&mut self, now: DateTime<Utc>) {
+    /// The owner must enter the approval passphrase for each request.
+    pub(crate) fn needs_passphrase(&self) -> bool {
+        self.critical
+    }
+
+    pub(crate) fn approve_once(&mut self, now: DateTime<Utc>, passphrase_confirmed: bool) {
         self.approved_until = Some(now + chrono::Duration::seconds(self.max_grant_seconds.into()));
+        self.passphrase_confirmed = passphrase_confirmed;
     }
 
     pub(crate) fn recheck(
@@ -175,12 +242,12 @@ impl ApprovedTarget {
             .relay_inspect(opened, Utc::now())
             .map_err(|_| "relay operation unavailable")?;
         let current = Self::load(vault, &view)?;
-        let reviewed = |target: &Self| {
+        fn reviewed(target: &ApprovedTarget) -> Option<&[RelayCredentialBinding]> {
             target
                 .credential_set
                 .as_ref()
-                .map(|set| set.reviewed.clone())
-        };
+                .map(|set| set.reviewed.as_slice())
+        }
         if current.revision.as_ref() != self.revision.as_ref()
             || reviewed(&current) != reviewed(self)
         {
@@ -219,6 +286,11 @@ impl ApprovedTarget {
             return ssh::SshOutcome::FailedChild;
         }
         let attempt_id = attempt.to_string();
+        let load_identity = || {
+            recheck()?
+                .relay_load_ssh_identity(opened, ledger, self, Utc::now())
+                .map_err(release_error)
+        };
         let delivery = async {
             let Some(set) = &self.credential_set else {
                 let release = || {
@@ -233,6 +305,7 @@ impl ApprovedTarget {
                     deadline,
                     self.connect_timeout,
                     cancelled,
+                    load_identity,
                     release,
                 )
                 .await;
@@ -268,6 +341,7 @@ impl ApprovedTarget {
                 deadline,
                 self.connect_timeout,
                 cancelled,
+                load_identity,
                 release,
             )
             .await
