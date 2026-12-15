@@ -484,6 +484,62 @@ test("a silent IPC transport times out and clears the entered master password", 
 });
 
 
+for (const delivery of ["dropped", "oversized", "delayed approval", "dropped reply"]) {
+  test(`access ring IPC recovers from ${delivery}`, async ({ page }) => {
+    await page.clock.install();
+    await fixture(page, "list", {
+      holdMethods: ["change_access_ring"],
+      credentials: [{
+        id: "synthetic-id",
+        name: "synthetic-key",
+        project: scope,
+        project_id: "synthetic-project-id",
+        type: "api_key",
+        partition: "default",
+        updated_at: delivery === "oversized" ? "é".repeat(512 * 1024) : "2026-01-01T00:00:00Z",
+        access_ring: "routine",
+      }],
+    });
+    const ring = page.getByRole("button", { name: `Routine access ring for synthetic-key in ${scope}` });
+    await ring.click();
+    await page.getByLabel("Access ring", { exact: true }).selectOption("critical");
+    await page.getByRole("button", { name: "Continue" }).click();
+
+    if (delivery === "oversized") {
+      await expect(page.getByRole("alert")).toContainText("Request exceeds the desktop size limit");
+      expect(await operations(page, "change_access_ring")).toHaveLength(0);
+    } else {
+      const [posted] = await operations(page, "change_access_ring");
+      const { id } = posted;
+      if (delivery === "dropped") {
+        await page.clock.runFor(30001);
+        await expect(page.getByRole("alert")).toContainText("The operation timed out");
+        await page.evaluate(id => {
+          window.__wispkeyProgress(id, "prompt");
+          window.__wispkeyResolve(id, { ok: true, result: { access_ring: "critical" } });
+        }, id);
+        await expect(page.getByRole("alert")).toContainText("The operation timed out");
+      } else {
+        await page.evaluate(id => window.__wispkeyProgress(id, "prompt"), id);
+        await page.clock.runFor(40000);
+        await expect(ring).toBeDisabled();
+        await page.evaluate(id => window.__wispkeyProgress(id, "dispatch"), id);
+        if (delivery === "delayed approval") {
+          await page.evaluate(id => {
+            window.__wispkeyResolve(id, { ok: true, result: { access_ring: "critical" } });
+          }, id);
+          await expect(page.getByText("Access ring changed", { exact: true })).toBeVisible();
+        } else {
+          await page.clock.runFor(65001);
+          await expect(page.getByRole("alert")).toContainText("Check its result before retrying.");
+        }
+      }
+      expect(await operations(page, "change_access_ring")).toHaveLength(1);
+    }
+    await expect(ring).toBeEnabled();
+  });
+}
+
 test("mixed HTTP and non-HTTP imports stay store-only until the non-HTTP row is excluded", async ({ page }) => {
   await page.setViewportSize({ width: 460, height: 360 });
   await fixture(page, "intake", { mixedImport: true, mixedEnvironments: true });
@@ -927,6 +983,27 @@ test("approval decisions send exact request IDs and clear the critical passphras
     { id: "synthetic-device-request", decision: "allow" },
     { id: "synthetic-critical-request", decision: "allow_24h", approval_passphrase: "synthetic-passphrase" },
     { id: "synthetic-critical-request", decision: "deny" },
+  ]);
+});
+
+test("a critical operation needs the passphrase and offers one request only", async ({ page }) => {
+  const operation = {
+    id: "synthetic-operation-request", tier: "critical_operation", credential: "synthetic-deploy-key",
+    agent: "synthetic-agent", device: "synthetic-laptop", action: "operation.ssh-helper",
+    destination: "deploy on build-host (runner@192.0.2.10:22), SSH key: synthetic-ssh-key",
+  };
+  await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, approvals: [operation] } });
+  await openApprovals(page);
+  const card = page.getByRole("region", { name: "Critical operation" });
+  await expect(card.getByText(operation.destination, { exact: true })).toBeVisible();
+  await expect(card.getByRole("button")).toHaveText(["Deny", "Approve"]);
+  await card.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
+  expect(await operations(page, "relay_decide_approval")).toHaveLength(0);
+  await card.getByLabel("Approval passphrase", { exact: true }).fill("synthetic-passphrase");
+  await card.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).map((call) => call.params)).toEqual([
+    { id: operation.id, decision: "allow", approval_passphrase: "synthetic-passphrase" },
   ]);
 });
 

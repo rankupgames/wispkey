@@ -15,9 +15,9 @@ Use `wispkey replace-value` with the explicit project and partition to replace o
 | Ring | Release paths |
 | --- | --- |
 | `routine` and `restricted` (default) | Token proxy, credential tools, and local injection while unlocked. Browser fill and one-use operations require their own owner approval. |
-| `critical` | Paired relay releases with the owner approval passphrase or a valid daily approval |
+| `critical` | Paired relay releases with the owner approval passphrase. A valid daily approval covers HTTPS requests only, so each named operation asks for the passphrase. As an SSH identity, a key stays in the owner process and each approved operation confirms its use. |
 
-All release paths apply their scope and policy checks. Unknown rings and unsupported policy versions deny release. Broadening a ring requires the owner password at an interactive terminal and a finite session. Owner recovery and encrypted transfer use separate access rules. [Access rings](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/access-rings.md)
+All release paths apply their scope and policy checks. Unknown rings and unsupported policy versions deny release. Broadening a ring requires a finite session and a fresh vault master password. On macOS, select the current ring in **Credentials**, choose the new ring, and confirm in the native dialog. The CLI prompts at an interactive terminal. Owner recovery and encrypted transfer use separate access rules. [Access rings](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/access-rings.md)
 
 Use `wispkey policy check` to test host, path, method, identity, time, and rate rules. Use `wispkey auth register` for provider expiry and local use deadlines, `auth revoke` for local revocation, and `auth bundle` for scoped alternative credential references. [Policy tests](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/policy-testing.md) · [Auth registry and bundles](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/auth-registry.md)
 
@@ -30,6 +30,21 @@ Use `wispkey env list .` to find `.env*` files. Use `wispkey env attach .env --p
 Bind a Git repository with `wispkey env bind --project P --environment development --manifest wispkey.toml`. Run `wispkey run -- <command>` inside a registered worktree. The repository supplies the credential binding and manifest. Each worktree can override the allowed local runtime settings. [Binding and precedence](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/worktree-environments.md)
 
 `wispkey run --credential NAME=CREDENTIAL -- <command>` injects one or more credentials without a manifest file or repository binding. Repeat `--credential` for each variable. It cannot be combined with `--manifest` or `--env`.
+
+### GitHub HTTPS on the owner
+
+For a trusted checkout, verify the HTTPS destination and use a routine or restricted GitHub token. This example limits injection to the GitHub CLI credential helper. Git and its hooks do not inherit the injected environment variable. Replace the project, credential and repository names. Keep tracing off.
+
+```sh
+env -u GH_TOKEN -u GITHUB_TOKEN -u GH_DEBUG -u GIT_TRACE -u GIT_TRACE_CURL -u GIT_CURL_VERBOSE \
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1 \
+  git -c credential.helper= \
+    -c 'credential.https://github.com.helper=!f() { if test "$1" = get; then wispkey exec --project PROJECT --credential CREDENTIAL --env GH_TOKEN -- gh auth git-credential get; fi; }; f' \
+    -c http.followRedirects=false -c http.extraHeader= \
+    push --dry-run https://github.com/OWNER/REPO.git HEAD:refs/heads/BRANCH
+```
+
+Git consumes the helper response directly. Never run the credential helper by itself. Remove `--dry-run` only for an authorized push.
 
 ## Worker instances and scoped operations
 
@@ -100,9 +115,11 @@ In **Owner approvals**, check the device and key names. Choose an existing desti
 
 The owner saves the entire batch as API keys for process injection with HTTP substitution blocked. For example, `DATABASE_URL` in `local-test` becomes `local-test-database-url`. If the partition name has no ASCII letters or digits, WispKey uses `partition-<partition ID>` as the prefix. A name conflict stops the whole import. The requester receives a signed result without values. If confirmation is lost, check the owner vault before sending another request.
 
-For a named SSH helper operation, run `wispkey serve --relay` on the requester. The relay MCP tool `wispkey_relay_operation_request` uses that loopback proxy and returns only the request ID and outcome. The owner adds an `ssh-helper` entry to the private version 2 operation catalog with `requester_principal = "relay:<requester signing public key>"`. The catalog binds the operation ID, project ID, noncritical API-key ID and pinned SSH helper. Approve each request once in the owner tray. Only the fixed destination process receives the credential on stdin.
+For a named SSH helper operation, run `wispkey serve --relay` on the requester. The relay MCP tool `wispkey_relay_operation_request` uses that loopback proxy and returns only the request ID and outcome. The owner adds an `ssh-helper` entry to the private version 2 operation catalog with `requester_principal = "relay:<requester signing public key>"`. The catalog binds the operation ID, project ID, API-key ID and pinned SSH helper. Approve each request once in the owner tray. If the credential is `critical`, the tray also asks for the approval passphrase. Only the fixed destination process receives the credential on stdin.
 
-Use an `ssh-credential-set` entry when one fixed process needs two bearer tokens and one basic login. Only a relay requester can use this kind. The first binding must be the operation's `credential_id`, and the requester names that credential. One tray approval covers the complete set and names each credential. WispKey checks every credential again at release and sends all three or none. Credentials must be noncritical and have no auth registry entry. As with `ssh-helper`, credential host limits do not apply to the SSH destination.
+The `[operation.ssh]` table names one SSH identity: `identity_file` for a dedicated key on disk, or `identity_credential_id` for a key in the vault. Both `ssh-helper` and `ssh-credential-set` accept either one. Use an Ed25519 key. RSA keys are not supported and fail at sign-in. Store the vault key as an unencrypted OpenSSH private key with `--type api_key --value-file` in the operation's project. WispKey loads a vault key only after the host key matches its pin. It uses the key to authenticate and never sends, writes or prints it. The key keeps its ring. For a `critical` key, the tray asks for the approval passphrase on each request, and `wispkey operation authorize` asks for the vault master password. A changed key needs a new approval. The identity cannot also be a delivered credential.
+
+Use an `ssh-credential-set` entry when one fixed process needs one basic login and up to two bearer tokens. Only a paired relay requester can use this kind. The first binding must be the operation's `credential_id`, and the requester names that credential. One tray approval covers the complete set and names each credential. WispKey checks every credential again at release and sends the entire set or none. If any credential is `critical`, the tray asks for the approval passphrase on each request. Credentials must have no auth registry entry. As with `ssh-helper`, credential host limits do not apply to the SSH destination.
 
 ```toml
 [operation.credential_set]
@@ -111,10 +128,12 @@ helper_config_sha256 = "<sha256sum of the installed helper.toml>"
 name = "build-login"
 type = "basic_auth"
 credential_id = "<credential ID>"
-# Add two more bindings with type = "bearer_token".
+# Add up to two bindings with type = "bearer_token" if needed.
 ```
 
-The destination `helper.toml` uses version 2. It fixes the program, its arguments, its stdin and one environment variable for each credential:
+For a registry publisher, pin the destination repository and source revision in the fixed program or its pinned input. The requester cannot supply a command. For builds longer than 60 seconds, use a fixed dispatcher that queues the job. A successful dispatch confirms submission only. Check the result in CI. CI must use its own runtime credentials.
+
+The version 2 `helper.toml` below shows all three credentials. For a registry login alone or a login with one token, update both the owner and helper and omit unused token bindings from both files. The helper fixes the program, arguments, stdin and one environment variable per credential.
 
 ```toml
 version = 2

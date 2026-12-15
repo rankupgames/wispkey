@@ -111,7 +111,8 @@ mod tests {
                     host_key_algorithm: "ssh-ed25519".into(),
                     host_key_sha256: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
                     helper_path: "/usr/local/libexec/maintenance".into(),
-                    identity_file: "/private/restricted-key".into(),
+                    identity_file: Some("/private/restricted-key".into()),
+                    identity_credential_id: None,
                 }),
             }],
         }

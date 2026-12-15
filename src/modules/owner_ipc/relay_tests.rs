@@ -214,8 +214,7 @@ async fn named_operation_requires_one_decision_for_the_pinned_target() {
         let mut target = target;
         target.identity_file = target
             .identity_file
-            .trim_start_matches(r"\\?\")
-            .replace('\\', "/");
+            .map(|path| path.trim_start_matches(r"\\?\").replace('\\', "/"));
         target
     };
     let mut catalog = json!({
@@ -322,6 +321,215 @@ async fn named_operation_requires_one_decision_for_the_pinned_target() {
             .vault
             .relay_prepare_ssh_operation(&staged.opened, &ledger, target, Utc::now())
             .is_err()
+    );
+    server.server_task.abort();
+}
+
+/// Writes one `ssh-helper` catalog entry and stages a paired request for it.
+fn stage_ssh_helper(fixture: &Fixture, ssh: &Value, credential: &str) -> Staged {
+    let credential_id = fixture
+        .vault
+        .get_credential_in_project("default", credential)
+        .unwrap()
+        .id;
+    let catalog = json!({
+        "version": 2,
+        "operation": [{
+            "id": "fixture-start", "kind": "ssh-helper", "project_id": "default",
+            "credential_id": credential_id,
+            "requester_principal": format!("relay:{}", fixture.keys.signing_public_key().unwrap()),
+            "environment_id": "fixture", "target_id": "fixture-host",
+            "expires_at": "2099-01-01T00:00:00Z", "max_grant_seconds": 60,
+            "max_runtime_seconds": 30, "connect_timeout_seconds": 10, "max_concurrency": 1,
+            "ssh": ssh
+        }]
+    });
+    crate::secure_files::write_private(
+        &crate::operations::runtime::catalog_path(),
+        toml::to_string(&catalog).unwrap().as_bytes(),
+    )
+    .unwrap();
+    let request = cloud_request("operation-000002");
+    let sealed = fixture
+        .keys
+        .seal_request(
+            &fixture.device.encryption_public_key,
+            &context(&fixture.keys, &request),
+            &RelayRequest {
+                project: "default".into(),
+                credential: credential.into(),
+                action: crate::core::relay::SSH_OPERATION_ACTION.into(),
+                target: "fixture-start".into(),
+            },
+        )
+        .unwrap();
+    let delivered = delivered_with(&fixture.keys, request, &sealed);
+    let Staging::Approval(staged) = fixture.stage(&delivered) else {
+        panic!("the paired operation must require a one-time decision");
+    };
+    *staged
+}
+
+#[tokio::test]
+async fn critical_vault_identity_needs_the_passphrase_and_stays_critical() {
+    if !isolated("critical_vault_identity_needs_the_passphrase_and_stays_critical") {
+        return;
+    }
+    let fixture = fixture();
+    fixture
+        .vault
+        .relay_set_critical_passphrase(None, CRITICAL)
+        .unwrap();
+    let server =
+        crate::operations::ssh::tests::spawn_success_fixture(b"synthetic-relay-secret".to_vec())
+            .await;
+    let identity = fixture
+        .vault
+        .add_classified_credential(
+            AddCredentialRequest::new(
+                "ssh-identity",
+                CredentialType::ApiKey,
+                &server.client_key_openssh,
+            )
+            .project(Some("default")),
+            Some(AccessRing::Critical),
+        )
+        .unwrap()
+        .id;
+    let mut ssh = serde_json::to_value(&server.target).unwrap();
+    ssh.as_object_mut().unwrap().remove("identity_file");
+    ssh["identity_credential_id"] = json!(identity);
+    let staged = stage_ssh_helper(&fixture, &ssh, "restricted-key");
+    let id = staged.request_id.to_string();
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let load = |staged: &Staged, now| {
+        fixture.vault.relay_load_ssh_identity(
+            &staged.opened,
+            &ledger,
+            staged.operation.as_ref().unwrap(),
+            now,
+        )
+    };
+    assert!(load(&staged, Utc::now()).is_err(), "no decision yet");
+    let epoch = {
+        let mut stage = bound_stage(&fixture);
+        stage.approvals.insert(id.clone(), staged);
+        stage.epoch
+    };
+    let listed = list_approvals().unwrap();
+    assert_eq!(listed["approvals"][0]["tier"], "critical_operation");
+    let destination = listed["approvals"][0]["destination"].as_str().unwrap();
+    assert!(destination.ends_with("SSH key: ssh-identity"));
+    for refused in [
+        json!({"id": id, "decision": "allow"}),
+        json!({"id": id, "decision": "allow", "approval_passphrase": "wrong passphrase"}),
+    ] {
+        assert!(decide_approval(&refused).is_err());
+        assert!(stage().unwrap().releases.is_empty());
+    }
+    decide_approval(&json!({
+        "id": id, "decision": "allow", "approval_passphrase": CRITICAL
+    }))
+    .unwrap();
+    let mut staged = stage().unwrap().releases.pop_front().unwrap();
+    assert!(
+        load(&staged, Utc::now() + chrono::Duration::seconds(61)).is_err(),
+        "approval expired"
+    );
+    // A critical key without the owner's confirmation stays unavailable.
+    let operation = staged.operation.as_mut().unwrap();
+    operation.approve_once(Utc::now(), false);
+    assert!(load(&staged, Utc::now()).is_err());
+    let operation = staged.operation.as_mut().unwrap();
+    operation.approve_once(Utc::now(), true);
+    let completion = execute_release(&staged, epoch, &ledger, &mut PolicyEngine::load(), None)
+        .await
+        .expect("one approved SSH completion");
+    assert_eq!(completion.outcome, Outcome::Released);
+    assert!(server.saw_secret.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        fixture
+            .vault
+            .access_ring_in_project("default", "ssh-identity")
+            .unwrap(),
+        AccessRing::Critical
+    );
+    let used: i64 = fixture
+        .vault
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE event_type='RelayOperationIdentityUsed' AND credential_name='ssh-identity' AND target_path='fixture-start'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(used, 1);
+    assert!(load(&staged, Utc::now()).is_err(), "already delivered");
+    server.server_task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn critical_credential_operation_needs_the_passphrase_for_one_request() {
+    if !isolated("critical_credential_operation_needs_the_passphrase_for_one_request") {
+        return;
+    }
+    let fixture = fixture();
+    fixture
+        .vault
+        .relay_set_critical_passphrase(None, CRITICAL)
+        .unwrap();
+    let server =
+        crate::operations::ssh::tests::spawn_success_fixture(b"synthetic-relay-secret".to_vec())
+            .await;
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let staged = stage_ssh_helper(&fixture, &json!(server.target), "critical-key");
+    // Neither an ordinary approval nor a daily one covers it.
+    let ordinary =
+        fixture
+            .vault
+            .relay_resolve(&staged.opened, RelayResolution::AllowOperation, Utc::now());
+    let daily = fixture
+        .vault
+        .relay_resolve_for_day(&staged.opened, CRITICAL, Utc::now());
+    for error in [ordinary.err(), daily.err()] {
+        assert!(matches!(
+            error,
+            Some(VaultError::AuthRejected("relay approval tier unsupported"))
+        ));
+    }
+    let id = staged.request_id.to_string();
+    let epoch = {
+        let mut stage = bound_stage(&fixture);
+        stage.approvals.insert(id.clone(), staged);
+        stage.epoch
+    };
+    let listed = list_approvals().unwrap();
+    assert_eq!(listed["approvals"][0]["tier"], "critical_operation");
+    for refused in [
+        json!({"id": id, "decision": "allow"}),
+        json!({"id": id, "decision": "allow", "approval_passphrase": "wrong passphrase"}),
+        json!({"id": id, "decision": "allow_24h", "approval_passphrase": CRITICAL}),
+    ] {
+        assert!(decide_approval(&refused).is_err());
+        assert!(stage().unwrap().releases.is_empty());
+    }
+    decide_approval(&json!({
+        "id": id, "decision": "allow", "approval_passphrase": CRITICAL
+    }))
+    .unwrap();
+    let staged = stage().unwrap().releases.pop_front().unwrap();
+    let completion = execute_release(&staged, epoch, &ledger, &mut PolicyEngine::load(), None)
+        .await
+        .expect("one approved SSH completion");
+    assert_eq!(completion.outcome, Outcome::Released);
+    assert!(server.saw_secret.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        fixture
+            .vault
+            .access_ring_in_project("default", "critical-key")
+            .unwrap(),
+        AccessRing::Critical
     );
     server.server_task.abort();
 }

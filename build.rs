@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=src/extensions/browser_host/macos.m");
+    println!("cargo:rerun-if-changed=src/extensions/tray/macos_ring_prompt.m");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         build_touch_id();
         cc::Build::new()
@@ -8,6 +9,11 @@ fn main() {
             .flag("-fblocks")
             .warnings_into_errors(true)
             .compile("wispkey_macos_consent");
+        cc::Build::new()
+            .file("src/extensions/tray/macos_ring_prompt.m")
+            .flag("-fobjc-arc")
+            .warnings_into_errors(true)
+            .compile("wispkey_tray_ring_prompt");
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=LocalAuthentication");
     }

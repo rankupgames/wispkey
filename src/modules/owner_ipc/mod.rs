@@ -23,6 +23,9 @@ mod protocol;
 mod relay;
 mod settings;
 
+#[cfg(all(test, target_os = "macos"))]
+mod ring_tests;
+
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod diagnostics;
@@ -197,18 +200,24 @@ pub async fn is_live_at(path: &Path, metadata_path: &Path) -> bool {
 }
 
 /// Sends one JSON request to the owner endpoint and returns the response object.
-pub async fn call(path: &Path, mut request: Value) -> Result<Value, OwnerIpcError> {
+pub async fn call(path: &Path, request: Value) -> Result<Value, OwnerIpcError> {
+    struct Request(Value);
+
+    impl Drop for Request {
+        fn drop(&mut self) {
+            clear_request_values(&mut self.0);
+        }
+    }
+
+    // Client deadlines can drop the exchange before it returns.
+    let request = Request(request);
     #[cfg(unix)]
     {
-        let result = unix::call(path, &request).await;
-        clear_request_values(&mut request);
-        result
+        unix::call(path, &request.0).await
     }
     #[cfg(windows)]
     {
-        let result = windows::call(path, &request).await;
-        clear_request_values(&mut request);
-        result
+        windows::call(path, &request.0).await
     }
 }
 
