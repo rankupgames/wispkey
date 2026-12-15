@@ -223,7 +223,8 @@ async fn separate_process_handoff_boundaries() {
         host_key_algorithm: "ssh-ed25519".into(),
         host_key_sha256: value["host_key_sha256"].as_str().unwrap().into(),
         helper_path: "/fixture/deliver".into(),
-        identity_file: value["identity_file"].as_str().unwrap().into(),
+        identity_file: Some(value["identity_file"].as_str().unwrap().into()),
+        identity_credential_id: None,
     };
     let released = AtomicBool::new(false);
     let (_sender, cancel) = tokio::sync::watch::channel(false);
@@ -233,6 +234,7 @@ async fn separate_process_handoff_boundaries() {
         tokio::time::Instant::now() + Duration::from_secs(10),
         Duration::from_secs(5),
         cancel,
+        ssh::tests::no_identity,
         || {
             released.store(true, Ordering::SeqCst);
             Ok(CANARY.as_bytes().to_vec())
