@@ -625,18 +625,7 @@ fn validate_live_at(
         || grant.session_issued_at != session.revision
         || attempt.grant_id != stored_attempt.grant_id
         || attempt.hard_deadline != stored_attempt.hard_deadline
-        || grant.operation != binding.operation
-        || grant.target != binding.target
-        || grant.environment != binding.environment
-        || grant.credential_ref != binding.credential_id
-        || grant.project_id != binding.project_id
-        || grant.provider_credential_ref != binding.provider_credential_id
-        || grant.provider_project_id != binding.provider_project_id
-        || grant.old_password_credential_ref != binding.old_password_credential_id
-        || grant.catalog_revision != binding.catalog_revision
-        || grant.requester_instance_id != binding.requester_instance_id
-        || grant.max_grant_seconds != binding.max_grant_seconds
-        || grant.max_runtime_seconds != binding.max_runtime_seconds
+        || !grant.matches_scope(binding)
         || requester.instance_id != grant.requester_instance_id
         || requester.generation != grant.instance_generation
         || instance_generation(db, &requester.instance_id)? != requester.generation
@@ -688,18 +677,7 @@ fn reserve_with_session(
         || stored.expires_at <= now
         || stored.session_issued_at != session.revision
         || session.expires_at <= now
-        || stored.operation != binding.operation
-        || stored.target != binding.target
-        || stored.environment != binding.environment
-        || stored.credential_ref != binding.credential_id
-        || stored.project_id != binding.project_id
-        || stored.provider_credential_ref != binding.provider_credential_id
-        || stored.provider_project_id != binding.provider_project_id
-        || stored.old_password_credential_ref != binding.old_password_credential_id
-        || stored.catalog_revision != binding.catalog_revision
-        || stored.requester_instance_id != binding.requester_instance_id
-        || stored.max_runtime_seconds != binding.max_runtime_seconds
-        || stored.max_grant_seconds != binding.max_grant_seconds
+        || !stored.matches_scope(binding)
         || binding.expires_at <= now
         || requester.instance_id != stored.requester_instance_id
     {
@@ -1072,6 +1050,23 @@ struct StoredGrant {
 }
 
 impl StoredGrant {
+    /// Reservation and live release must agree on the exact catalog scope.
+    /// The SSH identity is bound separately by the combined credential revision.
+    fn matches_scope(&self, binding: &OperationBinding) -> bool {
+        self.operation == binding.operation
+            && self.target == binding.target
+            && self.environment == binding.environment
+            && self.credential_ref == binding.credential_id
+            && self.project_id == binding.project_id
+            && self.provider_credential_ref == binding.provider_credential_id
+            && self.provider_project_id == binding.provider_project_id
+            && self.old_password_credential_ref == binding.old_password_credential_id
+            && self.catalog_revision == binding.catalog_revision
+            && self.requester_instance_id == binding.requester_instance_id
+            && self.max_grant_seconds == binding.max_grant_seconds
+            && self.max_runtime_seconds == binding.max_runtime_seconds
+    }
+
     fn status(&self, state: GrantState) -> GrantStatus {
         GrantStatus {
             grant_id: self.id.clone(),
@@ -1342,14 +1337,13 @@ fn hash_text(value: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn grant_release_characterization() {
+    fn run_grant_fixture(name: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
                 "--exact",
-                "core::operation_grants::tests::grant_release_fixture_child",
+                &format!("core::operation_grants::tests::{name}"),
                 "--nocapture",
             ])
             .env("WISPKEY_VAULT_PATH", dir.path())
@@ -1359,13 +1353,22 @@ mod tests {
             .env_remove("WISPKEY_SESSION_PLAINTEXT")
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "grant release fixture failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert!(output.status.success(), "{name} failed");
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(
+                !stream
+                    .windows(IDENTITY_KEY.len())
+                    .any(|part| part == IDENTITY_KEY.as_bytes()),
+                "identity leaked in fixture output"
+            );
+        }
+        dir
+    }
+
+    #[test]
+    fn grant_release_characterization() {
+        run_grant_fixture("grant_release_fixture_child");
     }
 
     #[test]
@@ -1500,28 +1503,7 @@ mod tests {
 
     #[test]
     fn identity_use_characterization() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "core::operation_grants::tests::identity_use_fixture_child",
-                "--nocapture",
-            ])
-            .env("WISPKEY_VAULT_PATH", dir.path())
-            .env("WISPKEY_SESSION_TIMEOUT", "30")
-            .env("WISPKEY_GRANT_RELEASE_FIXTURE", "1")
-            .env_remove("WISPKEY_PROJECT")
-            .env_remove("WISPKEY_SESSION_PLAINTEXT")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "identity fixture failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        let dir = run_grant_fixture("identity_use_fixture_child");
         for entry in std::fs::read_dir(dir.path()).unwrap() {
             let bytes = std::fs::read(entry.unwrap().path()).unwrap();
             assert!(
@@ -2261,6 +2243,8 @@ mod tests {
             "catalog",
             "requester",
             "missing-credential",
+            "grant-limit",
+            "runtime-limit",
         ] {
             let mut changed = binding.clone();
             match field {
@@ -2272,6 +2256,8 @@ mod tests {
                 "catalog" => changed.catalog_revision = "b".repeat(64),
                 "requester" => changed.requester_instance_id = Uuid::new_v4().to_string(),
                 "missing-credential" => changed.credential_id.clear(),
+                "grant-limit" => changed.max_grant_seconds -= 1,
+                "runtime-limit" => changed.max_runtime_seconds -= 1,
                 _ => unreachable!(),
             }
             assert!(
