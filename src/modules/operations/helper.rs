@@ -517,6 +517,17 @@ pub(super) async fn run_with<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     if outcome == "succeeded" { 0 } else { 1 }
 }
 
+impl Config {
+    /// Both preflight and execution must check every path before reading pinned files.
+    fn required_files(&self) -> impl Iterator<Item = &Path> {
+        let pinned = self
+            .credential_set
+            .iter()
+            .flat_map(|set| set.pinned_files());
+        std::iter::once(Path::new(&self.program)).chain(pinned.map(|file| Path::new(&file.path)))
+    }
+}
+
 #[cfg(unix)]
 fn production_config() -> Result<Config, ()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -550,14 +561,7 @@ fn production_config() -> Result<Config, ()> {
     }
     let raw = super::identity::read_private_catalog(Path::new(CONFIG_PATH)).map_err(|_| ())?;
     let config = parse_config(&raw)?;
-    root_owned_file(Path::new(&config.program))?;
-    for file in config
-        .credential_set
-        .iter()
-        .flat_map(|set| set.pinned_files())
-    {
-        root_owned_file(Path::new(&file.path))?;
-    }
+    config.required_files().try_for_each(root_owned_file)?;
     Ok(config)
 }
 
@@ -579,15 +583,11 @@ pub(crate) fn check_config(path: &Path) -> Result<ConfigReport, &'static str> {
 
 fn inspect_config(raw: &str) -> Result<ConfigReport, &'static str> {
     let config = parse_config(raw).map_err(|_| "helper configuration is invalid")?;
-    let mut files = vec![config.program.as_str()];
-    if let Some(set) = &config.credential_set {
-        files.extend(set.pinned_files().iter().map(|file| file.path.as_str()));
-    }
-    for file in files {
+    for path in config.required_files() {
         #[cfg(unix)]
-        let protected = root_owned_file(Path::new(file)).is_ok();
+        let protected = root_owned_file(path).is_ok();
         #[cfg(windows)]
-        let protected = super::identity::verify_private_path(Path::new(file), false).is_ok();
+        let protected = super::identity::verify_private_path(path, false).is_ok();
         if !protected {
             return Err("the program or a pinned file is missing or not protected");
         }
