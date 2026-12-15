@@ -581,8 +581,6 @@ fn inspect_config(raw: &str) -> Result<ConfigReport, &'static str> {
     let config = parse_config(raw).map_err(|_| "helper configuration is invalid")?;
     let mut files = vec![config.program.as_str()];
     if let Some(set) = &config.credential_set {
-        set.verified_stdin()
-            .map_err(|_| "a pinned file is missing, too large or changed")?;
         files.extend(set.pinned_files().iter().map(|file| file.path.as_str()));
     }
     for file in files {
@@ -593,6 +591,11 @@ fn inspect_config(raw: &str) -> Result<ConfigReport, &'static str> {
         if !protected {
             return Err("the program or a pinned file is missing or not protected");
         }
+    }
+    // Read only protected regular files. Another file type can block the read.
+    if let Some(set) = &config.credential_set {
+        set.verified_stdin()
+            .map_err(|_| "a pinned file is too large or changed")?;
     }
     Ok(ConfigReport {
         configuration_valid: true,

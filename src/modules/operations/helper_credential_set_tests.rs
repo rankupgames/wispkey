@@ -305,15 +305,20 @@ async fn changed_program_after_ready_never_receives_credentials() {
 #[test]
 fn configuration_check_reports_the_catalog_digest_and_names_each_refusal() {
     let fixture = fixture();
-    // A temporary program is not protected from the current account.
+    // Temporary files are not protected from the current account, so the check
+    // must refuse them before it reads this pipe, which has no writer.
+    let request = fixture.directory.path().join("request.json");
+    std::fs::remove_file(&request).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&request)
+            .status()
+            .unwrap()
+            .success()
+    );
     assert_eq!(
         inspect_config(&fixture.raw).err(),
         Some("the program or a pinned file is missing or not protected")
-    );
-    std::fs::write(fixture.directory.path().join("request.json"), "changed").unwrap();
-    assert_eq!(
-        inspect_config(&fixture.raw).err(),
-        Some("a pinned file is missing, too large or changed")
     );
     assert_eq!(
         inspect_config(&fixture.raw.replacen("version = 2", "version = 1", 1)).err(),
@@ -326,15 +331,20 @@ fn configuration_check_reports_the_catalog_digest_and_names_each_refusal() {
         .split_once("[[credential_set.binding]]")
         .unwrap()
         .1;
+    let digest = sha256_hex(&std::fs::read(program).unwrap());
     let installed = format!(
         "version = 2\nprogram = \"{program}\"\n[credential_set]\noperation = \"fixture-dispatch\"\n\
          [[credential_set.pinned_file]]\npath = \"{program}\"\nsha256 = \"{}\"\n\
          [[credential_set.binding]]{bindings}",
-        sha256_hex(&std::fs::read(program).unwrap()),
+        digest,
     );
     let report = inspect_config(&installed).unwrap();
     assert_eq!(
         report.helper_config_sha256,
         Some(sha256_hex(installed.as_bytes()))
+    );
+    assert_eq!(
+        inspect_config(&installed.replace(&digest, &sha256_hex(b"changed"))).err(),
+        Some("a pinned file is too large or changed")
     );
 }
