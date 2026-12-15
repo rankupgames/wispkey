@@ -78,6 +78,9 @@ pub struct OperationBinding {
     pub provider_credential_id: Option<String>,
     pub provider_project_id: Option<String>,
     pub old_password_credential_id: Option<String>,
+    /// SSH only: a vault-held key used in process for authentication. It is
+    /// never released to the helper.
+    pub identity_credential_id: Option<String>,
     pub catalog_revision: String,
     pub requester_instance_id: String,
     pub expires_at: DateTime<Utc>,
@@ -242,7 +245,7 @@ fn issue_with_session(
         .unchecked_transaction()
         .map_err(|_| "operation store unavailable")?;
     let generation = instance_generation(&tx, &binding.requester_instance_id)?;
-    let revision = credential_revision(&tx, &binding.project_id, &binding.credential_id)?;
+    let revision = bound_revision(&tx, binding, now)?;
     let provider_revision = match (
         &binding.provider_project_id,
         &binding.provider_credential_id,
@@ -371,6 +374,69 @@ pub fn decrypt_reserved(
         &binding.project_id,
         ReleaseRole::Reserved,
     )
+}
+
+/// In-process use of the bound SSH identity after the host key pin passed.
+/// The key is not released to the helper, so a critical ring is allowed: the
+/// owner confirmed this binding with the vault password at authorization.
+/// The audit row holds metadata only. Any live-authority change refuses it.
+pub fn use_identity(
+    vault: &Vault,
+    requester: &AuthenticatedRequester,
+    attempt: &AttemptStatus,
+    binding: &OperationBinding,
+) -> GrantResult<zeroize::Zeroizing<Vec<u8>>> {
+    let identity = binding
+        .identity_credential_id
+        .as_deref()
+        .ok_or("identity unavailable")?;
+    let tx =
+        rusqlite::Transaction::new_unchecked(vault.db(), rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| "operation store unavailable")?;
+    let store = super::session_store::session_store();
+    let _session_guard = store.lock().map_err(|_| "session unavailable")?;
+    let session = store
+        .load_locked()
+        .and_then(|record| vault.operation_session_binding_from_record(record))
+        .map_err(|_| "session unavailable")?;
+    validate_live(&tx, requester, attempt, binding, &session)?;
+    let (name, _) = vault
+        .operation_identity(&binding.project_id, identity)
+        .map_err(|_| "identity unavailable")?;
+    let encoded = vault
+        .operation_identity_ciphertext(&binding.project_id, identity)
+        .map_err(|_| "identity unavailable")?;
+    let key = vault.ensure_unlocked().map_err(|_| "session unavailable")?;
+    let plaintext = zeroize::Zeroizing::new(
+        vault
+            .decrypt_bytes(key, &encoded)
+            .map_err(|_| "identity unavailable")?,
+    );
+    super::audit::try_log_event(
+        &tx,
+        "OperationIdentityUsed",
+        Some(&name),
+        None,
+        Some(&binding.target),
+        Some(&binding.operation),
+        None,
+        None,
+        false,
+        Some(&format!("instance={}", requester.instance_id)),
+        None,
+    )
+    .map_err(|_| "operation audit unavailable")?;
+    let renewed = store
+        .load_locked()
+        .and_then(|record| vault.operation_session_binding_from_record(record))
+        .map_err(|_| "session unavailable");
+    if !renewed.is_ok_and(|current| {
+        current.revision == session.revision && current.expires_at > Utc::now()
+    }) {
+        return Err("session unavailable");
+    }
+    tx.commit().map_err(|_| "operation store unavailable")?;
+    Ok(plaintext)
 }
 
 /// One-time release of the separately bound provider credential. The adapter
@@ -556,8 +622,7 @@ fn validate_live_at(
         || requester.instance_id != grant.requester_instance_id
         || requester.generation != grant.instance_generation
         || instance_generation(db, &requester.instance_id)? != requester.generation
-        || credential_revision_at(db, &binding.project_id, &binding.credential_id, now)?
-            != grant.credential_revision
+        || bound_revision(db, binding, now)? != grant.credential_revision
         || match (
             &binding.provider_project_id,
             &binding.provider_credential_id,
@@ -624,8 +689,7 @@ fn reserve_with_session(
     }
     if instance_generation(&tx, &requester.instance_id)? != requester.generation
         || stored.instance_generation != requester.generation
-        || credential_revision(&tx, &binding.project_id, &binding.credential_id)?
-            != stored.credential_revision
+        || bound_revision(&tx, binding, now)? != stored.credential_revision
         || match (
             &binding.provider_project_id,
             &binding.provider_credential_id,
@@ -1105,6 +1169,14 @@ fn validate_binding(binding: &OperationBinding) -> GrantResult<()> {
                 && credential != &binding.credential_id => {}
         _ => return Err("invalid operation binding"),
     }
+    if let Some(identity) = &binding.identity_credential_id
+        && (Uuid::parse_str(identity).is_err()
+            || identity == &binding.credential_id
+            || binding.provider_credential_id.is_some()
+            || binding.old_password_credential_id.is_some())
+    {
+        return Err("invalid operation binding");
+    }
     if let Some(old_id) = &binding.old_password_credential_id
         && (Uuid::parse_str(old_id).is_err()
             || old_id == &binding.credential_id
@@ -1128,6 +1200,24 @@ fn instance_generation(db: &Connection, id: &str) -> GrantResult<String> {
         return Err("requester unavailable");
     }
     Ok(hash_text(&secret_hash))
+}
+
+/// The primary revision alone when no SSH identity is bound, so existing
+/// grants keep their stored value. Otherwise one hash over both credentials,
+/// so a change to either stales the grant.
+fn bound_revision(
+    db: &Connection,
+    binding: &OperationBinding,
+    now: DateTime<Utc>,
+) -> GrantResult<String> {
+    let primary = credential_revision_at(db, &binding.project_id, &binding.credential_id, now)?;
+    let Some(identity) = &binding.identity_credential_id else {
+        return Ok(primary);
+    };
+    let revision = credential_revision_at(db, &binding.project_id, identity, now)?;
+    Ok(hash_text(&format!(
+        "wispkey-operation-bound-v1\0{primary}\0{identity}\0{revision}"
+    )))
 }
 
 fn credential_revision(db: &Connection, project_id: &str, id: &str) -> GrantResult<String> {
@@ -1388,6 +1478,145 @@ mod tests {
         }
     }
 
+    const IDENTITY_KEY: &str = "synthetic-scope-identity-key";
+
+    #[test]
+    fn identity_use_characterization() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "core::operation_grants::tests::identity_use_fixture_child",
+                "--nocapture",
+            ])
+            .env("WISPKEY_VAULT_PATH", dir.path())
+            .env("WISPKEY_SESSION_TIMEOUT", "30")
+            .env("WISPKEY_GRANT_RELEASE_FIXTURE", "1")
+            .env_remove("WISPKEY_PROJECT")
+            .env_remove("WISPKEY_SESSION_PLAINTEXT")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "identity fixture failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            assert!(
+                !bytes
+                    .windows(IDENTITY_KEY.len())
+                    .any(|part| part == IDENTITY_KEY.as_bytes()),
+                "plaintext persisted in the vault directory"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated finite-session fixture launched by identity_use_characterization"]
+    fn identity_use_fixture_child() {
+        use super::super::{AddCredentialRequest, CredentialType, access_ring::AccessRing};
+        assert_eq!(
+            std::env::var("WISPKEY_GRANT_RELEASE_FIXTURE").as_deref(),
+            Ok("1")
+        );
+        let password = "synthetic-grant-owner";
+        let vault = Vault::init(password).unwrap();
+        let add = |name: &str, value: &str| {
+            vault
+                .add_credential(
+                    AddCredentialRequest::new(name, CredentialType::ApiKey, value)
+                        .project(Some("default")),
+                )
+                .unwrap()
+                .id
+        };
+        let (api, key) = (
+            add("scope-api", "synthetic-scope-api-value"),
+            add("scope-key", IDENTITY_KEY),
+        );
+        vault
+            .set_access_ring("default", "scope-key", AccessRing::Critical, Some(password))
+            .unwrap();
+        let enroll = |name: &str| {
+            let instance = vault.enroll_instance(name, "", &[]).unwrap();
+            AuthenticatedRequester::authenticate(&vault, &instance.instance.id, &instance.secret)
+                .unwrap()
+        };
+        let (requester, other) = (enroll("scope-worker"), enroll("scope-other"));
+        let mut binding = binding();
+        binding.credential_id = api.clone();
+        binding.identity_credential_id = Some(key.clone());
+        binding.requester_instance_id = requester.instance_id.clone();
+
+        let grant = issue_grant(&vault, &binding, binding.expires_at).unwrap();
+        let attempt = reserve(&vault, &requester, &grant.grant_id, &binding).unwrap();
+        assert!(use_identity(&vault, &other, &attempt, &binding).is_err());
+        let mut without = binding.clone();
+        without.identity_credential_id = None;
+        assert!(use_identity(&vault, &requester, &attempt, &without).is_err());
+        let identity = use_identity(&vault, &requester, &attempt, &binding).unwrap();
+        assert!(identity.as_slice() == IDENTITY_KEY.as_bytes());
+        assert_eq!(
+            vault
+                .access_ring_in_project("default", "scope-key")
+                .unwrap(),
+            AccessRing::Critical
+        );
+        let audits: i64 = vault
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE event_type='OperationIdentityUsed' AND credential_name='scope-key'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(audits, 1);
+        finish_attempt(
+            &vault,
+            &requester,
+            &attempt.attempt_id,
+            GrantState::Succeeded,
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(
+            use_identity(&vault, &requester, &attempt, &binding)
+                .err()
+                .unwrap(),
+            "attempt unavailable"
+        );
+
+        // A changed key makes the approval stale.
+        let grant = issue_grant(&vault, &binding, binding.expires_at).unwrap();
+        vault
+            .db()
+            .execute(
+                "UPDATE credentials SET updated_at=?1 WHERE id=?2",
+                params![Utc::now().to_rfc3339(), key],
+            )
+            .unwrap();
+        assert_eq!(
+            reserve(&vault, &requester, &grant.grant_id, &binding)
+                .err()
+                .unwrap(),
+            "grant unavailable"
+        );
+        cancel_grant(&vault, &grant.grant_id).unwrap();
+
+        // The delivered credential cannot also be the identity.
+        binding.identity_credential_id = Some(api);
+        assert_eq!(
+            issue_grant(&vault, &binding, binding.expires_at)
+                .err()
+                .unwrap(),
+            "invalid operation binding"
+        );
+    }
+
     const INSTANCE_ID: &str = "00000000-0000-4000-8000-000000000001";
     const CREDENTIAL_ID: &str = "00000000-0000-4000-8000-000000000002";
 
@@ -1414,6 +1643,7 @@ mod tests {
             provider_credential_id: None,
             provider_project_id: None,
             old_password_credential_id: None,
+            identity_credential_id: None,
             catalog_revision: "a".repeat(64),
             requester_instance_id: INSTANCE_ID.into(),
             expires_at: Utc::now() + Duration::minutes(5),

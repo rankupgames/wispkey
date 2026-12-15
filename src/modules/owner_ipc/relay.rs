@@ -448,7 +448,11 @@ pub(super) fn list_approvals() -> Result<Value, Value> {
             }
             json!({
                 "id": id,
-                "tier": if staged.operation.is_some() { "operation" } else { staged.ring.as_str() },
+                "tier": match &staged.operation {
+                    Some(operation) if operation.identity_critical() => "critical_operation",
+                    Some(_) => "operation",
+                    None => staged.ring.as_str(),
+                },
                 "credential": request.credential,
                 "agent": staged.agent,
                 "device": staged.device,
@@ -604,11 +608,26 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
         return Err(error_body("busy", "relay release queue is full"));
     }
     let now = Utc::now();
+    let mut identity_confirmed = false;
     if let Some(operation) = &staged.operation {
         match decision.as_str() {
-            "allow" => operation
-                .recheck(&vault, &staged.opened)
-                .map_err(|reason| error_body("unavailable", reason))?,
+            "allow" => {
+                operation
+                    .recheck(&vault, &staged.opened)
+                    .map_err(|reason| error_body("unavailable", reason))?;
+                // A critical SSH key stays critical. The owner confirms its
+                // in-process use for this one request with the passphrase.
+                if operation.identity_critical() {
+                    let passphrase =
+                        passphrase.as_deref().map(String::as_str).ok_or_else(|| {
+                            error_body("invalid_input", "approval_passphrase is required")
+                        })?;
+                    vault
+                        .relay_confirm_critical_identity(passphrase)
+                        .map_err(relay_error)?;
+                    identity_confirmed = true;
+                }
+            }
             "deny" => {}
             _ => {
                 return Err(error_body(
@@ -654,7 +673,7 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
             .remove(&id)
             .expect("approval under stage lock");
         if let Some(operation) = &mut staged.operation {
-            operation.approve_once(now);
+            operation.approve_once(now, identity_confirmed);
         }
         push_release(&mut stage, staged);
     }

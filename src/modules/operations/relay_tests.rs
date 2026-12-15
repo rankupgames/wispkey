@@ -1,6 +1,5 @@
 use super::*;
 use crate::core::AddCredentialRequest;
-use crate::core::access_ring::AccessRing;
 use crate::core::relay::{
     RelayContext, RelayRequest, RelayResolution, RequesterKeys, SSH_OPERATION_ACTION,
 };
@@ -87,6 +86,10 @@ async fn fixture() -> Fixture {
 
 impl Fixture {
     fn write_catalog(&self, config_sha256: &str) {
+        self.write_catalog_for(&json!(self.helper.target), config_sha256);
+    }
+
+    fn write_catalog_for(&self, ssh: &serde_json::Value, config_sha256: &str) {
         let bindings: Vec<_> = VALUES
             .iter()
             .map(|(name, value)| {
@@ -106,7 +109,7 @@ impl Fixture {
                 "environment_id": "fixture", "target_id": "fixture-host",
                 "expires_at": "2099-01-01T00:00:00Z", "max_grant_seconds": 60,
                 "max_runtime_seconds": 30, "connect_timeout_seconds": 10, "max_concurrency": 1,
-                "ssh": self.helper.target,
+                "ssh": ssh,
                 "credential_set": { "helper_config_sha256": config_sha256, "binding": bindings }
             }]
         });
@@ -169,7 +172,7 @@ impl Fixture {
         self.vault
             .relay_resolve(&opened, RelayResolution::AllowOperation, now)
             .unwrap();
-        target.approve_once(now);
+        target.approve_once(now, false);
         (opened, target)
     }
 
@@ -234,6 +237,56 @@ async fn one_approval_releases_the_complete_set_once() {
 
     // A new attempt ID cannot reuse the decision after its delivery.
     fixture.helper.clear_observed();
+    assert_eq!(
+        fixture.execute(&opened, &target).await,
+        ssh::SshOutcome::FailedChild
+    );
+    assert_eq!(fixture.helper.observed(), None);
+}
+
+#[tokio::test]
+async fn vault_identity_opens_the_set_until_the_key_changes() {
+    if !isolated("vault_identity_opens_the_set_until_the_key_changes") {
+        return;
+    }
+    let fixture = fixture().await;
+    fixture
+        .vault
+        .add_classified_credential(
+            AddCredentialRequest::new(
+                "ssh-identity",
+                CredentialType::ApiKey,
+                &fixture.helper.client_key_openssh,
+            )
+            .project(Some("default")),
+            Some(AccessRing::Restricted),
+        )
+        .unwrap();
+    let mut ssh = json!(fixture.helper.target);
+    ssh.as_object_mut().unwrap().remove("identity_file");
+    ssh["identity_credential_id"] = json!(fixture.credential_id("ssh-identity"));
+    fixture.write_catalog_for(&ssh, &fixture.helper.config_sha256);
+
+    let (opened, target) = fixture.approve("dispatch-000004");
+    assert!(target.destination().contains("SSH key: ssh-identity"));
+    assert_eq!(
+        fixture.execute(&opened, &target).await,
+        ssh::SshOutcome::Succeeded
+    );
+    let observed = fixture.helper.observed().unwrap();
+    assert_eq!(observed, VALUES.map(|(_, value)| value).join("\n") + "\n");
+    fixture.helper.clear_observed();
+
+    // A changed key is not the approved one.
+    let (opened, target) = fixture.approve("dispatch-000005");
+    fixture
+        .vault
+        .db()
+        .execute(
+            "UPDATE credentials SET updated_at=?1 WHERE name='ssh-identity'",
+            [Utc::now().to_rfc3339()],
+        )
+        .unwrap();
     assert_eq!(
         fixture.execute(&opened, &target).await,
         ssh::SshOutcome::FailedChild

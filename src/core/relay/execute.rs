@@ -137,6 +137,14 @@ impl RelayDeliveryLedger {
         claimed.insert(key, expires_at_ms);
         Ok(())
     }
+
+    fn delivered(&self, pairing_id: &str, client_request_id: &str) -> Result<bool> {
+        let key = (pairing_id.to_owned(), client_request_id.to_owned());
+        self.claimed
+            .lock()
+            .map(|claimed| claimed.contains_key(&key))
+            .map_err(|_| rejected("relay delivery ledger unavailable"))
+    }
 }
 
 /// Canonical HTTPS target with a domain host. The signed text must equal the
@@ -233,6 +241,9 @@ pub(crate) trait RelaySshTarget {
     fn address(&self) -> std::net::IpAddr;
     fn max_grant_seconds(&self) -> u32;
     fn credential_id(&self) -> &str;
+    /// The vault-held SSH identity, and whether the owner confirmed a
+    /// critical one with the approval passphrase for this request.
+    fn identity(&self) -> Option<(&str, bool)>;
 }
 
 /// One member of a fixed credential set, as the owner reviewed it.
@@ -478,6 +489,73 @@ impl Vault {
         let ciphertext = self.decode_auth_ciphertext(credential_id, &encoded)?;
         let key = self.ensure_unlocked()?;
         Ok(Zeroizing::new(self.decrypt_bytes(key, &ciphertext)?))
+    }
+
+    /// Decrypts the operation's vault-held SSH key for in-process use, after
+    /// the caller has verified the pinned host key. The key never goes to the
+    /// helper, so its ring is not lowered. A critical key needs the owner's
+    /// passphrase confirmation on this decision. The later credential delivery
+    /// claims the request, and a claimed request cannot load the key again.
+    pub(crate) fn relay_load_ssh_identity(
+        &self,
+        opened: &OpenedRelayRequest,
+        ledger: &RelayDeliveryLedger,
+        operation: &impl RelaySshTarget,
+        now: DateTime<Utc>,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let request = opened.request();
+        let (identity, confirmed) = operation
+            .identity()
+            .ok_or(rejected("relay operation identity unavailable"))?;
+        if !request.is_ssh_operation() {
+            return Err(rejected("relay action unsupported"));
+        }
+        let _ = self.ensure_unlocked()?;
+        if expired(opened, now) {
+            return Err(rejected("relay request expired"));
+        }
+        let context = opened.context();
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let session = self.pin_current_session()?;
+        let max_age = chrono::Duration::seconds(operation.max_grant_seconds().into());
+        let (pairing, decision) =
+            self.relay_allowed_decision(opened, ledger, Some(max_age), now)?;
+        if decision.credential_id.as_deref() != Some(operation.credential_id()) {
+            return Err(rejected("relay decision unavailable"));
+        }
+        if ledger.delivered(&pairing.id, &context.client_request_id)? {
+            return Err(rejected("relay request already delivered"));
+        }
+        let (name, ring) = self.operation_identity(&pairing.project_id, identity)?;
+        if ring == AccessRing::Critical && !confirmed {
+            return Err(rejected("relay critical identity needs passphrase"));
+        }
+        let ciphertext = self.operation_identity_ciphertext(&pairing.project_id, identity)?;
+        let key = self.ensure_unlocked()?;
+        let plaintext = Zeroizing::new(self.decrypt_bytes(key, &ciphertext)?);
+        crate::core::audit::try_log_event(
+            &self.db,
+            "RelayOperationIdentityUsed",
+            Some(&name),
+            None,
+            Some(&operation.address().to_string()),
+            Some(&request.target),
+            Some(super::SSH_OPERATION_ACTION),
+            None,
+            false,
+            Some(&format!("pairing={}", pairing.id)),
+            Some(&request.project),
+        )?;
+        session.validate(self)?;
+        tx.commit()?;
+        Ok(plaintext)
+    }
+
+    /// Owner confirmation of a critical SSH identity in the tray. The key
+    /// stays critical; this only checks the approval passphrase.
+    pub(crate) fn relay_confirm_critical_identity(&self, passphrase: &str) -> Result<()> {
+        self.relay_verify_critical_passphrase(passphrase)
+            .map(|_| ())
     }
 
     /// The active pairing and its stored Allowed decision for exactly this

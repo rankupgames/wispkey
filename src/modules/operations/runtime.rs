@@ -41,6 +41,10 @@ pub(crate) fn load_operation(
         .strip_prefix("instance:")
         .ok_or("authenticated instance required")?;
     let mut expires_at = entry.expires_at;
+    let identity_credential_id = match &entry.kind {
+        catalog::OperationKind::SshHelper(target) => target.identity_credential_id.clone(),
+        _ => None,
+    };
     let (provider_credential_id, provider_project_id, old_password_credential_id) =
         match &entry.kind {
             catalog::OperationKind::SshHelper(_) => (None, None, None),
@@ -85,6 +89,7 @@ pub(crate) fn load_operation(
         provider_credential_id,
         provider_project_id,
         old_password_credential_id,
+        identity_credential_id,
     };
     Ok((entry, binding))
 }
@@ -124,6 +129,13 @@ pub(crate) fn authorize(
         vault
             .ensure_owner_approved_release(credential, None)
             .map_err(|_| "auth unavailable")?;
+    }
+    // The identity stays in this process, so its ring is not lowered and a
+    // critical key is allowed: the owner password above confirms it.
+    if let Some(identity) = &binding.identity_credential_id {
+        vault
+            .operation_identity(&binding.project_id, identity)
+            .map_err(|_| "identity unavailable")?;
     }
     grants::issue_grant(vault, &binding, expires)
 }
@@ -176,12 +188,18 @@ async fn execute(
     let mut transport = Box::pin(async {
         match &entry.kind {
             catalog::OperationKind::SshHelper(target) => {
+                let identity = || {
+                    let (_, binding) = load_operation(&catalog_path(), &entry.id)?;
+                    let vault = Vault::open_with_session().map_err(|_| "session unavailable")?;
+                    grants::use_identity(&vault, requester, &attempt, &binding)
+                };
                 let observed = ssh::execute(
                     target,
                     &attempt.attempt_id,
                     deadline,
                     Duration::from_secs(u64::from(entry.connect_timeout_seconds)),
                     cancellation,
+                    identity,
                     release,
                 )
                 .await;
@@ -582,7 +600,7 @@ mod tests {
             #[cfg(windows)]
             let target = {
                 let mut target = target;
-                target.identity_file = target.identity_file.trim_start_matches(r"\\?\").replace('\\', "/");
+                target.identity_file = target.identity_file.map(|path| path.trim_start_matches(r"\\?\").replace('\\', "/"));
                 target
             };
             let raw = toml::to_string(&json!({"version":2, "operation":[{

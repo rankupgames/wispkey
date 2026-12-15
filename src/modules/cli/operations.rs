@@ -68,13 +68,23 @@ pub fn handle_operation_authorize(operation: &str, seconds: u32) {
     if seconds == 0 || seconds > reviewed.max_grant_seconds {
         fail("invalid grant lifetime");
     }
+    let identity = match &reviewed.identity_credential_id {
+        Some(id) => {
+            let (name, ring) = vault
+                .operation_identity(&reviewed.project_id, id)
+                .unwrap_or_else(|_| fail("identity unavailable"));
+            format!(", SSH key {name} ({})", ring.as_str())
+        }
+        None => String::new(),
+    };
     eprintln!(
-        "Approve operation {} for instance {}: target {}, environment {}, credential {}, at most {} seconds.",
+        "Approve operation {} for instance {}: target {}, environment {}, credential {}{}, at most {} seconds.",
         reviewed.operation,
         reviewed.requester_instance_id,
         reviewed.target,
         reviewed.environment,
         reviewed.credential_id,
+        identity,
         seconds
     );
     // The shared password helper deliberately accepts env input; authorization does not.

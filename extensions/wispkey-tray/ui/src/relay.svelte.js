@@ -2,7 +2,8 @@ import { SvelteMap } from "svelte/reactivity";
 
 // Relay approvals are public metadata. Passphrases stay in this controller only
 // until their request is sent, and every reply is checked against the epoch.
-const tiers = new Map([["import", ["deny", "allow"]], ["device", ["deny", "allow"]], ["critical", ["deny", "allow_24h", "allow"]], ["operation", ["deny", "allow"]]]);
+const tiers = new Map([["import", ["deny", "allow"]], ["device", ["deny", "allow"]], ["critical", ["deny", "allow_24h", "allow"]], ["operation", ["deny", "allow"]], ["critical_operation", ["deny", "allow"]]]);
+export const needsPassphrase = (tier) => tier === "critical" || tier === "critical_operation";
 const reasons = new Map([
   ["expired", "Expired"],
   ["unknown_credential", "Unknown credential"],
@@ -124,7 +125,7 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
       return;
     }
     if (stage !== nextStage) clearSecrets();
-    const criticalIds = new Set(nextApprovals.filter((item) => item.tier === "critical").map((item) => item.id));
+    const criticalIds = new Set(nextApprovals.filter((item) => needsPassphrase(item.tier)).map((item) => item.id));
     for (const id of secrets.critical.keys()) if (!criticalIds.has(id)) secrets.critical.delete(id);
     status = next;
     approvals = nextApprovals;
@@ -190,7 +191,7 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
       await send("relay_decide_approval", { ...params, project: destination.project, partition: destination.partition, destination_confirmed: true }, "Import saved");
       return;
     }
-    if (item.tier === "critical" && decision !== "deny") {
+    if (needsPassphrase(item.tier) && decision !== "deny") {
       if (!passphrase) { feedback.message = "Enter the approval passphrase"; return; }
       params.approval_passphrase = passphrase;
     }
