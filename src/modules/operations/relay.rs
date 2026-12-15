@@ -242,12 +242,12 @@ impl ApprovedTarget {
             .relay_inspect(opened, Utc::now())
             .map_err(|_| "relay operation unavailable")?;
         let current = Self::load(vault, &view)?;
-        let reviewed = |target: &Self| {
+        fn reviewed(target: &ApprovedTarget) -> Option<&[RelayCredentialBinding]> {
             target
                 .credential_set
                 .as_ref()
-                .map(|set| set.reviewed.clone())
-        };
+                .map(|set| set.reviewed.as_slice())
+        }
         if current.revision.as_ref() != self.revision.as_ref()
             || reviewed(&current) != reviewed(self)
         {

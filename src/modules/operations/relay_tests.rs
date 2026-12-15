@@ -68,7 +68,7 @@ async fn fixture() -> Fixture {
             .unwrap();
     }
     let keys = RequesterKeys::generate().unwrap();
-    let helper = spawn_helper_fixture().await;
+    let helper = spawn_helper_fixture(VALUES.len()).await;
     let fixture = Fixture {
         vault,
         keys,
@@ -90,7 +90,11 @@ impl Fixture {
     }
 
     fn write_catalog_for(&self, ssh: &serde_json::Value, config_sha256: &str) {
-        let bindings: Vec<_> = VALUES
+        self.write_bindings(ssh, config_sha256, VALUES.len());
+    }
+
+    fn write_bindings(&self, ssh: &serde_json::Value, config_sha256: &str, count: usize) {
+        let bindings: Vec<_> = VALUES[..count]
             .iter()
             .map(|(name, value)| {
                 json!({
@@ -214,26 +218,55 @@ async fn one_approval_releases_the_complete_set_once() {
         ssh::SshOutcome::FailedChild
     );
 
-    let (opened, target) = fixture.approve("dispatch-000001");
-    let destination = target.destination();
-    for (name, value) in VALUES {
-        assert!(destination.contains(name) && !destination.contains(value));
+    assert_one_delivery(&fixture, VALUES.len()).await;
+}
+
+#[tokio::test]
+async fn registry_login_releases_only_the_pinned_bindings_once() {
+    if !isolated("registry_login_releases_only_the_pinned_bindings_once") {
+        return;
     }
+    let mut fixture = fixture().await;
+    for count in [1, 2] {
+        fixture.helper = spawn_helper_fixture(count).await;
+        fixture.write_bindings(
+            &json!(fixture.helper.target),
+            &fixture.helper.config_sha256,
+            count,
+        );
+        assert_one_delivery(&fixture, count).await;
+    }
+}
+
+async fn assert_one_delivery(fixture: &Fixture, count: usize) {
+    let (opened, target) = fixture.approve(&format!("dispatch-{count:06}"));
+    let destination = target.destination();
+    for (index, (name, value)) in VALUES.iter().enumerate() {
+        assert_eq!(destination.contains(name), index < count);
+        assert!(!destination.contains(value));
+    }
+
+    let releases = || {
+        crate::audit::query_log(fixture.vault.db(), 50, None, None)
+            .into_iter()
+            .filter(|entry| entry.event_type == "RelayCredentialReleased")
+            .filter_map(|entry| entry.credential_name)
+            .collect::<Vec<_>>()
+    };
+    let before = releases().len();
     assert_eq!(
         fixture.execute(&opened, &target).await,
         ssh::SshOutcome::Succeeded
     );
     let observed = fixture.helper.observed().unwrap();
-    assert_eq!(observed, VALUES.map(|(_, value)| value).join("\n") + "\n");
-    let released: Vec<_> = crate::audit::query_log(fixture.vault.db(), 50, None, None)
-        .into_iter()
-        .filter(|entry| entry.event_type == "RelayCredentialReleased")
-        .filter_map(|entry| entry.credential_name)
-        .collect();
-    assert_eq!(released.len(), 3);
-    for (name, _) in VALUES {
-        assert!(released.iter().any(|released| released == name));
-    }
+    let expected = VALUES
+        .iter()
+        .enumerate()
+        .map(|(i, (_, value))| if i < count { *value } else { "" });
+    assert!(
+        observed.lines().eq(expected),
+        "unexpected credentials in helper"
+    );
 
     // A new attempt ID cannot reuse the decision after its delivery.
     fixture.helper.clear_observed();
@@ -241,7 +274,12 @@ async fn one_approval_releases_the_complete_set_once() {
         fixture.execute(&opened, &target).await,
         ssh::SshOutcome::FailedChild
     );
-    assert_eq!(fixture.helper.observed(), None);
+    assert!(fixture.helper.observed().is_none());
+    let released = releases();
+    assert_eq!(released.len(), before + count);
+    for (name, _) in &VALUES[..count] {
+        assert!(released[..count].iter().any(|released| released == name));
+    }
 }
 
 #[tokio::test]

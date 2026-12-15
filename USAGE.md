@@ -104,7 +104,7 @@ For a named SSH helper operation, run `wispkey serve --relay` on the requester. 
 
 The `[operation.ssh]` table names one SSH identity: `identity_file` for a dedicated key on disk, or `identity_credential_id` for a key in the vault. Both `ssh-helper` and `ssh-credential-set` accept either one. Use an Ed25519 key. RSA keys are not supported and fail at sign-in. Store the vault key as an unencrypted OpenSSH private key with `--type api_key --value-file` in the operation's project. WispKey loads a vault key only after the host key matches its pin. It uses the key to authenticate and never sends, writes or prints it. The key keeps its ring. For a `critical` key, the tray asks for the approval passphrase on each request, and `wispkey operation authorize` asks for the vault master password. A changed key needs a new approval. The identity cannot also be a delivered credential.
 
-Use an `ssh-credential-set` entry when one fixed process needs two bearer tokens and one basic login. Only a relay requester can use this kind. The first binding must be the operation's `credential_id`, and the requester names that credential. One tray approval covers the complete set and names each credential. WispKey checks every credential again at release and sends all three or none. If any credential is `critical`, the tray asks for the approval passphrase on each request. Credentials must have no auth registry entry. As with `ssh-helper`, credential host limits do not apply to the SSH destination.
+Use an `ssh-credential-set` entry when one fixed process needs one basic login and up to two bearer tokens. Only a paired relay requester can use this kind. The first binding must be the operation's `credential_id`, and the requester names that credential. One tray approval covers the complete set and names each credential. WispKey checks every credential again at release and sends the entire set or none. If any credential is `critical`, the tray asks for the approval passphrase on each request. Credentials must have no auth registry entry. As with `ssh-helper`, credential host limits do not apply to the SSH destination.
 
 ```toml
 [operation.credential_set]
@@ -113,10 +113,12 @@ helper_config_sha256 = "<sha256sum of the installed helper.toml>"
 name = "build-login"
 type = "basic_auth"
 credential_id = "<credential ID>"
-# Add two more bindings with type = "bearer_token".
+# Add up to two bindings with type = "bearer_token" if needed.
 ```
 
-The destination `helper.toml` uses version 2. It fixes the program, its arguments, its stdin and one environment variable for each credential:
+For a registry publisher, pin the destination repository and source revision in the fixed program or its pinned input. The requester cannot supply a command. For builds longer than 60 seconds, use a fixed dispatcher that queues the job. A successful dispatch confirms submission only. Check the result in CI. CI must use its own runtime credentials.
+
+The version 2 `helper.toml` below shows all three credentials. For a registry login alone or a login with one token, update both the owner and helper and omit unused token bindings from both files. The helper fixes the program, arguments, stdin and one environment variable per credential.
 
 ```toml
 version = 2

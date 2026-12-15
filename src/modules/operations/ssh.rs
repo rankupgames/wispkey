@@ -835,7 +835,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
-    pub(crate) async fn spawn_helper_fixture() -> HelperFixture {
+    pub(crate) async fn spawn_helper_fixture(binding_count: usize) -> HelperFixture {
         use std::os::unix::fs::PermissionsExt;
         const CHILD: &str = "#!/bin/sh\nprintf '%s\\n' \"$BUILD_AUTH\" \"$READ_TOKEN\" \"$SOURCE_TOKEN\" > \"${0%/*}/observed\"\n";
         let directory = tempfile::tempdir().unwrap();
@@ -844,21 +844,23 @@ pub(crate) mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let store = directory.path().join("attempts.db");
         rusqlite::Connection::open(&store).unwrap();
-        let raw_config = format!(
-            r#"version = 2
-program = "{program}"
-[credential_set]
-operation = "fixture-dispatch"
-pinned_file = [{{ path = "{program}", sha256 = "{digest}" }}]
-binding = [
-  {{ name = "build-login", type = "basic_auth", env = "BUILD_AUTH" }},
-  {{ name = "read-token", type = "bearer_token", env = "READ_TOKEN" }},
-  {{ name = "source-token", type = "bearer_token", env = "SOURCE_TOKEN" }},
-]
-"#,
-            program = program.display(),
-            digest = credential_set::sha256_hex(CHILD.as_bytes()),
-        );
+        let bindings = [
+            ("build-login", "basic_auth", "BUILD_AUTH"),
+            ("read-token", "bearer_token", "READ_TOKEN"),
+            ("source-token", "bearer_token", "SOURCE_TOKEN"),
+        ];
+        let bindings: Vec<_> = bindings[..binding_count]
+            .iter()
+            .map(|(name, kind, env)| serde_json::json!({"name":name, "type":kind, "env":env}))
+            .collect();
+        let raw_config = toml::to_string(&serde_json::json!({
+            "version": 2, "program": program,
+            "credential_set": {
+                "operation": "fixture-dispatch",
+                "pinned_file": [{"path": program, "sha256": credential_set::sha256_hex(CHILD.as_bytes())}],
+                "binding": bindings
+            }
+        })).unwrap();
         let config_sha256 = credential_set::sha256_hex(raw_config.as_bytes());
         let (target, server_task, identity, client_key_openssh) =
             serve_fixture(move |client_key| HelperServer {
