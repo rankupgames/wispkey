@@ -561,6 +561,45 @@ fn production_config() -> Result<Config, ()> {
     Ok(config)
 }
 
+/// Facts about a valid destination configuration. No field is a secret.
+#[derive(Serialize)]
+pub(crate) struct ConfigReport {
+    pub(crate) configuration_valid: bool,
+    /// The owner catalog pins this digest. Only a credential set has one.
+    pub(crate) helper_config_sha256: Option<String>,
+}
+
+/// Checks a configuration on its destination with the rules of the installed
+/// helper, which refuses without a reason. It starts no process.
+pub(crate) fn check_config(path: &Path) -> Result<ConfigReport, &'static str> {
+    let raw = super::identity::read_private_catalog(path)
+        .map_err(|_| "helper configuration is missing or not a private file")?;
+    inspect_config(&raw)
+}
+
+fn inspect_config(raw: &str) -> Result<ConfigReport, &'static str> {
+    let config = parse_config(raw).map_err(|_| "helper configuration is invalid")?;
+    let mut files = vec![config.program.as_str()];
+    if let Some(set) = &config.credential_set {
+        set.verified_stdin()
+            .map_err(|_| "a pinned file is missing, too large or changed")?;
+        files.extend(set.pinned_files().iter().map(|file| file.path.as_str()));
+    }
+    for file in files {
+        #[cfg(unix)]
+        let protected = root_owned_file(Path::new(file)).is_ok();
+        #[cfg(windows)]
+        let protected = super::identity::verify_private_path(Path::new(file), false).is_ok();
+        if !protected {
+            return Err("the program or a pinned file is missing or not protected");
+        }
+    }
+    Ok(ConfigReport {
+        configuration_valid: true,
+        helper_config_sha256: config.credential_set.map(|set| set.config_sha256),
+    })
+}
+
 /// Only root can replace this file or any directory above it.
 #[cfg(unix)]
 fn root_owned_file(path: &Path) -> Result<(), ()> {

@@ -86,8 +86,8 @@ pub use login::{
 pub use mcp::{handle_mcp_serve, handle_relay_mcp_serve};
 pub use operations::{
     handle_operation_audit, handle_operation_authorize, handle_operation_cancel,
-    handle_operation_check, handle_operation_execute, handle_operation_identity,
-    handle_operation_reconcile, handle_operation_status,
+    handle_operation_check, handle_operation_execute, handle_operation_helper_check,
+    handle_operation_identity, handle_operation_reconcile, handle_operation_status,
 };
 pub use partitions::{
     handle_partition_assign, handle_partition_create, handle_partition_delete,

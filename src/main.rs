@@ -516,6 +516,11 @@ enum OperationCommands {
     },
     /// Show the current OS account principal (not an agent identity or authorization)
     Identity,
+    /// Check an installed helper configuration and print the digest that the owner catalog pins
+    HelperCheck {
+        /// The helper.toml file on this destination
+        config: std::path::PathBuf,
+    },
     /// Read-only validation; does not contact targets, unlock a vault, or authorize execution
     Check {
         /// Owner-private catalog (default: the vault directory's operations.toml)
@@ -1589,6 +1594,9 @@ async fn dispatch(command: Commands) {
             OperationCommands::Reconcile { attempt } => cli::handle_operation_reconcile(&attempt),
             OperationCommands::Audit { limit } => cli::handle_operation_audit(limit),
             OperationCommands::Identity => cli::handle_operation_identity(),
+            OperationCommands::HelperCheck { config } => {
+                cli::handle_operation_helper_check(&config);
+            }
             OperationCommands::Check { config, operation } => {
                 cli::handle_operation_check(config.as_deref(), operation.as_deref());
             }
