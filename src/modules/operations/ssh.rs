@@ -18,7 +18,9 @@ use tokio::time::{Instant, timeout_at};
 use zeroize::Zeroizing;
 
 use super::catalog::SshTarget;
-use super::credential_set::{self, BindingType};
+#[cfg(test)]
+use super::credential_set;
+use super::credential_set::BindingType;
 
 const MAX_LINE: usize = 1024;
 const MAX_OUTPUT: usize = 2048;
@@ -105,8 +107,10 @@ struct DeliveredCredential<'a> {
 
 /// The helper installation that the owner pinned for one credential set.
 pub(crate) struct PinnedHelper<'a> {
+    pub version: u8,
     pub operation: &'a str,
     pub config_sha256: &'a str,
+    pub command_sha256: Option<&'a str>,
 }
 
 /// One released member of a credential set, in catalog order.
@@ -123,6 +127,7 @@ struct Ready {
     attempt_id: String,
     phase: String,
     config_sha256: Option<String>,
+    command_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -301,7 +306,7 @@ where
                 ));
             }
             serde_json::to_vec(&SetDelivery {
-                version: credential_set::PROTOCOL_VERSION,
+                version: helper.version,
                 attempt_id,
                 phase: "deliver",
                 credentials: released
@@ -318,6 +323,115 @@ where
         },
     )
     .await
+}
+
+async fn authenticated_channel<I>(
+    target: &SshTarget,
+    connect_deadline: Instant,
+    cancel: &mut watch::Receiver<bool>,
+    load_identity: I,
+) -> Result<(client::Handle<PinnedHost>, russh::Channel<client::Msg>), SshResult>
+where
+    I: FnOnce() -> Result<Zeroizing<Vec<u8>>, &'static str>,
+{
+    let address = SocketAddr::new(target.address, target.port);
+    let config = Arc::new(client::Config::default());
+    let host = PinnedHost(target.host_key_sha256.clone());
+    let mut session = match guarded(
+        client::connect(config, address, host),
+        connect_deadline,
+        cancel,
+    )
+    .await
+    {
+        Ok(Ok(session)) => session,
+        Ok(Err(_)) => return Err(SshResult::new(SshOutcome::FailedChild)),
+        Err(stop) => return Err(stopped(stop, false)),
+    };
+    // Only the catalog's dedicated identity is used. No SSH agent or password
+    // fallback. Connecting above already verified the pinned host key.
+    let key = match &target.identity_file {
+        Some(path) => super::identity::read_private_catalog(std::path::Path::new(path))
+            .ok()
+            .map(Zeroizing::new)
+            .and_then(|pem| russh::keys::decode_secret_key(&pem, None).ok()),
+        // Parsed from the wiped buffer, without another plaintext copy here.
+        None => load_identity()
+            .ok()
+            .and_then(|pem| russh::keys::PrivateKey::from_openssh(&*pem).ok())
+            .filter(|key| !key.is_encrypted()),
+    };
+    let Some(key) = key.map(Arc::new) else {
+        return Err(SshResult::new(SshOutcome::FailedChild));
+    };
+    let auth = guarded(
+        session.authenticate_publickey(&target.account, PrivateKeyWithHashAlg::new(key, None)),
+        connect_deadline,
+        cancel,
+    )
+    .await;
+    match auth {
+        Ok(Ok(result)) if result.success() => {}
+        Ok(_) => return Err(SshResult::new(SshOutcome::FailedChild)),
+        Err(stop) => return Err(stopped(stop, false)),
+    }
+    let channel = match guarded(session.channel_open_session(), connect_deadline, cancel).await {
+        Ok(Ok(channel)) => channel,
+        Ok(_) => return Err(SshResult::new(SshOutcome::FailedChild)),
+        Err(stop) => return Err(stopped(stop, false)),
+    };
+    Ok((session, channel))
+}
+
+pub(super) async fn transfer<I>(
+    target: &SshTarget,
+    plan: &super::transfer::Manifest,
+    operation: &str,
+    deadline: Instant,
+    connect_timeout: Duration,
+    mut cancel: watch::Receiver<bool>,
+    load_identity: I,
+) -> SshResult
+where
+    I: FnOnce() -> Result<Zeroizing<Vec<u8>>, &'static str>,
+{
+    if target.helper_path.is_some()
+        || target.identity_file.is_some()
+        || target.identity_credential_id.is_none()
+        || Instant::now() >= deadline
+    {
+        return SshResult::new(SshOutcome::FailedChild);
+    }
+    let connect_deadline = deadline.min(Instant::now() + connect_timeout);
+    let (_session, mut channel) =
+        match authenticated_channel(target, connect_deadline, &mut cancel, load_identity).await {
+            Ok(pair) => pair,
+            Err(result) => return result,
+        };
+    let open = async {
+        channel.request_subsystem(true, "sftp").await.ok()?;
+        loop {
+            match channel.wait().await? {
+                ChannelMsg::Success => break,
+                ChannelMsg::WindowAdjusted { .. } => continue,
+                _ => return None,
+            }
+        }
+        russh_sftp::client::SftpSession::new(channel.into_stream())
+            .await
+            .ok()
+    };
+    let sftp = match guarded(open, connect_deadline, &mut cancel).await {
+        Ok(Some(sftp)) => sftp,
+        Ok(None) => return SshResult::new(SshOutcome::FailedChild),
+        Err(stop) => return stopped(stop, false),
+    };
+    let base = crate::core::Vault::vault_dir()
+        .join("ssh-files")
+        .join(operation);
+    let result = plan.run(&sftp, &base, deadline, &mut cancel).await;
+    let _ = sftp.close().await;
+    SshResult::new(result)
 }
 
 /// Runs the pinned transport. `load_delivery` returns the complete delivery
@@ -337,7 +451,10 @@ where
     I: FnOnce() -> Result<Zeroizing<Vec<u8>>, &'static str>,
     F: FnOnce() -> Option<Zeroizing<Vec<u8>>>,
 {
-    let version = helper.map_or(1, |_| credential_set::PROTOCOL_VERSION);
+    let Some(helper_path) = &target.helper_path else {
+        return SshResult::new(SshOutcome::FailedChild);
+    };
+    let version = helper.map_or(1, |helper| helper.version);
     if uuid::Uuid::parse_str(attempt_id).is_err()
         || target.host_key_algorithm != "ssh-ed25519"
         || !target.host_key_sha256.starts_with("SHA256:")
@@ -350,62 +467,15 @@ where
     // A caller cannot accidentally extend execution past the contract's maximum.
     let deadline = deadline.min(Instant::now() + Duration::from_secs(60));
     let connect_deadline = deadline.min(Instant::now() + connect_timeout);
-    let address = SocketAddr::new(target.address, target.port);
-    let config = Arc::new(client::Config::default());
-    let host = PinnedHost(target.host_key_sha256.clone());
-    let mut session = match guarded(
-        client::connect(config, address, host),
-        connect_deadline,
-        &mut cancel,
-    )
-    .await
-    {
-        Ok(Ok(session)) => session,
-        Ok(Err(_)) => return SshResult::new(SshOutcome::FailedChild),
-        Err(stop) => return stopped(stop, false),
-    };
-    // Only the catalog's dedicated identity is used. No SSH agent or password
-    // fallback. Connecting above already verified the pinned host key.
-    let key = match &target.identity_file {
-        Some(path) => super::identity::read_private_catalog(std::path::Path::new(path))
-            .ok()
-            .map(Zeroizing::new)
-            .and_then(|pem| russh::keys::decode_secret_key(&pem, None).ok()),
-        // Parsed from the wiped buffer, without another plaintext copy here.
-        None => load_identity()
-            .ok()
-            .and_then(|pem| russh::keys::PrivateKey::from_openssh(&*pem).ok())
-            .filter(|key| !key.is_encrypted()),
-    };
-    let Some(key) = key.map(Arc::new) else {
-        return SshResult::new(SshOutcome::FailedChild);
-    };
-    let auth = guarded(
-        session.authenticate_publickey(&target.account, PrivateKeyWithHashAlg::new(key, None)),
-        connect_deadline,
-        &mut cancel,
-    )
-    .await;
-    match auth {
-        Ok(Ok(result)) if result.success() => {}
-        Ok(_) => return SshResult::new(SshOutcome::FailedChild),
-        Err(stop) => return stopped(stop, false),
-    }
-    let mut channel = match guarded(
-        session.channel_open_session(),
-        connect_deadline,
-        &mut cancel,
-    )
-    .await
-    {
-        Ok(Ok(channel)) => channel,
-        Ok(_) => return SshResult::new(SshOutcome::FailedChild),
-        Err(stop) => return stopped(stop, false),
-    };
+    let (_session, mut channel) =
+        match authenticated_channel(target, connect_deadline, &mut cancel, load_identity).await {
+            Ok(pair) => pair,
+            Err(result) => return result,
+        };
     // SSH exec sends exactly one catalog path. POSIX SSH servers usually pass
     // this to a shell; its restricted ASCII path grammar makes it one token.
     match guarded(
-        channel.exec(true, target.helper_path.as_bytes()),
+        channel.exec(true, helper_path.as_bytes()),
         connect_deadline,
         &mut cancel,
     )
@@ -477,6 +547,8 @@ where
         ready.version == version
             && ready.attempt_id == attempt_id
             && ready.phase == "ready"
+            && ready.command_sha256.as_deref() == helper.and_then(|h| h.command_sha256)
+            && ready.command_sha256.is_some() == (version == super::credential_set::TOKEN_PROTOCOL)
             && ready.config_sha256.as_deref() == helper.map(|helper| helper.config_sha256)
     }) {
         return SshResult::new(SshOutcome::FailedChild);
@@ -748,7 +820,7 @@ pub(crate) mod tests {
             account: "restricted".into(),
             host_key_algorithm: "ssh-ed25519".into(),
             host_key_sha256: fingerprint,
-            helper_path: "/usr/local/libexec/wispkey-helper".into(),
+            helper_path: Some("/usr/local/libexec/wispkey-helper".into()),
             identity_file: Some(identity.to_string_lossy().into_owned()),
             identity_credential_id: None,
         };
@@ -769,6 +841,10 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     impl HelperFixture {
+        pub(crate) fn program(&self) -> std::path::PathBuf {
+            self.directory.path().join("fixed-child")
+        }
+
         pub(crate) fn dispatched(&self) -> bool {
             self.directory.path().join("observed").try_exists().unwrap()
         }
@@ -791,6 +867,7 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     struct HelperServer {
+        sftp_channel: Option<Channel<server::Msg>>,
         raw_config: String,
         store: std::path::PathBuf,
         client_key: russh::keys::PublicKey,
@@ -815,6 +892,10 @@ pub(crate) mod tests {
             session: &mut server::Session,
         ) -> Result<(), Self::Error> {
             reply.accept().await;
+            if self.raw_config.is_empty() {
+                self.sftp_channel = Some(channel);
+                return Ok(());
+            }
             let (id, handle) = (channel.id(), session.handle());
             let config = super::super::helper::parse_config(&self.raw_config).unwrap();
             let store = self.store.clone();
@@ -823,6 +904,43 @@ pub(crate) mod tests {
                 let status = super::super::helper::run_with(&config, &store, input, output).await;
                 let _ = handle.exit_status_request(id, status as u32).await;
                 let _ = handle.close(id).await;
+            });
+            Ok(())
+        }
+
+        async fn subsystem_request(
+            &mut self,
+            id: ChannelId,
+            name: &str,
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            let Some(channel) = self
+                .sftp_channel
+                .take()
+                .filter(|c| c.id() == id && name == "sftp")
+            else {
+                return session.channel_failure(id);
+            };
+            let mut child =
+                tokio::process::Command::new(std::env::var_os("WISPKEY_TEST_SFTP_SERVER").unwrap())
+                    .env_clear()
+                    .current_dir(&self.store)
+                    .kill_on_drop(true)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+            session.channel_success(id)?;
+            tokio::spawn(async move {
+                let (mut read, mut write) = tokio::io::split(channel.into_stream());
+                let mut stdin = child.stdin.take().unwrap();
+                let mut stdout = child.stdout.take().unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy(&mut read,&mut stdin) => {},
+                    _ = tokio::io::copy(&mut stdout,&mut write) => {},
+                }
+                let _ = child.kill().await;
             });
             Ok(())
         }
@@ -838,7 +956,32 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    pub(crate) async fn sftp_fixture(root: std::path::PathBuf) -> HelperFixture {
+        let (target, server_task, identity, client_key_openssh) =
+            serve_fixture(move |client_key| HelperServer {
+                raw_config: String::new(),
+                store: root.clone(),
+                client_key,
+                sftp_channel: None,
+            })
+            .await;
+        HelperFixture {
+            target,
+            server_task,
+            _identity: identity,
+            client_key_openssh,
+            directory: tempfile::tempdir().unwrap(),
+            config_sha256: String::new(),
+        }
+    }
+
+    #[cfg(unix)]
     pub(crate) async fn spawn_helper_fixture(binding_count: usize) -> HelperFixture {
+        spawn_versioned_helper(binding_count, credential_set::LOGIN_PROTOCOL).await
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn spawn_versioned_helper(binding_count: usize, version: u8) -> HelperFixture {
         use std::os::unix::fs::PermissionsExt;
         const REQUEST: &str = "{\"repository\":\"fixture/image\",\"revision\":\"abc1234\"}\n";
         // Compare synthetic inputs in the child. Persist only the dispatch marker.
@@ -860,7 +1003,15 @@ if test "$1" -ge 3; then test "$SOURCE_TOKEN" = "synthetic-token-two"; else test
         let store = directory.path().join("attempts.db");
         rusqlite::Connection::open(&store).unwrap();
         let bindings = [
-            ("build-login", "basic_auth", "BUILD_AUTH"),
+            (
+                "build-login",
+                if version == 3 {
+                    "bearer_token"
+                } else {
+                    "basic_auth"
+                },
+                "BUILD_AUTH",
+            ),
             ("read-token", "bearer_token", "READ_TOKEN"),
             ("source-token", "bearer_token", "SOURCE_TOKEN"),
         ];
@@ -869,7 +1020,7 @@ if test "$1" -ge 3; then test "$SOURCE_TOKEN" = "synthetic-token-two"; else test
             .map(|(name, kind, env)| serde_json::json!({"name":name, "type":kind, "env":env}))
             .collect();
         let raw_config = toml::to_string(&serde_json::json!({
-            "version": 2, "program": program, "args": [binding_count.to_string()],
+            "version": version, "program": program, "args": [binding_count.to_string()],
             "credential_set": {
                 "operation": "fixture-dispatch",
                 "stdin_file": request,
@@ -884,6 +1035,7 @@ if test "$1" -ge 3; then test "$SOURCE_TOKEN" = "synthetic-token-two"; else test
         let config_sha256 = credential_set::sha256_hex(raw_config.as_bytes());
         let (target, server_task, identity, client_key_openssh) =
             serve_fixture(move |client_key| HelperServer {
+                sftp_channel: None,
                 raw_config: raw_config.clone(),
                 store: store.clone(),
                 client_key,
@@ -899,6 +1051,64 @@ if test "$1" -ge 3; then test "$SOURCE_TOKEN" = "synthetic-token-two"; else test
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn token_helper_pins_version_before_releasing_independent_inputs() {
+        let fixture = spawn_versioned_helper(3, credential_set::TOKEN_PROTOCOL).await;
+        let target = SshTarget {
+            identity_file: None,
+            identity_credential_id: Some("00000000-0000-4000-8000-000000000009".into()),
+            ..fixture.target.clone()
+        };
+        let program = fixture.program();
+        let digest = credential_set::command_digest(program.to_str().unwrap(), &["3".into()]);
+        for (version, command_sha256, matched) in [
+            (credential_set::LOGIN_PROTOCOL, None, false),
+            (credential_set::TOKEN_PROTOCOL, Some("wrong"), false),
+            (credential_set::TOKEN_PROTOCOL, Some(digest.as_str()), true),
+        ] {
+            let loaded = AtomicBool::new(false);
+            let (_cancel, rx) = watch::channel(false);
+            let result = execute_credential_set(
+                &target,
+                &PinnedHelper {
+                    version,
+                    operation: "fixture-dispatch",
+                    config_sha256: &fixture.config_sha256,
+                    command_sha256,
+                },
+                &uuid::Uuid::new_v4().to_string(),
+                Instant::now() + Duration::from_secs(10),
+                Duration::from_secs(5),
+                rx,
+                || {
+                    Ok(Zeroizing::new(
+                        fixture.client_key_openssh.as_bytes().to_vec(),
+                    ))
+                },
+                || {
+                    loaded.store(true, Ordering::SeqCst);
+                    Ok([
+                        ("build-login", "synthetic-owner:synthetic-password"),
+                        ("read-token", "synthetic-token-one"),
+                        ("source-token", "synthetic-token-two"),
+                    ]
+                    .into_iter()
+                    .map(|(name, value)| ReleasedCredential {
+                        name,
+                        binding_type: BindingType::BearerToken,
+                        value: Zeroizing::new(value.as_bytes().to_vec()),
+                    })
+                    .collect())
+                },
+            )
+            .await;
+            assert_eq!(loaded.load(Ordering::SeqCst), matched);
+            assert_eq!(result.outcome == SshOutcome::Succeeded, matched);
+            assert_eq!(fixture.dispatched(), matched);
+        }
+    }
+
     /// An older helper answers with version 1 and no configuration digest.
     #[tokio::test]
     async fn older_helper_never_receives_a_credential_set() {
@@ -908,8 +1118,10 @@ if test "$1" -ge 3; then test "$SOURCE_TOKEN" = "synthetic-token-two"; else test
         let result = execute_credential_set(
             &fixture.target,
             &PinnedHelper {
+                version: credential_set::LOGIN_PROTOCOL,
                 operation: "fixture-dispatch",
                 config_sha256: &"0".repeat(64),
+                command_sha256: None,
             },
             "5af05c13-1c0a-4394-a7a3-7f457ff74a40",
             Instant::now() + Duration::from_secs(10),
@@ -1063,7 +1275,7 @@ if test "$1" -ge 3; then test "$SOURCE_TOKEN" = "synthetic-token-two"; else test
                 .public_key()
                 .fingerprint(HashAlg::Sha256)
                 .to_string(),
-            helper_path: "/usr/local/libexec/wispkey-helper".into(),
+            helper_path: Some("/usr/local/libexec/wispkey-helper".into()),
             identity_file: Some("/not/read/when/host/rejected".into()),
             identity_credential_id: None,
         };
@@ -1149,7 +1361,7 @@ if test "$1" -ge 3; then test "$SOURCE_TOKEN" = "synthetic-token-two"; else test
             account: "restricted".into(),
             host_key_algorithm: "ssh-ed25519".into(),
             host_key_sha256: fingerprint,
-            helper_path: "/usr/local/libexec/wispkey-helper".into(),
+            helper_path: Some("/usr/local/libexec/wispkey-helper".into()),
             identity_file: Some(identity.to_string_lossy().into_owned()),
             identity_credential_id: None,
         };
@@ -1276,7 +1488,7 @@ if test "$1" -ge 3; then test "$SOURCE_TOKEN" = "synthetic-token-two"; else test
             account: "restricted".into(),
             host_key_algorithm: "ssh-ed25519".into(),
             host_key_sha256: fingerprint,
-            helper_path: "/usr/local/libexec/wispkey-helper".into(),
+            helper_path: Some("/usr/local/libexec/wispkey-helper".into()),
             identity_file: Some(identity.to_string_lossy().into_owned()),
             identity_credential_id: None,
         };

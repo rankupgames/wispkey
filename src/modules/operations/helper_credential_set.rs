@@ -66,7 +66,7 @@ struct DeliveredCredential {
 impl CredentialSet {
     /// The program, the standard input file and each argument that names an
     /// absolute file must be pinned.
-    pub(super) fn valid(&self, program: &str, args: &[String]) -> bool {
+    pub(super) fn valid(&self, version: u8, program: &str, args: &[String]) -> bool {
         let mut pinned = HashSet::new();
         let mut variables = HashSet::new();
         valid_operation_id(&self.operation)
@@ -85,6 +85,7 @@ impl CredentialSet {
                 .iter()
                 .all(|arg| !std::path::Path::new(arg).is_absolute() || pinned.contains(&**arg))
             && valid_bindings(
+                version,
                 self.binding
                     .iter()
                     .map(|binding| (binding.name.as_str(), binding.binding_type)),
@@ -191,3 +192,54 @@ fn valid_variable(name: &str) -> bool {
 #[cfg(all(test, unix))]
 #[path = "helper_credential_set_tests.rs"]
 mod tests;
+
+#[test]
+fn token_protocol_keeps_independent_variables_and_stdin() {
+    use serde_json::json;
+    let program = if cfg!(windows) {
+        "C:/fixture/child.exe"
+    } else {
+        "/fixture/child"
+    };
+    let mut set: CredentialSet = serde_json::from_value(json!({
+        "operation":"fixture",
+        "pinned_file":[{"path":program,"sha256":"a".repeat(64)}],
+        "binding":[
+            {"name":"build","type":"bearer_token","env":"BUILD_TOKEN"},
+            {"name":"read","type":"bearer_token","env":"READ_TOKEN"},
+            {"name":"source","type":"bearer_token","env":"SOURCE_TOKEN"}
+        ]
+    }))
+    .unwrap();
+    assert!(set.valid(3, program, &[]));
+    let mut message = json!({"version":3,"phase":"deliver","attempt_id":"fixture-attempt",
+    "credentials":(["build","read","source"]).map(|name|json!({
+        "name":name,"type":"bearer_token","credential_b64":STANDARD.encode(name)
+    }))});
+    let stdin = Zeroizing::new(b"synthetic workload".to_vec());
+    let decode = |message: &serde_json::Value| {
+        set.child_input(
+            3,
+            "fixture-attempt",
+            message.to_string().as_bytes(),
+            stdin.clone(),
+        )
+    };
+    let input = decode(&message).unwrap();
+    assert!(input.stdin == stdin);
+    assert_eq!(input.environment.len(), 3);
+    for ((name, value), (expected, synthetic)) in input.environment.iter().zip([
+        ("BUILD_TOKEN", "build"),
+        ("READ_TOKEN", "read"),
+        ("SOURCE_TOKEN", "source"),
+    ]) {
+        assert_eq!(*name, expected);
+        assert!(value.as_str() == synthetic);
+    }
+    message["credentials"][1]["name"] = "source".into();
+    assert!(decode(&message).is_err());
+    message["credentials"].as_array_mut().unwrap().pop();
+    assert!(decode(&message).is_err());
+    set.binding[1].env = "BUILD_TOKEN".into();
+    assert!(!set.valid(3, program, &[]));
+}

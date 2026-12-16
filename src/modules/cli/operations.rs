@@ -23,7 +23,71 @@ pub fn handle_operation_identity() {
 
 pub fn handle_operation_check(config: Option<&Path>, operation: Option<&str>) {
     let default_path = Vault::vault_dir().join("operations.toml");
-    match operations::check(config.unwrap_or(&default_path), operation) {
+    print_check(operations::check(
+        config.unwrap_or(&default_path),
+        operation,
+    ));
+}
+
+pub async fn handle_ssh_request(
+    operation: String,
+    project: String,
+    credential: String,
+    action: super::SshAction,
+) {
+    let input = crate::proxy::RelayOperationInput {
+        action,
+        operation,
+        project,
+        credential,
+    };
+    let result = crate::proxy::request_relay_operation(&input)
+        .await
+        .unwrap_or_else(|code| serde_json::json!({"error": code}));
+    let released = result["outcome"] == "released";
+    if json_output() {
+        print_json(result);
+    } else {
+        if let Some(id) = result["request_id"].as_str() {
+            println!("Request {id}");
+        }
+        let status = result["outcome"]
+            .as_str()
+            .or_else(|| result["error"].as_str())
+            .unwrap_or("relay_proxy_response_invalid");
+        println!("{status}");
+        if matches!(
+            status,
+            "outcome_unknown"
+                | "relay_proxy_unconfirmed"
+                | "relay_unconfirmed"
+                | "relay_proxy_response_invalid"
+        ) {
+            eprintln!("Check the request with the owner or destination before retrying.");
+        }
+    }
+    if !released {
+        std::process::exit(1);
+    }
+}
+
+pub fn handle_ssh_check(
+    config: Option<&Path>,
+    profile: &str,
+    request: Option<&operations::SshRequest>,
+    grant: Option<&str>,
+) {
+    let default_path = operations::runtime::catalog_path();
+    print_check(operations::check_ssh(
+        config.unwrap_or(&default_path),
+        profile,
+        request,
+        grant,
+    ));
+}
+
+fn print_check(result: Result<operations::CheckReport, &'static str>) {
+    match result {
         Ok(report) => {
             if json_output() {
                 print_json(serde_json::to_value(report).expect("fixed preflight schema"));
@@ -33,6 +97,9 @@ pub fn handle_operation_check(config: Option<&Path>, operation: Option<&str>) {
                     report.checked_operations
                 );
                 println!("Catalog revision: {}", report.catalog_revision);
+                if !report.execution_available {
+                    println!("This configuration supports preflight only.");
+                }
                 println!(
                     "Preflight only: credentials and live targets are unverified; execution requires separate owner approval and requester authentication."
                 );

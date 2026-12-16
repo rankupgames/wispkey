@@ -80,6 +80,8 @@ struct Ready<'a> {
     phase: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     config_sha256: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command_sha256: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -108,10 +110,7 @@ pub(super) fn parse_config(raw: &str) -> Result<Config, ()> {
 fn config_valid(config: &Config) -> bool {
     let set_valid = match &config.credential_set {
         None => config.version == 1,
-        Some(set) => {
-            config.version == super::credential_set::PROTOCOL_VERSION
-                && set.valid(&config.program, &config.args)
-        }
+        Some(set) => set.valid(config.version, &config.program, &config.args),
     };
     if !set_valid || config.args.len() > 16 || !absolute_program(&config.program) {
         return false;
@@ -459,6 +458,8 @@ pub(super) async fn run_with<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             attempt_id: &hello.attempt_id,
             phase: "ready",
             config_sha256: set.map(|set| set.config_sha256.as_str()),
+            command_sha256: (config.version == super::credential_set::TOKEN_PROTOCOL)
+                .then(|| super::credential_set::command_digest(&config.program, &config.args)),
         },
         deadline,
     )

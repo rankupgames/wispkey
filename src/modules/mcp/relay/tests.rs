@@ -138,3 +138,28 @@ async fn local_tool_names_are_unavailable() {
         assert_eq!(body(&result)["error"], "tool_unavailable_in_relay_mode");
     }
 }
+
+#[test]
+fn named_operations_preserve_legacy_requests_and_explicit_transfer_consent() {
+    let mut input = json!({"project":"default","credential":"identity","operation":"fixture"});
+    let legacy = parse_operation_arguments(&input).unwrap();
+    assert_eq!(serde_json::to_value(legacy).unwrap(), input);
+    for (action, wire) in [
+        ("upload", "operation.sftp-upload"),
+        ("download", "operation.sftp-download"),
+        ("upload-overwrite", "operation.sftp-upload-replace"),
+        ("download-overwrite", "operation.sftp-download-replace"),
+    ] {
+        input["action"] = json!(action);
+        let parsed = parse_operation_arguments(&input).unwrap();
+        assert_eq!(parsed.action.wire(), wire);
+        assert_eq!(serde_json::to_value(parsed).unwrap(), input);
+    }
+    for invalid in [json!("put"), json!(null), json!(true)] {
+        input["action"] = invalid;
+        assert!(parse_operation_arguments(&input).is_err());
+    }
+    input["action"] = json!("upload");
+    input["path"] = json!("/other/file");
+    assert!(parse_operation_arguments(&input).is_err());
+}

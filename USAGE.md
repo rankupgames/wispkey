@@ -117,9 +117,57 @@ The owner saves the entire batch as API keys for process injection with HTTP sub
 
 For a named SSH helper operation, run `wispkey serve --relay` on the requester. The relay MCP tool `wispkey_relay_operation_request` uses that loopback proxy and returns only the request ID and outcome. The owner adds an `ssh-helper` entry to the private version 2 operation catalog with `requester_principal = "relay:<requester signing public key>"`. The catalog binds the operation ID, project ID, API-key ID and pinned SSH helper. Approve each request once in the owner tray. If the credential is `critical`, the tray also asks for the approval passphrase. Only the fixed destination process receives the credential on stdin.
 
-The `[operation.ssh]` table names one SSH identity: `identity_file` for a dedicated key on disk, or `identity_credential_id` for a key in the vault. Both `ssh-helper` and `ssh-credential-set` accept either one. Use an Ed25519 key. RSA keys are not supported and fail at sign-in. Store the vault key as an unencrypted OpenSSH private key with `--type api_key --value-file` in the operation's project. WispKey loads a vault key only after the host key matches its pin. It uses the key to authenticate and never sends, writes or prints it. The key keeps its ring. For a `critical` key, the tray asks for the approval passphrase on each request, and `wispkey operation authorize` asks for the vault master password. A changed key needs a new approval. The identity cannot also be a delivered credential.
+On the paired requester, run `wispkey ssh exec <operation-id> --project <project> --credential <credential-name>` for the same named operation as the MCP tool. The owner catalog and destination helper fix the program, arguments and credential bindings. The CLI never starts a local shell. Only `released` returns exit code zero. If Cloud loses the creation reply, the requester sends the identical sealed SSH request once more with the same request ID and deadline. A failed status read gets one more read. If the outcome remains uncertain, check with the owner or destination before retrying.
 
-Use an `ssh-credential-set` entry when one fixed process needs one basic login and up to two bearer tokens. Only a paired relay requester can use this kind. The first binding must be the operation's `credential_id`, and the requester names that credential. One tray approval covers the complete set and names each credential. WispKey checks every credential again at release and sends the entire set or none. If any credential is `critical`, the tray asks for the approval passphrase on each request. Credentials must have no auth registry entry. As with `ssh-helper`, credential host limits do not apply to the SSH destination.
+Run `wispkey ssh check <operation-id>` to check a vault-backed SSH profile in the owner's private `operations.toml`. Use `--config <path>` to check another private catalog. In that catalog, the profile must be a version 2 `ssh-helper`, `ssh-credential-set` or `sftp` entry with `identity_credential_id`. This checks file permissions and catalog metadata only. It does not read the key, authenticate the requester, contact the host or grant access. Use `wispkey operation check` for file-backed identities.
+
+For an instance-bound SSH helper, run `wispkey ssh check <operation-id> --grant <grant-id>` on the owner. This reads grant metadata without consuming the grant or opening a session. It rejects expired, used, canceled and mismatched grants. A successful check does not authorize execution. Paired relay operations check their own signed approval at use.
+
+For a version 3 token helper, keep the version 2 operation catalog and add a private `ssh-profiles.toml` in the owner vault directory. Match the operation ID, project, requester, SSH target and helper digest. The operation must expire no later than its profile and cannot allow a longer grant. Specify exactly one `exec` rule matching the fixed helper program and arguments. The owner checks the profile at discovery, approval and delivery. A changed profile file requires fresh approval. The helper confirms the command digest before token release.
+
+Run `wispkey ssh check <id> --config <path-to-ssh-profiles.toml>` to validate the profile file alone. Run `wispkey ssh check <id>` to check the operation against the owner profile.
+
+To compare a proposed request with the profile, append `exec <absolute-program> [args...]`, `upload <remote-path> [--overwrite]` or `download <remote-path> [--overwrite]` after the configuration path. A match checks the exact argument list or the remote path components. It cannot detect remote symlinks. Keep roots for the same direction disjoint. Request checks do not contact the destination or authorize dispatch.
+
+Set `version = 3` and add one or more `[[profile]]` entries. Each uses the version 2 operation fields `id`, `project_id`, `requester_principal`, `expires_at` and `max_grant_seconds`. For an exec rule, set `helper_config_sha256` to the lowercase SHA-256 digest of the reviewed helper configuration. Under `[profile.ssh]`, use the SSH fields below with a vault identity. Add at least one permission per profile. Use only nonsecret arguments.
+
+```toml
+[[profile.allow]]
+kind = "exec"
+program = "/usr/bin/true"
+args = []
+
+[[profile.allow]]
+kind = "upload"
+root = "C:/Work/input"
+overwrite = false
+
+[[profile.allow]]
+kind = "download"
+root = "/work/output"
+```
+
+For a named transfer, use a separate version 2 operation with `kind = "sftp"` and a matching version 3 profile. Use a relay requester and set `credential_id` to the SSH identity ID. Match the pinned SSH settings in both files. Omit `helper_path`, `helper_config_sha256` and exec rules. Enable the SFTP subsystem on the destination. Add a transfer table to the operation. This example pins the three bytes `abc` with no newline.
+
+```toml
+[operation.transfer]
+direction = "upload"
+remote_root = "C:/Work/input"
+overwrite = false
+files = [{ path = "sample.txt", size = 3, sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }]
+```
+
+Use the upload rule above for this example. For downloads, use a download rule and set the manifest direction and root accordingly. Prepare the remote root and the owner’s private `ssh-files/<operation-id>/` in the vault directory. List each file relative to those roots. WispKey creates missing destination subdirectories for listed files. Empty directories are excluded. Keep both trees private and free of concurrent writers. Links are rejected, but path checks cannot prevent another writer from swapping a parent directory. Use only nonsecret files. A manifest accepts 1–256 files up to 64 MiB each. Both directions verify length and SHA-256 before publication.
+
+WispKey stages the entire manifest, then publishes new files before replacing an existing file. A batch can replace at most one existing file. Split additional replacements into separate operations. On failure or cancellation WispKey attempts to remove staged files, new files and new empty directories. A lost connection can prevent cleanup or leave a rename unconfirmed. If the result is uncertain, inspect both directories before retrying.
+
+On the paired requester, use `wispkey ssh upload <operation-id> --project <project> --credential <identity-name>` or replace `upload` with `download`. To replace files, set `overwrite = true` in both the profile rule and manifest and pass `--overwrite`. Remote replacement requires the POSIX rename extension. The MCP operation tool accepts `action` values `upload`, `download`, `upload-overwrite` and `download-overwrite`. The default is `exec`. Each signed request must match the manifest and needs one owner approval. The requester receives only an outcome and request ID.
+
+The `[operation.ssh]` table names one SSH identity: `identity_file` for a dedicated key on disk, or `identity_credential_id` for a key in the vault. Version 1 and 2 helpers accept either identity. Version 3 requires a vault identity. Use an Ed25519 key. RSA keys are not supported and fail at sign-in. Store the vault key as an unencrypted OpenSSH private key with `--type api_key --value-file` in the operation's project. WispKey loads a vault key only after the host key matches its pin. It uses the key to authenticate and never sends, writes or prints it. The key keeps its ring. For a `critical` key, the tray asks for the approval passphrase on each request, and `wispkey operation authorize` asks for the vault master password. A changed key needs a new approval. The identity cannot also be a delivered credential.
+
+Use an `ssh-credential-set` entry for a fixed program with independent credential inputs. By default the helper expects one basic login and up to two bearer tokens. For one to three bearer tokens without a login, keep the owner catalog at version 2, set `helper_version = 3` under `[operation.credential_set]`, set `version = 3` in the destination helper configuration and use `identity_credential_id`. Give each token a distinct binding name, credential ID and environment variable. Pin the updated helper configuration digest. A version mismatch stops delivery before the helper receives any token.
+
+Only a paired relay requester can use this kind. The first binding must be the operation's `credential_id`, and the requester names that credential. One tray approval covers the complete set and names each credential. WispKey checks every credential again at release and sends the entire set or none. If any credential is `critical`, the tray asks for the approval passphrase on each request. Credentials must have no auth registry entry. As with `ssh-helper`, credential host limits do not apply to the SSH destination.
 
 ```toml
 [operation.credential_set]

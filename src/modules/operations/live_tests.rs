@@ -37,7 +37,7 @@ async fn disposable_openssh_pin_delivery_and_replay() {
         account: "wispkey-ssh".into(),
         host_key_algorithm: "ssh-ed25519".into(),
         host_key_sha256: value["ssh_fingerprint"].as_str().unwrap().into(),
-        helper_path: "/usr/local/libexec/wispkey-operation-helper".into(),
+        helper_path: Some("/usr/local/libexec/wispkey-operation-helper".into()),
         identity_file: Some(value["ssh_identity"].as_str().unwrap().into()),
         identity_credential_id: None,
     };

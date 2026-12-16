@@ -49,6 +49,43 @@ pub use execute::{PreparedRelayHttp, RelayDeliveryLedger, RelayDestination, Rela
 pub(crate) use execute::{
     RelayCredentialBinding, RelaySshIdentity, RelaySshTarget, parse_relay_http_target,
 };
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SshAction {
+    #[default]
+    Exec,
+    Upload,
+    Download,
+    UploadOverwrite,
+    DownloadOverwrite,
+}
+
+impl SshAction {
+    pub(crate) fn is_exec(&self) -> bool {
+        matches!(self, Self::Exec)
+    }
+    pub(crate) fn wire(self) -> &'static str {
+        match self {
+            Self::Exec => SSH_OPERATION_ACTION,
+            Self::Upload => "operation.sftp-upload",
+            Self::Download => "operation.sftp-download",
+            Self::UploadOverwrite => "operation.sftp-upload-replace",
+            Self::DownloadOverwrite => "operation.sftp-download-replace",
+        }
+    }
+    pub(crate) fn recognizes(action: &str) -> bool {
+        [
+            Self::Exec,
+            Self::Upload,
+            Self::Download,
+            Self::UploadOverwrite,
+            Self::DownloadOverwrite,
+        ]
+        .iter()
+        .any(|a| a.wire() == action)
+    }
+}
+
 pub(crate) const SSH_OPERATION_ACTION: &str = "operation.ssh-helper";
 pub use pairing::{OpenedRelayPairIntent, RelayPairOutcome, RequesterPairIntent};
 pub use transfer::{OpenedRelayTransferIntent, RelayTransferOffer, RequesterTransferIntent};

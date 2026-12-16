@@ -31,7 +31,7 @@ use super::management::json_response;
 use super::transport::ListenerMetadata;
 use super::{StartProxyOutcome, management_request_authorized};
 use crate::cloud::{self, RequesterError};
-use crate::core::relay::{RelayRequest, SSH_OPERATION_ACTION};
+use crate::core::relay::{RelayRequest, SshAction};
 
 pub const RELAY_MODE: &str = "relay";
 pub const RELAY_HTTP_PATH: &str = "/api/relay/http";
@@ -72,9 +72,19 @@ pub(crate) struct RelayOperationInput {
     pub project: String,
     pub credential: String,
     pub operation: String,
+    #[serde(default, skip_serializing_if = "SshAction::is_exec")]
+    pub action: SshAction,
 }
 
 pub(crate) async fn request_operation(input: &RelayOperationInput) -> Result<Value, &'static str> {
+    if !crate::core::relay::valid_operation_id(&input.operation) {
+        return Err("operation_invalid");
+    }
+    if !crate::core::relay::valid_text(&input.project, 128)
+        || !crate::core::relay::valid_text(&input.credential, 128)
+    {
+        return Err("argument_invalid");
+    }
     let metadata = lifecycle::read_private_metadata().ok_or("relay_proxy_unavailable")?;
     if metadata.mode != RELAY_MODE || metadata.port == 0 || metadata.management_token.is_empty() {
         return Err("relay_proxy_required");
@@ -121,6 +131,12 @@ fn operation_response(status: StatusCode, body: &[u8]) -> Result<Value, &'static
             .filter(|parsed| !parsed.is_nil() && parsed.to_string() == id)
     });
     if status.is_success() {
+        if status != StatusCode::OK
+            || body.get("error").is_some()
+            || body.get("http_status").is_some()
+        {
+            return Err("relay_proxy_response_invalid");
+        }
         let id = request_id.ok_or("relay_proxy_response_invalid")?;
         let outcome = body["outcome"]
             .as_str()
@@ -317,7 +333,7 @@ fn parse_operation_input(body: &[u8]) -> Result<RelayRequest, &'static str> {
     let request = RelayRequest {
         project: input.project,
         credential: input.credential,
-        action: SSH_OPERATION_ACTION.into(),
+        action: input.action.wire().into(),
         target: input.operation,
     };
     request
@@ -345,8 +361,7 @@ fn parse_relay_input(body: &[u8]) -> Result<RelayRequest, &'static str> {
     Ok(request)
 }
 
-/// Creates the request once and waits for its terminal state. An unconfirmed
-/// create is reported, never replayed or reconciled.
+/// The requester flow owns idempotent SSH reconciliation. Never start a second request.
 async fn send_once(request: &RelayRequest) -> Response<Full<Bytes>> {
     let flow = match cloud::RequesterFlow::load() {
         Ok(flow) => flow,
@@ -425,4 +440,44 @@ fn relay_error(
         _ => {}
     }
     json_response(status, &body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_outcomes_expose_only_a_valid_request_id_and_terminal_state() {
+        let id = "5af05c13-1c0a-4394-a7a3-7f457ff74a40";
+        for outcome in [
+            "released",
+            "denied",
+            "expired",
+            "failed",
+            "cancelled",
+            "outcome_unknown",
+        ] {
+            let body = json!({"request_id":id, "outcome":outcome, "output":"private canary"});
+            assert_eq!(
+                operation_response(StatusCode::OK, body.to_string().as_bytes()).unwrap(),
+                json!({"request_id":id, "outcome":outcome})
+            );
+        }
+        for body in [
+            json!({"outcome":"released"}),
+            json!({"request_id":id, "outcome":"unexpected"}),
+            json!({"request_id":id, "outcome":"released", "error":"relay_unconfirmed"}),
+            json!({"request_id":id, "outcome":"released", "http_status":200}),
+        ] {
+            assert_eq!(
+                operation_response(StatusCode::OK, body.to_string().as_bytes()),
+                Err("relay_proxy_response_invalid")
+            );
+        }
+        let failed = json!({"request_id":id, "outcome":"released", "error":"private canary"});
+        assert_eq!(
+            operation_response(StatusCode::BAD_GATEWAY, failed.to_string().as_bytes()).unwrap(),
+            json!({"request_id":id, "error":"relay_proxy_operation_unavailable"})
+        );
+    }
 }

@@ -166,7 +166,7 @@ pub(crate) fn parse_relay_http_target(target: &str) -> Result<url::Url> {
 
 impl RelayRequest {
     pub(crate) fn is_ssh_operation(&self) -> bool {
-        self.action == super::SSH_OPERATION_ACTION
+        super::SshAction::recognizes(&self.action)
     }
 
     pub(crate) fn validate_delivery_input(&self) -> Result<()> {
@@ -240,6 +240,9 @@ fn header_value(credential_type: &CredentialType, secret: &str) -> Zeroizing<Str
 /// Delivery constraints from an owner-approved catalog entry.
 pub(crate) trait RelaySshTarget {
     fn address(&self) -> std::net::IpAddr;
+    fn identity_only(&self) -> bool {
+        false
+    }
     fn max_grant_seconds(&self) -> u32;
     fn credential_id(&self) -> &str;
     fn identity(&self) -> Option<RelaySshIdentity<'_>>;
@@ -341,7 +344,7 @@ impl Vault {
         now: DateTime<Utc>,
     ) -> Result<Zeroizing<Vec<u8>>> {
         let request = opened.request();
-        if !request.is_ssh_operation() {
+        if request.action != super::SSH_OPERATION_ACTION || operation.identity_only() {
             return Err(rejected("relay action unsupported"));
         }
         self.relay_prepare_delivery(
@@ -409,7 +412,7 @@ impl Vault {
         now: DateTime<Utc>,
     ) -> Result<Vec<Zeroizing<Vec<u8>>>> {
         let request = opened.request();
-        if !request.is_ssh_operation() {
+        if request.action != super::SSH_OPERATION_ACTION || operation.identity_only() {
             return Err(rejected("relay action unsupported"));
         }
         let (primary, others) = approved
@@ -523,7 +526,9 @@ impl Vault {
         let identity = operation
             .identity()
             .ok_or(rejected("relay operation identity unavailable"))?;
-        if !request.is_ssh_operation() {
+        if !request.is_ssh_operation()
+            || operation.identity_only() != (request.action != super::SSH_OPERATION_ACTION)
+        {
             return Err(rejected("relay action unsupported"));
         }
         let _ = self.ensure_unlocked()?;
@@ -565,6 +570,20 @@ impl Vault {
         if ring == AccessRing::Critical && !operation.passphrase_confirmed() {
             return Err(rejected("relay critical identity needs passphrase"));
         }
+        // Transfers have no subsequent credential delivery. Consume approval
+        // before the only identity use, even if authentication later fails.
+        if operation.identity_only() {
+            if scope.id != identity.credential_id || self.auth_metadata_for_id(&scope.id)?.is_some()
+            {
+                return Err(rejected("transfer identity unavailable"));
+            }
+            ledger.claim(
+                &pairing.id,
+                &context.client_request_id,
+                context.expires_at_ms,
+                u64::try_from(now.timestamp_millis()).unwrap_or(u64::MAX),
+            )?;
+        }
         let ciphertext =
             self.operation_identity_ciphertext(&pairing.project_id, identity.credential_id)?;
         let key = self.ensure_unlocked()?;
@@ -576,7 +595,7 @@ impl Vault {
             None,
             Some(&operation.address().to_string()),
             Some(&request.target),
-            Some(super::SSH_OPERATION_ACTION),
+            Some(&request.action),
             None,
             false,
             Some(&format!("pairing={}", pairing.id)),
