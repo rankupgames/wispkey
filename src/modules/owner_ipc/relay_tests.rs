@@ -1,0 +1,1718 @@
+use super::*;
+use crate::cloud::relay::{RelayRequest as CloudRequest, RequestState};
+use crate::core::AddCredentialRequest;
+use crate::core::CredentialType;
+use crate::core::relay::{RelayDevicePublic, RelayPairOutcome, RelayRequest, RequesterKeys};
+
+const ACCOUNT: &str = "acct_synthetic";
+const MASTER: &str = "synthetic-owner-master";
+const CRITICAL: &str = "synthetic critical passphrase";
+const FLAG: &str = "WISPKEY_OWNER_RELAY_CHILD";
+
+/// Runs the named test in a child process with an isolated vault and session,
+/// so the process-wide relay stage starts empty.
+fn isolated(name: &str) -> bool {
+    if std::env::var_os(FLAG).is_some() {
+        return true;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("modules::owner_ipc::relay::tests::{name}"),
+        ])
+        .env(FLAG, "1")
+        .env(
+            "WISPKEY_VAULT_PATH",
+            directory.path().canonicalize().unwrap(),
+        )
+        .env("WISPKEY_PROTECTOR", "file")
+        .env("WISPKEY_SESSION_TIMEOUT", "30")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+struct Fixture {
+    vault: Vault,
+    device: RelayDevicePublic,
+    keys: RequesterKeys,
+    binding: OwnerBinding,
+}
+
+fn fixture() -> Fixture {
+    Vault::init(MASTER).unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    let device = vault.relay_device_ensure().unwrap();
+    for (name, ring) in [
+        ("routine-key", AccessRing::Routine),
+        ("restricted-key", AccessRing::Restricted),
+        ("critical-key", AccessRing::Critical),
+    ] {
+        vault
+            .add_classified_credential(
+                AddCredentialRequest::new(name, CredentialType::ApiKey, "synthetic-relay-secret")
+                    .project(Some("default")),
+                Some(ring),
+            )
+            .unwrap();
+    }
+    let keys = RequesterKeys::generate().unwrap();
+    let fixture = Fixture {
+        vault,
+        device,
+        keys,
+        binding: OwnerBinding {
+            origin: "https://relay.example.test".into(),
+            account: ACCOUNT.into(),
+            generation: 1,
+        },
+    };
+    let first = fixture.delivered("pair-request-000001", "routine-key");
+    let context = context(&fixture.keys, &first.request);
+    let opened = fixture
+        .vault
+        .relay_open_request(
+            &context,
+            &URL_SAFE_NO_PAD.encode(&first.sealed_request),
+            now_ms(),
+        )
+        .unwrap();
+    fixture
+        .vault
+        .relay_pair(&opened, "default", "synthetic agent")
+        .unwrap();
+    fixture
+}
+
+fn context(keys: &RequesterKeys, request: &CloudRequest) -> RelayContext {
+    RelayContext {
+        account: ACCOUNT.into(),
+        owner_generation: request.owner_generation,
+        requester_signing_key: keys.signing_public_key().unwrap(),
+        client_request_id: request.client_request_id.clone(),
+        expires_at_ms: request.expires_at as u64,
+    }
+}
+
+impl Fixture {
+    fn delivered(&self, client_request_id: &str, credential: &str) -> DeliveredRequest {
+        sealed_by(&self.keys, &self.device, client_request_id, credential)
+    }
+
+    fn stage(&self, delivered: &DeliveredRequest) -> Staging {
+        stage_delivered(&self.vault, &self.binding, 1, delivered, Utc::now(), None)
+    }
+}
+
+fn cloud_request(client_request_id: &str) -> CloudRequest {
+    let now = now_ms() as i64;
+    CloudRequest {
+        id: uuid::Uuid::new_v4(),
+        client_request_id: format!("{client_request_id}-synthetic"),
+        owner_generation: 1,
+        state: RequestState::Delivered,
+        revision: 2,
+        created_at: now,
+        expires_at: now + 5 * 60 * 1000,
+        delivered_at: Some(now),
+        sealed_result: None,
+    }
+}
+
+fn delivered_with(keys: &RequesterKeys, request: CloudRequest, sealed: &str) -> DeliveredRequest {
+    let signing_key: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(keys.signing_public_key().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    DeliveredRequest {
+        request,
+        requester_public_key: signing_key,
+        sealed_request: URL_SAFE_NO_PAD.decode(sealed).unwrap(),
+        enrollment_project: None,
+    }
+}
+
+fn sealed_by(
+    keys: &RequesterKeys,
+    device: &RelayDevicePublic,
+    client_request_id: &str,
+    credential: &str,
+) -> DeliveredRequest {
+    let request = cloud_request(client_request_id);
+    let sealed = keys
+        .seal_request(
+            &device.encryption_public_key,
+            &context(keys, &request),
+            &RelayRequest {
+                project: "default".into(),
+                credential: credential.into(),
+                action: "http.get".into(),
+                target: "https://api.example.test/v1".into(),
+            },
+        )
+        .unwrap();
+    delivered_with(keys, request, &sealed)
+}
+
+fn failed_without_result(staging: Staging) {
+    match staging {
+        Staging::Complete(completion) => {
+            assert_eq!(completion.outcome, Outcome::Failed);
+            assert!(completion.sealed.is_none());
+        }
+        _ => panic!("expected a failed completion"),
+    }
+}
+
+fn bound_stage(fixture: &Fixture) -> MutexGuard<'static, Stage> {
+    let mut stage = stage().unwrap();
+    stage.owner = Some(fixture.binding.clone());
+    stage
+}
+
+#[tokio::test]
+async fn named_operation_requires_one_decision_for_the_pinned_target() {
+    if !isolated("named_operation_requires_one_decision_for_the_pinned_target") {
+        return;
+    }
+    let fixture = fixture();
+    let request = cloud_request("operation-000001");
+    let sealed = fixture
+        .keys
+        .seal_request(
+            &fixture.device.encryption_public_key,
+            &context(&fixture.keys, &request),
+            &RelayRequest {
+                project: "default".into(),
+                credential: "restricted-key".into(),
+                action: crate::core::relay::SSH_OPERATION_ACTION.into(),
+                target: "fixture-start".into(),
+            },
+        )
+        .unwrap();
+    let delivered = delivered_with(&fixture.keys, request, &sealed);
+    failed_without_result(fixture.stage(&delivered));
+    let credential = fixture
+        .vault
+        .get_credential_in_project("default", "restricted-key")
+        .unwrap();
+    let server =
+        crate::operations::ssh::tests::spawn_success_fixture(b"synthetic-relay-secret".to_vec())
+            .await;
+    let target = server.target.clone();
+    #[cfg(windows)]
+    let target = {
+        let mut target = target;
+        target.identity_file = target
+            .identity_file
+            .map(|path| path.trim_start_matches(r"\\?\").replace('\\', "/"));
+        target
+    };
+    let mut catalog = json!({
+        "version": 2,
+        "operation": [{
+            "id": "fixture-start", "kind": "ssh-helper", "project_id": "default",
+            "credential_id": credential.id,
+            "requester_principal": format!("relay:{}", fixture.keys.signing_public_key().unwrap()),
+            "environment_id": "fixture", "target_id": "fixture-host",
+            "expires_at": "2099-01-01T00:00:00Z", "max_grant_seconds": 60,
+            "max_runtime_seconds": 30, "connect_timeout_seconds": 10, "max_concurrency": 1,
+            "ssh": target
+        }]
+    });
+    let original_catalog = toml::to_string(&catalog).unwrap();
+    let path = crate::operations::runtime::catalog_path();
+    crate::secure_files::write_private(&path, original_catalog.as_bytes()).unwrap();
+    let lookup = cloud_request("references-000001");
+    let ctx = context(&fixture.keys, &lookup);
+    let ciphertext = fixture
+        .keys
+        .seal_request(
+            &fixture.device.encryption_public_key,
+            &ctx,
+            &RelayRequest::references("default".into(), None),
+        )
+        .unwrap();
+    let mut lookup = delivered_with(&fixture.keys, lookup, &ciphertext);
+    lookup.enrollment_project = Some("other".into());
+    failed_without_result(fixture.stage(&lookup));
+    lookup.enrollment_project = Some("default".into());
+    let Staging::Complete(reply) = fixture.stage(&lookup) else {
+        panic!("lookup should complete without a release")
+    };
+    let result = fixture
+        .keys
+        .open_result(
+            &fixture.device.signing_public_key,
+            &ctx,
+            &URL_SAFE_NO_PAD.encode(reply.sealed.unwrap()),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(result.body().unwrap()).unwrap(),
+        json!({
+            "project":"default","credentials":[],"operations":[{"credential":"restricted-key","operation":"fixture-start"}]
+        })
+    );
+
+    let opened = fixture
+        .vault
+        .relay_open_request(
+            &context(&fixture.keys, &delivered.request),
+            &sealed,
+            now_ms(),
+        )
+        .unwrap();
+    let view = fixture.vault.relay_inspect(&opened, Utc::now()).unwrap();
+    operation_relay::ApprovedTarget::load(&fixture.vault, &view).unwrap();
+    let Staging::Approval(staged) = fixture.stage(&delivered) else {
+        panic!("the paired operation must require a one-time decision");
+    };
+    let id = staged.request_id.to_string();
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let target = staged.operation.as_ref().unwrap();
+    assert!(
+        fixture
+            .vault
+            .relay_prepare_ssh_operation(&staged.opened, &ledger, target, Utc::now())
+            .is_err()
+    );
+    let epoch = {
+        let mut stage = bound_stage(&fixture);
+        stage.approvals.insert(id.clone(), *staged);
+        stage.epoch
+    };
+    assert!(decide_approval(&json!({"id": id, "decision": "allow_24h"})).is_err());
+    catalog["operation"][0]["target_id"] = json!("different-fixture-host");
+    std::fs::write(&path, toml::to_string(&catalog).unwrap()).unwrap();
+    assert!(decide_approval(&json!({"id": id, "decision": "allow"})).is_err());
+    assert_eq!(server.received.load(std::sync::atomic::Ordering::SeqCst), 0);
+    std::fs::write(&path, original_catalog).unwrap();
+    decide_approval(&json!({"id": id, "decision": "allow"})).unwrap();
+    let staged = stage().unwrap().releases.pop_front().unwrap();
+    let completion = execute_release(&staged, epoch, &ledger, &mut PolicyEngine::load(), None)
+        .await
+        .expect("one approved SSH completion");
+    assert_eq!(completion.outcome, Outcome::Released);
+    let sealed = URL_SAFE_NO_PAD.encode(completion.sealed.as_deref().expect("signed completion"));
+    let result = fixture
+        .keys
+        .open_result(
+            &fixture.device.signing_public_key,
+            staged.opened.context(),
+            &sealed,
+        )
+        .unwrap();
+    assert_eq!(result.outcome(), RelayOutcome::Allowed);
+    assert_eq!(result.body(), Some(operation_relay::SUCCESS_BODY));
+    assert!(server.saw_secret.load(std::sync::atomic::Ordering::SeqCst));
+    let target = staged.operation.as_ref().unwrap();
+    assert!(
+        fixture
+            .vault
+            .relay_prepare_ssh_operation(&staged.opened, &ledger, target, Utc::now())
+            .is_err()
+    );
+    server.server_task.abort();
+}
+
+/// Writes one `ssh-helper` catalog entry and stages a paired request for it.
+fn stage_ssh_helper(fixture: &Fixture, ssh: &Value, credential: &str) -> Staged {
+    let credential_id = fixture
+        .vault
+        .get_credential_in_project("default", credential)
+        .unwrap()
+        .id;
+    let catalog = json!({
+        "version": 2,
+        "operation": [{
+            "id": "fixture-start", "kind": "ssh-helper", "project_id": "default",
+            "credential_id": credential_id,
+            "requester_principal": format!("relay:{}", fixture.keys.signing_public_key().unwrap()),
+            "environment_id": "fixture", "target_id": "fixture-host",
+            "expires_at": "2099-01-01T00:00:00Z", "max_grant_seconds": 60,
+            "max_runtime_seconds": 30, "connect_timeout_seconds": 10, "max_concurrency": 1,
+            "ssh": ssh
+        }]
+    });
+    crate::secure_files::write_private(
+        &crate::operations::runtime::catalog_path(),
+        toml::to_string(&catalog).unwrap().as_bytes(),
+    )
+    .unwrap();
+    let request = cloud_request("operation-000002");
+    let sealed = fixture
+        .keys
+        .seal_request(
+            &fixture.device.encryption_public_key,
+            &context(&fixture.keys, &request),
+            &RelayRequest {
+                project: "default".into(),
+                credential: credential.into(),
+                action: crate::core::relay::SSH_OPERATION_ACTION.into(),
+                target: "fixture-start".into(),
+            },
+        )
+        .unwrap();
+    let delivered = delivered_with(&fixture.keys, request, &sealed);
+    let Staging::Approval(staged) = fixture.stage(&delivered) else {
+        panic!("the paired operation must require a one-time decision");
+    };
+    *staged
+}
+
+#[tokio::test]
+async fn critical_vault_identity_needs_the_passphrase_and_stays_critical() {
+    if !isolated("critical_vault_identity_needs_the_passphrase_and_stays_critical") {
+        return;
+    }
+    let fixture = fixture();
+    fixture
+        .vault
+        .relay_set_critical_passphrase(None, CRITICAL)
+        .unwrap();
+    let server =
+        crate::operations::ssh::tests::spawn_success_fixture(b"synthetic-relay-secret".to_vec())
+            .await;
+    let identity = fixture
+        .vault
+        .add_classified_credential(
+            AddCredentialRequest::new(
+                "ssh-identity",
+                CredentialType::ApiKey,
+                &server.client_key_openssh,
+            )
+            .project(Some("default")),
+            Some(AccessRing::Critical),
+        )
+        .unwrap()
+        .id;
+    let mut ssh = serde_json::to_value(&server.target).unwrap();
+    ssh.as_object_mut().unwrap().remove("identity_file");
+    ssh["identity_credential_id"] = json!(identity);
+    let staged = stage_ssh_helper(&fixture, &ssh, "restricted-key");
+    let id = staged.request_id.to_string();
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let load = |staged: &Staged, now| {
+        fixture.vault.relay_load_ssh_identity(
+            &staged.opened,
+            &ledger,
+            staged.operation.as_ref().unwrap(),
+            now,
+        )
+    };
+    assert!(load(&staged, Utc::now()).is_err(), "no decision yet");
+    let epoch = {
+        let mut stage = bound_stage(&fixture);
+        stage.approvals.insert(id.clone(), staged);
+        stage.epoch
+    };
+    let listed = list_approvals().unwrap();
+    assert_eq!(listed["approvals"][0]["tier"], "critical_operation");
+    let destination = listed["approvals"][0]["destination"].as_str().unwrap();
+    assert!(destination.ends_with("SSH key: ssh-identity"));
+    for refused in [
+        json!({"id": id, "decision": "allow"}),
+        json!({"id": id, "decision": "allow", "approval_passphrase": "wrong passphrase"}),
+    ] {
+        assert!(decide_approval(&refused).is_err());
+        assert!(stage().unwrap().releases.is_empty());
+    }
+    decide_approval(&json!({
+        "id": id, "decision": "allow", "approval_passphrase": CRITICAL
+    }))
+    .unwrap();
+    let mut staged = stage().unwrap().releases.pop_front().unwrap();
+    assert!(
+        load(&staged, Utc::now() + chrono::Duration::seconds(61)).is_err(),
+        "approval expired"
+    );
+    // A critical key without the owner's confirmation stays unavailable.
+    let operation = staged.operation.as_mut().unwrap();
+    operation.approve_once(Utc::now(), false);
+    assert!(load(&staged, Utc::now()).is_err());
+    let operation = staged.operation.as_mut().unwrap();
+    operation.approve_once(Utc::now(), true);
+    let completion = execute_release(&staged, epoch, &ledger, &mut PolicyEngine::load(), None)
+        .await
+        .expect("one approved SSH completion");
+    assert_eq!(completion.outcome, Outcome::Released);
+    assert!(server.saw_secret.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        fixture
+            .vault
+            .access_ring_in_project("default", "ssh-identity")
+            .unwrap(),
+        AccessRing::Critical
+    );
+    let used: i64 = fixture
+        .vault
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE event_type='RelayOperationIdentityUsed' AND credential_name='ssh-identity' AND target_path='fixture-start'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(used, 1);
+    assert!(load(&staged, Utc::now()).is_err(), "already delivered");
+    server.server_task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn critical_credential_operation_needs_the_passphrase_for_one_request() {
+    if !isolated("critical_credential_operation_needs_the_passphrase_for_one_request") {
+        return;
+    }
+    let fixture = fixture();
+    fixture
+        .vault
+        .relay_set_critical_passphrase(None, CRITICAL)
+        .unwrap();
+    let server =
+        crate::operations::ssh::tests::spawn_success_fixture(b"synthetic-relay-secret".to_vec())
+            .await;
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let staged = stage_ssh_helper(&fixture, &json!(server.target), "critical-key");
+    // Neither an ordinary approval nor a daily one covers it.
+    let ordinary =
+        fixture
+            .vault
+            .relay_resolve(&staged.opened, RelayResolution::AllowOperation, Utc::now());
+    let daily = fixture
+        .vault
+        .relay_resolve_for_day(&staged.opened, CRITICAL, Utc::now());
+    for error in [ordinary.err(), daily.err()] {
+        assert!(matches!(
+            error,
+            Some(VaultError::AuthRejected("relay approval tier unsupported"))
+        ));
+    }
+    let id = staged.request_id.to_string();
+    let epoch = {
+        let mut stage = bound_stage(&fixture);
+        stage.approvals.insert(id.clone(), staged);
+        stage.epoch
+    };
+    let listed = list_approvals().unwrap();
+    assert_eq!(listed["approvals"][0]["tier"], "critical_operation");
+    for refused in [
+        json!({"id": id, "decision": "allow"}),
+        json!({"id": id, "decision": "allow", "approval_passphrase": "wrong passphrase"}),
+        json!({"id": id, "decision": "allow_24h", "approval_passphrase": CRITICAL}),
+    ] {
+        assert!(decide_approval(&refused).is_err());
+        assert!(stage().unwrap().releases.is_empty());
+    }
+    decide_approval(&json!({
+        "id": id, "decision": "allow", "approval_passphrase": CRITICAL
+    }))
+    .unwrap();
+    let staged = stage().unwrap().releases.pop_front().unwrap();
+    let completion = execute_release(&staged, epoch, &ledger, &mut PolicyEngine::load(), None)
+        .await
+        .expect("one approved SSH completion");
+    assert_eq!(completion.outcome, Outcome::Released);
+    assert!(server.saw_secret.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        fixture
+            .vault
+            .access_ring_in_project("default", "critical-key")
+            .unwrap(),
+        AccessRing::Critical
+    );
+    server.server_task.abort();
+}
+
+#[test]
+fn queued_release_checks_the_latest_policy() {
+    if !isolated("queued_release_checks_the_latest_policy") {
+        return;
+    }
+    let fixture = fixture();
+    fixture
+        .vault
+        .add_classified_credential(
+            AddCredentialRequest::new("http-key", CredentialType::BearerToken, "synthetic-bearer")
+                .hosts(Some("api.example.test"))
+                .project(Some("default")),
+            Some(AccessRing::Routine),
+        )
+        .unwrap();
+    let path = crate::policy::policies_path();
+    let rate_policy = "[[policy]]\nname = 'rate'\ncredential = 'rate-key'\nrate_limit = '1/hour'\n";
+    std::fs::write(&path, rate_policy).unwrap();
+    let mut policy = PolicyEngine::load();
+    assert!(
+        policy
+            .evaluate("http-key", None, "api.example.test", "/v1", "GET")
+            .is_none()
+    );
+    assert!(
+        policy
+            .evaluate("rate-key", None, "api.example.test", "/v1", "GET")
+            .is_none()
+    );
+
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let epoch = bound_stage(&fixture).epoch;
+    let deny_policy =
+        format!("[[policy]]\nname = 'deny'\ncredential = 'http-key'\ndeny = true\n\n{rate_policy}");
+    let http = relay_http_client_builder()
+        .resolve("api.example.test", "127.0.0.1:443".parse().unwrap())
+        .build()
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (id, content) in [
+        ("http-empty", ""),
+        ("http-whitespace", " \t\r\n"),
+        ("http-saved", deny_policy.as_str()),
+    ] {
+        let Staging::Release(staged) = fixture.stage(&fixture.delivered(id, "http-key")) else {
+            panic!("expected queued release");
+        };
+        std::fs::write(&path, content).unwrap();
+        let outcome = runtime
+            .block_on(execute_release(
+                &staged,
+                epoch,
+                &ledger,
+                &mut policy,
+                Some(&http),
+            ))
+            .expect("policy must deny before sending");
+        assert_eq!(outcome.outcome, Outcome::Failed);
+        assert!(outcome.sealed.is_none());
+        assert!(
+            policy
+                .evaluate("http-key", None, "api.example.test", "/v1", "GET")
+                .is_some()
+        );
+    }
+    assert!(
+        policy
+            .evaluate("rate-key", None, "api.example.test", "/v1", "GET")
+            .is_some()
+    );
+}
+
+#[test]
+fn delivered_requests_prompt_or_queue_by_tier() {
+    if !isolated("delivered_requests_prompt_or_queue_by_tier") {
+        return;
+    }
+    let fixture = fixture();
+    assert!(matches!(
+        fixture.stage(&fixture.delivered("routine-000001", "routine-key")),
+        Staging::Release(staged) if staged.ring == AccessRing::Routine
+    ));
+    assert!(matches!(
+        fixture.stage(&fixture.delivered("restricted-0001", "restricted-key")),
+        Staging::Release(staged) if staged.ring == AccessRing::Restricted
+    ));
+    match fixture.stage(&fixture.delivered("critical-000001", "critical-key")) {
+        Staging::Approval(staged) => {
+            assert_eq!(staged.ring, AccessRing::Critical);
+            assert_eq!(staged.agent, "synthetic agent");
+        }
+        _ => panic!("expected an owner prompt for critical credential"),
+    }
+    match fixture.stage(&fixture.delivered("unknown-0000001", "missing-key")) {
+        Staging::Unavailable(entry, completion) => {
+            assert_eq!(entry.reason, "unknown_credential");
+            assert_eq!(completion.outcome, Outcome::Failed);
+        }
+        _ => panic!("expected unknown credential metadata"),
+    }
+    // A requester that never paired cannot prompt the owner.
+    let stranger = RequesterKeys::generate().unwrap();
+    failed_without_result(fixture.stage(&sealed_by(
+        &stranger,
+        &fixture.device,
+        "stranger-000001",
+        "restricted-key",
+    )));
+    // Tampered ciphertext fails closed.
+    let mut tampered = fixture.delivered("tampered-000001", "restricted-key");
+    let last = tampered.sealed_request.len() - 1;
+    tampered.sealed_request[last] ^= 1;
+    failed_without_result(fixture.stage(&tampered));
+    // Another owner generation is not ours to answer.
+    let mut other = fixture.delivered("othergen-000001", "restricted-key");
+    other.request.owner_generation = 2;
+    assert!(matches!(fixture.stage(&other), Staging::Ignore));
+}
+
+#[test]
+fn daily_approval_admits_pending_relay_requests() {
+    if !isolated("daily_approval_admits_pending_relay_requests") {
+        return;
+    }
+    let fixture = fixture();
+    fixture
+        .vault
+        .relay_set_critical_passphrase(None, CRITICAL)
+        .unwrap();
+    let next_critical = fixture.delivered("daily-other-critical", "critical-key");
+    let critical = fixture.delivered("daily-critical", "critical-key");
+    {
+        let mut stage = bound_stage(&fixture);
+        for delivered in [&next_critical, &critical] {
+            let staging = fixture.stage(delivered);
+            assert!(matches!(staging, Staging::Approval(_)));
+            apply_staging(&mut stage, delivered.request.id, staging);
+        }
+    }
+    let request = json!({
+        "id": critical.request.id.hyphenated().to_string(),
+        "decision": "allow_24h",
+        "approval_passphrase": CRITICAL,
+    });
+    assert_eq!(decide_approval(&request).unwrap()["accepted"], true);
+    {
+        let stage = stage().unwrap();
+        assert!(stage.approvals.is_empty());
+        assert_eq!(stage.releases.len(), 2);
+        let (day, deadline) = active_approval_day(&fixture.vault, &stage, Utc::now())
+            .unwrap()
+            .unwrap();
+        let (issued_at, _) = Vault::session_metadata().unwrap();
+        assert_eq!(deadline, issued_at + chrono::Duration::minutes(30));
+        assert_eq!(
+            day.effective_deadline(Vault::session_deadline(issued_at, 0).unwrap()),
+            day.effective_deadline(None)
+        );
+        let later = fixture.delivered("daily-next-critical", "critical-key");
+        assert!(matches!(
+            stage_delivered(
+                &fixture.vault,
+                &fixture.binding,
+                1,
+                &later,
+                Utc::now(),
+                Some(day)
+            ),
+            Staging::Release(_),
+        ));
+    }
+    let pending = fixture.delivered("daily-session-refresh", "critical-key");
+    let mut vault = Vault::open_with_session().unwrap();
+    vault.restore_or_refresh_session(Some(0)).unwrap();
+    {
+        let mut stage = stage().unwrap();
+        let staging = fixture.stage(&pending);
+        assert!(matches!(staging, Staging::Approval(_)));
+        apply_staging(&mut stage, pending.request.id, staging);
+        assert!(
+            active_approval_day(&vault, &stage, Utc::now())
+                .unwrap()
+                .is_none()
+        );
+        release_daily_pending(&vault, &mut stage, Utc::now());
+        assert_eq!(stage.approvals.len(), 1);
+        assert_eq!(stage.releases.len(), 2);
+    }
+    clear_relay();
+    assert!(stage().unwrap().approval_day.is_none());
+}
+
+#[test]
+fn approvals_queue_once_and_deny_seals() {
+    if !isolated("approvals_queue_once_and_deny_seals") {
+        return;
+    }
+    let fixture = fixture();
+    let error = owner_sign_in().unwrap_err();
+    assert_eq!(error["code"], "invalid_input");
+    fixture
+        .vault
+        .relay_set_critical_passphrase(None, CRITICAL)
+        .unwrap();
+    let denied = fixture.delivered("critical-denied", "critical-key");
+    let critical = fixture.delivered("critical-000001", "critical-key");
+    let denied_id = denied.request.id.hyphenated().to_string();
+    let critical_id = critical.request.id.hyphenated().to_string();
+    {
+        let mut stage = bound_stage(&fixture);
+        for delivered in [&denied, &critical] {
+            let staging = fixture.stage(delivered);
+            apply_staging(&mut stage, delivered.request.id, staging);
+            assert_eq!(stage.attention_id, Some(delivered.request.id));
+        }
+        assert_eq!(stage.approvals.len(), 2);
+    }
+    let listed = list_approvals().unwrap();
+    assert_eq!(listed["approvals"].as_array().unwrap().len(), 2);
+    assert!(!listed.to_string().contains("synthetic-relay-secret"));
+
+    let error = decide_approval(&json!({
+        "id": critical_id, "decision": "allow", "approval_passphrase": "wrong synthetic phrase",
+    }))
+    .unwrap_err();
+    assert_eq!(error["code"], "rejected");
+    let error = decide_approval(&json!({ "id": critical_id, "decision": "allow" })).unwrap_err();
+    assert_eq!(error["code"], "invalid_input");
+    let error =
+        decide_approval(&json!({ "id": critical_id, "decision": "allow_24h" })).unwrap_err();
+    assert_eq!(error["code"], "invalid_input");
+    {
+        let stage = stage().unwrap();
+        assert_eq!(stage.approvals.len(), 2);
+        assert!(stage.completions.is_empty());
+        let staged = &stage.approvals[&denied_id];
+        assert_eq!(
+            fixture
+                .vault
+                .relay_inspect(&staged.opened, Utc::now())
+                .unwrap()
+                .status,
+            RelayRequestStatus::Pending
+        );
+    }
+
+    let accepted = decide_approval(&json!({ "id": denied_id, "decision": "deny" })).unwrap();
+    assert_eq!(accepted["accepted"], true);
+    {
+        let decided = stage().unwrap();
+        assert!(!decided.approvals.contains_key(&denied_id));
+        let completion = decided.completions.front().unwrap();
+        assert_eq!(completion.outcome, Outcome::Denied);
+        assert_eq!(completion.revision, 2);
+        assert!(
+            completion
+                .sealed
+                .as_ref()
+                .is_some_and(|sealed| !sealed.is_empty())
+        );
+    }
+    let error = decide_approval(&json!({ "id": denied_id, "decision": "deny" })).unwrap_err();
+    assert_eq!(error["code"], "not_found");
+
+    let allow = json!({ "id": critical_id, "decision": "allow", "approval_passphrase": CRITICAL });
+    assert_eq!(decide_approval(&allow).unwrap()["accepted"], true);
+    assert_eq!(decide_approval(&allow).unwrap_err()["code"], "not_found");
+    assert_eq!(stage().unwrap().releases.len(), 1);
+}
+
+#[test]
+fn changed_binding_lock_and_expiry_drop_staged_requests() {
+    if !isolated("changed_binding_lock_and_expiry_drop_staged_requests") {
+        return;
+    }
+    let fixture = fixture();
+    let delivered = fixture.delivered("critical-000001", "critical-key");
+    let id = delivered.request.id.hyphenated().to_string();
+    {
+        let mut stage = bound_stage(&fixture);
+        let staging = fixture.stage(&delivered);
+        apply_staging(&mut stage, delivered.request.id, staging);
+        stage.owner = Some(OwnerBinding {
+            account: "acct_different".into(),
+            ..fixture.binding.clone()
+        });
+    }
+    let error = decide_approval(&json!({ "id": id, "decision": "deny" })).unwrap_err();
+    assert_eq!(error["code"], "unavailable");
+
+    {
+        let mut stage = stage().unwrap();
+        expire_staged(&mut stage, u64::MAX);
+        assert!(stage.approvals.is_empty());
+        assert_eq!(stage.unavailable[&id].reason, "expired");
+    }
+    assert_eq!(
+        remove_unavailable(&json!({ "id": id })).unwrap()["accepted"],
+        true
+    );
+
+    let epoch = stage().unwrap().epoch;
+    {
+        let mut stage = bound_stage(&fixture);
+        let staging = fixture.stage(&delivered);
+        apply_staging(&mut stage, delivered.request.id, staging);
+    }
+    clear_relay();
+    {
+        let cleared = stage().unwrap();
+        assert!(cleared.owner.is_none() && cleared.approvals.is_empty());
+        assert_ne!(cleared.epoch, epoch);
+    }
+    // A sign-in finished after the clear must not restore the old binding.
+    let (issued_at, _) = Vault::session_metadata().unwrap();
+    assert_eq!(
+        ensure_current_session(epoch, issued_at),
+        Err("session_changed")
+    );
+    finish_sign_in(
+        epoch,
+        Ok(SignInOutcome::Owner {
+            binding: fixture.binding.clone(),
+            releases_paused: false,
+        }),
+    );
+    assert!(stage().unwrap().owner.is_none());
+}
+
+#[test]
+fn replacement_requires_exact_intent_and_local_passphrase() {
+    if !isolated("replacement_requires_exact_intent_and_local_passphrase") {
+        return;
+    }
+    let fixture = fixture();
+    fixture
+        .vault
+        .relay_set_critical_passphrase(None, CRITICAL)
+        .unwrap();
+    let previous = RequesterKeys::generate().unwrap();
+    let old_owner = crate::cloud::relay::Owner {
+        generation: fixture.binding.generation,
+        device_id: "synthetic-old-owner".into(),
+        signing_public_key: previous.signing_public_key_bytes().unwrap(),
+        encryption_public_key: URL_SAFE_NO_PAD
+            .decode(previous.reply_public_key().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        presence: crate::cloud::relay::OwnerPresence::Unlocked,
+        claimed_at: 1,
+        last_seen_at: None,
+    };
+    let client = RelayClient::with_client(
+        reqwest::Client::new(),
+        fixture.binding.origin.clone(),
+        ACCOUNT.into(),
+        Zeroizing::new("synthetic-token".into()),
+    );
+    let (issued_at, _) = Vault::session_metadata().unwrap();
+    let replacement =
+        Arc::new(ReplacementTransfer::stage(client, ACCOUNT.into(), old_owner, issued_at).unwrap());
+    let epoch = stage().unwrap().epoch;
+    let id = replacement.context().client_request_id.clone();
+    let preview = replacement.preview();
+    assert_eq!(preview["device"], fixture.device.device_id);
+    assert_eq!(preview["code"].as_str().unwrap().len(), 16);
+    finish_sign_in(epoch, Ok(SignInOutcome::Replacement(replacement)));
+    let (sender, mut receiver) = mpsc::channel(1);
+    *JOBS.lock().unwrap() = Some(sender);
+
+    let params = |id: &str, password| json!({"id": id, "approval_passphrase": password});
+    assert_eq!(
+        prepare_transfer(&params("other", CRITICAL)).unwrap_err()["code"],
+        "not_found"
+    );
+    assert_eq!(
+        prepare_transfer(&params(&id, "wrong synthetic phrase")).unwrap_err()["code"],
+        "rejected"
+    );
+    assert!(receiver.try_recv().is_err());
+    assert_eq!(
+        prepare_transfer(&params(&id, CRITICAL)).unwrap()["accepted"],
+        true
+    );
+    let Job::Transfer {
+        epoch: submitted_epoch,
+        replacement,
+        sealed,
+    } = receiver.try_recv().unwrap()
+    else {
+        panic!("expected a single transfer intent");
+    };
+    assert_eq!(submitted_epoch, epoch);
+    assert_eq!(replacement.context().client_request_id, id);
+    assert_eq!(
+        URL_SAFE_NO_PAD.decode(sealed).unwrap()[1],
+        TRANSFER_ENVELOPE_KIND
+    );
+    assert_eq!(
+        prepare_transfer(&params(&id, CRITICAL)).unwrap_err()["code"],
+        "busy"
+    );
+    clear_relay();
+    finish_replacement(epoch, Ok(fixture.binding));
+    assert!(stage().unwrap().owner.is_none());
+}
+
+#[test]
+fn transfer_fence_survives_a_lock_for_the_same_owner_binding() {
+    if !isolated("transfer_fence_survives_a_lock_for_the_same_owner_binding") {
+        return;
+    }
+    let fixture = fixture();
+    fence_releases(&mut bound_stage(&fixture));
+    assert!(stage().unwrap().releases_fenced());
+    clear_relay();
+    let epoch = stage().unwrap().epoch;
+    finish_sign_in(
+        epoch,
+        Ok(SignInOutcome::Owner {
+            binding: fixture.binding.clone(),
+            releases_paused: false,
+        }),
+    );
+    assert!(stage().unwrap().releases_fenced());
+
+    *stage().unwrap() = Stage::default();
+    finish_sign_in(
+        0,
+        Ok(SignInOutcome::Owner {
+            binding: fixture.binding,
+            releases_paused: true,
+        }),
+    );
+    assert!(stage().unwrap().releases_fenced());
+}
+
+#[test]
+fn locked_owner_gets_pairing_notice_then_receives_one_signed_delivery() {
+    if !isolated("locked_owner_gets_pairing_notice_then_receives_one_signed_delivery") {
+        return;
+    }
+    use crate::cloud::relay::tests::{ACCOUNT, Server, connect, ok};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ENDPOINT: OnceLock<(u16, Vec<u8>)> = OnceLock::new();
+    let mut vault = init_pairing_vault();
+    let device = vault.relay_device_ensure().unwrap();
+    let delivery = Arc::new(OnceLock::<Value>::new());
+    let claimed = Arc::new(AtomicBool::new(false));
+    let server = Server::new({
+        let device = device.clone();
+        let delivery = delivery.clone();
+        let claimed = claimed.clone();
+        move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/api/v1/owner") => ok(
+                200,
+                json!({
+                    "account": ACCOUNT,
+                    "pairingPending": !claimed.load(Ordering::SeqCst),
+                    "owner": {
+                        "deviceId": device.device_id,
+                        "signingPublicKey": device.signing_public_key,
+                        "encryptionPublicKey": device.encryption_public_key,
+                        "generation": 1, "presence": "locked", "claimedAt": 1,
+                    },
+                }),
+            ),
+            ("POST", "/api/v1/relay/inbox") => {
+                let key = key_bytes(&device.signing_public_key);
+                seen.verify(
+                    "wispkey-owner-v1",
+                    "inbox",
+                    "X-WispKey-Owner",
+                    "Signature",
+                    &key,
+                );
+                assert_eq!(seen.json()["presence"], "unlocked");
+                let requests = if claimed.swap(true, Ordering::SeqCst) {
+                    vec![]
+                } else {
+                    vec![delivery.get().unwrap().clone()]
+                };
+                ok(200, json!({ "generation": 1, "requests": requests }))
+            }
+            _ => panic!("unexpected fixture route"),
+        }
+    });
+    ENDPOINT
+        .set((server.port, server.cert_der.clone()))
+        .unwrap();
+    crate::cloud::relay::TEST_CLIENT
+        .set(|| {
+            let (port, cert) = ENDPOINT.get().unwrap();
+            connect(*port, cert)
+        })
+        .unwrap();
+
+    let keys = RequesterKeys::generate().unwrap();
+    let request = cloud_request("locked-pairing-0001");
+    let mut relay_context = context(&keys, &request);
+    relay_context.account = ACCOUNT.into();
+    let intent = keys
+        .seal_pair_intent(
+            &device,
+            server.client.origin(),
+            &relay_context,
+            "default",
+            "Test requester",
+        )
+        .unwrap();
+    let id = request.id.to_string();
+    delivery.set(json!({
+        "id": id, "clientRequestId": request.client_request_id, "ownerGeneration": 1,
+        "state": "delivered", "revision": 2, "createdAt": request.created_at,
+        "expiresAt": request.expires_at, "deliveredAt": request.delivered_at,
+        "requesterPublicKey": keys.signing_public_key().unwrap(), "sealedRequest": intent.sealed(),
+    })).unwrap();
+
+    let handle = super::super::dispatch::handle_request;
+    vault.lock().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(poll_inbox());
+    assert_eq!(
+        server.seen().len(),
+        1,
+        "the locked poll must only read the notice"
+    );
+    let status = handle(json!({"method":"status"}));
+    assert_eq!(status["result"]["relay_pairing_waiting"], true);
+    assert_eq!(status["result"]["relay_pending"], false);
+    assert!(!status.to_string().contains(&id));
+    assert_eq!(
+        handle(json!({"method":"relay_list_approvals"}))["ok"],
+        false
+    );
+    assert!(!claimed.load(Ordering::SeqCst));
+
+    vault.unlock(MASTER).unwrap();
+    rt.block_on(poll_inbox());
+    assert!(claimed.load(Ordering::SeqCst));
+    let status = handle(json!({"method":"status"}));
+    assert_eq!(status["result"]["relay_pairing_waiting"], false);
+    assert_eq!(status["result"]["relay_attention_id"], id);
+    assert!(vault.relay_pairings().unwrap().is_empty());
+    let approval = &list_approvals().unwrap()["approvals"][0];
+    assert_eq!(approval["code"], intent.comparison_code());
+    assert_eq!(
+        decide_approval(&json!({"id":id,"decision":"allow"})).unwrap()["accepted"],
+        true
+    );
+    assert_eq!(vault.relay_pairings().unwrap().len(), 1);
+    let stage = stage().unwrap();
+    let completion = stage.completions.front().unwrap();
+    assert_eq!(completion.outcome, Outcome::Released);
+    let sealed = URL_SAFE_NO_PAD.encode(completion.sealed.as_ref().unwrap());
+    assert_eq!(
+        keys.open_pair_result(&intent, &sealed).unwrap(),
+        RelayPairOutcome::Paired
+    );
+}
+
+fn init_pairing_vault() -> Vault {
+    Vault::init(MASTER).unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    vault.relay_set_critical_passphrase(None, CRITICAL).unwrap();
+    vault
+}
+
+fn key_bytes(base64: &str) -> [u8; 32] {
+    URL_SAFE_NO_PAD.decode(base64).unwrap().try_into().unwrap()
+}
+
+#[test]
+fn cloud_refusal_rolls_back_only_a_new_enrollment_and_notifies_the_owner() {
+    if !isolated("cloud_refusal_rolls_back_only_a_new_enrollment_and_notifies_the_owner") {
+        return;
+    }
+    let fixture = fixture();
+    let epoch = bound_stage(&fixture).epoch;
+    let approve = |keys: &RequesterKeys, request_id: &str| {
+        let request = cloud_request(request_id);
+        let id = request.id;
+        let intent = keys
+            .seal_pair_intent(
+                &fixture.device,
+                &fixture.binding.origin,
+                &context(keys, &request),
+                "default",
+                "laptop",
+            )
+            .unwrap();
+        let mut delivered = delivered_with(keys, request, intent.sealed());
+        delivered.enrollment_project = Some("default".into());
+        apply_staging(&mut stage().unwrap(), id, fixture.stage(&delivered));
+        decide_approval(&json!({"id":id.to_string(),"decision":"allow"})).unwrap();
+        stage().unwrap().completions.pop_front().unwrap()
+    };
+    for code in ["machine_limit_reached", "request_not_completable"] {
+        let before = fixture.vault.relay_pairings().unwrap();
+        let keys = RequesterKeys::generate().unwrap();
+        let completion = approve(&keys, "pair-refusal-0001");
+        let id = completion.request_id;
+        let created = completion.created_pairing.as_ref().unwrap();
+        completion.handle_rejection(epoch, &RelayError::Unconfirmed);
+        assert!(
+            fixture
+                .vault
+                .relay_pairings()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == *created && p.active)
+        );
+        assert!(stage().unwrap().unavailable.is_empty());
+        completion.handle_rejection(
+            epoch,
+            &RelayError::Rejected {
+                status: 409,
+                code: code.into(),
+            },
+        );
+        assert_eq!(list_approvals().unwrap()["unavailable"][0]["reason"], code);
+        remove_unavailable(&json!({"id":id.to_string()})).unwrap();
+        let retry = approve(&keys, "pair-refusal-0002");
+        assert_ne!(retry.created_pairing.as_ref().unwrap(), created);
+        let renewal = approve(&keys, "pair-refusal-0003");
+        assert!(renewal.created_pairing.is_none());
+        let refused = RelayError::Rejected {
+            status: 409,
+            code: code.into(),
+        };
+        renewal.handle_rejection(epoch, &refused);
+        remove_unavailable(&json!({"id":renewal.request_id.to_string()})).unwrap();
+        let pairings = fixture.vault.relay_pairings().unwrap();
+        assert_eq!(pairings.len(), before.len() + 1);
+        let retried = retry.created_pairing.as_ref().unwrap();
+        assert!(pairings.iter().any(|p| p.id == *retried && p.active));
+        fixture.vault.relay_revoke_pairing(retried).unwrap();
+        retry.handle_rejection(epoch, &refused);
+        assert!(
+            fixture
+                .vault
+                .relay_pairings()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == *retried && !p.active)
+        );
+        remove_unavailable(&json!({"id":retry.request_id.to_string()})).unwrap();
+    }
+}
+
+#[test]
+fn device_pairing_stages_code_and_seals_owner_decision() {
+    if !isolated("device_pairing_stages_code_and_seals_owner_decision") {
+        return;
+    }
+    let fixture = fixture();
+    let mut intents = Vec::new();
+    let mut ids = Vec::new();
+    {
+        let mut stage = bound_stage(&fixture);
+        for client_request_id in ["pair-device-0001", "pair-device-0002"] {
+            let keys = RequesterKeys::generate().unwrap();
+            let request = cloud_request(client_request_id);
+            let intent = keys
+                .seal_pair_intent(
+                    &fixture.device,
+                    &fixture.binding.origin,
+                    &context(&keys, &request),
+                    "default",
+                    "synthetic laptop",
+                )
+                .unwrap();
+            let mut delivered = delivered_with(&keys, request, intent.sealed());
+            if client_request_id == "pair-device-0001" {
+                delivered.enrollment_project = Some("different-project".into());
+                failed_without_result(fixture.stage(&delivered));
+                delivered.enrollment_project = Some("default".into());
+            }
+            let staging = fixture.stage(&delivered);
+            assert!(matches!(staging, Staging::Pairing(_)));
+            apply_staging(&mut stage, delivered.request.id, staging);
+            // Ordinary requests from an unpaired requester never pair or prompt.
+            failed_without_result(fixture.stage(&sealed_by(
+                &keys,
+                &fixture.device,
+                "unpaired-000001",
+                "routine-key",
+            )));
+            ids.push(delivered.request.id.hyphenated().to_string());
+            intents.push((keys, intent));
+        }
+        assert_eq!(stage.pairings.len(), 2);
+    }
+    let listed = list_approvals().unwrap();
+    let devices: Vec<&Value> = listed["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["tier"] == "device")
+        .collect();
+    assert_eq!(devices.len(), 2);
+    for (index, (id, (_, intent))) in ids.iter().zip(&intents).enumerate() {
+        let item = devices.iter().find(|item| item["id"] == *id).unwrap();
+        assert_eq!(item["code"], intent.comparison_code());
+        assert_eq!(item["headless"], index == 0);
+        if index == 0 {
+            assert_eq!(item["device"], "synthetic laptop");
+            assert_eq!(item["project"], "default");
+        } else {
+            assert_eq!(item["device"], "synthetic laptop · default");
+        }
+    }
+
+    let error = decide_approval(&json!({ "id": ids[0], "decision": "allow_24h" })).unwrap_err();
+    assert_eq!(error["code"], "invalid_input");
+    assert!(fixture.vault.relay_pairings().unwrap().len() == 1);
+
+    for (index, (decision, outcome, result)) in [
+        ("allow", Outcome::Released, RelayPairOutcome::Paired),
+        ("deny", Outcome::Denied, RelayPairOutcome::Denied),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let accepted = decide_approval(&json!({ "id": ids[index], "decision": decision })).unwrap();
+        assert_eq!(accepted["accepted"], true);
+        let stage = stage().unwrap();
+        assert!(!stage.pairings.contains_key(&ids[index]));
+        let completion = stage.completions.back().unwrap();
+        assert_eq!(completion.outcome, outcome);
+        for code in [
+            "enrollment_unavailable",
+            "device_key_in_use",
+            "device_key_revoked",
+            "machine_limit_reached",
+            "request_not_completable",
+        ] {
+            let rejected = RelayError::Rejected {
+                status: 409,
+                code: code.into(),
+            };
+            assert_eq!(
+                completion.rejected_pairing(&rejected).is_some(),
+                index == 0,
+                "{code}"
+            );
+        }
+        for (status, code) in [(409, "revision_conflict"), (500, "machine_limit_reached")] {
+            assert!(
+                completion
+                    .rejected_pairing(&RelayError::Rejected {
+                        status,
+                        code: code.into()
+                    })
+                    .is_none()
+            );
+        }
+        assert!(
+            completion
+                .rejected_pairing(&RelayError::Unconfirmed)
+                .is_none()
+        );
+        assert_eq!(
+            completion.enrollment_project.as_deref(),
+            (index == 0).then_some("default")
+        );
+        let sealed = URL_SAFE_NO_PAD.encode(completion.sealed.as_ref().unwrap());
+        let (keys, intent) = &intents[index];
+        assert_eq!(keys.open_pair_result(intent, &sealed).unwrap(), result);
+    }
+    assert_eq!(fixture.vault.relay_pairings().unwrap().len(), 2);
+    let error = decide_approval(&json!({ "id": ids[0], "decision": "allow" })).unwrap_err();
+    assert_eq!(error["code"], "not_found");
+    // A new headless invite requires its own decision, but retains the pairing.
+    let (keys, _) = &intents[0];
+    let before = fixture.vault.relay_pairings().unwrap();
+    for (request_id, decision, expected) in [
+        ("pair-renewal-0001", "deny", RelayPairOutcome::Denied),
+        ("pair-renewal-0002", "allow", RelayPairOutcome::Paired),
+    ] {
+        let request = cloud_request(request_id);
+        let intent = keys
+            .seal_pair_intent(
+                &fixture.device,
+                &fixture.binding.origin,
+                &context(keys, &request),
+                "default",
+                "renamed laptop",
+            )
+            .unwrap();
+        let mut delivered = delivered_with(keys, request, intent.sealed());
+        delivered.enrollment_project = Some("default".into());
+        let id = delivered.request.id;
+        let staging = fixture.stage(&delivered);
+        assert!(matches!(staging, Staging::Pairing(_)));
+        apply_staging(&mut stage().unwrap(), id, staging);
+        decide_approval(&json!({ "id": id.to_string(), "decision": decision })).unwrap();
+        let state = stage().unwrap();
+        let completion = state.completions.back().unwrap();
+        assert!(completion.created_pairing.is_none());
+        let sealed = URL_SAFE_NO_PAD.encode(completion.sealed.as_ref().unwrap());
+        assert_eq!(keys.open_pair_result(&intent, &sealed).unwrap(), expected);
+        assert_eq!(fixture.vault.relay_pairings().unwrap(), before);
+    }
+    // The newly paired requester now reaches routine credentials.
+    assert!(matches!(
+        fixture.stage(&sealed_by(
+            &intents[0].0,
+            &fixture.device,
+            "paired-0000001",
+            "routine-key",
+        )),
+        Staging::Release(_)
+    ));
+}
+
+fn import_offer(f: &Fixture, id: &str, project: &str) -> DeliveredRequest {
+    let file = Vault::vault_dir().join(".env.local");
+    let request = cloud_request(id);
+    let batch =
+        crate::local_import::read_relay_import(&file, &["FIRST_KEY".into(), "PASSWORD".into()])
+            .unwrap();
+    assert!(!format!("{batch:?}").contains("synthetic-value"));
+    let sealed = f
+        .keys
+        .seal_import(
+            &f.device.encryption_public_key,
+            &context(&f.keys, &request),
+            project,
+            batch,
+        )
+        .unwrap();
+    let mut delivery = delivered_with(&f.keys, request, &sealed);
+    assert!(!String::from_utf8_lossy(&delivery.sealed_request).contains("synthetic-value"));
+    delivery.enrollment_project = Some(project.into());
+    delivery
+}
+
+#[test]
+fn enrolled_import_is_private_atomic_and_requires_one_owner_decision() {
+    if !isolated("enrolled_import_is_private_atomic_and_requires_one_owner_decision") {
+        return;
+    }
+    let mut f = fixture();
+    f.vault.create_project("destination", "").unwrap();
+    f.vault
+        .create_partition("local-test", "", Some("destination"))
+        .unwrap();
+    let file = Vault::vault_dir().join(".env.local");
+    let content =
+        "FIRST_KEY=synthetic-value-1\nUNSELECTED=sentinel-never-sent\nPASSWORD=synthetic-value-2\n";
+    std::fs::write(&file, content).unwrap();
+    let offer = |id: &str, project: &str| import_offer(&f, id, project);
+    failed_without_result(f.stage(&offer("wrong-project", "destination")));
+    let mut delivery = offer("import-0001", "default");
+    delivery.enrollment_project = None;
+    failed_without_result(f.stage(&delivery));
+    delivery.enrollment_project = Some("default".into());
+    let id = delivery.request.id.to_string();
+    apply_staging(
+        &mut bound_stage(&f),
+        delivery.request.id,
+        f.stage(&delivery),
+    );
+    let view = list_approvals().unwrap();
+    assert_eq!(
+        view["approvals"][0]["keys"],
+        json!(["FIRST_KEY", "PASSWORD"])
+    );
+    assert_eq!(view["approvals"][0]["agent"], "synthetic agent");
+    for private in [
+        "synthetic-value",
+        "UNSELECTED",
+        "sentinel-never-sent",
+        ".env.local",
+    ] {
+        assert!(!view.to_string().contains(private));
+    }
+    let allow = |id: &str, partition: &str| json!({"id":id,"decision":"allow","project":"destination","partition":partition,"destination_confirmed":true});
+    assert!(decide_approval(&json!({"id":id,"decision":"allow_24h"})).is_err());
+    assert!(
+        decide_approval(
+            &json!({"id":id,"decision":"allow","project":"destination","partition":"local-test"})
+        )
+        .is_err()
+    );
+    assert!(decide_approval(&allow(&id, "missing")).is_err());
+    assert!(
+        f.vault
+            .get_partition_in_project("destination", "missing")
+            .is_err()
+    );
+    f.vault
+        .add_credential(
+            AddCredentialRequest::new("personal-password", CredentialType::ApiKey, "original")
+                .project(Some("destination")),
+        )
+        .unwrap();
+    assert_eq!(
+        decide_approval(&allow(&id, "personal")).unwrap_err()["code"],
+        "conflict"
+    );
+    assert!(
+        f.vault
+            .get_credential_in_project("destination", "personal-first-key")
+            .is_err()
+    );
+    assert_eq!(
+        f.vault
+            .decrypt_credential_value_in_project("destination", "personal-password")
+            .unwrap(),
+        "original"
+    );
+    assert_eq!(
+        decide_approval(&allow(&id, "local-test")).unwrap()["accepted"],
+        true
+    );
+    assert!(decide_approval(&allow(&id, "personal")).is_err());
+    failed_without_result(f.stage(&delivery));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+    for (name, value) in [
+        ("local-test-first-key", "synthetic-value-1"),
+        ("local-test-password", "synthetic-value-2"),
+    ] {
+        let row = f
+            .vault
+            .get_credential_in_project("destination", name)
+            .unwrap();
+        assert_eq!(row.hosts, ["/"]);
+        assert_eq!(
+            f.vault
+                .decrypt_credential_value_in_project("destination", name)
+                .unwrap(),
+            value
+        );
+        assert!(f.vault.get_credential_in_project("default", name).is_err());
+    }
+    let completion = stage().unwrap().completions.pop_front().unwrap();
+    let result = f
+        .keys
+        .open_result(
+            &f.device.signing_public_key,
+            &context(&f.keys, &delivery.request),
+            &URL_SAFE_NO_PAD.encode(completion.sealed.unwrap()),
+        )
+        .unwrap();
+    assert_eq!(result.body(), Some(crate::core::relay::IMPORTED));
+    let denied = offer("import-deny", "default");
+    apply_staging(&mut bound_stage(&f), denied.request.id, f.stage(&denied));
+    decide_approval(&json!({"id":denied.request.id.to_string(),"decision":"deny"})).unwrap();
+    failed_without_result(f.stage(&denied));
+    assert_eq!(
+        stage().unwrap().completions.pop_front().unwrap().outcome,
+        Outcome::Denied
+    );
+    let stale = offer("import-stale", "default");
+    apply_staging(&mut bound_stage(&f), stale.request.id, f.stage(&stale));
+    Vault::lock_session().unwrap();
+    f.vault.unlock(MASTER).unwrap();
+    let mut params = allow(&stale.request.id.to_string(), "personal");
+    params["project"] = json!("default");
+    assert!(decide_approval(&params).is_err());
+    assert!(
+        f.vault
+            .get_credential_in_project("default", "personal-first-key")
+            .is_err()
+    );
+}
+
+#[test]
+fn relay_import_selects_only_named_values_without_modifying_the_source() {
+    use crate::local_import::read_relay_import;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".env.local");
+    let source = "export SECRET='synthetic value'\r\nOMIT=never-send\r\n";
+    std::fs::write(&path, source).unwrap();
+    let keys = ["SECRET".into()];
+    let batch = read_relay_import(&path, &keys).unwrap();
+    assert_eq!(batch.0, vec![("SECRET".into(), "synthetic value".into())]);
+    for invalid in [
+        vec![],
+        vec!["MISSING".into()],
+        vec!["SECRET".into(), "SECRET".into()],
+    ] {
+        assert!(read_relay_import(&path, &invalid).is_err());
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    let sample = dir.path().join(".env.example");
+    std::fs::write(&sample, source).unwrap();
+    assert!(read_relay_import(&sample, &keys).is_err());
+    #[cfg(unix)]
+    {
+        let link = dir.path().join(".env.link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(read_relay_import(&link, &keys).is_err());
+    }
+    for invalid in ["SECRET=a\nSECRET=b", "SECRET=", "SECRET='private-canary"] {
+        std::fs::write(&path, invalid).unwrap();
+        let err = read_relay_import(&path, &keys).unwrap_err();
+        assert!(!err.to_string().contains("private-canary"));
+    }
+}
+
+#[test]
+fn relay_import_preserves_single_quoted_trailing_backslash() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".env.local");
+    let content = "CACHE_DIR='C:\\cache\\'\r\nAPI_TOKEN=synthetic\r\n";
+    std::fs::write(&path, content).unwrap();
+    for (key, value) in [("CACHE_DIR", "C:\\cache\\"), ("API_TOKEN", "synthetic")] {
+        let batch = crate::local_import::read_relay_import(&path, &[key.into()]).unwrap();
+        assert_eq!(batch.0, [(key.into(), value.into())]);
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), content);
+}
+
+#[test]
+fn relay_import_decodes_escaped_apostrophes_before_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".env.local");
+    for (source, expected) in [
+        (r"API_TOKEN='can\' # wait' # outside", "can' # wait"),
+        (r"API_TOKEN='can\'#wait'", "can'#wait"),
+        (r"API_TOKEN='Let\'s go!'", "Let's go!"),
+        (r"API_TOKEN='C:\cache\' # outside", "C:\\cache\\"),
+        (r"API_TOKEN='C:\users\O\'Brien\'", "C:\\users\\O'Brien\\"),
+        ("OTHER='Let\\'s go!'\r\nAPI_TOKEN=synthetic", "synthetic"),
+        (
+            "OTHER='it\\'s multiline\nAPI_TOKEN=hidden\nend'\nAPI_TOKEN=real",
+            "real",
+        ),
+    ] {
+        std::fs::write(&path, source).unwrap();
+        let batch = crate::local_import::read_relay_import(&path, &["API_TOKEN".into()]).unwrap();
+        assert_eq!(batch.0, [("API_TOKEN".into(), expected.into())]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    }
+}
+
+#[test]
+fn relay_import_reads_complete_assignments_only() {
+    use crate::local_import::read_relay_import;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".env.local");
+    let selected = ["REAL".into()];
+    for prefix in [
+        "",
+        "plain",
+        "plain:",
+        "plain:\"first\":'second'#",
+        "\"first\":\\\n",
+        "\"first\":\\\r\n",
+        "plain:\\\n",
+        "\"first\":'second'#",
+        "'C:\\'#",
+        "\"first\"\\\n#",
+        "\"first\"\\ #",
+    ] {
+        for quote in ["'", "\"", "`"] {
+            let hidden = format!(
+                "export OTHER = {prefix}{quote}start\r\nREAL=hidden\r\nend{quote} # tail\r\n"
+            );
+            std::fs::write(&path, &hidden).unwrap();
+            assert!(read_relay_import(&path, &selected).is_err());
+            std::fs::write(&path, format!("{hidden}REAL={quote}one\r\ntwo{quote}\r\n")).unwrap();
+            let batch = read_relay_import(&path, &selected).unwrap();
+            assert_eq!(batch.0, [("REAL".into(), "one\r\ntwo".into())]);
+        }
+    }
+    for other in [
+        "OTHER=\"first\"\\\\",
+        "OTHER=\"first\" # don't continue\\",
+        "OTHER=\"first\" \\\n# don't continue\\",
+        "OTHER=don't",
+        "OTHER='C:\\'#'x'",
+    ] {
+        std::fs::write(&path, format!("{other}\nREAL=top")).unwrap();
+        assert_eq!(
+            read_relay_import(&path, &selected).unwrap().0,
+            [("REAL".into(), "top".into())]
+        );
+    }
+    for source in [
+        "OTHER=\"first\"\\\nREAL=hidden\n",
+        "OTHER='C:\\':'x\nREAL=hidden\ny'\n",
+        "OTHER=\"first\":'C:\\'#'\nREAL=hidden\nlast'\n",
+        "OTHER=\"first\":'dir\\'p'\nREAL=hidden\nlast'\n",
+        "OTHER=plain'x\nREAL=hidden\nB=y'suffix\n",
+        "OTHER=plain'x\nREAL=hidden\n# it's\n",
+        "OTHER='unclosed\nREAL=hidden\n",
+        "OTHER=\"unclosed\\\"\nREAL=hidden\n",
+        "REAL='one\ntwo'\nREAL=duplicate",
+    ] {
+        std::fs::write(&path, source).unwrap();
+        assert!(read_relay_import(&path, &selected).is_err());
+    }
+    for source in [
+        "OTHER=plain:'x\nREAL=hidden\ny'\n",
+        "OTHER=plain\\\nREAL=hidden\n",
+    ] {
+        std::fs::write(&path, source).unwrap();
+        assert!(read_relay_import(&path, &["OTHER".into(), "REAL".into()]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    }
+}
+
+#[test]
+fn relay_import_detects_first_assignment_after_bom() {
+    use crate::local_import::read_relay_import;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".env");
+    std::fs::write(&path, "\u{feff}export FIRST=one\r\nSECOND=two").unwrap();
+    let batch = read_relay_import(&path, &["FIRST".into()]).unwrap();
+    assert_eq!(batch.0, [("FIRST".into(), "one".into())]);
+    std::fs::write(&path, "\u{feff}FIRST=one\nFIRST=two").unwrap();
+    assert!(read_relay_import(&path, &["FIRST".into()]).is_err());
+}
+
+#[test]
+fn relay_import_pins_a_nonexpiring_session() {
+    if !isolated("relay_import_pins_a_nonexpiring_session") {
+        return;
+    }
+    let mut f = fixture();
+    f.vault.unlock_with_timeout(MASTER, Some(0)).unwrap();
+    assert!(f.vault.operation_session_binding().is_err());
+    std::fs::write(
+        Vault::vault_dir().join(".env.local"),
+        "FIRST_KEY=a\nPASSWORD=b",
+    )
+    .unwrap();
+    let offer = import_offer(&f, "zero-timeout", "default");
+    apply_staging(&mut bound_stage(&f), offer.request.id, f.stage(&offer));
+    let allow = |id: uuid::Uuid| json!({"id":id.to_string(),"decision":"allow","project":"default","partition":"personal","destination_confirmed":true});
+    assert_eq!(
+        list_approvals().unwrap()["approvals"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    Vault::lock_session().unwrap();
+    f.vault.unlock_with_timeout(MASTER, Some(0)).unwrap();
+    assert!(decide_approval(&allow(offer.request.id)).is_err());
+    let fresh = import_offer(&f, "zero-timeout-fresh", "default");
+    apply_staging(&mut bound_stage(&f), fresh.request.id, f.stage(&fresh));
+    assert_eq!(
+        decide_approval(&allow(fresh.request.id)).unwrap()["accepted"],
+        true
+    );
+}
+
+#[test]
+fn relay_import_distinguishes_unicode_partitions() {
+    if !isolated("relay_import_distinguishes_unicode_partitions") {
+        return;
+    }
+    let f = fixture();
+    std::fs::write(
+        Vault::vault_dir().join(".env.local"),
+        "FIRST_KEY=a\nPASSWORD=b",
+    )
+    .unwrap();
+    for (i, name) in ["開発", "本番"].iter().enumerate() {
+        let partition = f.vault.create_partition(name, "", Some("default")).unwrap();
+        let offer = import_offer(&f, &format!("unicode-{i}"), "default");
+        apply_staging(&mut bound_stage(&f), offer.request.id, f.stage(&offer));
+        let params = json!({"id":offer.request.id.to_string(),"decision":"allow","project":"default","partition":name,"destination_confirmed":true});
+        assert_eq!(decide_approval(&params).unwrap()["accepted"], true);
+        let saved = f
+            .vault
+            .get_credential_in_project("default", &format!("partition-{}-first-key", partition.id))
+            .unwrap();
+        assert_eq!(saved.partition_id.as_deref(), Some(partition.id.as_str()));
+    }
+}

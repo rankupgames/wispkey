@@ -198,6 +198,9 @@ struct RunArgs {
     /// Override a declared worktree setting (NAME=VALUE); repeat as needed
     #[arg(long = "env")]
     overrides: Vec<String>,
+    /// Inject a credential without a manifest (NAME=CREDENTIAL); repeat as needed
+    #[arg(long = "credential", conflicts_with_all = ["overrides", "manifest"])]
+    credentials: Vec<String>,
     /// Explicit manifest; otherwise discover the repository binding (or local manifest outside Git)
     #[arg(long)]
     manifest: Option<String>,
@@ -300,6 +303,12 @@ enum Commands {
 
     /// Run a child process with a credential injected through controlled channels
     Exec(ExecArgs),
+
+    /// Check SSH profiles or request a named SSH operation
+    Ssh {
+        #[command(subcommand)]
+        command: SshCommands,
+    },
 
     /// Inspect local runner identity and validate a private cross-node operation catalog
     Operation {
@@ -470,6 +479,44 @@ enum AuditOutputFormat {
     Json,
 }
 
+#[derive(clap::Args)]
+struct NamedSshOperation {
+    operation: String,
+    #[arg(long)]
+    project: String,
+    #[arg(long)]
+    credential: String,
+}
+#[derive(clap::Args)]
+struct NamedTransfer {
+    #[command(flatten)]
+    request: NamedSshOperation,
+    #[arg(long)]
+    overwrite: bool,
+}
+
+#[derive(Subcommand)]
+enum SshCommands {
+    /// Request one fixed SSH helper operation through the paired relay proxy
+    Exec(NamedSshOperation),
+    /// Send the owner's approved files to the pinned server
+    Upload(NamedTransfer),
+    /// Receive approved files into the owner's private directory
+    Download(NamedTransfer),
+    /// Validate a named SSH profile without connecting or requesting approval
+    Check {
+        profile: String,
+        /// Inspect a one-use owner grant without consuming it
+        #[arg(long)]
+        grant: Option<String>,
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+        /// Check an exact command or remote path against the profile
+        #[command(subcommand)]
+        request: Option<cli::SshRequest>,
+    },
+}
+
 #[derive(Subcommand)]
 enum OperationCommands {
     /// Approve one instance-bound operation with fresh interactive owner confirmation
@@ -513,6 +560,11 @@ enum OperationCommands {
     },
     /// Show the current OS account principal (not an agent identity or authorization)
     Identity,
+    /// Check an installed helper configuration and print the digest that the owner catalog pins
+    HelperCheck {
+        /// The helper.toml file on this destination
+        config: std::path::PathBuf,
+    },
     /// Read-only validation; does not contact targets, unlock a vault, or authorize execution
     Check {
         /// Owner-private catalog (default: the vault directory's operations.toml)
@@ -1218,7 +1270,7 @@ enum CloudRelayCommands {
     },
     /// Show relay sign-in metadata
     Status,
-    /// Write a private one-use invitation from the owner Mac
+    /// Write a private one-use invitation from the owner device
     Invite {
         #[arg(long)]
         project: String,
@@ -1231,8 +1283,11 @@ enum CloudRelayCommands {
         invite_file: std::path::PathBuf,
         #[arg(long)]
         label: String,
+        /// Renew this profile with a fresh invite and the same device key
+        #[arg(long)]
+        renew: bool,
     },
-    /// Revoke a headless device or unused invite from the owner Mac
+    /// Revoke a headless device or unused invite from the owner device
     RevokeEnrollment {
         #[arg(long)]
         invite_file: std::path::PathBuf,
@@ -1243,6 +1298,13 @@ enum CloudRelayCommands {
         project: String,
         #[arg(long)]
         label: String,
+    },
+    /// Offer selected .env keys to the owner tray using this device's saved enrollment
+    Import {
+        #[arg(long)]
+        env_file: std::path::PathBuf,
+        #[arg(long = "key", required = true)]
+        keys: Vec<String>,
     },
     /// Request an HTTPS read and return its status
     Request {
@@ -1551,6 +1613,69 @@ async fn dispatch(command: Commands) {
             })
             .await;
         }
+        Commands::Ssh {
+            command: SshCommands::Exec(req),
+        } => {
+            cli::handle_ssh_request(
+                req.operation,
+                req.project,
+                req.credential,
+                cli::SshAction::Exec,
+            )
+            .await
+        }
+        Commands::Ssh {
+            command:
+                SshCommands::Upload(NamedTransfer {
+                    request: req,
+                    overwrite,
+                }),
+        } => {
+            cli::handle_ssh_request(
+                req.operation,
+                req.project,
+                req.credential,
+                if overwrite {
+                    cli::SshAction::UploadOverwrite
+                } else {
+                    cli::SshAction::Upload
+                },
+            )
+            .await
+        }
+        Commands::Ssh {
+            command:
+                SshCommands::Download(NamedTransfer {
+                    request: req,
+                    overwrite,
+                }),
+        } => {
+            cli::handle_ssh_request(
+                req.operation,
+                req.project,
+                req.credential,
+                if overwrite {
+                    cli::SshAction::DownloadOverwrite
+                } else {
+                    cli::SshAction::Download
+                },
+            )
+            .await
+        }
+        Commands::Ssh {
+            command:
+                SshCommands::Check {
+                    profile,
+                    grant,
+                    config,
+                    request,
+                },
+        } => cli::handle_ssh_check(
+            config.as_deref(),
+            &profile,
+            request.as_ref(),
+            grant.as_deref(),
+        ),
         Commands::Operation { command } => match command {
             OperationCommands::Authorize { operation, seconds } => {
                 cli::handle_operation_authorize(&operation, seconds)
@@ -1576,18 +1701,23 @@ async fn dispatch(command: Commands) {
             OperationCommands::Reconcile { attempt } => cli::handle_operation_reconcile(&attempt),
             OperationCommands::Audit { limit } => cli::handle_operation_audit(limit),
             OperationCommands::Identity => cli::handle_operation_identity(),
+            OperationCommands::HelperCheck { config } => {
+                cli::handle_operation_helper_check(&config);
+            }
             OperationCommands::Check { config, operation } => {
                 cli::handle_operation_check(config.as_deref(), operation.as_deref());
             }
         },
         Commands::Run(RunArgs {
             overrides,
+            credentials,
             manifest,
             project,
             command,
         }) => {
             cli::handle_run(cli::RunArgs {
                 overrides: &overrides,
+                credentials: &credentials,
                 manifest: manifest.as_deref(),
                 project: project.as_deref(),
                 command: &command,
@@ -2179,14 +2309,19 @@ async fn dispatch_cloud(command: CloudCommands) {
             CloudRelayCommands::Invite { project, output } => {
                 Box::pin(cli::handle_cloud_relay_invite(&project, &output)).await
             }
-            CloudRelayCommands::Enroll { invite_file, label } => {
-                Box::pin(cli::handle_cloud_relay_enroll(&invite_file, &label)).await
-            }
+            CloudRelayCommands::Enroll {
+                invite_file,
+                label,
+                renew,
+            } => Box::pin(cli::handle_cloud_relay_enroll(&invite_file, &label, renew)).await,
             CloudRelayCommands::RevokeEnrollment { invite_file } => {
                 Box::pin(cli::handle_cloud_relay_revoke_enrollment(&invite_file)).await
             }
             CloudRelayCommands::Pair { project, label } => {
                 cli::handle_cloud_relay_pair(&project, &label).await
+            }
+            CloudRelayCommands::Import { env_file, keys } => {
+                Box::pin(cli::handle_cloud_relay_import(&env_file, &keys)).await
             }
             CloudRelayCommands::Request {
                 project,

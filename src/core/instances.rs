@@ -142,7 +142,7 @@ impl Vault {
         }
 
         let id = Uuid::new_v4().to_string();
-        let secret = crate::random::alphanumeric(48, false)?;
+        let secret = crate::core::random::alphanumeric(48, false)?;
         let secret_hash = hash_instance_secret(&secret)?;
         let now = Utc::now().to_rfc3339();
 
@@ -190,7 +190,7 @@ impl Vault {
         }
 
         let id = Uuid::new_v4().to_string();
-        let plaintext_token = crate::random::alphanumeric(48, false)?;
+        let plaintext_token = crate::core::random::alphanumeric(48, false)?;
         let token_hash = hash_instance_secret(&plaintext_token)?;
         let scope_json =
             serde_json::to_string(scopes).map_err(|_| VaultError::InvalidBootstrapToken)?;
@@ -482,7 +482,7 @@ impl Vault {
         } else {
             None
         };
-        let secret = crate::random::alphanumeric(48, false)?;
+        let secret = crate::core::random::alphanumeric(48, false)?;
         let secret_hash = hash_instance_secret(&secret)?;
         let rotated_at = now.to_rfc3339();
 
@@ -920,7 +920,7 @@ pub(crate) fn prepare_restored_instance_secrets(
         let Some(name) = name else {
             continue;
         };
-        let discarded_secret = crate::random::alphanumeric(48, false)?;
+        let discarded_secret = crate::core::random::alphanumeric(48, false)?;
         let secret_hash = hash_instance_secret(&discarded_secret)?;
         db.execute(
             "UPDATE instances

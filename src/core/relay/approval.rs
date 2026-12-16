@@ -2,8 +2,8 @@
 //! key to its reply key, the Cloud account, the owner generation and one
 //! project. HTTP reads with a noncritical credential can proceed immediately.
 //! Critical reads require the owner passphrase or a live daily approval for
-//! the same owner session. Named operations require a noncritical credential
-//! and an explicit owner decision for each request.
+//! the same owner session. Named operations require an explicit owner decision
+//! for each request, and the passphrase when the credential is critical.
 //!
 //! A pending decision row binds the request digest. Only a pending row can
 //! change, and only to a final outcome. Unknown, revoked, mismatched, expired
@@ -94,7 +94,7 @@ pub struct RelayPairing {
 /// passphrase cannot reach logs.
 #[derive(Clone, Copy)]
 pub enum RelayResolution<'a> {
-    /// Critical only: allows this exact request.
+    /// Critical only: allows this exact request, including a named operation.
     AllowCritical { passphrase: &'a str },
     /// Allows one named operation with a noncritical credential.
     AllowOperation,
@@ -185,7 +185,7 @@ pub(super) fn expired(opened: &OpenedRelayRequest, now: DateTime<Utc>) -> bool {
 pub(super) struct ActivePairing {
     pub(super) id: String,
     pub(super) project_id: String,
-    label: String,
+    pub(super) label: String,
 }
 
 pub(super) struct StoredDecision {
@@ -297,6 +297,35 @@ impl Vault {
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(pairings)
+    }
+
+    /// Undo only the unused row created for this refused first grant. Never
+    /// erase an explicit revocation or cascade into existing approval history.
+    pub(crate) fn relay_rollback_enrollment(&self, pairing_id: &str) -> Result<()> {
+        let _ = self.ensure_unlocked()?;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let session = self.pin_current_session()?;
+        let removed = tx.execute(
+            "DELETE FROM relay_pairings WHERE id=?1 AND state='active'
+             AND NOT EXISTS (SELECT 1 FROM relay_approvals WHERE pairing_id=?1)
+             AND NOT EXISTS (SELECT 1 FROM relay_decisions WHERE pairing_id=?1)",
+            [pairing_id],
+        )?;
+        if removed == 0 {
+            // A concurrent revocation is already final. Any other surviving
+            // row cannot safely be discarded.
+            let revoked: bool = tx.query_row(
+                "SELECT state='revoked' FROM relay_pairings WHERE id=?1",
+                [pairing_id],
+                |row| row.get(0),
+            )?;
+            if !revoked {
+                return Err(rejected("relay enrollment already used"));
+            }
+        }
+        session.validate(self)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Revokes a pairing and deletes its approvals. Decision rows stay until
@@ -412,6 +441,9 @@ impl Vault {
             return Ok(decision(RelayOutcome::Denied, "request expired"));
         }
         let context = opened.context();
+        if opened.is_import() {
+            return Err(rejected("import requires owner review"));
+        }
         let digest = request_digest(opened);
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let session = self.pin_current_session()?;
@@ -567,6 +599,9 @@ impl Vault {
         passphrase: &str,
         now: DateTime<Utc>,
     ) -> Result<RelayApprovalDay> {
+        if opened.request().is_ssh_operation() {
+            return Err(rejected("relay approval tier unsupported"));
+        }
         self.relay_resolve_inner(
             opened,
             RelayResolution::AllowCritical { passphrase },
@@ -659,7 +694,7 @@ impl Vault {
             return Err(rejected("relay request replayed"));
         }
         if day.is_some() {
-            crate::audit::try_log_event(
+            crate::core::audit::try_log_event(
                 &self.db,
                 "RelayDailyApprovalStarted",
                 None,
@@ -903,7 +938,7 @@ impl Vault {
         Ok(Ok(CredentialScope { id, revision, ring }))
     }
 
-    fn relay_scope_revision(
+    pub(super) fn relay_scope_revision(
         &self,
         project_id: &str,
         credential_id: &str,
@@ -928,18 +963,17 @@ impl Vault {
             Err(reason) => return Ok((decision(RelayOutcome::Denied, reason), None)),
         };
         let result = match (opened.request().is_ssh_operation(), scope.ring) {
-            (true, AccessRing::Critical) => decision(
-                RelayOutcome::Denied,
-                "operation requires noncritical credential",
-            ),
-            (true, _) => decision(RelayOutcome::NeedsApproval, "operation needs approval"),
+            (true, AccessRing::Routine | AccessRing::Restricted) => {
+                decision(RelayOutcome::NeedsApproval, "operation needs approval")
+            }
             (false, AccessRing::Routine | AccessRing::Restricted) => {
                 decision(RelayOutcome::Allowed, "noncritical")
             }
             (false, AccessRing::Critical) if daily => {
                 decision(RelayOutcome::Allowed, DAILY_APPROVAL_REASON)
             }
-            (false, AccessRing::Critical) => {
+            // A daily approval never covers a named operation.
+            (_, AccessRing::Critical) => {
                 decision(RelayOutcome::NeedsApproval, "critical needs passphrase")
             }
         };

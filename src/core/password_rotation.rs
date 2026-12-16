@@ -13,10 +13,26 @@ use zeroize::{Zeroize, Zeroizing};
 const CLOUD_STATE_PREFIX: &str = "cloud_sync_v1:";
 
 /// Result of a committed master-password change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MasterPasswordChange {
     /// `true` when a new session for the new key was written after commit.
     pub session_active: bool,
+    /// Relay refresh seal keys for the old and new master keys. The Cloud
+    /// Relay refresh token is outside the vault and must be resealed.
+    pub(crate) relay_seal_keys: RelaySealKeys,
+}
+
+impl std::fmt::Debug for MasterPasswordChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasterPasswordChange")
+            .field("session_active", &self.session_active)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Seal keys derived from the old and the new master key.
+pub(crate) struct RelaySealKeys {
+    pub(crate) previous: CloudRelaySealKey,
+    pub(crate) next: CloudRelaySealKey,
 }
 
 struct CloudState {
@@ -105,6 +121,7 @@ impl Vault {
             db,
             master_key: None,
             session_timeout_override: None,
+            loaded_session: None.into(),
             _lifecycle_lease: Some(lease),
         })
     }
@@ -117,20 +134,23 @@ impl Vault {
         self.db.execute_batch("BEGIN IMMEDIATE")?;
         let store = session_store();
         let prepared = self.rotate_in_transaction(current_password, new_password);
-        let (new_key, guard) = match prepared.and_then(|new_key| {
-            // Invalidate the old session and protector before commit. If the
-            // commit then fails, the old password still unlocks the vault.
-            let guard = store.lock()?;
-            store.clear_locked()?;
-            protector::clear_all_protectors()?;
-            Ok((new_key, guard))
-        }) {
-            Ok(value) => value,
-            Err(error) => {
-                let _ = self.db.execute_batch("ROLLBACK");
-                return Err(error);
-            }
-        };
+        let (new_key, relay_seal_keys, guard) =
+            match prepared.and_then(|(new_key, relay_seal_keys)| {
+                // Invalidate the old session and protector before commit. If the
+                // commit then fails, the old password still unlocks the vault.
+                let guard = store.lock()?;
+                protector::clear_all_protectors()?;
+                store.clear_locked()?;
+                #[cfg(target_os = "macos")]
+                touch_id::remove()?;
+                Ok((new_key, relay_seal_keys, guard))
+            }) {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = self.db.execute_batch("ROLLBACK");
+                    return Err(error);
+                }
+            };
         if let Err(error) = self.db.execute_batch("COMMIT") {
             let _ = self.db.execute_batch("ROLLBACK");
             return Err(error.into());
@@ -143,15 +163,19 @@ impl Vault {
         }
         drop(guard);
         tracing::info!("Vault master password changed");
-        Ok(MasterPasswordChange { session_active })
+        Ok(MasterPasswordChange {
+            session_active,
+            relay_seal_keys,
+        })
     }
 
-    /// Runs inside `BEGIN IMMEDIATE`. Returns the new key; the caller commits.
+    /// Runs inside `BEGIN IMMEDIATE`. Returns the new key and the relay seal
+    /// keys; the caller commits.
     fn rotate_in_transaction(
         &mut self,
         current_password: &str,
         new_password: &str,
-    ) -> Result<Zeroizing<[u8; 32]>> {
+    ) -> Result<(Zeroizing<[u8; 32]>, RelaySealKeys)> {
         let stored_hash: String = self.db.query_row(
             "SELECT value FROM vault_meta WHERE key = 'password_hash'",
             [],
@@ -189,7 +213,11 @@ impl Vault {
             key.zeroize();
         }
         result?;
-        Ok(new_key)
+        let relay_seal_keys = RelaySealKeys {
+            previous: CloudRelaySealKey::derive(&old_key)?,
+            next: CloudRelaySealKey::derive(&new_key)?,
+        };
+        Ok((new_key, relay_seal_keys))
     }
 
     fn rewrap_all(
@@ -241,7 +269,7 @@ impl Vault {
             "UPDATE vault_meta SET value = ?1 WHERE key = 'password_hash' AND value = ?2",
             params![new_hash, stored_hash],
         )?)?;
-        crate::audit::try_log_event(
+        crate::core::audit::try_log_event(
             &self.db,
             "MasterPasswordChanged",
             None,
@@ -552,6 +580,8 @@ mod tests {
         }
         let vault = fixture();
         vault.remember_protector(None).unwrap();
+        #[cfg(target_os = "macos")]
+        secure_files::write_private(&Vault::vault_dir().join("touch-id"), b"synthetic").unwrap();
         let before = snapshot_bytes(&vault);
         let old_hash = vault
             .cloud_snapshot_hash(
@@ -581,6 +611,8 @@ mod tests {
 
         assert!(!unlocks_with(OLD));
         assert!(!Vault::protector_status().available);
+        #[cfg(target_os = "macos")]
+        assert!(!touch_id::enrolled());
         let mut vault = Vault::open_with_session().unwrap();
         assert_eq!(snapshot_bytes(&vault), before);
         assert_eq!(

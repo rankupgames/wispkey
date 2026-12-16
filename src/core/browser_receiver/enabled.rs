@@ -371,7 +371,7 @@ fn cancel_job(vault: &Vault, request: &str, state: State, queued: State) -> Resu
     };
     set_state(vault, request, state, next)?;
     db(vault.db().execute("UPDATE browser_fill_requests SET status='failed' WHERE request_id=?1 AND status IN ('pending','approved')", [request]))?;
-    crate::audit::try_log_event(
+    crate::core::audit::try_log_event(
         vault.db(),
         "BrowserReceiverStopped",
         None,

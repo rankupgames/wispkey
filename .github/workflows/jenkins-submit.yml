@@ -13,17 +13,13 @@ on:
       JENKINS_TRIGGER_TOKEN: {required: true}
       CF_ACCESS_CLIENT_ID: {required: true}
       CF_ACCESS_CLIENT_SECRET: {required: true}
-permissions: {}
+# The caller sets permissions: {}.
 jobs:
   submit:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     env:
       JENKINS_URL: ${{ vars.HOMELAB_JENKINS_URL }}
-      JENKINS_USER: ${{ secrets.JENKINS_TRIGGER_USER }}
-      JENKINS_TOKEN: ${{ secrets.JENKINS_TRIGGER_TOKEN }}
-      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
-      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
       REPOSITORY: ${{ github.repository }}
       SOURCE_SHA: ${{ inputs.source-sha }}
       SOURCE_BRANCH: ${{ inputs.branch }}
@@ -32,6 +28,11 @@ jobs:
       PULL_REQUEST: ${{ inputs.pr-number }}
     steps:
       - name: Submit typed request
+        env:
+          JENKINS_USER: ${{ secrets.JENKINS_TRIGGER_USER }}
+          JENKINS_TOKEN: ${{ secrets.JENKINS_TRIGGER_TOKEN }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         shell: bash
         run: |
           python3 - <<'PY'

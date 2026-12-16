@@ -95,23 +95,9 @@ printf '%s' "$DB_BASIC_AUTH" | wispkey add "db-prod" --type basic_auth --value-f
 
 ## Session Management
 
-The vault auto-locks after 30 minutes. Unlock with:
-```bash
-wispkey unlock
-```
+Use the owner tray for vault unlock and approvals. On a paired machine, use `wispkey mcp serve --relay` with its saved enrollment. Never ask for the owner's password in chat or copy it to the requester.
 
-To avoid retyping the master password during a longer verification window, remember an OS-backed or local protector after the first unlock:
-```bash
-wispkey unlock --remember --password-file ~/.wispkey/master.pass
-wispkey lock
-wispkey unlock
-wispkey lock --forget
-```
-
-For non-interactive/CI usage, prefer `--password-file` or a remembered protector. `WISPKEY_PASSWORD` still works for trusted local automation:
-```bash
-export WISPKEY_PASSWORD=<master-password>
-```
+For CI and deployed services, use the platform's own credential bindings. Keep WispKey available for authorized operator tasks such as troubleshooting. Never configure a job to unlock a personal vault or wait for tray approval.
 
 For MCP/proxy workflows where the vault should stay locked, use env sideload credentials instead of the master password:
 ```bash

@@ -10,27 +10,15 @@
 #![deny(clippy::correctness)]
 #![warn(clippy::suspicious, clippy::style, clippy::perf, clippy::complexity)]
 
-pub mod audit;
-pub mod backup;
-pub mod browser_host;
-pub mod bundle;
-pub mod cli;
-pub mod cloud;
 pub mod core;
-pub mod doctor;
-pub mod env_sideload;
-pub mod integrate;
-pub mod local_import;
-pub mod mcp;
-pub mod migrate;
-pub(crate) mod operations;
+mod extensions;
+mod modules;
+
+pub use core::{random, secure_files};
+pub use extensions::browser_host;
+pub use modules::{
+    audit, backup, bundle, cli, cloud, doctor, env_sideload, integrate, local_import, mcp, migrate,
+    owner_ipc, partition, pki, policy, proxy, sharing,
+};
+pub(crate) use modules::{operations, webhooks};
 pub use operations::helper::run as run_operation_helper;
-pub mod owner_ipc;
-pub mod partition;
-pub mod pki;
-pub mod policy;
-pub mod proxy;
-pub mod random;
-pub mod secure_files;
-pub mod sharing;
-pub(crate) mod webhooks;

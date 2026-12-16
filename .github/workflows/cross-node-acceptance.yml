@@ -2,12 +2,10 @@ name: Disposable cross-node acceptance
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
   pull_request:
     branches: [main, development]
-    paths:
-      - 'src/operations/**'
-      - 'tests/support/cross_node_fixture.py'
-      - '.github/workflows/cross-node-acceptance.yml'
 
 permissions:
   contents: read
@@ -37,4 +35,4 @@ jobs:
           chmod 700 "$RUNNER_TEMP/kind"
           echo "KIND=$RUNNER_TEMP/kind" >> "$GITHUB_ENV"
       - name: Real SSH and encrypted Kubernetes acceptance
-        run: python3 scripts/verify.py --suite cross-node
+        run: python3 ci/verify.py --suite cross-node

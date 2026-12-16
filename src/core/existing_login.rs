@@ -211,7 +211,7 @@ impl PreparedExistingLogin<'_> {
             })?;
             "WebsiteLoginStored"
         };
-        crate::audit::try_log_event(
+        crate::core::audit::try_log_event(
             &vault.db,
             event,
             Some(&self.name),

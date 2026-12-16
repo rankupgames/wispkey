@@ -10,7 +10,7 @@ use ring::hkdf;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
-use crate::secure_files;
+use crate::core::secure_files;
 
 use super::{Result, Vault, VaultError};
 

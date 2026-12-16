@@ -1,4 +1,5 @@
 name: Release
+run-name: Release on ${{ github.ref_name }}
 
 on:
   push:
@@ -32,9 +33,17 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      desktop-matrix: ${{ steps.desktop-targets.outputs.matrix }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Load desktop targets
+        id: desktop-targets
+        run: |
+          set -euo pipefail
+          matrix="$(python3 ci/release/desktop_release_assets.py matrix)"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
       - name: Read version and require tag match
         id: meta
@@ -175,7 +184,7 @@ jobs:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          bash scripts/package-release-asset.sh \
+          bash ci/release/package-release-asset.sh \
             --target "${{ matrix.target }}" \
             --binary "target/${{ matrix.target }}/release/${{ matrix.binary }}" \
             --version "${VERSION}" \
@@ -271,25 +280,12 @@ jobs:
         shell: bash
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            suffix: .exe
-            extension: zip
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            suffix: ''
-            extension: tar.gz
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            suffix: ''
-            extension: tar.gz
+      matrix: ${{ fromJSON(needs.verify.outputs.desktop-matrix) }}
     env:
       TARGET: ${{ matrix.target }}
       BINARY: wispkey${{ matrix.suffix }}
       TRAY: wispkey-tray${{ matrix.suffix }}
-      ARCHIVE: wispkey-with-tray-${{ matrix.target }}.${{ matrix.extension }}
+      ARCHIVE: ${{ matrix.archive }}
       VERSION: ${{ needs.verify.outputs.version }}
     steps:
       - name: Check out repository
@@ -305,7 +301,7 @@ jobs:
           import os
           import tomllib
           from pathlib import Path
-          tray = tomllib.loads(Path("crates/wispkey-tray/Cargo.toml").read_text())["package"]["version"]
+          tray = tomllib.loads(Path("extensions/wispkey-tray/Cargo.toml").read_text())["package"]["version"]
           if tray != os.environ["VERSION"]:
               raise SystemExit(f"wispkey-tray {tray} does not match wispkey {os.environ['VERSION']}")
           PY
@@ -328,7 +324,7 @@ jobs:
           shared-key: release-tray-${{ matrix.target }}
 
       - name: Build embedded tray UI from the lockfile
-        working-directory: crates/wispkey-tray/ui
+        working-directory: extensions/wispkey-tray/ui
         run: |
           set -euo pipefail
           npm ci
@@ -343,7 +339,7 @@ jobs:
       - name: Package archive
         run: |
           set -euo pipefail
-          bash scripts/package-release-asset.sh \
+          bash ci/release/package-release-asset.sh \
             --target "${TARGET}" \
             --binary "target/${TARGET}/release/${BINARY}" \
             --tray-binary "target/${TARGET}/release/${TRAY}" \
@@ -352,7 +348,7 @@ jobs:
             --license LICENSE \
             --readme README.md \
             --out-dir dist
-          bash scripts/sha256sums.sh --dir dist --out dist/SHA256SUMS.txt
+          bash ci/release/sha256sums.sh --dir dist --out dist/SHA256SUMS.txt
 
       - name: Extract with the native Windows interface
         if: ${{ runner.os == 'Windows' }}
@@ -381,7 +377,18 @@ jobs:
           PY
           cmp "target/${TARGET}/release/${BINARY}" "extracted/${BINARY}"
           cmp "target/${TARGET}/release/${TRAY}" "extracted/${TRAY}"
-          if [[ "$RUNNER_OS" == macOS ]]; then test -x "extracted/${TRAY}"; fi
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            for executable in "extracted/${BINARY}" "extracted/${TRAY}"; do
+              test -x "$executable"
+              libraries="$(otool -L "$executable")"
+              if [[ "$libraries" == *"@rpath/libswift"* ]]; then
+                otool -l "$executable" | grep -F 'path /usr/lib/swift (offset ' || {
+                  echo "::error::$executable cannot locate the system Swift runtime"
+                  exit 1
+                }
+              fi
+            done
+          fi
           grep -Fx "version: ${VERSION}" extracted/VERSION
           grep -Fx "commit: ${GITHUB_SHA}" extracted/VERSION
           output="$(./extracted/${BINARY} --version)"
@@ -402,27 +409,6 @@ jobs:
             dist/SHA256SUMS.txt
           retention-days: 7
           if-no-files-found: error
-
-  # A passing main push refreshes one publish-candidate pull request to publish.
-  release-candidate:
-    name: Desktop release candidate
-    needs: [verify, desktop-tray]
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Write candidate and open or update its pull request
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release_candidate.py candidate
 
   # A merged candidate publishes the bundles built from this exact publish commit.
   publish-desktop:
@@ -447,7 +433,7 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release_candidate.py verify --version "${VERSION}" --notes release-notes.md
+        run: python3 ci/release/release_candidate.py verify --version "${VERSION}" --notes release-notes.md
 
       - name: Download desktop bundles
         if: ${{ steps.plan.outputs.publish == 'true' }}
@@ -460,36 +446,9 @@ jobs:
         if: ${{ steps.plan.outputs.publish == 'true' }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import hashlib
-          import os
-          import shutil
-          import sys
-          from pathlib import Path
-
-          targets = {
-              "aarch64-apple-darwin": "tar.gz",
-              "x86_64-apple-darwin": "tar.gz",
-              "x86_64-pc-windows-msvc": "zip",
-          }
-          artifacts = Path("artifacts")
-          commit = os.environ["GITHUB_SHA"]
-          expected = {f"desktop-tray-{target}-{commit}" for target in targets}
-          if {folder.name for folder in artifacts.iterdir()} != expected:
-              sys.exit("desktop artifacts do not match the expected platforms and commit")
-          dist = Path("dist")
-          dist.mkdir()
-          for target, extension in targets.items():
-              folder = artifacts / f"desktop-tray-{target}-{commit}"
-              name = f"wispkey-with-tray-{target}.{extension}"
-              archive = folder / name
-              with archive.open("rb") as stream:
-                  digest = hashlib.file_digest(stream, "sha256").hexdigest()
-              if (folder / "SHA256SUMS.txt").read_text().splitlines() != [f"{digest}  {name}"]:
-                  sys.exit(f"{name}: checksum mismatch")
-              shutil.copy2(archive, dist / name)
-          PY
-          bash scripts/sha256sums.sh --dir dist --out dist/SHA256SUMS.txt
+          python3 ci/release/desktop_release_assets.py stage \
+            --artifacts artifacts --dist dist --commit "$GITHUB_SHA"
+          bash ci/release/sha256sums.sh --dir dist --out dist/SHA256SUMS.txt
 
       - name: Stage the desktop GitHub Release
         id: draft
@@ -514,27 +473,8 @@ jobs:
         run: |
           set -euo pipefail
           endpoint="repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}"
-          gh api "$endpoint" | python3 -c '
-          import hashlib
-          import json
-          import os
-          import sys
-          from pathlib import Path
-
-          release = json.load(sys.stdin)
-          if (not release["draft"] or release["tag_name"] != os.environ["RELEASE_TAG"]
-                  or release["target_commitish"] != os.environ["GITHUB_SHA"]):
-              sys.exit("desktop draft does not match this release")
-          expected = {}
-          for asset in Path("dist").iterdir():
-              with asset.open("rb") as stream:
-                  digest = hashlib.file_digest(stream, "sha256").hexdigest()
-              expected[asset.name] = f"sha256:{digest}"
-          uploaded = {asset["name"]: asset.get("digest") for asset in release["assets"]
-                      if asset["state"] == "uploaded"}
-          if uploaded != expected or len(release["assets"]) != len(expected):
-              sys.exit("desktop draft assets do not match the verified artifacts")
-          '
+          gh api "$endpoint" | python3 ci/release/desktop_release_assets.py verify-draft \
+            --dist dist --tag "$RELEASE_TAG" --commit "$GITHUB_SHA"
           gh api "$endpoint" --method PATCH --field draft=false --raw-field make_latest=true --silent
 
   homebrew-local:
@@ -561,7 +501,7 @@ jobs:
           test -f "$archive"
           digest="$(shasum -a 256 "$archive" | awk '{print $1}')"
           dist_url="file://$(cd dist && pwd)"
-          bash scripts/generate-homebrew-formula.sh \
+          bash ci/release/generate-homebrew-formula.sh \
             --version "${VERSION}" \
             --base-url "${dist_url}" \
             --out dist/wispkey.rb \
@@ -630,7 +570,7 @@ jobs:
             sha256sum -- "$1" | awk '{print $1}'
           }
 
-          bash scripts/generate-homebrew-formula.sh \
+          bash ci/release/generate-homebrew-formula.sh \
             --version "${VERSION}" \
             --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}" \
             --out dist/wispkey.rb \
@@ -639,7 +579,7 @@ jobs:
             --sha-aarch64-unknown-linux-gnu "$(digest dist/wispkey-aarch64-unknown-linux-gnu.tar.gz)" \
             --sha-x86_64-unknown-linux-gnu "$(digest dist/wispkey-x86_64-unknown-linux-gnu.tar.gz)"
 
-          bash scripts/sha256sums.sh --dir dist --out dist/SHA256SUMS.txt
+          bash ci/release/sha256sums.sh --dir dist --out dist/SHA256SUMS.txt
           grep -F "wispkey.rb" dist/SHA256SUMS.txt
           grep -F "wispkey.cyclonedx.json" dist/SHA256SUMS.txt
           (cd dist && sha256sum -c SHA256SUMS.txt)
