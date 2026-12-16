@@ -35,4 +35,7 @@ jobs:
           chmod 700 "$RUNNER_TEMP/kind"
           echo "KIND=$RUNNER_TEMP/kind" >> "$GITHUB_ENV"
       - name: Real SSH and encrypted Kubernetes acceptance
+        # Pull public Ubuntu and kind images without inherited registry credentials.
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/cross-node-docker
         run: python3 ci/verify.py --suite cross-node
