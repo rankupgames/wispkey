@@ -148,9 +148,10 @@ RUN touch /var/lib/wispkey-helper/attempts.db && chmod 600 /var/lib/wispkey-help
 CMD ["/usr/sbin/sshd", "-D", "-e"]
 ''')
             print("Starting loopback-only OpenSSH with a forced helper...", flush=True)
+            write(scratch / ".dockerignore", "identity\nidentity.pub\n")
             # Docker writes these ID files only after it creates the resource; cleanup removes only those IDs.
-            run(["docker", "buildx", "build", "--provenance=false", "--load", "-q", "--iidfile", str(scratch / "image.id"),
-                 "--label", "wispkey.acceptance=" + suffix, str(scratch)])
+            run(["docker", "buildx", "build", "--provenance=false", "--load", "--progress=plain", "--iidfile", str(scratch / "image.id"),
+                 "--label", "wispkey.acceptance=" + suffix, str(scratch)], visible=True)
             image = docker_id(scratch / "image.id")
             if image is None:
                 raise RuntimeError("SSH fixture image ID is missing")

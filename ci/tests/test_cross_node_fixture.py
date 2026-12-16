@@ -35,6 +35,8 @@ elif tool == "ssh-keygen":
     for suffix in ["", ".pub"]:
         Path(value("-f") + suffix).write_text("synthetic-key\\n")
 elif tool == "docker" and args[:2] == ["buildx", "build"]:
+    assert "--progress=plain" in args and "-q" not in args
+    assert "identity" in (Path(args[-1]) / ".dockerignore").read_text().splitlines()
     Path(value("--iidfile")).write_text("{IMAGE_ID}")
 elif tool == "docker" and args[0] in {{"create", "run"}}:
     sys.exit(125)
