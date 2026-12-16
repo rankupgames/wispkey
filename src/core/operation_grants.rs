@@ -889,6 +889,34 @@ pub fn reconcile_attempt(vault: &Vault, attempt_id: &str) -> GrantResult<Attempt
     Ok(status)
 }
 
+/// Read metadata in a single snapshot without opening a session or reserving the grant.
+/// Execution still authenticates the requester and checks the current session.
+pub(crate) fn check_pending_grant(id: &str, binding: &OperationBinding) -> GrantResult<()> {
+    let mut db = Connection::open_with_flags(
+        Vault::db_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| "grant unavailable")?;
+    let tx = db.transaction().map_err(|_| "grant unavailable")?;
+    let grant = load_grant(&tx, id)?;
+    if !grant.matches_scope(binding) {
+        return Err("approval outside operation scope");
+    }
+    let now = Utc::now();
+    if grant.expires_at <= now || binding.expires_at <= now {
+        return Err("approval expired");
+    }
+    if grant.state != GrantState::Pending {
+        return Err("approval no longer pending");
+    }
+    if instance_generation(&tx, &grant.requester_instance_id)? != grant.instance_generation
+        || bound_revision(&tx, binding, now)? != grant.credential_revision
+    {
+        return Err("approval binding changed");
+    }
+    Ok(())
+}
+
 /// Owner inspection. Agent-facing callers must use `requester_grant_status`.
 pub fn owner_grant_status(vault: &Vault, grant_id: &str) -> GrantResult<GrantStatus> {
     Ok(load_grant(vault.db(), grant_id)?.status_from_self())
@@ -1346,7 +1374,7 @@ mod tests {
                 &format!("core::operation_grants::tests::{name}"),
                 "--nocapture",
             ])
-            .env("WISPKEY_VAULT_PATH", dir.path())
+            .env("WISPKEY_VAULT_PATH", dir.path().canonicalize().unwrap())
             .env("WISPKEY_SESSION_TIMEOUT", "30")
             .env("WISPKEY_GRANT_RELEASE_FIXTURE", "1")
             .env_remove("WISPKEY_PROJECT")
@@ -1553,7 +1581,18 @@ mod tests {
         binding.requester_instance_id = requester.instance_id.clone();
 
         let grant = issue_grant(&vault, &binding, binding.expires_at, None).unwrap();
+        check_pending_grant(&grant.grant_id, &binding).unwrap();
+        let mut different = binding.clone();
+        different.requester_instance_id = other.instance_id.clone();
+        assert_eq!(
+            check_pending_grant(&grant.grant_id, &different),
+            Err("approval outside operation scope")
+        );
         let attempt = reserve(&vault, &requester, &grant.grant_id, &binding).unwrap();
+        assert_eq!(
+            check_pending_grant(&grant.grant_id, &binding),
+            Err("approval no longer pending")
+        );
         assert!(use_identity(&vault, &other, &attempt, &binding).is_err());
         let mut without = binding.clone();
         without.identity_credential_id = None;
@@ -1599,6 +1638,10 @@ mod tests {
                 params![Utc::now().to_rfc3339(), key],
             )
             .unwrap();
+        assert_eq!(
+            check_pending_grant(&grant.grant_id, &binding),
+            Err("approval binding changed")
+        );
         assert_eq!(
             reserve(&vault, &requester, &grant.grant_id, &binding)
                 .err()
