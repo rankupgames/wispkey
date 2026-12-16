@@ -304,6 +304,12 @@ enum Commands {
     /// Run a child process with a credential injected through controlled channels
     Exec(ExecArgs),
 
+    /// Check SSH profiles or request a named SSH operation
+    Ssh {
+        #[command(subcommand)]
+        command: SshCommands,
+    },
+
     /// Inspect local runner identity and validate a private cross-node operation catalog
     Operation {
         #[command(subcommand)]
@@ -471,6 +477,44 @@ enum Commands {
 enum AuditOutputFormat {
     Jsonl,
     Json,
+}
+
+#[derive(clap::Args)]
+struct NamedSshOperation {
+    operation: String,
+    #[arg(long)]
+    project: String,
+    #[arg(long)]
+    credential: String,
+}
+#[derive(clap::Args)]
+struct NamedTransfer {
+    #[command(flatten)]
+    request: NamedSshOperation,
+    #[arg(long)]
+    overwrite: bool,
+}
+
+#[derive(Subcommand)]
+enum SshCommands {
+    /// Request one fixed SSH helper operation through the paired relay proxy
+    Exec(NamedSshOperation),
+    /// Send the owner's approved files to the pinned server
+    Upload(NamedTransfer),
+    /// Receive approved files into the owner's private directory
+    Download(NamedTransfer),
+    /// Validate a named SSH profile without connecting or requesting approval
+    Check {
+        profile: String,
+        /// Inspect a one-use owner grant without consuming it
+        #[arg(long)]
+        grant: Option<String>,
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+        /// Check an exact command or remote path against the profile
+        #[command(subcommand)]
+        request: Option<cli::SshRequest>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1569,6 +1613,69 @@ async fn dispatch(command: Commands) {
             })
             .await;
         }
+        Commands::Ssh {
+            command: SshCommands::Exec(req),
+        } => {
+            cli::handle_ssh_request(
+                req.operation,
+                req.project,
+                req.credential,
+                cli::SshAction::Exec,
+            )
+            .await
+        }
+        Commands::Ssh {
+            command:
+                SshCommands::Upload(NamedTransfer {
+                    request: req,
+                    overwrite,
+                }),
+        } => {
+            cli::handle_ssh_request(
+                req.operation,
+                req.project,
+                req.credential,
+                if overwrite {
+                    cli::SshAction::UploadOverwrite
+                } else {
+                    cli::SshAction::Upload
+                },
+            )
+            .await
+        }
+        Commands::Ssh {
+            command:
+                SshCommands::Download(NamedTransfer {
+                    request: req,
+                    overwrite,
+                }),
+        } => {
+            cli::handle_ssh_request(
+                req.operation,
+                req.project,
+                req.credential,
+                if overwrite {
+                    cli::SshAction::DownloadOverwrite
+                } else {
+                    cli::SshAction::Download
+                },
+            )
+            .await
+        }
+        Commands::Ssh {
+            command:
+                SshCommands::Check {
+                    profile,
+                    grant,
+                    config,
+                    request,
+                },
+        } => cli::handle_ssh_check(
+            config.as_deref(),
+            &profile,
+            request.as_ref(),
+            grant.as_deref(),
+        ),
         Commands::Operation { command } => match command {
             OperationCommands::Authorize { operation, seconds } => {
                 cli::handle_operation_authorize(&operation, seconds)

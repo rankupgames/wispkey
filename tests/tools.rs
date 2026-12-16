@@ -504,6 +504,32 @@ fn relay_tools_require_a_paired_requester_and_never_use_a_local_vault() {
         json!({"project":"default","credential":"fixture-api","url":"https://api.example.test/","method":"POST"}), true));
     assert_eq!(invalid_method["error"], "method_unsupported");
 
+    for (action, name, error) in [
+        ("exec", "read-fixture", "relay_proxy_unavailable"),
+        ("upload", "read-fixture", "relay_proxy_unavailable"),
+        ("download", "read-fixture", "relay_proxy_unavailable"),
+        ("exec", "invalid operation", "operation_invalid"),
+    ] {
+        let result = vault.command(
+            &[
+                "--format",
+                "json",
+                "ssh",
+                action,
+                name,
+                "--project",
+                "default",
+                "--credential",
+                "fixture-api",
+            ],
+            b"",
+        );
+        assert!(!result.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+            json!({"error": error})
+        );
+    }
     let no_proxy = body(vault.tool(
         true,
         "wispkey_relay_operation_request",

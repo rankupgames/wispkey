@@ -43,6 +43,8 @@ mod status;
 mod tray;
 mod vault;
 
+pub use crate::core::relay::SshAction;
+pub use crate::operations::SshRequest;
 pub use audit::{AuditExportFormat, handle_audit_export, handle_audit_tail};
 pub use auth::{
     AuthRegisterArgs, handle_auth_bundle_list, handle_auth_bundle_resolve, handle_auth_bundle_set,
@@ -88,6 +90,7 @@ pub use operations::{
     handle_operation_audit, handle_operation_authorize, handle_operation_cancel,
     handle_operation_check, handle_operation_execute, handle_operation_helper_check,
     handle_operation_identity, handle_operation_reconcile, handle_operation_status,
+    handle_ssh_check, handle_ssh_request,
 };
 pub use partitions::{
     handle_partition_assign, handle_partition_create, handle_partition_delete,

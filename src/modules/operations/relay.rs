@@ -28,26 +28,34 @@ pub(crate) fn references(
         Ok(_) => {}
     }
     let catalog = catalog::parse_catalog(&identity::read_private_catalog(&path)?)?;
-    Ok(catalog
-        .operations
-        .into_iter()
-        .filter(|entry| {
-            catalog.version == 2
-                && entry.project_id == project_id
-                && entry.expires_at > now
-                && entry.requester_principal.strip_prefix("relay:") == Some(requester)
-        })
-        .filter_map(|entry| {
-            let required = match entry.kind {
-                catalog::OperationKind::SshHelper(_) => CredentialType::ApiKey,
-                catalog::OperationKind::SshCredentialSet(set) => {
-                    set.bindings.first()?.binding_type.credential_type()
-                }
-                _ => return None,
-            };
-            Some((entry.credential_id, entry.id, required))
-        })
-        .collect())
+    let mut references = Vec::new();
+    for entry in catalog.operations {
+        if catalog.version != 2
+            || entry.project_id != project_id
+            || entry.expires_at <= now
+            || entry.requester_principal.strip_prefix("relay:") != Some(requester)
+        {
+            continue;
+        }
+        let required = match &entry.kind {
+            catalog::OperationKind::SshHelper(_) => CredentialType::ApiKey,
+            catalog::OperationKind::Sftp(..) => {
+                super::ssh_profile::bind_transfer(&entry)?;
+                CredentialType::ApiKey
+            }
+            catalog::OperationKind::SshCredentialSet(set) => {
+                super::ssh_profile::bind_command(&entry)?;
+                set.bindings
+                    .first()
+                    .ok_or("missing SSH binding")?
+                    .binding_type
+                    .credential_type()
+            }
+            _ => continue,
+        };
+        references.push((entry.credential_id, entry.id, required));
+    }
+    Ok(references)
 }
 
 pub(crate) struct ApprovedTarget {
@@ -55,6 +63,7 @@ pub(crate) struct ApprovedTarget {
     operation_id: String,
     ssh: catalog::SshTarget,
     credential_set: Option<ApprovedCredentialSet>,
+    transfer: Option<super::transfer::Manifest>,
     credential_id: String,
     identity: Option<ReviewedIdentity>,
     /// The operation uses a critical credential or SSH key.
@@ -77,12 +86,17 @@ struct ReviewedIdentity {
 
 /// The helper pin and the binding facts that the owner reviews and approves.
 struct ApprovedCredentialSet {
+    helper_version: u8,
+    command: Option<super::ssh_profile::ReviewedCommand>,
     helper_config_sha256: String,
     bindings: Vec<catalog::CredentialBinding>,
     reviewed: Vec<RelayCredentialBinding>,
 }
 
 impl crate::core::relay::RelaySshTarget for ApprovedTarget {
+    fn identity_only(&self) -> bool {
+        self.transfer.is_some()
+    }
     fn address(&self) -> std::net::IpAddr {
         self.ssh.address
     }
@@ -126,9 +140,29 @@ impl ApprovedTarget {
                         == Some(&view.requester_signing_key)
             })
             .ok_or("relay operation unavailable")?;
+        use crate::core::relay::SshAction;
+        let expected = match &entry.kind {
+            catalog::OperationKind::Sftp(_, plan) => match (plan.upload(), plan.overwrite) {
+                (true, false) => SshAction::Upload,
+                (true, true) => SshAction::UploadOverwrite,
+                (false, false) => SshAction::Download,
+                (false, true) => SshAction::DownloadOverwrite,
+            },
+            _ => SshAction::Exec,
+        };
+        if view.action != expected.wire() {
+            return Err("SSH request does not match operation");
+        }
+        let transfer_revision = super::ssh_profile::bind_transfer(&entry)?;
+        let mut transfer = None;
+        let command = super::ssh_profile::bind_command(&entry)?;
         let encoded = serde_json::to_vec(&entry).map_err(|_| "relay operation unavailable")?;
         let (ssh, credential_set) = match entry.kind {
             catalog::OperationKind::SshHelper(ssh) => (ssh, None),
+            catalog::OperationKind::Sftp(ssh, manifest) => {
+                transfer = Some(manifest);
+                (ssh, None)
+            }
             catalog::OperationKind::SshCredentialSet(set) => {
                 let now = Utc::now();
                 let reviewed = set
@@ -145,6 +179,10 @@ impl ApprovedTarget {
                     .collect::<Result<_, _>>()
                     .map_err(|_| "relay operation credential unavailable")?;
                 let approved = ApprovedCredentialSet {
+                    command,
+                    helper_version: set
+                        .helper_version
+                        .unwrap_or(super::credential_set::LOGIN_PROTOCOL),
                     helper_config_sha256: set.helper_config_sha256,
                     bindings: set.bindings,
                     reviewed,
@@ -163,6 +201,13 @@ impl ApprovedTarget {
         // later change to either needs a new approval.
         let mut revision = ring::digest::Context::new(&ring::digest::SHA256);
         revision.update(&encoded);
+        if let Some(digest) = transfer_revision {
+            revision.update(digest.as_bytes());
+        }
+        if let Some(cmd) = credential_set.as_ref().and_then(|set| set.command.as_ref()) {
+            revision.update(b"\0profile\0");
+            revision.update(cmd.revision.as_bytes());
+        }
         let mut identity = None;
         if let Some(id) = &ssh.identity_credential_id {
             let current = crate::core::operation_grants::credential_revision_at(
@@ -189,6 +234,7 @@ impl ApprovedTarget {
             operation_id: entry.id,
             ssh,
             credential_set,
+            transfer,
             credential_id: entry.credential_id,
             identity,
             critical,
@@ -212,9 +258,15 @@ impl ApprovedTarget {
         if let Some(identity) = &self.identity {
             target.push_str(&format!(", SSH key: {}", identity.name));
         }
+        if let Some(plan) = &self.transfer {
+            return format!("{target}, {}", plan.description(&self.operation_id));
+        }
         let Some(set) = &self.credential_set else {
             return target;
         };
+        if let Some(command) = &set.command {
+            target.push_str(&format!(", command: {}", command.display));
+        }
         let names: Vec<_> = set
             .reviewed
             .iter()
@@ -292,6 +344,18 @@ impl ApprovedTarget {
                 .map_err(release_error)
         };
         let delivery = async {
+            if let Some(plan) = &self.transfer {
+                return ssh::transfer(
+                    &self.ssh,
+                    plan,
+                    &self.operation_id,
+                    deadline,
+                    self.connect_timeout,
+                    cancelled,
+                    load_identity,
+                )
+                .await;
+            }
             let Some(set) = &self.credential_set else {
                 let release = || {
                     let mut secret = recheck()?
@@ -334,6 +398,8 @@ impl ApprovedTarget {
             ssh::execute_credential_set(
                 &self.ssh,
                 &ssh::PinnedHelper {
+                    version: set.helper_version,
+                    command_sha256: set.command.as_ref().map(|cmd| cmd.digest.as_str()),
                     operation: &self.operation_id,
                     config_sha256: &set.helper_config_sha256,
                 },

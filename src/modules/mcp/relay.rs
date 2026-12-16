@@ -58,13 +58,14 @@ pub(super) fn tool_definitions() -> Value {
         }
     }, {
         "name": OPERATION_TOOL,
-        "description": "Request one SSH helper operation from the owner catalog using a running requester proxy in relay mode. Confirm the operation ID and its project, credential, and requester binding with the owner. Ask the owner to approve the request once in the tray. Returns only the request ID and outcome. Check with the owner before retrying an uncertain outcome.",
+        "description": "Request a fixed SSH helper operation or SFTP manifest from the owner catalog using a running requester proxy in relay mode. Confirm the operation ID and its project, credential, and requester binding with the owner. Ask the owner to approve the request once in the tray. Returns only the request ID and outcome. Check with the owner before retrying an uncertain outcome.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project": { "type": "string", "description": "Project paired with this requester" },
                 "credential": { "type": "string", "description": "Credential name bound to the operation by the owner" },
-                "operation": { "type": "string", "description": "Operation ID from the owner's catalog" }
+                "operation": { "type": "string", "description": "Operation ID from the owner's catalog" },
+                "action": {"type":"string","enum":["exec","upload","download","upload-overwrite","download-overwrite"],"default":"exec"}
             },
             "required": OPERATION_KEYS,
             "additionalProperties": false
@@ -167,12 +168,18 @@ fn argument_fields<'a>(
 }
 
 fn parse_operation_arguments(arguments: &Value) -> Result<RelayOperationInput, &'static str> {
-    let fields = argument_fields(arguments, &OPERATION_KEYS)?;
+    let fields = argument_fields(arguments, &["project", "credential", "operation", "action"])?;
     let operation = text_field(fields, "operation", 64)?;
     if !crate::core::relay::valid_operation_id(&operation) {
         return Err("operation_invalid");
     }
     Ok(RelayOperationInput {
+        action: fields
+            .get("action")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+            .map_err(|_| "action_invalid")?
+            .unwrap_or_default(),
         project: text_field(fields, "project", 128)?,
         credential: text_field(fields, "credential", 128)?,
         operation,

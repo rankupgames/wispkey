@@ -222,7 +222,7 @@ async fn separate_process_handoff_boundaries() {
         account: "restricted".into(),
         host_key_algorithm: "ssh-ed25519".into(),
         host_key_sha256: value["host_key_sha256"].as_str().unwrap().into(),
-        helper_path: "/fixture/deliver".into(),
+        helper_path: Some("/fixture/deliver".into()),
         identity_file: Some(value["identity_file"].as_str().unwrap().into()),
         identity_credential_id: None,
     };
