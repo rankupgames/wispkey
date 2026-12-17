@@ -41,7 +41,7 @@ pub async fn handle_ssh_request(
         project,
         credential,
     };
-    let result = crate::proxy::request_relay_operation(&input)
+    let result = crate::proxy::request_relay_operation(&input, super::command_step)
         .await
         .unwrap_or_else(|code| serde_json::json!({"error": code}));
     let released = result["outcome"] == "released";

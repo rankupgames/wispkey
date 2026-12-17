@@ -58,16 +58,17 @@ pub(crate) fn step(event: &'static str, status: Option<u16>) {
 }
 
 pub(crate) fn remote(outcome: crate::cloud::RequesterOutcome, status: Option<u16>) {
+    step(remote_event(outcome), status);
+}
+
+pub(crate) fn remote_event(outcome: crate::cloud::RequesterOutcome) -> &'static str {
     use crate::cloud::RequesterOutcome::*;
-    step(
-        match outcome {
-            Released => "ToolRemoteReleased",
-            Denied => "ToolDenied",
-            Failed => "ToolRemoteFailed",
-            Cancelled => "ToolRemoteCancelled",
-            Expired => "ToolRemoteExpired",
-            OutcomeUnknown => "ToolRemoteUnknown",
-        },
-        status,
-    );
+    match outcome {
+        Released => "ToolRemoteReleased",
+        Denied => "ToolDenied",
+        Failed => "ToolRemoteFailed",
+        Cancelled => "ToolRemoteCancelled",
+        Expired => "ToolRemoteExpired",
+        OutcomeUnknown => "ToolRemoteUnknown",
+    }
 }

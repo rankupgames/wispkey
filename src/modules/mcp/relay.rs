@@ -103,8 +103,9 @@ pub(super) async fn call_tool(tool_name: &str, arguments: &Value) -> Value {
                 Ok(input) => input,
                 Err(code) => return relay_error(code, None),
             };
-            crate::audit::tools::step("ToolProxyRequested", None);
-            match request_relay_operation(&input).await {
+            match request_relay_operation(&input, |event| crate::audit::tools::step(event, None))
+                .await
+            {
                 Ok(body) => {
                     let is_error = body["outcome"] != "released";
                     tool_text(body, is_error)
