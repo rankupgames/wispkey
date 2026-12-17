@@ -91,7 +91,7 @@ pub fn handle_existing_login(
         }
         Err(message) => {
             eprintln!("Error: {message}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }

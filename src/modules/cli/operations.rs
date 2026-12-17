@@ -67,7 +67,7 @@ pub async fn handle_ssh_request(
         }
     }
     if !released {
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }
 
@@ -134,7 +134,7 @@ fn fail(error: &'static str) -> ! {
     } else {
         eprintln!("Operation failed: {error}");
     }
-    std::process::exit(1)
+    crate::cli::exit(1)
 }
 
 pub fn handle_operation_authorize(operation: &str, seconds: u32) {

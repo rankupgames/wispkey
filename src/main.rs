@@ -12,7 +12,7 @@
 
 use std::io::Read;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use wispkey::{cli, cloud};
 
 #[derive(Parser)]
@@ -633,7 +633,7 @@ fn read_bootstrap_token_source(
     match (bootstrap_token, token_file) {
         (Some(_), Some(_)) => {
             eprintln!("Error: cannot use both <bootstrap-token> and --token-file");
-            std::process::exit(1);
+            cli::exit(1);
         }
         (Some(token), None) => {
             eprintln!(
@@ -655,13 +655,13 @@ fn read_bootstrap_token_source(
                 Ok(content) => content.trim().to_string(),
                 Err(e) => {
                     eprintln!("Error reading {}: {}", path, e);
-                    std::process::exit(1);
+                    cli::exit(1);
                 }
             }
         }
         (None, None) => {
             eprintln!("Error: provide <bootstrap-token> or --token-file");
-            std::process::exit(1);
+            cli::exit(1);
         }
     }
 }
@@ -1470,8 +1470,14 @@ async fn main() {
         )
         .init();
 
-    let parsed = match Cli::try_parse() {
-        Ok(parsed) => parsed,
+    let parsed = match Cli::command().try_get_matches() {
+        Ok(mut matches) => {
+            cli::begin_command(&matches);
+            Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| {
+                cli::finish_command(error.exit_code());
+                error.exit()
+            })
+        }
         Err(error)
             if cli::askpass_mode_enabled()
                 && !matches!(
@@ -1487,6 +1493,7 @@ async fn main() {
     cli::set_json_output(matches!(parsed.output_format, OutputFormat::Json));
 
     dispatch(parsed.command).await;
+    cli::finish_command(0);
 }
 
 async fn dispatch(command: Commands) {
@@ -1525,7 +1532,7 @@ async fn dispatch(command: Commands) {
             let resolved_value = match (&value, &value_file) {
                 (Some(_), Some(_)) => {
                     eprintln!("Error: cannot use both --value and --value-file");
-                    std::process::exit(1);
+                    cli::exit(1);
                 }
                 (_, Some(path)) => {
                     let content = if path == "-" {
@@ -1541,7 +1548,7 @@ async fn dispatch(command: Commands) {
                         Ok(content) => Some(content),
                         Err(e) => {
                             eprintln!("Error reading {}: {}", path, e);
-                            std::process::exit(1);
+                            cli::exit(1);
                         }
                     }
                 }
@@ -1841,7 +1848,7 @@ async fn dispatch(command: Commands) {
                     ),
                     Err(error) => {
                         eprintln!("Error: {error}");
-                        std::process::exit(1);
+                        cli::exit(1);
                     }
                 }
             }

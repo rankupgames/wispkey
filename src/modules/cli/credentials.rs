@@ -22,7 +22,7 @@ pub struct AddCredentialArgs<'a> {
 fn parse_ring_or_exit(value: &str) -> AccessRing {
     AccessRing::parse(value).unwrap_or_else(|| {
         eprintln!("Error: access ring must be routine, restricted or critical");
-        std::process::exit(1);
+        crate::cli::exit(1);
     })
 }
 
@@ -31,7 +31,7 @@ pub async fn handle_add(args: AddCredentialArgs<'_>) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -44,12 +44,12 @@ pub async fn handle_add(args: AddCredentialArgs<'_>) {
             eprintln!(
                 "Error: website_login credentials must be created with `wispkey login generate`"
             );
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         Ok(t) => t,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -63,7 +63,7 @@ pub async fn handle_add(args: AddCredentialArgs<'_>) {
                 Some(v) => v,
                 None => {
                     eprintln!("Error: values did not match");
-                    std::process::exit(1);
+                    crate::cli::exit(1);
                 }
             }
         }
@@ -122,7 +122,7 @@ pub async fn handle_add(args: AddCredentialArgs<'_>) {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -133,7 +133,7 @@ pub async fn handle_list(partition: Option<&str>, project: Option<&str>, all_pro
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -213,7 +213,7 @@ pub async fn handle_list(partition: Option<&str>, project: Option<&str>, all_pro
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -224,7 +224,7 @@ pub async fn handle_get(name: &str, show_token: bool) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -275,7 +275,7 @@ pub async fn handle_get(name: &str, show_token: bool) {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -286,7 +286,7 @@ pub async fn handle_remove(name: &str) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -316,7 +316,7 @@ pub async fn handle_remove(name: &str) {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -327,7 +327,7 @@ pub async fn handle_rotate(name: &str) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -359,7 +359,7 @@ pub async fn handle_rotate(name: &str) {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -371,7 +371,7 @@ pub fn handle_ring(name: &str, project: Option<&str>, set: Option<&str>) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let project = project
@@ -382,7 +382,7 @@ pub fn handle_ring(name: &str, project: Option<&str>, set: Option<&str>) {
             .access_ring_in_project(&project, name)
             .unwrap_or_else(|e| {
                 eprintln!("Error: {}", e);
-                std::process::exit(1);
+                crate::cli::exit(1);
             });
         if json_output() {
             print_json(serde_json::json!({
@@ -399,18 +399,18 @@ pub fn handle_ring(name: &str, project: Option<&str>, set: Option<&str>) {
         .review_access_ring(&project, name)
         .unwrap_or_else(|e| {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         });
     let password = if requested < review.effective_ring() {
         use std::io::IsTerminal;
         if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
             eprintln!("Error: broadening an access ring requires an interactive terminal");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         let entered = rpassword::prompt_password("Owner approval - enter vault password: ")
             .unwrap_or_else(|_| {
                 eprintln!("Error: owner approval unavailable");
-                std::process::exit(1);
+                crate::cli::exit(1);
             });
         Some(zeroize::Zeroizing::new(entered))
     } else {
@@ -420,7 +420,7 @@ pub fn handle_ring(name: &str, project: Option<&str>, set: Option<&str>) {
         .set_reviewed_access_ring(&review, requested, password.as_deref().map(String::as_str))
         .unwrap_or_else(|e| {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         });
     if json_output() {
         print_json(serde_json::json!({
@@ -450,7 +450,7 @@ pub async fn handle_import(
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -480,7 +480,7 @@ pub async fn handle_import(
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }

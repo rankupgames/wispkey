@@ -12,7 +12,7 @@ pub async fn handle_project_create(name: &str, description: &str) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     match vault.create_project(name, description) {
@@ -41,7 +41,7 @@ pub async fn handle_project_create(name: &str, description: &str) {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -52,7 +52,7 @@ pub async fn handle_project_list() {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let active = core::resolve_active_project();
@@ -91,7 +91,7 @@ pub async fn handle_project_list() {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -102,7 +102,7 @@ pub async fn handle_project_delete(name: &str) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     match vault.delete_project(name) {
@@ -124,7 +124,7 @@ pub async fn handle_project_delete(name: &str) {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -135,14 +135,14 @@ pub async fn handle_project_use(name: &str) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     match vault.get_project(name) {
         Ok(_) => {
             if let Err(e) = core::set_active_project(name) {
                 eprintln!("Error: {}", e);
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
             if json_output() {
                 print_json(serde_json::json!({
@@ -160,7 +160,7 @@ pub async fn handle_project_use(name: &str) {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -198,7 +198,7 @@ pub async fn handle_project_export(name: &str, output: &str, passphrase_file: Op
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let passphrase = prompt_export_bundle_passphrase(passphrase_file);
@@ -234,7 +234,7 @@ pub async fn handle_project_export(name: &str, output: &str, passphrase_file: Op
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -245,7 +245,7 @@ pub async fn handle_project_import(path: &str, passphrase_file: Option<&str>) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let passphrase = prompt_import_bundle_passphrase(passphrase_file);
@@ -281,7 +281,7 @@ pub async fn handle_project_import(path: &str, passphrase_file: Option<&str>) {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
