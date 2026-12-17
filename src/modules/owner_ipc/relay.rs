@@ -658,6 +658,9 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
     }
     if decision == "deny" {
         let completion = denied_completion(&vault, staged, now)?;
+        if let Some(operation) = &staged.operation {
+            operation.audit(&vault, staged.request_id, "RelaySshDenied");
+        }
         stage.approvals.remove(&id);
         push_completion(&mut stage, completion);
     } else {
@@ -667,6 +670,10 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
             .expect("approval under stage lock");
         if let Some(operation) = &mut staged.operation {
             operation.approve_once(now, passphrase_confirmed);
+            operation.audit(&vault, staged.request_id, "RelaySshApproved");
+            if stage.releases_fenced() {
+                operation.audit(&vault, staged.request_id, "RelaySshTransferFenced");
+            }
         }
         push_release(&mut stage, staged);
     }
@@ -1256,25 +1263,36 @@ async fn drain(
         if completion.is_none() && release.is_none() {
             return;
         }
+        let audit = |event| {
+            if let Some(staged) = &release
+                && let Some(operation) = &staged.operation
+                && let Ok(vault) = Vault::open()
+            {
+                operation.audit(&vault, staged.request_id, event);
+            }
+        };
         let Ok((client, signer)) = verified_owner(&binding).await else {
+            audit("RelaySshOwnerUnverified");
             tracing::warn!("relay owner unverified; outcome dropped");
             continue;
         };
         if current_binding().is_none_or(|(current, _)| current != epoch) {
             return;
         }
-        let completion = match release {
+        let completion = match &release {
             Some(staged) => {
                 if staged.generation != binding.generation
                     || staged.opened.context().account != binding.account
                 {
+                    audit("RelaySshOwnerChanged");
                     continue;
                 }
-                execute_release(&staged, epoch, ledger, policy, http).await
+                execute_release(staged, epoch, ledger, policy, http).await
             }
             None => completion,
         };
         let Some(completion) = completion else {
+            audit("RelaySshNoReply");
             continue;
         };
         if completion.generation != binding.generation {
@@ -1294,9 +1312,12 @@ async fn drain(
             )
             .await
         {
+            audit("RelaySshReplyUnconfirmed");
             completion.handle_rejection(epoch, &error);
             // Never retry: an unconfirmed write may already be final in Cloud.
             tracing::warn!(code = network_code(error), "relay outcome not confirmed");
+        } else {
+            audit("RelaySshReplyConfirmed");
         }
     }
 }
@@ -1757,6 +1778,11 @@ fn stage_delivered(
     } else {
         None
     };
+    if matches!(view.status, RelayRequestStatus::Undecided)
+        && let Some(target) = &operation
+    {
+        target.audit(vault, request.id, "RelaySshRequested");
+    }
     let staged = Staged {
         request_id: request.id,
         generation,

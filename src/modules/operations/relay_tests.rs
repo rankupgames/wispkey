@@ -213,6 +213,40 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn owner_audit_distinguishes_session_and_host_key_failures() {
+    if !isolated("owner_audit_distinguishes_session_and_host_key_failures") {
+        return;
+    }
+    let fixture = fixture().await;
+    let mut ssh = json!(fixture.helper.target);
+    ssh["host_key_sha256"] = json!("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    fixture.write_catalog_for(&ssh, &fixture.helper.config_sha256);
+    for (request, session, expected) in [
+        (
+            "session-0001",
+            Err("synthetic-private-error"),
+            "session_unavailable",
+        ),
+        ("hostkey-0002", Ok(()), "host_key_rejected"),
+    ] {
+        let (opened, target) = fixture.approve(request);
+        let attempt = uuid::Uuid::new_v4();
+        assert_eq!(
+            target
+                .execute(&opened, &attempt, &fixture.ledger, || session)
+                .await,
+            ssh::SshOutcome::FailedChild
+        );
+        let reason: String = fixture.vault.db().query_row(
+            "SELECT deny_reason FROM audit_log WHERE event_type='RelaySshFailed' AND target_path=?1",
+            [format!("fixture-dispatch/{attempt}")], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(reason, expected);
+        assert!(!fixture.helper.dispatched());
+    }
+}
+
+#[tokio::test]
 async fn one_approval_releases_the_complete_set_once() {
     if !isolated("one_approval_releases_the_complete_set_once") {
         return;

@@ -23,6 +23,26 @@ Use `wispkey policy check` to test host, path, method, identity, time, and rate 
 
 Use `wispkey audit export` for JSON or JSONL, or `audit tail --follow` for a local stream. For old fallback logs, `audit remediate-fallback` sanitizes an offline snapshot into a new owner-only file. Rotate affected capabilities separately. [Legacy audit remediation](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/audit-remediation.md)
 
+### Review named SSH operations locally
+
+The owner records SSH relay steps in the existing vault audit log. Group events by `target_path` (operation ID and request UUID) and read them in time order. To list steps without printing other audit data, run
+
+```sh
+wispkey audit export --encoding jsonl | jq -c 'select(.event_type | startswith("RelaySsh")) | {timestamp,target_path,event_type,deny_reason}'
+```
+
+`RelaySshSucceeded` confirms execution. `RelaySshReplyConfirmed` means Cloud acknowledged the result, which can also be a failure. It does not prove the requester read the reply. Check the last step and the fixed reason on `RelaySshFailed` when troubleshooting. If a reply is missing or the outcome is unknown, verify the destination before retrying. Local diagnostic writes are best effort. They include no credential values, command arguments, remote paths or output.
+
+To count distinct requests per step and failure code, add a date range to limit the local export as needed.
+
+```sh
+wispkey audit export --encoding jsonl | jq -n '
+  [inputs | select(.event_type | startswith("RelaySsh"))]
+  | group_by([(.target_path | split("/")[0]), .event_type, .deny_reason])[]
+  | {operation: (.[0].target_path | split("/")[0]), step: .[0].event_type,
+     reason: .[0].deny_reason, requests: (unique_by(.target_path) | length)}'
+```
+
 ## Worktree environments
 
 Use `wispkey env list .` to find `.env*` files. Use `wispkey env attach .env --project P --key OPENAI_API_KEY --hosts api.openai.com` to store a selected value and replace it in the same file. For HTTP clients, use the substitution path in the [README](README.md#get-started). Use `run`, `exec`, or `inject` for non-HTTP consumers.
