@@ -641,3 +641,50 @@ fn proxy_substitutes_only_at_the_loopback_destination() {
     client.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 204") && !response.contains(SECRET));
 }
+
+#[test]
+fn local_tool_audit_tracks_results_without_caller_text() {
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    vault.tool(false, "wispkey_list", json!({}), false);
+    vault.tool(
+        true,
+        "wispkey_relay_http_request",
+        json!({"url": SECRET}),
+        true,
+    );
+    vault.rpc(
+        false,
+        "tools/call",
+        json!({"name": SECRET, "arguments": {"value": SECRET}}),
+    );
+    let events = vault.cli(&["audit", "export", "--encoding", "json"], b"");
+    let rows: Vec<Value> = serde_json::from_slice(&events.stdout).unwrap();
+    for (tool, outcome) in [
+        ("mcp/wispkey_list", "ToolSucceeded"),
+        ("relay/wispkey_relay_http_request", "ToolFailed"),
+        ("mcp/unknown", "ToolFailed"),
+    ] {
+        let calls: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row["target_path"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with(&format!("{tool}/")))
+            })
+            .collect();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|row| row["event_type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["ToolStarted", outcome, "ToolReplyWritten"]
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|row| row["target_path"] == calls[0]["target_path"])
+        );
+    }
+    assert!(!String::from_utf8(events.stdout).unwrap().contains(SECRET));
+}

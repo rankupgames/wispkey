@@ -245,7 +245,7 @@ pub(crate) fn read_private_string(path: &Path, max_bytes: u64) -> Result<String>
 }
 
 #[cfg(unix)]
-fn append_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn append_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -253,9 +253,15 @@ fn append_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
         .append(true)
         .create(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .mode(0o600)
         .open(path)?;
-    validate_private_file(path, &file.metadata()?, &file)?;
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(VaultError::InvalidBundle("unsafe audit destination".into()));
+    }
+    validate_private_file(path, &metadata, &file)?;
     file.write_all(bytes)?;
     Ok(())
 }
@@ -276,7 +282,7 @@ fn create_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(all(not(unix), not(windows)))]
-fn append_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn append_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::fs::OpenOptions;
     use std::io::Write;
 
@@ -356,7 +362,7 @@ fn open_private_file(path: &Path, creation: u32, access: u32) -> Result<fs::File
 }
 
 #[cfg(windows)]
-fn append_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn append_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_GENERIC_WRITE, FILE_WRITE_DATA, OPEN_ALWAYS,
