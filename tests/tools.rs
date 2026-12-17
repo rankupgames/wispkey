@@ -683,6 +683,20 @@ fn proxy_substitutes_only_at_the_loopback_destination() {
     let mut response = String::new();
     client.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 204") && !response.contains(SECRET));
+    let rows = vault.tool_events("proxy/forward");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["event_type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "ToolStarted",
+            "ToolForwarding",
+            "ToolUpstreamReplied",
+            "ToolResponseReady"
+        ]
+    );
+    assert_eq!(rows.last().unwrap()["response_status"], 204);
+    assert!(!serde_json::to_string(&rows).unwrap().contains(token));
 }
 
 #[test]

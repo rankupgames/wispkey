@@ -238,7 +238,14 @@ async fn serve_relay_listener(listener: TcpListener, runtime: RelayRuntime) {
         }
         let runtime = runtime.clone();
         tokio::task::spawn(async move {
-            let service = service_fn(move |req| handle_relay_request(req, runtime.clone()));
+            let service = service_fn(move |req: Request<Incoming>| {
+                let route = match req.uri().path() {
+                    RELAY_HTTP_PATH => "relay-http",
+                    RELAY_OPERATION_PATH => "relay-operation",
+                    _ => "relay-management",
+                };
+                super::audited_response(route, handle_relay_request(req, runtime.clone()))
+            });
             if let Err(e) = http1::Builder::new()
                 .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
                 .await
@@ -373,6 +380,7 @@ async fn send_once(request: &RelayRequest) -> Response<Full<Bytes>> {
             );
         }
     };
+    crate::audit::tools::step("ToolRelaySubmitting", None);
     let receipt = match flow.submit(request, RELAY_LIFETIME).await {
         Ok(receipt) => receipt,
         Err(error) => return requester_failure(&error, None),
@@ -380,7 +388,12 @@ async fn send_once(request: &RelayRequest) -> Response<Full<Bytes>> {
     let Some(request_id) = receipt.server_id() else {
         return requester_failure(&RequesterError::Unconfirmed, None);
     };
-    match flow.wait(&receipt, RELAY_POLL).await {
+    crate::audit::tools::step("ToolRelayWaiting", None);
+    let reply = flow.wait(&receipt, RELAY_POLL).await;
+    if let Ok(callback) = &reply {
+        crate::audit::tools::remote(callback.outcome(), callback.http_status());
+    }
+    match reply {
         Ok(callback) if request.is_ssh_operation() => json_response(
             StatusCode::OK,
             &json!({ "request_id": request_id.to_string(), "outcome": callback.outcome() }),
