@@ -314,6 +314,40 @@ async fn named_operation_requires_one_decision_for_the_pinned_target() {
         .unwrap();
     assert_eq!(result.outcome(), RelayOutcome::Allowed);
     assert_eq!(result.body(), Some(operation_relay::SUCCESS_BODY));
+    let path = format!("fixture-start/{id}");
+    let events: Vec<_> =
+        crate::audit::query_combined_log_range(Some(fixture.vault.db()), None, None, None)
+            .into_iter()
+            .filter(|entry| entry.target_path.as_deref() == Some(&path))
+            .collect();
+    assert_eq!(
+        events
+            .iter()
+            .map(|entry| entry.event_type.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "RelaySshRequested",
+            "RelaySshApproved",
+            "RelaySshStarted",
+            "RelaySshRevalidated",
+            "RelaySshConnecting",
+            "RelaySshHostVerified",
+            "RelaySshIdentityLoaded",
+            "RelaySshAuthenticated",
+            "RelaySshChannelOpened",
+            "RelaySshHelperStarting",
+            "RelaySshHelloSent",
+            "RelaySshHelperReady",
+            "RelaySshCredentialsPrepared",
+            "RelaySshDeliverySent",
+            "RelaySshSucceeded",
+        ]
+    );
+    assert!(events.iter().all(|entry| entry.credential_name.is_none()
+        && entry.token_fingerprint.is_none()
+        && entry.target_host.is_none()
+        && entry.deny_reason.is_none()
+        && !entry.denied));
     assert!(server.saw_secret.load(std::sync::atomic::Ordering::SeqCst));
     let target = staged.operation.as_ref().unwrap();
     assert!(

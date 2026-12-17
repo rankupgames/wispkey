@@ -9,7 +9,7 @@ pub async fn handle_log(last: usize, credential: Option<&str>, since: Option<&st
         Err(VaultError::NotFound) => None,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 

@@ -30,7 +30,7 @@ use super::lifecycle::{self, ProxyMetadata, ProxyState, StartDecision};
 use super::management::json_response;
 use super::transport::ListenerMetadata;
 use super::{StartProxyOutcome, management_request_authorized};
-use crate::cloud::{self, RequesterError};
+use crate::cloud::{self, RequesterError, RequesterOutcome};
 use crate::core::relay::{RelayRequest, SshAction};
 
 pub const RELAY_MODE: &str = "relay";
@@ -76,7 +76,10 @@ pub(crate) struct RelayOperationInput {
     pub action: SshAction,
 }
 
-pub(crate) async fn request_operation(input: &RelayOperationInput) -> Result<Value, &'static str> {
+pub(crate) async fn request_operation(
+    input: &RelayOperationInput,
+    record: fn(&'static str),
+) -> Result<Value, &'static str> {
     if !crate::core::relay::valid_operation_id(&input.operation) {
         return Err("operation_invalid");
     }
@@ -96,6 +99,7 @@ pub(crate) async fn request_operation(input: &RelayOperationInput) -> Result<Val
         .timeout(RELAY_DEADLINE)
         .build()
         .map_err(|_| "relay_proxy_unavailable")?;
+    record("ToolProxyRequested");
     let mut response = client
         .post(format!(
             "http://127.0.0.1:{}{RELAY_OPERATION_PATH}",
@@ -120,10 +124,14 @@ pub(crate) async fn request_operation(input: &RelayOperationInput) -> Result<Val
         }
         body.extend_from_slice(&chunk);
     }
-    operation_response(response.status(), &body)
+    operation_response(response.status(), &body, record)
 }
 
-fn operation_response(status: StatusCode, body: &[u8]) -> Result<Value, &'static str> {
+fn operation_response(
+    status: StatusCode,
+    body: &[u8],
+    record: impl FnOnce(&'static str),
+) -> Result<Value, &'static str> {
     let body: Value = serde_json::from_slice(body).map_err(|_| "relay_proxy_response_invalid")?;
     let request_id = body["request_id"].as_str().and_then(|id| {
         uuid::Uuid::parse_str(id)
@@ -138,15 +146,16 @@ fn operation_response(status: StatusCode, body: &[u8]) -> Result<Value, &'static
             return Err("relay_proxy_response_invalid");
         }
         let id = request_id.ok_or("relay_proxy_response_invalid")?;
-        let outcome = body["outcome"]
-            .as_str()
-            .filter(|outcome| {
-                matches!(
-                    *outcome,
-                    "released" | "denied" | "failed" | "cancelled" | "expired" | "outcome_unknown"
-                )
-            })
-            .ok_or("relay_proxy_response_invalid")?;
+        let outcome = match body["outcome"].as_str() {
+            Some("released") => RequesterOutcome::Released,
+            Some("denied") => RequesterOutcome::Denied,
+            Some("failed") => RequesterOutcome::Failed,
+            Some("cancelled") => RequesterOutcome::Cancelled,
+            Some("expired") => RequesterOutcome::Expired,
+            Some("outcome_unknown") => RequesterOutcome::OutcomeUnknown,
+            _ => return Err("relay_proxy_response_invalid"),
+        };
+        record(crate::audit::tools::remote_event(outcome));
         return Ok(json!({ "request_id": id.to_string(), "outcome": outcome }));
     }
     let error = body["error"]
@@ -238,7 +247,14 @@ async fn serve_relay_listener(listener: TcpListener, runtime: RelayRuntime) {
         }
         let runtime = runtime.clone();
         tokio::task::spawn(async move {
-            let service = service_fn(move |req| handle_relay_request(req, runtime.clone()));
+            let service = service_fn(move |req: Request<Incoming>| {
+                let route = match req.uri().path() {
+                    RELAY_HTTP_PATH => "relay-http",
+                    RELAY_OPERATION_PATH => "relay-operation",
+                    _ => "relay-management",
+                };
+                super::audited_response(route, handle_relay_request(req, runtime.clone()))
+            });
             if let Err(e) = http1::Builder::new()
                 .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
                 .await
@@ -373,6 +389,7 @@ async fn send_once(request: &RelayRequest) -> Response<Full<Bytes>> {
             );
         }
     };
+    crate::audit::tools::step("ToolRelaySubmitting", None);
     let receipt = match flow.submit(request, RELAY_LIFETIME).await {
         Ok(receipt) => receipt,
         Err(error) => return requester_failure(&error, None),
@@ -380,7 +397,12 @@ async fn send_once(request: &RelayRequest) -> Response<Full<Bytes>> {
     let Some(request_id) = receipt.server_id() else {
         return requester_failure(&RequesterError::Unconfirmed, None);
     };
-    match flow.wait(&receipt, RELAY_POLL).await {
+    crate::audit::tools::step("ToolRelayWaiting", None);
+    let reply = flow.wait(&receipt, RELAY_POLL).await;
+    if let Ok(callback) = &reply {
+        crate::audit::tools::remote(callback.outcome(), callback.http_status());
+    }
+    match reply {
         Ok(callback) if request.is_ssh_operation() => json_response(
             StatusCode::OK,
             &json!({ "request_id": request_id.to_string(), "outcome": callback.outcome() }),
@@ -449,19 +471,23 @@ mod tests {
     #[test]
     fn ssh_outcomes_expose_only_a_valid_request_id_and_terminal_state() {
         let id = "5af05c13-1c0a-4394-a7a3-7f457ff74a40";
-        for outcome in [
-            "released",
-            "denied",
-            "expired",
-            "failed",
-            "cancelled",
-            "outcome_unknown",
+        for (outcome, expected) in [
+            ("released", "ToolRemoteReleased"),
+            ("denied", "ToolDenied"),
+            ("expired", "ToolRemoteExpired"),
+            ("failed", "ToolRemoteFailed"),
+            ("cancelled", "ToolRemoteCancelled"),
+            ("outcome_unknown", "ToolRemoteUnknown"),
         ] {
+            let mut event = None;
             let body = json!({"request_id":id, "outcome":outcome, "output":"private canary"});
             assert_eq!(
-                operation_response(StatusCode::OK, body.to_string().as_bytes()).unwrap(),
+                operation_response(StatusCode::OK, body.to_string().as_bytes(), |code| event =
+                    Some(code))
+                .unwrap(),
                 json!({"request_id":id, "outcome":outcome})
             );
+            assert_eq!(event, Some(expected));
         }
         for body in [
             json!({"outcome":"released"}),
@@ -470,13 +496,20 @@ mod tests {
             json!({"request_id":id, "outcome":"released", "http_status":200}),
         ] {
             assert_eq!(
-                operation_response(StatusCode::OK, body.to_string().as_bytes()),
+                operation_response(StatusCode::OK, body.to_string().as_bytes(), |_| panic!(
+                    "invalid response recorded"
+                )),
                 Err("relay_proxy_response_invalid")
             );
         }
         let failed = json!({"request_id":id, "outcome":"released", "error":"private canary"});
         assert_eq!(
-            operation_response(StatusCode::BAD_GATEWAY, failed.to_string().as_bytes()).unwrap(),
+            operation_response(
+                StatusCode::BAD_GATEWAY,
+                failed.to_string().as_bytes(),
+                |_| panic!("gateway error recorded as remote result")
+            )
+            .unwrap(),
             json!({"request_id":id, "error":"relay_proxy_operation_unavailable"})
         );
     }

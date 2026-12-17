@@ -165,11 +165,11 @@ pub async fn handle_instance_rotate_secret(name: &str, if_older_than: Option<&st
         .transpose()
         .unwrap_or_else(|error| {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         });
     let grace = parse_duration(grace, "grace", true).unwrap_or_else(|error| {
         eprintln!("Error: {error}");
-        std::process::exit(1);
+        crate::cli::exit(1);
     });
 
     let vault = open_vault();
@@ -273,7 +273,7 @@ pub async fn handle_instance_bootstrap_create(
         .transpose()
         .unwrap_or_else(|error| {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         });
 
     match vault.create_bootstrap_token(description, &scopes, uses, ttl) {
@@ -388,7 +388,7 @@ async fn mutate_scopes(
             eprintln!(
                 "Error: provide exactly one scope selector: --partition, --project, --credential, or --tag"
             );
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -459,14 +459,14 @@ fn open_vault() -> Vault {
         Ok(vault) => vault,
         Err(error) => {
             eprintln!("Error: {}", error);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
 
 fn exit_error(error: impl std::fmt::Display) -> ! {
     eprintln!("Error: {}", error);
-    std::process::exit(1);
+    crate::cli::exit(1);
 }
 
 fn build_scope_inputs(

@@ -18,11 +18,11 @@ pub struct InjectArgs<'a> {
 pub async fn handle_inject(args: InjectArgs<'_>) {
     if args.output.is_none() && !args.stdout {
         eprintln!("Error: provide -o <outfile> or pass --stdout to write plaintext to stdout");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
     if args.output.is_some() && args.stdout {
         eprintln!("Error: choose either -o <outfile> or --stdout");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 
     let template = read_template(args.input);
@@ -55,7 +55,7 @@ pub async fn handle_inject(args: InjectArgs<'_>) {
             .and_then(|()| stdout.flush())
         {
             eprintln!("Error: failed to write rendered template to stdout: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     } else if let Err(e) = secure_files::write_private(Path::new(destination), rendered.as_bytes())
     {
@@ -63,7 +63,7 @@ pub async fn handle_inject(args: InjectArgs<'_>) {
             "Error: failed to write rendered template {}: {}",
             destination, e
         );
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 
     audit_credential_inject(&vault, &credential_names, destination, &project);
@@ -74,7 +74,7 @@ fn read_template(input: &str) -> String {
         let mut template = String::new();
         if let Err(e) = io::stdin().read_to_string(&mut template) {
             eprintln!("Error: failed to read template from stdin: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         return template;
     }
@@ -83,7 +83,7 @@ fn read_template(input: &str) -> String {
         Ok(template) => template,
         Err(e) => {
             eprintln!("Error: failed to read template {}: {}", input, e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -99,7 +99,7 @@ fn render_template(template: &str, vault: &Vault, project: &str) -> (String, Vec
         let Some(end) = after_start.find("}}") else {
             if after_start.contains("cred:") {
                 eprintln!("Error: malformed credential reference in template");
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
             rendered.push_str(&rest[start..]);
             return (rendered, credential_names);
@@ -115,20 +115,20 @@ fn render_template(template: &str, vault: &Vault, project: &str) -> (String, Vec
                     .any(|ch| ch.is_whitespace() || ch == '{' || ch == '}')
             {
                 eprintln!("Error: malformed credential reference in template");
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
             let secret = match vault.decrypt_credential_for_owner_egress(project, name) {
                 Ok(value) => value,
                 Err(e) => {
                     eprintln!("Error: {}", e);
-                    std::process::exit(1);
+                    crate::cli::exit(1);
                 }
             };
             rendered.push_str(&secret);
             credential_names.push(name.to_string());
         } else if trimmed.starts_with("cred") {
             eprintln!("Error: malformed credential reference in template");
-            std::process::exit(1);
+            crate::cli::exit(1);
         } else {
             rendered.push_str("{{");
             rendered.push_str(expression);

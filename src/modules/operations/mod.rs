@@ -12,6 +12,7 @@ mod process_handoff_destination;
 #[cfg(all(test, unix))]
 mod process_handoff_tests;
 pub(crate) mod relay;
+mod relay_audit;
 pub(crate) mod runtime;
 pub(crate) mod ssh;
 mod ssh_profile;

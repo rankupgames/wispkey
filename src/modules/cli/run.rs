@@ -16,7 +16,7 @@ pub struct RunArgs<'a> {
 pub async fn handle_run(args: RunArgs<'_>) {
     if args.command.is_empty() {
         eprintln!("Error: missing child command after --");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 
     // Parse manual config before opening a vault, preserving fail-closed preflight.
@@ -25,7 +25,7 @@ pub async fn handle_run(args: RunArgs<'_>) {
             Ok(manifest) => manifest,
             Err(error) => {
                 eprintln!("Error: {error}");
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
         };
     let vault = open_unlocked_vault();
@@ -33,14 +33,14 @@ pub async fn handle_run(args: RunArgs<'_>) {
         Ok(transaction) => transaction,
         Err(_) => {
             eprintln!("Error: cannot read a consistent vault snapshot");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let selection = match super::worktree::select(&vault, manual, args.project, args.overrides) {
         Ok(selection) => selection,
         Err(error) => {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let project = selection.project;
@@ -53,7 +53,7 @@ pub async fn handle_run(args: RunArgs<'_>) {
 
     if transaction.commit().is_err() {
         eprintln!("Error: cannot finish vault snapshot");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 
     let mut command = Command::new(&args.command[0]);
@@ -72,11 +72,15 @@ pub async fn handle_run(args: RunArgs<'_>) {
         &project,
     );
 
+    super::command_step("ToolChildStarting");
     let mut child = match command.spawn() {
-        Ok(child) => child,
+        Ok(child) => {
+            super::command_step("ToolChildStarted");
+            child
+        }
         Err(e) => {
             eprintln!("Error: failed to spawn child command: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -84,7 +88,7 @@ pub async fn handle_run(args: RunArgs<'_>) {
         Ok(status) => status,
         Err(e) => {
             eprintln!("Error: failed to wait for child command: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let code = exit_code(status);
@@ -95,7 +99,7 @@ pub async fn handle_run(args: RunArgs<'_>) {
         Some(code),
         &project,
     );
-    std::process::exit(code);
+    crate::cli::exit(code);
 }
 
 fn resolve_manifest_env(
@@ -115,7 +119,7 @@ fn resolve_manifest_env(
                     "Error: [env].{} has an empty credential reference",
                     env_name
                 );
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
             if let Some(partition) = partition_id {
                 let in_scope = vault
@@ -123,19 +127,19 @@ fn resolve_manifest_env(
                     .is_ok_and(|credential| credential.partition_id.as_deref() == Some(partition));
                 if !in_scope {
                     eprintln!("Error: credential is outside the bound development environment");
-                    std::process::exit(1);
+                    crate::cli::exit(1);
                 }
             }
             let secret = match vault.decrypt_credential_for_owner_egress(project, credential_name) {
                 Ok(value) => value,
                 Err(_) => {
                     eprintln!("Error: referenced credential is unavailable for use");
-                    std::process::exit(1);
+                    crate::cli::exit(1);
                 }
             };
             if secret.contains('\0') {
                 eprintln!("Error: credential cannot be used as an environment value");
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
             env_vars.push((env_name.clone(), secret));
             credential_names.push(credential_name.to_string());

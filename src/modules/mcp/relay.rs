@@ -103,7 +103,9 @@ pub(super) async fn call_tool(tool_name: &str, arguments: &Value) -> Value {
                 Ok(input) => input,
                 Err(code) => return relay_error(code, None),
             };
-            match request_relay_operation(&input).await {
+            match request_relay_operation(&input, |event| crate::audit::tools::step(event, None))
+                .await
+            {
                 Ok(body) => {
                     let is_error = body["outcome"] != "released";
                     tool_text(body, is_error)
@@ -136,6 +138,7 @@ async fn request_owner(request: &RelayRequest) -> Value {
             return relay_error(RequesterError::load_code(&error), None);
         }
     };
+    crate::audit::tools::step("ToolRelaySubmitting", None);
     let receipt = match flow.submit(request, RELAY_LIFETIME).await {
         Ok(receipt) => receipt,
         Err(error) => return relay_error(error.public_code(), None),
@@ -144,8 +147,10 @@ async fn request_owner(request: &RelayRequest) -> Value {
     let Some(request_id) = receipt.server_id() else {
         return relay_error(RequesterError::Unconfirmed.public_code(), None);
     };
+    crate::audit::tools::step("ToolRelayWaiting", None);
     match flow.wait(&receipt, RELAY_POLL).await {
         Ok(callback) if callback.references.is_some() => {
+            crate::audit::tools::remote(callback.outcome(), callback.http_status());
             tool_text(json!(callback.references), false)
         }
         Ok(callback) => outcome_result(request_id, callback.outcome(), callback.http_status()),
@@ -224,6 +229,7 @@ fn outcome_result(
     outcome: RequesterOutcome,
     http_status: Option<u16>,
 ) -> Value {
+    crate::audit::tools::remote(outcome, http_status);
     let body = json!({
         "request_id": request_id.to_string(),
         "outcome": outcome,

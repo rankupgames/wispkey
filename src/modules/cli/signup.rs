@@ -67,7 +67,7 @@ pub fn handle_signup(
         }
         Err(error) => {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
