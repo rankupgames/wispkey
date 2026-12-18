@@ -23,6 +23,39 @@ Use `wispkey policy check` to test host, path, method, identity, time, and rate 
 
 Use `wispkey audit export` for JSON or JSONL, or `audit tail --follow` for a local stream. For old fallback logs, `audit remediate-fallback` sanitizes an offline snapshot into a new owner-only file. Rotate affected capabilities separately. [Legacy audit remediation](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/audit-remediation.md)
 
+## Local SSH and Git signing
+
+On macOS and Linux, use a dedicated Ed25519 key in the active project. Schema 18 stores signing keys in a separate encrypted table. These device-local keys do not enter the credential list, token proxy, Cloud sync, exports or vault backups. Keep an independent recovery method for your accounts. Existing credentials, including critical keys, are never imported automatically.
+
+```sh
+wispkey ssh agent generate work > work.pub
+wispkey ssh agent public work
+wispkey ssh agent serve work --purpose auth --seconds 120
+```
+
+To import instead, pipe one unencrypted OpenSSH Ed25519 key from a trusted private producer into `wispkey ssh agent import work` (16 KiB maximum). Only the public key is printed. Keep the private key out of arguments, files and shell history.
+
+Use an unlocked session. Check the project, key fingerprint, purpose and time in the terminal. Enter the separate owner approval passphrase configured for relay approvals. Never enter the vault password here. Approval lasts 1–300 seconds (default 120). Any process under your OS account with the socket can request signatures for the approved purpose. Use a trusted local account. Lock, session replacement or key revocation stops new signatures. To permanently delete a key, use `wispkey ssh agent revoke work` and confirm its fingerprint. Remove its public key from authorized hosts separately. Ctrl-C stops the foreground server.
+
+In a second terminal, use the printed socket path. Install the public key on the intended server first. Keep normal host key checks enabled.
+
+```sh
+export SSH_AUTH_SOCK="$HOME/.wispkey/agent.sock"
+ssh-add -L
+ssh -F /dev/null -o IdentitiesOnly=yes -o ForwardAgent=no -i work.pub user@host
+```
+
+The agent refuses forwarded OpenSSH session bindings. It cannot verify the destination or prevent a local process relaying requests. Never forward the socket. Named relay operations continue to use their own pinned identity.
+
+For Git, stop the auth agent and start `wispkey ssh agent serve work --purpose git`. This authorizes Git-namespace SSH signatures, including tags, without verifying repository or commit contents. Verify independently with an allowed signers file containing the trusted public key.
+
+```sh
+git -c gpg.format=ssh -c user.signingkey="$PWD/work.pub" commit -S
+git -c gpg.ssh.allowedSignersFile="$PWD/allowed_signers" verify-commit HEAD
+```
+
+Review list and signing events with `wispkey log --credential work`. The agent records operation and outcome without the request payload, key material or signature.
+
 ## Worktree environments
 
 Use `wispkey env list .` to find `.env*` files. Use `wispkey env attach .env --project P --key OPENAI_API_KEY --hosts api.openai.com` to store a selected value and replace it in the same file. For HTTP clients, use the substitution path in the [README](README.md#get-started). Use `run`, `exec`, or `inject` for non-HTTP consumers.

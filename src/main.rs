@@ -497,6 +497,12 @@ struct NamedTransfer {
 
 #[derive(Subcommand)]
 enum SshCommands {
+    /// Manage a local Ed25519 signing agent (does not affect relay operations)
+    #[cfg(unix)]
+    Agent {
+        #[command(subcommand)]
+        command: cli::AgentCommand,
+    },
     /// Request one fixed SSH helper operation through the paired relay proxy
     Exec(NamedSshOperation),
     /// Send the owner's approved files to the pinned server
@@ -1612,6 +1618,15 @@ async fn dispatch(command: Commands) {
                 command: &command,
             })
             .await;
+        }
+        #[cfg(unix)]
+        Commands::Ssh {
+            command: SshCommands::Agent { command },
+        } => {
+            if let Err(reason) = cli::agent(command).await {
+                eprintln!("SSH agent: {reason}");
+                std::process::exit(1);
+            }
         }
         Commands::Ssh {
             command: SshCommands::Exec(req),

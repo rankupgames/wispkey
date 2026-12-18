@@ -604,7 +604,9 @@ impl Vault {
             super::signup::create_schema(db)?;
             db.execute("UPDATE vault_meta SET value=?1 WHERE key='version'", ["15"])?;
             migration.commit()?;
-        } else if !matches!(version.as_str(), "15" | "16") && version != CURRENT_SCHEMA_VERSION {
+        } else if !matches!(version.as_str(), "15" | "16" | "17")
+            && version != CURRENT_SCHEMA_VERSION
+        {
             return Err(VaultError::AuthRejected("unsupported vault schema"));
         }
 
@@ -639,6 +641,13 @@ impl Vault {
                 db.execute("ALTER TABLE credentials ADD COLUMN access_ring TEXT", [])?;
             }
             insert_access_ring_policy(db)?;
+            db.execute("UPDATE vault_meta SET value='17' WHERE key='version'", [])?;
+            migration.commit()?;
+        }
+
+        if matches!(version.as_str(), "16" | "17") {
+            let migration = MigrationSavepoint::begin(db)?;
+            super::signing_keys::create_schema(db)?;
             db.execute(
                 "UPDATE vault_meta SET value=?1 WHERE key='version'",
                 [CURRENT_SCHEMA_VERSION],
@@ -722,6 +731,7 @@ impl Vault {
 			);",
         )?;
         create_instance_tables(db)?;
+        super::signing_keys::create_schema(db)?;
         create_bootstrap_token_table(db)?;
         super::browser::create_schema(db)?;
         super::operation_grants::create_schema(db)?;

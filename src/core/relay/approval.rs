@@ -886,7 +886,7 @@ impl Vault {
 
     /// Slow check; call it before the write lock. Returns the verified hash
     /// for `relay_critical_passphrase_unchanged` inside the transaction.
-    pub(super) fn relay_verify_critical_passphrase(&self, passphrase: &str) -> Result<String> {
+    pub(crate) fn relay_verify_critical_passphrase(&self, passphrase: &str) -> Result<String> {
         let stored = self
             .relay_critical_hash()?
             .ok_or(rejected("relay critical passphrase not enrolled"))?;
@@ -896,7 +896,7 @@ impl Vault {
         Ok(stored)
     }
 
-    pub(super) fn relay_critical_passphrase_unchanged(&self, verified_hash: &str) -> Result<()> {
+    pub(crate) fn relay_critical_passphrase_unchanged(&self, verified_hash: &str) -> Result<()> {
         if self.relay_critical_hash()?.as_deref() != Some(verified_hash) {
             return Err(rejected("relay critical passphrase changed"));
         }
