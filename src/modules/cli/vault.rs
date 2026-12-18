@@ -6,7 +6,7 @@ use super::shared::{json_output, print_json, prompt_password_confirm, read_unloc
 pub async fn handle_init() {
     if let Err(error) = crate::core::ensure_no_incomplete_restore(&Vault::vault_dir()) {
         eprintln!("Error: {error}");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
     if Vault::exists() {
         eprintln!(
@@ -14,7 +14,7 @@ pub async fn handle_init() {
             Vault::vault_dir().display()
         );
         eprintln!("Delete {} to start fresh.", Vault::vault_dir().display());
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 
     let password =
@@ -22,7 +22,7 @@ pub async fn handle_init() {
             Some(p) => p,
             None => {
                 eprintln!("Error: passwords did not match");
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
         };
 
@@ -51,7 +51,7 @@ pub async fn handle_init() {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -67,7 +67,7 @@ pub async fn handle_unlock(
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -75,7 +75,7 @@ pub async fn handle_unlock(
         Ok(password) => password,
         Err(error) => {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -84,11 +84,11 @@ pub async fn handle_unlock(
             Ok(()) => ("password", None),
             Err(VaultError::InvalidPassword) => {
                 eprintln!("Error: invalid master password");
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
             Err(e) => {
                 eprintln!("Error: {}", e);
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
         }
     } else {
@@ -99,13 +99,13 @@ pub async fn handle_unlock(
                     Ok(backend) => ("protector", Some(backend)),
                     Err(e) => {
                         eprintln!("Error: {}", e);
-                        std::process::exit(1);
+                        crate::cli::exit(1);
                     }
                 }
             }
             Err(e) => {
                 eprintln!("Error: {}", e);
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
         }
     };
@@ -131,7 +131,7 @@ pub async fn handle_unlock(
             }
             Err(e) => {
                 eprintln!("Error: failed to remember unlock: {e}");
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
         }
     }
@@ -195,13 +195,13 @@ pub async fn handle_lock(forget: bool) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
     if let Err(e) = Vault::lock_session() {
         eprintln!("Error: {e}");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
     audit::log_event(
         vault.db(),
@@ -220,7 +220,7 @@ pub async fn handle_lock(forget: bool) {
     if forget {
         if let Err(e) = Vault::forget_protector() {
             eprintln!("Error: {e}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         audit::log_event(
             vault.db(),

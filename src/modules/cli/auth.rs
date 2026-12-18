@@ -187,5 +187,5 @@ fn parse_timestamp(value: &str, flag: &str) -> DateTime<Utc> {
 
 fn fail<T, E: std::fmt::Display>(error: E) -> T {
     eprintln!("Error: {error}");
-    std::process::exit(1);
+    crate::cli::exit(1);
 }

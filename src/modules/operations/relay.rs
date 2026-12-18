@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use tokio::sync::watch;
 use tokio::time::{Instant, interval};
 
+use super::relay_audit::{self, Trace, failed, step};
 use super::{catalog, identity, runtime, ssh};
 use crate::core::access_ring::AccessRing;
 use crate::core::relay::{
@@ -308,6 +309,10 @@ impl ApprovedTarget {
         Ok(())
     }
 
+    pub(crate) fn audit(&self, vault: &Vault, id: uuid::Uuid, event: &'static str) {
+        relay_audit::record(vault, id, &self.operation_id, event, None);
+    }
+
     pub(crate) async fn execute(
         &self,
         opened: &OpenedRelayRequest,
@@ -315,7 +320,30 @@ impl ApprovedTarget {
         ledger: &RelayDeliveryLedger,
         session_current: impl Fn() -> Result<(), &'static str>,
     ) -> ssh::SshOutcome {
+        Trace::scope(*attempt, &self.operation_id, async {
+            step("RelaySshStarted");
+            let outcome = self.deliver(opened, attempt, ledger, session_current).await;
+            step(match outcome {
+                ssh::SshOutcome::Succeeded => "RelaySshSucceeded",
+                ssh::SshOutcome::FailedChild => "RelaySshExecutionFailed",
+                ssh::SshOutcome::TimedOut => "RelaySshTimedOut",
+                ssh::SshOutcome::Canceled => "RelaySshCanceled",
+                ssh::SshOutcome::OutcomeUnknown => "RelaySshOutcomeUnknown",
+            });
+            outcome
+        })
+        .await
+    }
+
+    async fn deliver(
+        &self,
+        opened: &OpenedRelayRequest,
+        attempt: &uuid::Uuid,
+        ledger: &RelayDeliveryLedger,
+        session_current: impl Fn() -> Result<(), &'static str>,
+    ) -> ssh::SshOutcome {
         let Some(approved_until) = self.approved_until else {
+            failed("missing_approval");
             return ssh::SshOutcome::FailedChild;
         };
         let now = Utc::now();
@@ -329,14 +357,17 @@ impl ApprovedTarget {
         let deadline = Instant::now() + self.runtime.min(remaining);
         let (cancel, cancelled) = watch::channel(false);
         let recheck = || -> Result<Vault, &'static str> {
-            session_current()?;
-            let vault = Vault::open_with_session().map_err(|_| "relay session unavailable")?;
-            self.recheck(&vault, opened)?;
+            session_current().map_err(|_| "session_unavailable")?;
+            let vault = Vault::open_with_session().map_err(|_| "session_unavailable")?;
+            self.recheck(&vault, opened)
+                .map_err(|_| "approval_recheck_failed")?;
             Ok(vault)
         };
-        if recheck().is_err() {
+        if let Err(code) = recheck() {
+            failed(code);
             return ssh::SshOutcome::FailedChild;
         }
+        step("RelaySshRevalidated");
         let attempt_id = attempt.to_string();
         let load_identity = || {
             recheck()?
@@ -418,7 +449,9 @@ impl ApprovedTarget {
             tokio::select! {
                 result = &mut delivery => return result.outcome,
                 _ = tick.tick() => {
-                    if recheck().is_err() {
+                    if *cancel.borrow() { continue; }
+                    if let Err(code) = recheck() {
+                        failed(code);
                         let _ = cancel.send(true);
                     }
                 }

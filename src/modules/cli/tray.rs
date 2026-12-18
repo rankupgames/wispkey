@@ -10,7 +10,7 @@ pub async fn handle_tray(ipc_only: bool) {
             eprintln!(
                 "Error: Restart the WispKey owner service with the installed CLI and tray from the same build"
             );
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         spawn_tray_ui();
         return;
@@ -19,7 +19,7 @@ pub async fn handle_tray(ipc_only: bool) {
     if ipc_only {
         if let Err(error) = owner_ipc::serve().await {
             eprintln!("Error: {}", error);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         return;
     }
@@ -29,14 +29,14 @@ pub async fn handle_tray(ipc_only: bool) {
     while !owner_ipc::is_live().await {
         if server.is_finished() || Instant::now() >= deadline {
             eprintln!("Error: owner IPC did not start");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     spawn_tray_ui();
     if let Err(error) = server.await.expect("owner IPC task panicked") {
         eprintln!("Error: {}", error);
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }
 

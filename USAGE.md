@@ -23,6 +23,52 @@ Use `wispkey policy check` to test host, path, method, identity, time, and rate 
 
 Use `wispkey audit export` for JSON or JSONL, or `audit tail --follow` for a local stream. For old fallback logs, `audit remediate-fallback` sanitizes an offline snapshot into a new owner-only file. Rotate affected capabilities separately. [Legacy audit remediation](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/audit-remediation.md)
 
+### Review tool use locally
+
+Run this on the device that handled the call. Use the same `WISPKEY_VAULT_PATH` as the CLI, MCP server or proxy. The existing private JSONL audit file stores local events with source `local-tools`. Each path contains a surface (`cli`, `mcp`, `relay` or `proxy`), a registered command or route, and a new call UUID. Unknown MCP tools share the label `unknown`. These events exclude arguments, caller IDs, URLs, credentials, headers, returned content and raw errors.
+
+To count calls by tool, step and status, run
+
+```sh
+wispkey audit export --encoding jsonl | jq -n '
+  [inputs | select(.source == "local-tools")]
+  | group_by([(.target_path | split("/")[0:2]), .event_type, .response_status])[]
+  | {tool: (.[0].target_path | split("/")[0:2] | join("/")),
+     step: .[0].event_type, status: .[0].response_status,
+     calls: (unique_by(.target_path) | length)}'
+```
+
+For one call, filter the export by its full `target_path`. Each step shares that ID. Count distinct IDs when measuring usage.
+
+| Surface | How to interpret the result |
+| --- | --- |
+| CLI | `ToolSucceeded` or `ToolFailed` records the command exit and its numeric code when it fits in 16 bits. Child commands also record spawn progress. Audit and log reads record completion after reading. |
+| MCP | The tool result and the write to standard output are separate. `ToolReplyWritten` can deliver an error. A successful queue request only means the request was queued. |
+| Proxy | `ToolResponseReady` records the HTTP status prepared for the client. Check forwarding, upstream, body read and tunnel events for transport failures. |
+| Relay | Check the remote outcome and upstream status independently of the local proxy HTTP status. A released HTTPS request can return a non-2xx status. |
+
+Records are best effort in an existing local directory. Help, parse errors before dispatch and protocol notifications do not start calls. A missing terminal event can indicate an interrupted process, a running service or an unavailable audit sink. Check the destination before retrying. The file grows with use. No analytics are uploaded.
+
+### Review named SSH operations locally
+
+The owner records SSH relay steps in the existing vault audit log. Group events by `target_path` (operation ID and request UUID) and read them in time order. To list steps without printing other audit data, run
+
+```sh
+wispkey audit export --encoding jsonl | jq -c 'select(.event_type | startswith("RelaySsh")) | {timestamp,target_path,event_type,deny_reason}'
+```
+
+`RelaySshSucceeded` confirms execution. `RelaySshReplyConfirmed` means Cloud acknowledged the result, which can also be a failure. It does not prove the requester read the reply. Check the last step and the fixed reason on `RelaySshFailed` when troubleshooting. If a reply is missing or the outcome is unknown, verify the destination before retrying. Local diagnostic writes are best effort. They include no credential values, command arguments, remote paths or output.
+
+To count distinct requests per step and failure code, add a date range to limit the local export as needed.
+
+```sh
+wispkey audit export --encoding jsonl | jq -n '
+  [inputs | select(.event_type | startswith("RelaySsh"))]
+  | group_by([(.target_path | split("/")[0]), .event_type, .deny_reason])[]
+  | {operation: (.[0].target_path | split("/")[0]), step: .[0].event_type,
+     reason: .[0].deny_reason, requests: (unique_by(.target_path) | length)}'
+```
+
 ## Local SSH and Git signing
 
 On macOS and Linux, use a dedicated Ed25519 key in the active project. Schema 18 stores signing keys in a separate encrypted table. These device-local keys do not enter the credential list, token proxy, Cloud sync, exports or vault backups. Keep an independent recovery method for your accounts. Existing credentials, including critical keys, are never imported automatically.

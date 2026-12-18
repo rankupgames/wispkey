@@ -21,6 +21,7 @@ use super::catalog::SshTarget;
 #[cfg(test)]
 use super::credential_set;
 use super::credential_set::BindingType;
+use super::relay_audit::{failed, step};
 
 const MAX_LINE: usize = 1024;
 const MAX_OUTPUT: usize = 2048;
@@ -356,6 +357,7 @@ where
     let address = SocketAddr::new(target.address, target.port);
     let config = Arc::new(transport_config());
     let host = PinnedHost(target.host_key_sha256.clone());
+    step("RelaySshConnecting");
     let mut session = match guarded(
         client::connect(config, address, host),
         connect_deadline,
@@ -364,11 +366,26 @@ where
     .await
     {
         Ok(Ok(session)) => session,
-        Ok(Err(_)) => return Err(SshResult::new(SshOutcome::FailedChild)),
+        Ok(Err(error)) => {
+            failed(match error {
+                russh::Error::UnknownKey => "host_key_rejected",
+                russh::Error::NoCommonAlgo { .. } => "algorithm_mismatch",
+                russh::Error::IO(e) => match e.kind() {
+                    std::io::ErrorKind::PermissionDenied => "network_permission_denied",
+                    std::io::ErrorKind::ConnectionRefused => "connection_refused",
+                    std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::NetworkUnreachable => "unreachable",
+                    _ => "network_io",
+                },
+                _ => "handshake_failed",
+            });
+            return Err(SshResult::new(SshOutcome::FailedChild));
+        }
         Err(stop) => return Err(stopped(stop, false)),
     };
     // Only the catalog's dedicated identity is used. No SSH agent or password
     // fallback. Connecting above already verified the pinned host key.
+    step("RelaySshHostVerified");
     let key = match &target.identity_file {
         Some(path) => super::identity::read_private_catalog(std::path::Path::new(path))
             .ok()
@@ -381,8 +398,10 @@ where
             .filter(|key| !key.is_encrypted()),
     };
     let Some(key) = key.map(Arc::new) else {
+        failed("identity_unavailable");
         return Err(SshResult::new(SshOutcome::FailedChild));
     };
+    step("RelaySshIdentityLoaded");
     let auth = guarded(
         session.authenticate_publickey(&target.account, PrivateKeyWithHashAlg::new(key, None)),
         connect_deadline,
@@ -391,14 +410,22 @@ where
     .await;
     match auth {
         Ok(Ok(result)) if result.success() => {}
-        Ok(_) => return Err(SshResult::new(SshOutcome::FailedChild)),
+        Ok(_) => {
+            failed("authentication_failed");
+            return Err(SshResult::new(SshOutcome::FailedChild));
+        }
         Err(stop) => return Err(stopped(stop, false)),
     }
+    step("RelaySshAuthenticated");
     let channel = match guarded(session.channel_open_session(), connect_deadline, cancel).await {
         Ok(Ok(channel)) => channel,
-        Ok(_) => return Err(SshResult::new(SshOutcome::FailedChild)),
+        Ok(_) => {
+            failed("channel_failed");
+            return Err(SshResult::new(SshOutcome::FailedChild));
+        }
         Err(stop) => return Err(stopped(stop, false)),
     };
+    step("RelaySshChannelOpened");
     Ok((session, channel))
 }
 
@@ -427,6 +454,7 @@ where
             Ok(pair) => pair,
             Err(result) => return result,
         };
+    step("RelaySshSftpOpening");
     let open = async {
         channel.request_subsystem(true, "sftp").await.ok()?;
         loop {
@@ -445,6 +473,7 @@ where
         Ok(None) => return SshResult::new(SshOutcome::FailedChild),
         Err(stop) => return stopped(stop, false),
     };
+    step("RelaySshSftpReady");
     let base = crate::core::Vault::vault_dir()
         .join("ssh-files")
         .join(operation);
@@ -491,6 +520,7 @@ where
             Ok(pair) => pair,
             Err(result) => return result,
         };
+    step("RelaySshHelperStarting");
     // SSH exec sends exactly one catalog path. POSIX SSH servers usually pass
     // this to a shell; its restricted ASCII path grammar makes it one token.
     match guarded(
@@ -531,6 +561,7 @@ where
         Ok(_) => return SshResult::new(SshOutcome::FailedChild),
         Err(stop) => return stopped(stop, false),
     }
+    step("RelaySshHelloSent");
     let mut output = Output::default();
     let ready = loop {
         let event = guarded(channel.wait(), connect_deadline, &mut cancel).await;
@@ -570,6 +601,7 @@ where
             && ready.command_sha256.is_some() == (version == super::credential_set::TOKEN_PROTOCOL)
             && ready.config_sha256.as_deref() == helper.map(|helper| helper.config_sha256)
     }) {
+        failed("helper_ready_mismatch");
         return SshResult::new(SshOutcome::FailedChild);
     }
     if *cancel.borrow() {
@@ -578,7 +610,9 @@ where
     if Instant::now() >= deadline {
         return SshResult::new(SshOutcome::TimedOut);
     }
+    step("RelaySshHelperReady");
     let Some(mut delivery) = load_delivery() else {
+        failed("credential_release_failed");
         return SshResult::new(SshOutcome::FailedChild);
     };
     if *cancel.borrow() {
@@ -587,6 +621,7 @@ where
     if Instant::now() >= deadline {
         return SshResult::new(SshOutcome::TimedOut);
     }
+    step("RelaySshCredentialsPrepared");
     delivery.push(b'\n');
     // Once this write starts, an absent acknowledgement leaves a remote outcome unknown.
     let send = guarded(
@@ -603,6 +638,7 @@ where
             return stopped(stop, true);
         }
     }
+    step("RelaySshDeliverySent");
     let mut completion: Option<Completion> = None;
     let mut helper_exit_code: Option<i32> = None;
     loop {

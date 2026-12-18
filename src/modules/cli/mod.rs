@@ -116,3 +116,52 @@ pub use shared::set_json_output;
 pub use status::handle_status;
 pub use tray::handle_tray;
 pub use vault::{handle_init, handle_lock, handle_unlock};
+
+// The binary dispatches exactly one parsed command. Some handlers propagate a
+// child exit status directly, so Drop cannot record their terminal outcome.
+static COMMAND: std::sync::OnceLock<crate::audit::tools::Call> = std::sync::OnceLock::new();
+
+#[doc(hidden)]
+pub fn begin_command(matches: &clap::ArgMatches) {
+    let mut path = Vec::new();
+    let mut current = matches;
+    while let Some((name, sub)) = current.subcommand() {
+        path.push(name);
+        current = sub;
+    }
+    COMMAND.get_or_init(|| {
+        use crate::audit::tools::Call;
+        // Read the prior events before recording the inspection itself.
+        if matches!(path.first(), Some(&"log" | &"audit")) {
+            Call::new("cli", &path.join("."))
+        } else {
+            Call::start("cli", &path.join("."))
+        }
+    });
+}
+
+fn command_step(event: &'static str) {
+    if let Some(call) = COMMAND.get() {
+        call.event(event, None);
+    }
+}
+
+#[doc(hidden)]
+pub fn finish_command(code: i32) {
+    if let Some(call) = COMMAND.get() {
+        call.event(
+            if code == 0 {
+                "ToolSucceeded"
+            } else {
+                "ToolFailed"
+            },
+            u16::try_from(code).ok(),
+        );
+    }
+}
+
+#[doc(hidden)]
+pub fn exit(code: i32) -> ! {
+    finish_command(code);
+    std::process::exit(code)
+}

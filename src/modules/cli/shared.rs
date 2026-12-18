@@ -78,7 +78,7 @@ pub(super) fn prompt_password(prompt: &str) -> String {
     rpassword::prompt_password(prompt).unwrap_or_else(|e| {
         eprintln!("Error reading password: {}", e);
         eprintln!("Hint: set WISPKEY_PASSWORD env var for non-interactive use.");
-        std::process::exit(1);
+        crate::cli::exit(1);
     })
 }
 
@@ -119,7 +119,7 @@ pub(super) fn prompt_password_confirm(prompt1: &str, prompt2: &str) -> Option<St
     let password1 = prompt_password(prompt1);
     let password2 = rpassword::prompt_password(prompt2).unwrap_or_else(|e| {
         eprintln!("Error reading password: {}", e);
-        std::process::exit(1);
+        crate::cli::exit(1);
     });
     if password1 == password2 {
         Some(password1)
@@ -150,7 +150,7 @@ fn read_bundle_passphrase(passphrase_file: Option<&str>, confirm_interactive: bo
         eprintln!(
             "Hint: set {BUNDLE_PASSPHRASE_ENV} or pass --bundle-passphrase-file for encrypted bundle operations."
         );
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 
     if confirm_interactive {
@@ -158,7 +158,7 @@ fn read_bundle_passphrase(passphrase_file: Option<&str>, confirm_interactive: bo
         let passphrase2 = prompt_hidden_bundle_passphrase("Confirm bundle passphrase: ");
         if passphrase1 != passphrase2 {
             eprintln!("Error: bundle passphrases did not match");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         return passphrase1;
     }
@@ -174,7 +174,7 @@ fn read_bundle_passphrase_file(path: &str) -> String {
         Ok(contents) => contents,
         Err(error) => {
             eprintln!("Error reading bundle passphrase file: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     passphrase.trim_end_matches(['\n', '\r']).to_string()
@@ -186,7 +186,7 @@ fn prompt_hidden_bundle_passphrase(prompt: &str) -> String {
         eprintln!(
             "Hint: set {BUNDLE_PASSPHRASE_ENV} or pass --bundle-passphrase-file for non-interactive use."
         );
-        std::process::exit(1);
+        crate::cli::exit(1);
     })
 }
 
@@ -198,6 +198,6 @@ fn validate_export_bundle_passphrase(passphrase: &str) {
         eprintln!(
             "Hint: use a dedicated export passphrase; do not reuse WISPKEY_PASSWORD or send it with the bundle."
         );
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }

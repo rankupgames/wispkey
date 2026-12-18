@@ -303,7 +303,7 @@ async fn changed_program_after_ready_never_receives_credentials() {
 }
 
 #[test]
-fn configuration_check_reports_the_catalog_digest_and_names_each_refusal() {
+fn configuration_check_rejects_unprotected_paths_before_reading() {
     let fixture = fixture();
     // Temporary files are not protected from the current account, so the check
     // must refuse them before it reads this pipe, which has no writer.
@@ -324,27 +324,22 @@ fn configuration_check_reports_the_catalog_digest_and_names_each_refusal() {
         inspect_config(&fixture.raw.replacen("version = 2", "version = 1", 1)).err(),
         Some("helper configuration is invalid")
     );
+}
 
-    let program = "/usr/bin/env";
-    let bindings = fixture
-        .raw
-        .split_once("[[credential_set.binding]]")
-        .unwrap()
-        .1;
-    let digest = sha256_hex(&std::fs::read(program).unwrap());
-    let installed = format!(
-        "version = 2\nprogram = \"{program}\"\n[credential_set]\noperation = \"fixture-dispatch\"\n\
-         [[credential_set.pinned_file]]\npath = \"{program}\"\nsha256 = \"{}\"\n\
-         [[credential_set.binding]]{bindings}",
-        digest,
-    );
-    let report = inspect_config(&installed).unwrap();
-    assert_eq!(
-        report.helper_config_sha256,
-        Some(sha256_hex(installed.as_bytes()))
-    );
-    assert_eq!(
-        inspect_config(&installed.replace(&digest, &sha256_hex(b"changed"))).err(),
-        Some("a pinned file is too large or changed")
-    );
+#[test]
+fn configuration_check_reports_the_catalog_digest_and_rejects_changed_files() {
+    for filename in ["fixed-child", "request.json"] {
+        let fixture = fixture();
+        let report = super::super::inspect_pinned_files(fixture.config()).unwrap();
+        assert_eq!(
+            report.helper_config_sha256,
+            Some(sha256_hex(fixture.raw.as_bytes()))
+        );
+        std::fs::write(fixture.directory.path().join(filename), b"changed").unwrap();
+        assert_eq!(
+            super::super::inspect_pinned_files(fixture.config()).err(),
+            Some("a pinned file is too large or changed"),
+            "{filename}"
+        );
+    }
 }
