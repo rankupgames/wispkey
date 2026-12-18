@@ -131,9 +131,9 @@ async fn authenticate(public: PublicKey, socket: &str) {
     server.await.unwrap();
 }
 
-fn git_request(public: &[u8]) -> Vec<u8> {
+fn sshsig_request(public: &[u8], namespace: &[u8]) -> Vec<u8> {
     let mut data = b"SSHSIG".to_vec();
-    for value in [b"git".as_slice(), b"", b"sha512", &[1; 64]] {
+    for value in [namespace, b"", b"sha512", &[1; 64]] {
         value.encode(&mut data).unwrap();
     }
     let mut request = vec![13];
@@ -191,7 +191,8 @@ async fn agent_child() {
         )
         .is_err()
     );
-    let request = git_request(&public.to_bytes().unwrap());
+    let public_bytes = public.to_bytes().unwrap();
+    let request = sshsig_request(&public_bytes, b"git");
     let auth = approve(Purpose::Auth);
     assert_eq!(auth.respond(&request).unwrap(), [wire::FAILURE]);
     let start = |socket: &str, grant| {
@@ -220,7 +221,12 @@ async fn agent_child() {
     server.abort();
     let git = approve(Purpose::Git);
     assert_eq!(
-        git.respond(&git_request(b"unknown")).unwrap(),
+        git.respond(&sshsig_request(b"unknown", b"git")).unwrap(),
+        [wire::FAILURE]
+    );
+    assert_eq!(
+        git.respond(&sshsig_request(&public_bytes, b"file"))
+            .unwrap(),
         [wire::FAILURE]
     );
     assert_eq!(
