@@ -794,17 +794,20 @@ async function openApprovals(page) {
   await page.getByRole("button", { name: "Open owner approvals", exact: true }).click();
 }
 
-test("a pending device opens approvals with Back below the decision buttons", async ({ page }) => {
+test("a pending device opens approvals with Back beside the decision buttons", async ({ page }) => {
   await fixture(page, "intake", {
     status: { ...relayCapable, relay_pending: true },
     relay: { status: relayReady, approvals: [relayRequests.approvals[0]] },
   });
   const device = page.getByRole("region", { name: "Approve device" });
-  await expect(device.getByRole("button")).toHaveText(["Deny", "Approve"]);
+  await expect(device.getByRole("button")).toHaveText(["Back", "Deny", "Approve"]);
   const back = page.getByRole("button", { name: "Back", exact: true });
   await expect(back).toBeVisible();
-  const decision = await device.getByRole("button", { name: "Approve" }).boundingBox();
-  expect((await back.boundingBox()).y).toBeGreaterThanOrEqual(decision.y + decision.height);
+  const decision = await device.getByRole("button", { name: "Deny" }).boundingBox();
+  const box = await back.boundingBox();
+  expect(box.y).toBe(decision.y);
+  expect(box.x + box.width).toBeLessThan(decision.x);
+  expect(box.x).toBe((await device.boundingBox()).x);
   await back.click();
   await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
 });
@@ -996,7 +999,7 @@ test("a critical operation needs the passphrase and offers one request only", as
   await openApprovals(page);
   const card = page.getByRole("region", { name: "Critical operation" });
   await expect(card.getByText(operation.destination, { exact: true })).toBeVisible();
-  await expect(card.getByRole("button")).toHaveText(["Deny", "Approve"]);
+  await expect(card.getByRole("button")).toHaveText(["Back", "Deny", "Approve"]);
   await card.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
   expect(await operations(page, "relay_decide_approval")).toHaveLength(0);
@@ -1005,6 +1008,49 @@ test("a critical operation needs the passphrase and offers one request only", as
   await expect.poll(async () => (await operations(page, "relay_decide_approval")).map((call) => call.params)).toEqual([
     { id: operation.id, decision: "allow", approval_passphrase: "synthetic-passphrase" },
   ]);
+});
+
+test("enabled Touch ID is the default approval and the passphrase stays an explicit choice", async ({ page }) => {
+  const touch = { ...relayCapable, touch_id_supported: true, touch_id_enabled: true };
+  const critical = relayRequests.approvals[1];
+  const decisions = async () => (await operations(page, "relay_decide_approval")).map((call) => call.params);
+  await fixture(page, "settings", { status: touch, relay: { status: relayReady, approvals: [critical] } });
+  await openApprovals(page);
+  const card = page.getByRole("region", { name: "Critical request" });
+  const passphrase = card.getByLabel("Approval passphrase", { exact: true });
+  await expect(card.getByText("Touch ID", { exact: true })).toBeVisible();
+  await expect(passphrase).toHaveCount(0);
+  const fits = await card.locator(".actions").evaluate((row) => {
+    const buttons = [...row.children];
+    const bounds = row.getBoundingClientRect();
+    return { count: buttons.length, rows: new Set(buttons.map((node) => node.getBoundingClientRect().y)).size,
+      outside: buttons.some((node) => node.getBoundingClientRect().left < bounds.left || node.getBoundingClientRect().right > bounds.right), clipped: buttons.some((node) => node.scrollWidth > node.clientWidth) };
+  });
+  expect(fits).toEqual({ count: 4, rows: 1, outside: false, clipped: false });
+  await card.getByRole("button", { name: "Allow once", exact: true }).click();
+  await expect.poll(decisions).toEqual([{ id: critical.id, decision: "allow" }]);
+
+  await card.getByRole("button", { name: "Use approval passphrase", exact: true }).click();
+  await card.getByRole("button", { name: "Allow once", exact: true }).click();
+  await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
+  await passphrase.fill("synthetic-passphrase");
+  await card.getByRole("button", { name: "Use Touch ID", exact: true }).click();
+  await card.getByRole("button", { name: "Use approval passphrase", exact: true }).click();
+  await expect(passphrase).toHaveValue("");
+  await passphrase.fill("synthetic-passphrase");
+  await card.getByRole("button", { name: "Allow once", exact: true }).click();
+  await expect.poll(decisions).toEqual([
+    { id: critical.id, decision: "allow" },
+    { id: critical.id, decision: "allow", approval_passphrase: "synthetic-passphrase" },
+  ]);
+});
+
+test("unavailable Touch ID leaves the approval passphrase", async ({ page }) => {
+  await fixture(page, "settings", { status: { ...relayCapable, touch_id_supported: false, touch_id_enabled: true },
+    relay: { status: relayReady, approvals: [relayRequests.approvals[1]] } });
+  await openApprovals(page);
+  await expect(page.getByLabel("Approval passphrase", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Use Touch ID", exact: true })).toHaveCount(0);
 });
 
 test("Cloud pairing refusals explain the device limit and closed requests", async ({ page }) => {
@@ -1280,6 +1326,8 @@ test("the Touch ID switch asks for setup before changing enrollment",async({page
   const toggle=page.getByRole("switch",{name:"Touch ID"});
   await toggle.click();
   await expect(page.getByRole("heading",{name:"Set up Touch ID"})).toBeVisible();
+  const [cancel,enable]=await Promise.all(["Cancel","Enable Touch ID"].map(name=>page.getByRole("button",{name,exact:true}).boundingBox()));
+  expect(cancel.y).toBe(enable.y);
   expect(await operations(page,"enable_touch_id")).toHaveLength(0);
   await page.getByLabel("Master password",{exact:true}).fill("synthetic-only");
   await page.getByRole("button",{name:"Enable Touch ID"}).click();

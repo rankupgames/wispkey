@@ -58,13 +58,15 @@ function stageFor(status) {
   return status.owner_signed_in ? "approvals" : "owner";
 }
 
-export function createRelay({ session, request, feedback, fail, isAvailable }) {
+export function createRelay({ session, request, feedback, fail, isAvailable, isTouchIdReady }) {
   let status = $state(null);
   let signInFailed = $state(false);
   let approvals = $state([]);
   let unavailable = $state([]);
   const secrets = $state({ passphrase: "", confirmation: "", critical: new SvelteMap() });
+  let passphraseChosen = $state(false);
   let loadRevision = 0;
+  const touchId = $derived(isTouchIdReady() && !passphraseChosen);
   const stage = $derived(signInFailed ? "owner" : stageFor(status));
 
   function clearSecrets() {
@@ -79,7 +81,14 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
     signInFailed = false;
     approvals = [];
     unavailable = [];
+    passphraseChosen = false;
     clearSecrets();
+  }
+
+  function choosePassphrase(chosen) {
+    clearSecrets();
+    feedback.message = "";
+    passphraseChosen = chosen;
   }
 
   function invalid(message) {
@@ -183,6 +192,7 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
   async function decide(item, decision, destination) {
     if (!start()) return;
     const passphrase = secrets.critical.get(item.id) ?? "";
+    const scan = touchId;
     clearSecrets();
     if (!tiers.get(item.tier)?.includes(decision)) { feedback.message = "Invalid decision"; return; }
     const params = { id: item.id, decision };
@@ -191,7 +201,8 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
       await send("relay_decide_approval", { ...params, project: destination.project, partition: destination.partition, destination_confirmed: true }, "Import saved");
       return;
     }
-    if (needsPassphrase(item.tier) && decision !== "deny") {
+    // Without a passphrase the owner process asks for Touch ID itself.
+    if (needsPassphrase(item.tier) && decision !== "deny" && !scan) {
       if (!passphrase) { feedback.message = "Enter the approval passphrase"; return; }
       params.approval_passphrase = passphrase;
     }
@@ -226,7 +237,8 @@ export function createRelay({ session, request, feedback, fail, isAvailable }) {
     get approvalDayExpiresAt() { return status?.approvalDayExpiresAt ?? null; },
     get approvals() { return approvals; },
     get unavailable() { return unavailable; },
-    secrets,
+    get touchId() { return touchId; },
+    secrets, choosePassphrase,
     load, partitions, clearSecrets, clearPrivate, setPassphrase, signIn, decide, removeUnavailable, prepareTransfer, confirmTransfer,
   };
 }

@@ -1,5 +1,5 @@
 <script>
-  let { relay, item, busy, projects } = $props();
+  let { relay, item, busy, projects, back } = $props();
   let project = $state("");
   let partition = $state("");
   let partitions = $state([]);
@@ -33,6 +33,7 @@
   </div>
 </div>
 <div class="actions">
+  {@render back()}
   <button disabled={busy} onclick={() => relay.decide(item, "deny")}>Deny</button>
   <button class="primary" disabled={busy || !project || !partition || !partitions.includes(partition)}
     onclick={() => relay.decide(item, "allow", { project, partition })}>Approve import</button>

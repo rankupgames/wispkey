@@ -112,7 +112,7 @@
       <button class="text-button" aria-label="Change vault password" onclick={() => navigate("password")}>Change</button>
     </div>
     {#if vault.touch_id_supported || vault.touch_id_enabled}
-      {@render toggle("Touch ID", vault.touch_id_enabled ? "Unlocks this vault only." : touchFailed ? "Setup did not finish. Touch ID is off." : "Setup asks for your vault password.", !!vault.touch_id_enabled, false, toggleTouch, touchFailed && !vault.touch_id_enabled ? "error-text" : "muted")}
+      {@render toggle("Touch ID", vault.touch_id_enabled ? "Unlocks this vault and approves requests." : touchFailed ? "Setup did not finish. Touch ID is off." : "Setup asks for your vault password.", !!vault.touch_id_enabled, false, toggleTouch, touchFailed && !vault.touch_id_enabled ? "error-text" : "muted")}
     {/if}
   {/if}
 </section>

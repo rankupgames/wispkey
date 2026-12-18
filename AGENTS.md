@@ -113,7 +113,7 @@ Bootstrap redemption is atomic and race-safe; TTL and max-use limits are enforce
 
 ## Access Rings
 
-Each credential has an owner ring: `routine`, `restricted` or `critical`. Unclassified credentials use the restricted ring. Routine and restricted credentials follow the same release rules while the vault is unlocked. Critical credentials require an approved Cloud relay request to an allowed HTTPS destination or a named SSH operation. Each such operation needs the owner approval passphrase. A critical SSH key can authenticate an approved named operation; it never leaves the owner process. Browser fill, one-use operations, owner recovery, and encrypted transfer have their own approval and access rules. See [access rings](USAGE.md#policy-and-lifecycle).
+Each credential has an owner ring: `routine`, `restricted` or `critical`. Unclassified credentials use the restricted ring. Routine and restricted credentials follow the same release rules while the vault is unlocked. Critical credentials require an approved Cloud relay request to an allowed HTTPS destination or a named SSH operation. Each such operation needs the owner to confirm with Touch ID or the approval passphrase. A critical SSH key can authenticate an approved named operation; it never leaves the owner process. Browser fill, one-use operations, owner recovery, and encrypted transfer have their own approval and access rules. See [access rings](USAGE.md#policy-and-lifecycle).
 
 ## Secret Injection
 

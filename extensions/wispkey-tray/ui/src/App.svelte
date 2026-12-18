@@ -29,7 +29,7 @@
   const entry = createCredentialEntry({ session, request, feedback, fail: failure, loadProjects, requestedView });
   const inventory = createInventory({ session, request, feedback, fail: failure, isUnlocked: () => unlocked });
   const intake = createIntake({ session, request, feedback, fail: failure, isUnlocked: () => unlocked, navigation });
-  const relay = createRelay({ session, request, feedback, fail: failure, isAvailable: () => relayAvailable });
+  const relay = createRelay({ session, request, feedback, fail: failure, isAvailable: () => relayAvailable, isTouchIdReady: () => touchIdReady });
   let vault = $state(null);
   let dragging = $state(false);
   let projects = $state([]);
@@ -52,6 +52,7 @@
   const unlocked = $derived(vault?.initialized === true && vault?.session_active === true);
   const relaySupported = $derived(Array.isArray(vault?.capabilities) && vault.capabilities.includes("relay"));
   const relayAvailable = $derived(unlocked && relaySupported);
+  const touchIdReady = $derived(vault?.touch_id_enabled === true && vault?.touch_id_supported === true);
   const updateProgress = $derived({
     downloading: "Downloading the desktop bundle",
     verifying: "Verifying the published bundle",
@@ -465,11 +466,10 @@
           toggleTouch={(on) => on ? navigate("touch_setup") : disableTouchId()} />
       {:else if view === "touch_setup" && unlocked}
         <h1>Set up Touch ID</h1>
-        <Unlock {vault} {fields} message="" {busy} {unlockVault} {submitUnlock} setup />
-        <button class="text-button" disabled={busy} onclick={() => navigate("settings")}>Cancel</button>
+        <Unlock {vault} {fields} message="" {busy} {unlockVault} {submitUnlock} cancelSetup={() => navigate("settings")} />
       {:else if view === "relay" && relaySupported}
         {#if unlocked}
-          <Relay {relay} {busy} {navigate} {projects} />
+          <Relay {relay} {busy} {navigate} {projects} {touchIdReady} />
         {:else}
           <h1>Unlock for Cloud Relay</h1>
           <Unlock {vault} {fields} {message} {busy} {unlockVault} {submitUnlock} />
