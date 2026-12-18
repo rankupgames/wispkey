@@ -328,15 +328,18 @@ fn configuration_check_rejects_unprotected_paths_before_reading() {
 
 #[test]
 fn configuration_check_reports_the_catalog_digest_and_rejects_changed_files() {
-    let fixture = fixture();
-    let report = super::super::inspect_pinned_files(fixture.config()).unwrap();
-    assert_eq!(
-        report.helper_config_sha256,
-        Some(sha256_hex(fixture.raw.as_bytes()))
-    );
-    std::fs::write(fixture.directory.path().join("request.json"), b"changed").unwrap();
-    assert_eq!(
-        super::super::inspect_pinned_files(fixture.config()).err(),
-        Some("a pinned file is too large or changed")
-    );
+    for filename in ["fixed-child", "request.json"] {
+        let fixture = fixture();
+        let report = super::super::inspect_pinned_files(fixture.config()).unwrap();
+        assert_eq!(
+            report.helper_config_sha256,
+            Some(sha256_hex(fixture.raw.as_bytes()))
+        );
+        std::fs::write(fixture.directory.path().join(filename), b"changed").unwrap();
+        assert_eq!(
+            super::super::inspect_pinned_files(fixture.config()).err(),
+            Some("a pinned file is too large or changed"),
+            "{filename}"
+        );
+    }
 }
