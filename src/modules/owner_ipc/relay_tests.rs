@@ -405,8 +405,8 @@ fn stage_ssh_helper(fixture: &Fixture, ssh: &Value, credential: &str) -> Staged 
 }
 
 #[tokio::test]
-async fn critical_vault_identity_needs_the_passphrase_and_stays_critical() {
-    if !isolated("critical_vault_identity_needs_the_passphrase_and_stays_critical") {
+async fn critical_vault_identity_needs_confirmation_and_stays_critical() {
+    if !isolated("critical_vault_identity_needs_confirmation_and_stays_critical") {
         return;
     }
     let fixture = fixture();
@@ -461,10 +461,7 @@ async fn critical_vault_identity_needs_the_passphrase_and_stays_critical() {
         assert!(decide_approval(&refused).is_err());
         assert!(stage().unwrap().releases.is_empty());
     }
-    decide_approval(&json!({
-        "id": id, "decision": "allow", "approval_passphrase": CRITICAL
-    }))
-    .unwrap();
+    decide_approval_with(&json!({"id": id, "decision": "allow"}), Some(ALLOW_SCAN)).unwrap();
     let mut staged = stage().unwrap().releases.pop_front().unwrap();
     assert!(
         load(&staged, Utc::now() + chrono::Duration::seconds(61)).is_err(),
@@ -1749,4 +1746,141 @@ fn relay_import_distinguishes_unicode_partitions() {
             .unwrap();
         assert_eq!(saved.partition_id.as_deref(), Some(partition.id.as_str()));
     }
+}
+
+const ALLOW_SCAN: TouchIdScan = |_, _| Ok(());
+
+/// Stages one critical HTTPS request and returns its ID.
+fn stage_critical(fixture: &Fixture, client_request_id: &str) -> String {
+    let delivered = fixture.delivered(client_request_id, "critical-key");
+    let staging = fixture.stage(&delivered);
+    apply_staging(&mut bound_stage(fixture), delivered.request.id, staging);
+    delivered.request.id.to_string()
+}
+
+#[test]
+fn touch_id_approves_a_critical_request_without_a_passphrase() {
+    if !isolated("touch_id_approves_a_critical_request_without_a_passphrase") {
+        return;
+    }
+    let fixture = fixture();
+    fixture
+        .vault
+        .relay_set_critical_passphrase(None, CRITICAL)
+        .unwrap();
+    let id = stage_critical(&fixture, "touch-once");
+    let allow = json!({"id": id, "decision": "allow"});
+
+    let cancelled: TouchIdScan = |_, _| Err(VaultError::AuthRejected("synthetic cancel"));
+    assert_eq!(
+        decide_approval_with(&allow, Some(cancelled)).unwrap_err()["code"],
+        "rejected"
+    );
+    // An explicit passphrase never falls back to a scan.
+    let unexpected: TouchIdScan = |_, _| panic!("no scan expected");
+    for passphrase in [json!("wrong synthetic phrase"), json!(""), Value::Null] {
+        let refused = json!({"id": id, "decision": "allow", "approval_passphrase": passphrase});
+        assert!(decide_approval_with(&refused, Some(unexpected)).is_err());
+    }
+    assert_eq!(
+        decide_approval_with(&allow, None).unwrap_err()["code"],
+        "invalid_input"
+    );
+    {
+        let stage = stage().unwrap();
+        assert!(stage.approvals.contains_key(&id) && stage.releases.is_empty());
+    }
+
+    let once: TouchIdScan = |_, reason| {
+        assert_eq!(
+            reason,
+            "Approve critical-key for https://api.example.test/v1"
+        );
+        Ok(())
+    };
+    decide_approval_with(&allow, Some(once)).unwrap();
+    assert_eq!(stage().unwrap().releases.len(), 1);
+
+    let denied = stage_critical(&fixture, "touch-deny");
+    decide_approval_with(&json!({"id": denied, "decision": "deny"}), Some(unexpected)).unwrap();
+
+    let day: TouchIdScan = |_, reason| {
+        assert!(reason.starts_with("Allow paired agents for 24 hours, starting with critical-key"));
+        Ok(())
+    };
+    let daily = stage_critical(&fixture, "touch-daily");
+    decide_approval_with(&json!({"id": daily, "decision": "allow_24h"}), Some(day)).unwrap();
+    assert_eq!(stage().unwrap().releases.len(), 2);
+}
+
+#[test]
+fn a_change_during_the_touch_id_scan_stops_the_approval() {
+    if !isolated("a_change_during_the_touch_id_scan_stops_the_approval") {
+        return;
+    }
+    let mut fixture = fixture();
+    fixture
+        .vault
+        .relay_set_critical_passphrase(None, CRITICAL)
+        .unwrap();
+    // The scan holds no stage lock, so the request can leave while it waits.
+    let withdrawn: TouchIdScan = |_, _| {
+        stage().unwrap().approvals.clear();
+        Ok(())
+    };
+    let passphrase_changed: TouchIdScan = |vault, _| {
+        vault.relay_set_critical_passphrase(Some(CRITICAL), "another synthetic passphrase")
+    };
+    let locked: TouchIdScan = |_, _| Vault::lock_session();
+    for (name, change) in [
+        ("touch-withdrawn", withdrawn),
+        ("touch-passphrase", passphrase_changed),
+        ("touch-locked", locked),
+    ] {
+        let id = stage_critical(&fixture, name);
+        let allow = json!({"id": id, "decision": "allow"});
+        assert!(
+            decide_approval_with(&allow, Some(change)).is_err(),
+            "{name}"
+        );
+        assert!(stage().unwrap().releases.is_empty(), "{name}");
+    }
+
+    fixture.vault.unlock(MASTER).unwrap();
+    let opened = |name| match fixture.stage(&fixture.delivered(name, "critical-key")) {
+        Staging::Approval(staged) => staged.opened,
+        _ => panic!("expected a pending approval"),
+    };
+    let (first, second) = (opened("touch-first"), opened("touch-second"));
+    let approval = fixture
+        .vault
+        .relay_touch_id_request(&first)
+        .unwrap()
+        .scan(|| Ok(()))
+        .unwrap();
+    let confirmation = CriticalConfirmation::TouchId(&approval);
+    let resolve = |opened| {
+        fixture
+            .vault
+            .relay_resolve_critical(opened, confirmation, Utc::now())
+    };
+    assert!(matches!(
+        resolve(&second),
+        Err(VaultError::AuthRejected(
+            "Touch ID approved a different request"
+        ))
+    ));
+    assert_eq!(
+        resolve(&first).unwrap().reason,
+        "critical Touch ID verified"
+    );
+}
+
+#[test]
+fn touch_id_prompt_text_is_short_and_keeps_its_order() {
+    assert_eq!(prompt_text("key\n\u{202e}name\u{200b}"), "keyname");
+    assert_eq!(
+        prompt_text(&"a".repeat(121)),
+        format!("{}…", "a".repeat(120))
+    );
 }

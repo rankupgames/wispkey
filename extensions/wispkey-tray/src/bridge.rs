@@ -237,11 +237,22 @@ fn decode(body: &str) -> Option<(Value, HostCommand)> {
     Some((id, command))
 }
 
+/// Requests that can show the macOS Touch ID prompt. The popout must stay open
+/// while the prompt has focus.
+fn may_scan(request: &Value) -> bool {
+    match request["method"].as_str() {
+        Some("unlock_touch_id" | "enable_touch_id" | "enroll_touch_id") => true,
+        Some("relay_decide_approval") => {
+            cfg!(target_os = "macos")
+                && request["params"]["decision"] != "deny"
+                && request["params"].get("approval_passphrase").is_none()
+        }
+        _ => false,
+    }
+}
+
 fn queue(dialog: &mut Popout, owner: &OwnerClient, id: &Value, request: Value, copy_token: bool) {
-    let scan = matches!(
-        request["method"].as_str(),
-        Some("unlock_touch_id" | "enable_touch_id" | "enroll_touch_id")
-    );
+    let scan = may_scan(&request);
     if !owner.queue(dialog.id(), request, copy_token, dialog.activity()) {
         deliver(dialog, id, &failure("busy", "desktop is busy; try again"));
     } else if scan {
@@ -443,6 +454,22 @@ mod tests {
             assert_eq!(owner_method_allowed(method), cfg!(target_os = "macos"));
         }
         assert!(!owner_method_allowed("approve_touch_id"));
+    }
+
+    #[test]
+    fn only_an_approval_without_a_passphrase_keeps_the_popout_for_a_scan() {
+        let request = |params: Value| json!({"method":"relay_decide_approval","params":params});
+        assert_eq!(
+            may_scan(&request(json!({"id":"synthetic","decision":"allow"}))),
+            cfg!(target_os = "macos")
+        );
+        assert!(!may_scan(&request(
+            json!({"id":"synthetic","decision":"deny"})
+        )));
+        assert!(!may_scan(&request(json!({
+            "id":"synthetic","decision":"allow","approval_passphrase":"synthetic"
+        }))));
+        assert!(!may_scan(&json!({"method":"relay_list_approvals"})));
     }
 
     #[test]
