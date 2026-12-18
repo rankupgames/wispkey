@@ -29,7 +29,7 @@
   const entry = createCredentialEntry({ session, request, feedback, fail: failure, loadProjects, requestedView });
   const inventory = createInventory({ session, request, feedback, fail: failure, isUnlocked: () => unlocked });
   const intake = createIntake({ session, request, feedback, fail: failure, isUnlocked: () => unlocked, navigation });
-  const relay = createRelay({ session, request, feedback, fail: failure, isAvailable: () => relayAvailable, isTouchIdReady: () => touchIdReady });
+  const relay = createRelay({ session, request, feedback, fail: failure, isAvailable: () => relayAvailable, isTouchIdReady: () => touchIdReady, onAllDecided: closeToHome });
   let vault = $state(null);
   let dragging = $state(false);
   let projects = $state([]);
@@ -370,14 +370,16 @@
     if (view === "relay" && relay.stage === "owner") await relay.signIn();
   }
 
+  function closeToHome() {
+    if (unlocked) void navigate("intake");
+    void request("close_window");
+  }
+
   function escape(event) {
     if (event.key !== "Escape") return;
     if (!inventory.dismissReview() && !busy) {
       if (intake.plan || view === "clipboard_name") void navigate("intake");
-      else {
-        if (unlocked) void navigate("intake");
-        void request("close_window");
-      }
+      else closeToHome();
     }
     clearSecrets();
   }

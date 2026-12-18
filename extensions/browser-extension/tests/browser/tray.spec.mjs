@@ -794,22 +794,36 @@ async function openApprovals(page) {
   await page.getByRole("button", { name: "Open owner approvals", exact: true }).click();
 }
 
-test("a pending device opens approvals with Back beside the decision buttons", async ({ page }) => {
+test("a pending device opens approvals with only the decision buttons", async ({ page }) => {
   await fixture(page, "intake", {
     status: { ...relayCapable, relay_pending: true },
     relay: { status: relayReady, approvals: [relayRequests.approvals[0]] },
   });
   const device = page.getByRole("region", { name: "Approve device" });
-  await expect(device.getByRole("button")).toHaveText(["Back", "Deny", "Approve"]);
-  const back = page.getByRole("button", { name: "Back", exact: true });
-  await expect(back).toBeVisible();
-  const decision = await device.getByRole("button", { name: "Deny" }).boundingBox();
-  const box = await back.boundingBox();
-  expect(box.y).toBe(decision.y);
-  expect(box.x + box.width).toBeLessThan(decision.x);
-  expect(box.x).toBe((await device.boundingBox()).x);
-  await back.click();
-  await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
+  await expect(device.getByRole("button")).toHaveText(["Deny", "Approve"]);
+  await expect(page.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+});
+
+test("the last decision returns home and closes while earlier decisions stay open", async ({ page }) => {
+  await fixture(page, "settings", { status: relayCapable, holdMethods: ["relay_decide_approval"], relay: { status: relayReady, approvals: relayRequests.approvals } });
+  await openApprovals(page);
+  const settle = () => page.evaluate(() => {
+    window.fixtureRelay.approvals = window.fixtureRelay.approvals.slice(1);
+    window.releaseReply("relay_decide_approval");
+  });
+  const device = page.getByRole("region", { name: "Approve device" });
+  const critical = page.getByRole("region", { name: "Critical request" });
+  await device.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(1);
+  await settle();
+  await expect(device).toHaveCount(0);
+  await expect(critical).toBeVisible();
+  expect(await operations(page, "close_window")).toHaveLength(0);
+  await critical.getByRole("button", { name: "Deny", exact: true }).click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(2);
+  await settle();
+  await expect.poll(async () => (await operations(page, "close_window")).length).toBe(1);
+  await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
 });
 
 test("the owner can approve a headless device for the displayed project", async ({ page }) => {
@@ -999,7 +1013,7 @@ test("a critical operation needs the passphrase and offers one request only", as
   await openApprovals(page);
   const card = page.getByRole("region", { name: "Critical operation" });
   await expect(card.getByText(operation.destination, { exact: true })).toBeVisible();
-  await expect(card.getByRole("button")).toHaveText(["Back", "Deny", "Approve"]);
+  await expect(card.getByRole("button")).toHaveText(["Deny", "Approve"]);
   await card.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
   expect(await operations(page, "relay_decide_approval")).toHaveLength(0);
@@ -1026,7 +1040,7 @@ test("enabled Touch ID is the default approval and the passphrase stays an expli
     return { count: buttons.length, rows: new Set(buttons.map((node) => node.getBoundingClientRect().y)).size,
       outside: buttons.some((node) => node.getBoundingClientRect().left < bounds.left || node.getBoundingClientRect().right > bounds.right), clipped: buttons.some((node) => node.scrollWidth > node.clientWidth) };
   });
-  expect(fits).toEqual({ count: 4, rows: 1, outside: false, clipped: false });
+  expect(fits).toEqual({ count: 3, rows: 1, outside: false, clipped: false });
   await card.getByRole("button", { name: "Allow once", exact: true }).click();
   await expect.poll(decisions).toEqual([{ id: critical.id, decision: "allow" }]);
 
@@ -1284,7 +1298,7 @@ test("the last action of each long view stays reachable by keyboard below the fi
     }));
     expect(new Set(boxes.map(({ y }) => y)).size).toBe(1);
     expect(boxes.every(({ fits }) => fits)).toBe(true);
-    await reachLast(page.getByRole("button", { name: "Back", exact: true }).last());
+    await reachLast(page.getByRole("button", { name: "Remove metadata for synthetic-old-key", exact: true }));
   }
 });
 

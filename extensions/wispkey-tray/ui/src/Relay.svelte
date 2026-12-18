@@ -2,7 +2,6 @@
   import { needsPassphrase } from "./relay.svelte.js";
   import ImportApproval from "./ImportApproval.svelte";
   let { relay, busy, navigate, projects, touchIdReady } = $props();
-  const lastApproval = $derived(relay.unavailable.length ? null : relay.approvals.at(-1)?.id);
   const titles = { import: "Import credentials", device: "Approve device", critical: "Critical request", operation: "Operation request", critical_operation: "Critical operation" };
 </script>
 
@@ -17,10 +16,6 @@
     <div class="title-row"><label for={id}>{label}</label>{#if offerTouchId}<button type="button" class="text-button" disabled={busy} onclick={() => relay.choosePassphrase(false)}>Use Touch ID</button>{/if}</div>
     <input {id} type="password" {value} oninput={(event) => update(event.currentTarget.value)} {autocomplete} disabled={busy} />
   </div>
-{/snippet}
-
-{#snippet backAction(id)}
-  {#if id === lastApproval}<button class="back-action" disabled={busy} onclick={() => navigate("settings")}>Back</button>{/if}
 {/snippet}
 
 {#if relay.stage === "passphrase"}
@@ -58,7 +53,7 @@
       <h1>{item.headless ? "Approve headless device" : titles[item.tier]}</h1>
       {#if item.tier === "import"}
         {@render metadata([["Device", item.agent + " · " + item.device], ["Paired project", item.project], ["Keys", item.keys.join(", "), true]])}
-        <ImportApproval {item} {relay} {busy} {projects}>{#snippet back()}{@render backAction(item.id)}{/snippet}</ImportApproval>
+        <ImportApproval {item} {relay} {busy} {projects} />
       {:else}
         {#if item.tier === "device"}
           {@render metadata(item.headless
@@ -76,7 +71,6 @@
           {/if}
         {/if}
         <div class="actions" class:critical={item.tier === "critical"}>
-          {@render backAction(item.id)}
           <button disabled={busy} onclick={() => relay.decide(item, "deny")}>Deny</button>
           {#if item.tier === "critical"}
             <button disabled={busy} onclick={() => relay.decide(item, "allow")}>Allow once</button>
@@ -102,7 +96,7 @@
     </section>
   {/if}
   {#if !relay.approvals.length && !relay.unavailable.length}<div class="empty"><p class="muted">No pending requests</p></div>{/if}
-  {#if !lastApproval}<div class="actions"><button disabled={busy} onclick={() => navigate("settings")}>Back</button></div>{/if}
+  {#if !relay.approvals.length}<div class="actions"><button disabled={busy} onclick={() => navigate("settings")}>Back</button></div>{/if}
 {/if}
 
 <style>
@@ -120,6 +114,5 @@
   .method { display: flex; align-items: center; gap: 12px; min-height: 28px; font-size: 13px; line-height: 18px; }
   .method .field-label { width: 88px; flex-shrink: 0; }
   .method .text-button { margin-left: auto; }
-  .back-action { margin-right: auto; }
-  .actions.critical button { padding-inline: 6px; }
+  .actions.critical button { padding-inline: 8px; }
 </style>

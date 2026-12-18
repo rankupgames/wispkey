@@ -58,7 +58,7 @@ function stageFor(status) {
   return status.owner_signed_in ? "approvals" : "owner";
 }
 
-export function createRelay({ session, request, feedback, fail, isAvailable, isTouchIdReady }) {
+export function createRelay({ session, request, feedback, fail, isAvailable, isTouchIdReady, onAllDecided }) {
   let status = $state(null);
   let signInFailed = $state(false);
   let approvals = $state([]);
@@ -96,21 +96,22 @@ export function createRelay({ session, request, feedback, fail, isAvailable, isT
     feedback.message = message;
   }
 
+  // Returns true only when this call applied a fresh approval list.
   async function load() {
-    if (!isAvailable()) return;
+    if (!isAvailable()) return false;
     const epoch = session.generation;
     const revision = ++loadRevision;
     const response = await request("relay_status");
-    if (epoch !== session.generation || revision !== loadRevision) return;
+    if (epoch !== session.generation || revision !== loadRevision) return false;
     if (!response.ok) {
       clearPrivate();
       signInFailed = response.error?.code === "relay_sign_in_failed";
       if (feedback.notice === signInNotice) feedback.notice = "";
       fail(response);
-      return;
+      return false;
     }
     const next = projectStatus(response.result);
-    if (!next) { invalid("Invalid relay status"); return; }
+    if (!next) { invalid("Invalid relay status"); return false; }
     const nextStage = stageFor(next);
     if (signInFailed) feedback.message = "";
     signInFailed = false;
@@ -120,18 +121,18 @@ export function createRelay({ session, request, feedback, fail, isAvailable, isT
       status = next;
       approvals = [];
       unavailable = [];
-      return;
+      return false;
     }
     const listed = await request("relay_list_approvals");
-    if (epoch !== session.generation || revision !== loadRevision) return;
-    if (!listed.ok) { clearPrivate(); fail(listed); return; }
+    if (epoch !== session.generation || revision !== loadRevision) return false;
+    if (!listed.ok) { clearPrivate(); fail(listed); return false; }
     const { approvals: rawApprovals, unavailable: rawUnavailable } = listed.result;
     const nextApprovals = Array.isArray(rawApprovals) ? rawApprovals.map(projectApproval) : [null];
     const nextUnavailable = Array.isArray(rawUnavailable) ? rawUnavailable.map(projectUnavailable) : [null];
     const items = [...nextApprovals, ...nextUnavailable];
     if (items.includes(null) || new Set(items.map((item) => item.id)).size !== items.length) {
       invalid("Invalid approval list");
-      return;
+      return false;
     }
     if (stage !== nextStage) clearSecrets();
     const criticalIds = new Set(nextApprovals.filter((item) => needsPassphrase(item.tier)).map((item) => item.id));
@@ -139,22 +140,26 @@ export function createRelay({ session, request, feedback, fail, isAvailable, isT
     status = next;
     approvals = nextApprovals;
     unavailable = nextUnavailable;
+    return true;
   }
 
+  // Returns true only when the owner accepted the request and the list refreshed.
   async function send(method, params, notice) {
     loadRevision += 1;
     const owner = session.begin();
     const epoch = session.generation;
     try {
       const response = await request(method, params);
-      if (epoch !== session.generation) return;
-      if (!response.ok) { fail(response); return; }
-      if (response.result.accepted !== true) feedback.message = "Check the approval result before retrying.";
+      if (epoch !== session.generation) return false;
+      if (!response.ok) { fail(response); return false; }
+      const accepted = response.result.accepted === true;
+      if (!accepted) feedback.message = "Check the approval result before retrying.";
       else if (notice) {
         feedback.notice = notice;
         if (notice !== signInNotice) feedback.mutationNotice = notice;
       }
-      await load();
+      const refreshed = await load();
+      return accepted && refreshed;
     } finally {
       session.finish(owner);
     }
@@ -189,6 +194,10 @@ export function createRelay({ session, request, feedback, fail, isAvailable, isT
     return response.result.partitions.map((part) => part.name);
   }
 
+  async function sendDecision(params, notice) {
+    if (await send("relay_decide_approval", params, notice) && !approvals.length && !unavailable.length) onAllDecided();
+  }
+
   async function decide(item, decision, destination) {
     if (!start()) return;
     const passphrase = secrets.critical.get(item.id) ?? "";
@@ -198,7 +207,7 @@ export function createRelay({ session, request, feedback, fail, isAvailable, isT
     const params = { id: item.id, decision };
     if (item.tier === "import" && decision === "allow") {
       if (!fields(destination, ["project", "partition"])) { feedback.message = "Choose a destination"; return; }
-      await send("relay_decide_approval", { ...params, project: destination.project, partition: destination.partition, destination_confirmed: true }, "Import saved");
+      await sendDecision({ ...params, project: destination.project, partition: destination.partition, destination_confirmed: true }, "Import saved");
       return;
     }
     // Without a passphrase the owner process asks for Touch ID itself.
@@ -207,7 +216,7 @@ export function createRelay({ session, request, feedback, fail, isAvailable, isT
       params.approval_passphrase = passphrase;
     }
     const notice = decision === "deny" ? "Request denied" : item.headless ? "Pairing approval submitted" : "Request allowed";
-    await send("relay_decide_approval", params, notice);
+    await sendDecision(params, notice);
   }
 
   async function removeUnavailable(item) {
