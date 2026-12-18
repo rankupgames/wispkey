@@ -37,7 +37,7 @@ export HTTP_PROXY=http://localhost:7700
 
 Credentials are isolated by project. Each project contains partitions, which contain credentials.
 By default all commands scope to the active project.
-Credential names are unique within a project, not vault-wide. The same name can exist in different projects. CLI name lookups such as `get`, `remove`, and `rotate` resolve in the active project; API lookups can use an explicit `?project=` scope. Existing vaults migrate to schema v17 automatically. Encrypted signup profiles have explicit project/partition scope; see [usage guide](USAGE.md#desktop-and-browser-handoff). Browser fill requests are short-lived metadata, omitted from encrypted backups.
+Credential names are unique within a project, not vault-wide. The same name can exist in different projects. CLI name lookups such as `get`, `remove`, and `rotate` resolve in the active project; API lookups can use an explicit `?project=` scope. Existing vaults migrate to schema v18 automatically. Device-local SSH signing keys have a dedicated encrypted table and are excluded from generic credentials, sync, and backups. Encrypted signup profiles have explicit project/partition scope; see [usage guide](USAGE.md#desktop-and-browser-handoff). Browser fill requests are short-lived metadata, omitted from encrypted backups.
 
 ```bash
 # Create a project
@@ -113,7 +113,7 @@ Bootstrap redemption is atomic and race-safe; TTL and max-use limits are enforce
 
 ## Access Rings
 
-Each credential has an owner ring: `routine`, `restricted` or `critical`. Unclassified credentials use the restricted ring. Routine and restricted credentials follow the same release rules while the vault is unlocked. Critical credentials require an approved Cloud relay request to an allowed HTTPS destination or a named SSH operation. Each such operation needs the owner approval passphrase. A critical SSH key can authenticate an approved named operation; it never leaves the owner process. Browser fill, one-use operations, owner recovery, and encrypted transfer have their own approval and access rules. See [access rings](USAGE.md#policy-and-lifecycle).
+Each credential has an owner ring: `routine`, `restricted` or `critical`. Unclassified credentials use the restricted ring. Routine and restricted credentials follow the same release rules while the vault is unlocked. Critical credentials require an approved Cloud relay request to an allowed HTTPS destination or a named SSH operation. Each such operation needs the owner to confirm with Touch ID or the approval passphrase. A critical SSH key can authenticate an approved named operation; it never leaves the owner process. Browser fill, one-use operations, owner recovery, and encrypted transfer have their own approval and access rules. See [access rings](USAGE.md#policy-and-lifecycle).
 
 ## Secret Injection
 

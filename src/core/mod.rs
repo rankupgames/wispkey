@@ -49,6 +49,7 @@ pub(crate) use schema::{
 };
 mod session;
 mod session_store;
+mod signing_keys;
 pub mod signup;
 mod templates;
 #[cfg(test)]
@@ -77,7 +78,7 @@ pub const DEFAULT_PARTITION_NAME: &str = "personal";
 /// Default project name for new vaults and implicit project context (`default`).
 pub const DEFAULT_PROJECT_NAME: &str = "default";
 /// Current on-disk SQLite schema version written to `vault_meta`.
-pub const CURRENT_SCHEMA_VERSION: &str = "17";
+pub const CURRENT_SCHEMA_VERSION: &str = "18";
 
 pub mod browser;
 pub mod browser_receiver;
@@ -1245,6 +1246,15 @@ impl Vault {
         }
 
         let project = self.get_project(name)?;
+        if self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ssh_signing_keys WHERE project_id=?1)",
+            [&project.id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(VaultError::AuthRejected(
+                "project contains SSH signing keys",
+            ));
+        }
         if self
             .list_auth_inventory(name)?
             .iter()

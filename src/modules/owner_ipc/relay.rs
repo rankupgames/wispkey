@@ -13,9 +13,9 @@ use crate::cloud::relay::{
 use crate::cloud::{CloudClient, CloudError, refresh_owner_relay_session};
 use crate::core::access_ring::AccessRing;
 use crate::core::relay::{
-    OpenedRelayPairIntent, OpenedRelayRequest, OpenedRelayTransferIntent, RelayApprovalDay,
-    RelayContext, RelayDeliveryLedger, RelayOutcome, RelayPairOutcome, RelayRequestStatus,
-    RelayResolution,
+    CriticalConfirmation, OpenedRelayPairIntent, OpenedRelayRequest, OpenedRelayTransferIntent,
+    RelayApprovalDay, RelayContext, RelayDeliveryLedger, RelayOutcome, RelayPairOutcome,
+    RelayRequestStatus, RelayResolution, RelayTouchIdApproval,
 };
 use crate::core::{Vault, VaultError};
 use crate::operations::{relay as operation_relay, ssh::SshOutcome};
@@ -69,6 +69,16 @@ struct Staged {
     device: String,
     operation: Option<operation_relay::ApprovedTarget>,
     import_session: Option<String>,
+}
+
+impl Staged {
+    fn destination(&self) -> String {
+        let target = &self.opened.request().target;
+        self.operation.as_ref().map_or_else(
+            || target.clone(),
+            |operation| format!("{target} on {}", operation.destination()),
+        )
+    }
 }
 
 /// A signed pair intent waiting for the owner to compare the code.
@@ -457,9 +467,7 @@ pub(super) fn list_approvals() -> Result<Value, Value> {
                 "agent": staged.agent,
                 "device": staged.device,
                 "action": request.action,
-                "destination": staged.operation.as_ref().map_or_else(|| request.target.clone(), |target| {
-                    format!("{} on {}", request.target, target.destination())
-                }),
+                "destination": staged.destination(),
             })
         }))
         .collect();
@@ -516,10 +524,30 @@ pub(super) fn owner_sign_in() -> Result<Value, Value> {
     Ok(json!({ "accepted": true }))
 }
 
+/// Runs one native scan that shows the given reason.
+type TouchIdScan = fn(&Vault, &str) -> crate::core::Result<()>;
+
+/// A critical approval without a passphrase uses Touch ID when the owner has
+/// enabled it. The scan runs here, so a client cannot supply its result.
 pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
+    #[cfg(target_os = "macos")]
+    let scan =
+        crate::core::touch_id::enrolled().then_some(crate::core::touch_id::approve as TouchIdScan);
+    #[cfg(not(target_os = "macos"))]
+    let scan = None;
+    decide_approval_with(params, scan)
+}
+
+fn decide_approval_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Value, Value> {
     let id = required_string(params, "id")?;
     let decision = required_string(params, "decision")?;
     let vault = Vault::open_with_session().map_err(vault_error)?;
+    let touch_id = match scan {
+        Some(scan) if params.get("approval_passphrase").is_none() => {
+            touch_id_approval(&vault, &id, &decision, scan)?
+        }
+        _ => None,
+    };
     let mut stage = stage()?;
     expire_staged(&mut stage, now_ms());
     if stage.releases_fenced() {
@@ -603,11 +631,15 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
         return Err(error_body("busy", "relay release queue is full"));
     }
     let now = Utc::now();
-    let require_passphrase = || {
+    let require_confirmation = || {
+        if let Some(approval) = &touch_id {
+            return Ok(CriticalConfirmation::TouchId(approval));
+        }
         params
             .get("approval_passphrase")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
+            .map(CriticalConfirmation::Passphrase)
             .ok_or_else(|| error_body("invalid_input", "approval_passphrase is required"))
     };
     if let Some(operation) = &staged.operation {
@@ -625,27 +657,28 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
         }
     }
     let mut day = None;
-    let mut passphrase_confirmed = false;
+    let mut critical_confirmed = false;
     if decision == "allow_24h" && staged.ring == AccessRing::Critical {
         day = Some(
             vault
-                .relay_resolve_for_day(&staged.opened, require_passphrase()?, now)
+                .relay_resolve_for_day(&staged.opened, require_confirmation()?, now)
                 .map_err(relay_error)?,
         );
+    } else if decision == "allow" && staged.ring == AccessRing::Critical {
+        vault
+            .relay_resolve_critical(&staged.opened, require_confirmation()?, now)
+            .map_err(relay_error)?;
+        critical_confirmed = true;
     } else {
-        let resolution = match (decision.as_str(), staged.ring, &staged.operation) {
-            ("deny", _, _) => RelayResolution::Deny,
-            // The vault verifies the primary credential's passphrase as part of resolution.
-            ("allow", AccessRing::Critical, _) => RelayResolution::AllowCritical {
-                passphrase: require_passphrase()?,
-            },
-            ("allow", _, Some(operation)) => {
+        let resolution = match (decision.as_str(), &staged.operation) {
+            ("deny", _) => RelayResolution::Deny,
+            ("allow", Some(operation)) => {
                 // Only a secondary credential or the SSH key can require it here.
                 if operation.needs_passphrase() {
                     vault
-                        .relay_confirm_critical_operation(require_passphrase()?)
+                        .relay_confirm_critical_operation(&staged.opened, require_confirmation()?)
                         .map_err(relay_error)?;
-                    passphrase_confirmed = true;
+                    critical_confirmed = true;
                 }
                 RelayResolution::AllowOperation
             }
@@ -654,7 +687,6 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
         vault
             .relay_resolve(&staged.opened, resolution, now)
             .map_err(relay_error)?;
-        passphrase_confirmed |= matches!(resolution, RelayResolution::AllowCritical { .. });
     }
     if decision == "deny" {
         let completion = denied_completion(&vault, staged, now)?;
@@ -669,7 +701,7 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
             .remove(&id)
             .expect("approval under stage lock");
         if let Some(operation) = &mut staged.operation {
-            operation.approve_once(now, passphrase_confirmed);
+            operation.approve_once(now, critical_confirmed);
             operation.audit(&vault, staged.request_id, "RelaySshApproved");
             if stage.releases_fenced() {
                 operation.audit(&vault, staged.request_id, "RelaySshTransferFenced");
@@ -682,6 +714,71 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
         release_daily_pending(&vault, &mut stage, Utc::now());
     }
     Ok(json!({ "accepted": true }))
+}
+
+/// Scans for one critical request outside the stage lock, so a vault lock or
+/// expiry during the scan wins. The caller rechecks the request afterwards.
+fn touch_id_approval(
+    vault: &Vault,
+    id: &str,
+    decision: &str,
+    scan: TouchIdScan,
+) -> Result<Option<RelayTouchIdApproval>, Value> {
+    let (request, reason) = {
+        let mut stage = stage()?;
+        expire_staged(&mut stage, now_ms());
+        let Some(staged) = stage.approvals.get(id) else {
+            return Ok(None);
+        };
+        let critical = match (decision, &staged.operation) {
+            ("allow", Some(operation)) => operation.needs_passphrase(),
+            ("allow" | "allow_24h", None) => staged.ring == AccessRing::Critical,
+            _ => false,
+        };
+        if !critical || stage.releases_fenced() || stage.releases.len() >= MAX_STAGED {
+            return Ok(None);
+        }
+        let request = vault
+            .relay_touch_id_request(&staged.opened)
+            .map_err(relay_error)?;
+        (request, scan_reason(staged, decision))
+    };
+    request
+        .scan(|| scan(vault, &reason))
+        .map(Some)
+        .map_err(relay_error)
+}
+
+/// Names the exact request in the system prompt.
+fn scan_reason(staged: &Staged, decision: &str) -> String {
+    let request = staged.opened.request();
+    let scope = if decision == "allow_24h" {
+        "Allow paired agents for 24 hours, starting with"
+    } else {
+        "Approve"
+    };
+    format!(
+        "{scope} {} for {}",
+        prompt_text(&request.credential),
+        prompt_text(&staged.destination())
+    )
+}
+
+/// Keeps requester text on one short line and in its displayed order.
+fn prompt_text(value: &str) -> String {
+    const MAX: usize = 120;
+    let mut visible = value.chars().filter(|character| {
+        !character.is_control()
+            && !matches!(
+                character,
+                '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            )
+    });
+    let mut text: String = visible.by_ref().take(MAX).collect();
+    if visible.next().is_some() {
+        text.push('…');
+    }
+    text
 }
 
 fn active_approval_day<'a>(

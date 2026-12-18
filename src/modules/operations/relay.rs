@@ -276,7 +276,7 @@ impl ApprovedTarget {
         format!("{target}, credentials: {}", names.join(", "))
     }
 
-    /// The owner must enter the approval passphrase for each request.
+    /// The owner must confirm each request with Touch ID or the approval passphrase.
     pub(crate) fn needs_passphrase(&self) -> bool {
         self.critical
     }

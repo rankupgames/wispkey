@@ -2,6 +2,8 @@
   import Icon from "./Icon.svelte";
   import { meaningfulHosts } from "./hosts.js";
   let { entry, projects, busy, feedback, navigate } = $props();
+  const newProject = $derived(entry.form.project && !projects.some((item) => item.name === entry.form.project));
+  const newPartition = $derived(entry.form.partition && !entry.partitions.some((item) => item.name === entry.form.partition));
 </script>
 
 <form onsubmit={entry.saveCredential}>
@@ -13,8 +15,10 @@
     {#if entry.mode === "single"}<div><label for="credential-type">Type</label><select id="credential-type" bind:value={entry.form.type}><option value="bearer_token">Bearer token</option><option value="api_key">Secret</option><option value="basic_auth">Basic auth</option><option value="custom_header">Custom header</option><option value="query_param">Query parameter</option></select></div>{/if}
     <div><label for="credential-partition">Partition</label><input id="credential-partition" list="partitions" bind:value={entry.form.partition} oninput={() => (entry.destinationConfirmed = false)} required /></div>
   </div>
-  {#if entry.form.project && !projects.some((item) => item.name === entry.form.project)}<button type="button" class="text-button" onclick={() => entry.createScope("project")}>Create project</button>{/if}
-  {#if entry.form.partition && !entry.partitions.some((item) => item.name === entry.form.partition)}<button type="button" class="text-button" onclick={() => entry.createScope("partition")}>Create environment</button>{/if}
+  {#if newProject || newPartition}<div class="scope-actions">
+    {#if newProject}<button type="button" class="text-button" onclick={() => entry.createScope("project")}>Create project</button>{/if}
+    {#if newPartition}<button type="button" class="text-button" onclick={() => entry.createScope("partition")}>Create environment</button>{/if}
+  </div>{/if}
   {#if entry.mode === "website_login"}
     <label for="login-username">Username or email</label><input id="login-username" bind:value={entry.form.username} autocomplete="off" required />
     <label for="login-url">Website URL (HTTPS)</label><input id="login-url" type="url" bind:value={entry.form.url} required />
@@ -34,3 +38,7 @@
   <div class="actions"><button type="button" disabled={busy} onclick={() => navigate("intake")}>Cancel</button><button class="primary" type="submit" disabled={busy}>{entry.mode === "website_login" ? "Generate and save" : "Save"}</button></div>
 </form>
 <datalist id="partitions">{#each entry.partitions as item}<option value={item.name}></option>{/each}</datalist>
+
+<style>
+  .scope-actions { display: flex; gap: 16px; }
+</style>
