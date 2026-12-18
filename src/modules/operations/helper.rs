@@ -593,7 +593,11 @@ fn inspect_config(raw: &str) -> Result<ConfigReport, &'static str> {
             return Err("the program or a pinned file is missing or not protected");
         }
     }
-    // Read only protected regular files. Another file type can block the read.
+    inspect_pinned_files(config)
+}
+
+// Call only after checking path protection. Another file type can block the read.
+fn inspect_pinned_files(config: Config) -> Result<ConfigReport, &'static str> {
     if let Some(set) = &config.credential_set {
         set.verified_stdin()
             .map_err(|_| "a pinned file is too large or changed")?;
