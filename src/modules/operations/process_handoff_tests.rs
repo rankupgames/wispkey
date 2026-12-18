@@ -156,6 +156,20 @@ async fn separate_process_handoff_boundaries() {
         let name = name.to_owned();
         async move {
             let started = Instant::now();
+            let fail = |phase: &str, error: reqwest::Error| -> ! {
+                let kind = if error.is_timeout() {
+                    "timeout"
+                } else if error.is_connect() {
+                    "connection failure"
+                } else {
+                    "transport failure"
+                };
+                // Never include the request URL, grant ID or headers.
+                panic!(
+                    "synthetic HTTP {kind} during {phase} for {name} after {:?}",
+                    started.elapsed()
+                );
+            };
             let response = client
                 .post(format!(
                     "http://127.0.0.1:{port}/api/operations/grants/{grant}/execute"
@@ -164,26 +178,16 @@ async fn separate_process_handoff_boundaries() {
                 .header("x-wispkey-instance-secret", password)
                 .send()
                 .await
-                .unwrap_or_else(|error| {
-                    let kind = if error.is_timeout() {
-                        "timeout"
-                    } else if error.is_connect() {
-                        "connection failure"
-                    } else {
-                        "transport failure"
-                    };
-                    // Never include the request URL, grant ID or headers.
-                    panic!(
-                        "synthetic HTTP {kind} for {name} after {:?}",
-                        started.elapsed()
-                    );
-                });
+                .unwrap_or_else(|error| fail("send", error));
             let code = response.status().as_u16();
             for (name, value) in response.headers() {
                 private_output(name.as_str().as_bytes(), &forbidden);
                 private_output(value.as_bytes(), &forbidden);
             }
-            let bytes = response.bytes().await.unwrap();
+            let bytes = response
+                .bytes()
+                .await
+                .unwrap_or_else(|error| fail("body", error));
             private_output(&bytes, &forbidden);
             (code, serde_json::from_slice::<Value>(&bytes).unwrap())
         }
