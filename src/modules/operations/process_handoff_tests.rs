@@ -131,7 +131,9 @@ async fn separate_process_handoff_boundaries() {
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
+        // Real password hashing can queue behind a concurrent grant attempt.
+        // Keep the executor's overall RUN_TIMEOUT and SSH limits independent.
+        .timeout(Duration::from_secs(60))
         .build()
         .unwrap();
     let worker = config["instance"].as_str().unwrap();
@@ -153,6 +155,7 @@ async fn separate_process_handoff_boundaries() {
             .to_owned();
         let name = name.to_owned();
         async move {
+            let started = Instant::now();
             let response = client
                 .post(format!(
                     "http://127.0.0.1:{port}/api/operations/grants/{grant}/execute"
@@ -161,7 +164,20 @@ async fn separate_process_handoff_boundaries() {
                 .header("x-wispkey-instance-secret", password)
                 .send()
                 .await
-                .unwrap_or_else(|_| panic!("synthetic HTTP request failed for {name}"));
+                .unwrap_or_else(|error| {
+                    let kind = if error.is_timeout() {
+                        "timeout"
+                    } else if error.is_connect() {
+                        "connection failure"
+                    } else {
+                        "transport failure"
+                    };
+                    // Never include the request URL, grant ID or headers.
+                    panic!(
+                        "synthetic HTTP {kind} for {name} after {:?}",
+                        started.elapsed()
+                    );
+                });
             let code = response.status().as_u16();
             for (name, value) in response.headers() {
                 private_output(name.as_str().as_bytes(), &forbidden);
