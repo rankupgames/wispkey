@@ -10,6 +10,6 @@ pub async fn handle_doctor() {
         println!("{}", doctor::render_text(&report));
     }
     if !report.ok {
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }

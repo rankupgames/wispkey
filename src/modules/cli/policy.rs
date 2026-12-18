@@ -416,7 +416,7 @@ fn run_cases(
     }
 
     if mismatches > 0 {
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }
 
@@ -711,7 +711,7 @@ fn exit_with_error(
     } else {
         eprintln!("Error: {message}");
     }
-    std::process::exit(1)
+    crate::cli::exit(1)
 }
 
 /// Lists the installed policies without opening or unlocking the vault.
@@ -797,7 +797,7 @@ pub async fn handle_policy_init() {
 "#;
     std::fs::write(&path, template).unwrap_or_else(|e| {
         eprintln!("Error writing {}: {}", path.display(), e);
-        std::process::exit(1);
+        crate::cli::exit(1);
     });
     println!("Created policies template at {}", path.display());
 }
@@ -808,11 +808,11 @@ pub async fn handle_policy_check() {
     if !path.exists() {
         eprintln!("No policies file at {}", path.display());
         eprintln!("Run `wispkey policy init` to create one.");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
     let config = crate::policy::load_policy_config_from_path(&path).unwrap_or_else(|error| {
         eprintln!("INVALID -- {}", policy_input_error_message(error));
-        std::process::exit(1);
+        crate::cli::exit(1);
     });
     match crate::policy::validate_policy_config(&config) {
         Ok(()) => {
@@ -827,7 +827,7 @@ pub async fn handle_policy_check() {
         }
         Err(_) => {
             eprintln!("INVALID -- policy rule validation failed");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }

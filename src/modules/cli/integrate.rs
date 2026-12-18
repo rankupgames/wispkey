@@ -52,7 +52,7 @@ pub async fn handle_integrate(client: IntegrateClient, print_only: bool, path: O
                     Ok(text) => print!("{text}"),
                     Err(error) => {
                         eprintln!("Error: {error}");
-                        std::process::exit(1);
+                        crate::cli::exit(1);
                     }
                 }
                 return;
@@ -73,7 +73,7 @@ pub async fn handle_integrate(client: IntegrateClient, print_only: bool, path: O
         }
         Err(error) => {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }

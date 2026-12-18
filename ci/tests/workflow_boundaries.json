@@ -220,7 +220,8 @@
     ],
     "environment": [
       "env:\n  RUSTC_WRAPPER: ''",
-      "env:\n  CARGO_BUILD_JOBS: '2'"
+      "env:\n  CARGO_BUILD_JOBS: '2'",
+      "env:\n  DOCKER_CONFIG: ${{ runner.temp }}/cross-node-docker"
     ],
     "job_gates": [],
     "action_inputs": [

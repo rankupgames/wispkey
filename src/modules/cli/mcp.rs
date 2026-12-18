@@ -4,7 +4,7 @@ use crate::mcp;
 pub async fn handle_relay_mcp_serve() {
     if let Err(e) = mcp::run_relay_mcp_server().await {
         eprintln!("MCP server error: {}", e);
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }
 
@@ -32,6 +32,6 @@ pub async fn handle_mcp_serve() {
 
     if let Err(e) = mcp::run_mcp_server().await {
         eprintln!("MCP server error: {}", e);
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }

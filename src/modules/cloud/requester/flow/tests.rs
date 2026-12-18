@@ -56,6 +56,7 @@ struct FakeCloud {
     owner: Option<Owner>,
     rows: Mutex<Vec<Row>>,
     lose_next_create_reply: Mutex<bool>,
+    lose_next_read: Mutex<bool>,
     create_attempts: AtomicUsize,
 }
 
@@ -65,6 +66,7 @@ impl FakeCloud {
             owner,
             rows: Mutex::new(Vec::new()),
             lose_next_create_reply: Mutex::new(false),
+            lose_next_read: Mutex::new(false),
             create_attempts: AtomicUsize::new(0),
         }
     }
@@ -144,6 +146,9 @@ impl RequesterTransport for FakeCloud {
         id: uuid::Uuid,
         signer: &dyn RelaySigner,
     ) -> Result<CloudRequest, RelayError> {
+        if std::mem::take(&mut *self.lose_next_read.lock().unwrap()) {
+            return Err(RelayError::Network("synthetic lost status reply"));
+        }
         self.rows()
             .iter()
             .find(|row| row.request.id == id && row.requester == signer.public_key())
@@ -582,6 +587,64 @@ async fn stable_requester_receives_verified_owner_callback() {
             == Some(concat!("WispKey/", env!("CARGO_PKG_VERSION")))),
         "each request sends only the product name and version"
     );
+}
+
+#[tokio::test]
+async fn ssh_lost_create_reply_reuses_the_signed_request() {
+    let keys = RequesterKeys::generate().unwrap();
+    let flow = flow(
+        FakeCloud::new(Some(owner(
+            keys.signing_public_key_bytes().unwrap(),
+            key(&keys.reply_public_key().unwrap()),
+        ))),
+        signer(RequesterKeys::generate().unwrap()),
+    );
+    let request = RelayRequest {
+        action: crate::core::relay::SshAction::Upload.wire().into(),
+        target: "upload-fixture".into(),
+        ..relay_request()
+    };
+    *flow.transport.lose_next_create_reply.lock().unwrap() = true;
+    let receipt = flow.submit(&request, LIFETIME).await.unwrap();
+    assert!(receipt.server_id().is_some());
+    assert_eq!(flow.transport.rows().len(), 1);
+    assert_eq!(flow.transport.create_attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        flow.cancel(&receipt).await.unwrap().outcome(),
+        RequesterOutcome::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn ssh_recovers_a_lost_status_without_resubmitting_or_retrying_http() {
+    let keys = RequesterKeys::generate().unwrap();
+    let flow = flow(
+        FakeCloud::new(Some(owner(
+            keys.signing_public_key_bytes().unwrap(),
+            key(&keys.reply_public_key().unwrap()),
+        ))),
+        signer(RequesterKeys::generate().unwrap()),
+    );
+    let request = RelayRequest {
+        action: crate::core::relay::SshAction::Download.wire().into(),
+        target: "fixture".into(),
+        ..relay_request()
+    };
+    let receipt = flow.submit(&request, LIFETIME).await.unwrap();
+    flow.transport.rows()[0].request.state = RequestState::OutcomeUnknown;
+    *flow.transport.lose_next_read.lock().unwrap() = true;
+    let interval = Duration::from_millis(1);
+    assert_eq!(
+        flow.wait(&receipt, interval).await.unwrap().outcome(),
+        RequesterOutcome::OutcomeUnknown
+    );
+    assert_eq!(flow.transport.create_attempts.load(Ordering::Relaxed), 1);
+    let http = flow.submit(&relay_request(), LIFETIME).await.unwrap();
+    *flow.transport.lose_next_read.lock().unwrap() = true;
+    assert!(matches!(
+        flow.wait(&http, interval).await,
+        Err(RequesterError::Transport(RelayError::Network(_)))
+    ));
 }
 
 #[tokio::test]

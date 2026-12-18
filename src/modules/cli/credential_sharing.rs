@@ -11,7 +11,7 @@ pub async fn handle_credential_export(name: &str, output: &str, passphrase_file:
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let passphrase = prompt_export_bundle_passphrase(passphrase_file);
@@ -43,7 +43,7 @@ pub async fn handle_credential_export(name: &str, output: &str, passphrase_file:
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -59,7 +59,7 @@ pub async fn handle_credential_import(
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let passphrase = prompt_import_bundle_passphrase(passphrase_file);
@@ -97,7 +97,7 @@ pub async fn handle_credential_import(
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }

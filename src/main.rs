@@ -12,7 +12,7 @@
 
 use std::io::Read;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use wispkey::{cli, cloud};
 
 #[derive(Parser)]
@@ -304,6 +304,12 @@ enum Commands {
     /// Run a child process with a credential injected through controlled channels
     Exec(ExecArgs),
 
+    /// Check SSH profiles or request a named SSH operation
+    Ssh {
+        #[command(subcommand)]
+        command: SshCommands,
+    },
+
     /// Inspect local runner identity and validate a private cross-node operation catalog
     Operation {
         #[command(subcommand)]
@@ -473,6 +479,44 @@ enum AuditOutputFormat {
     Json,
 }
 
+#[derive(clap::Args)]
+struct NamedSshOperation {
+    operation: String,
+    #[arg(long)]
+    project: String,
+    #[arg(long)]
+    credential: String,
+}
+#[derive(clap::Args)]
+struct NamedTransfer {
+    #[command(flatten)]
+    request: NamedSshOperation,
+    #[arg(long)]
+    overwrite: bool,
+}
+
+#[derive(Subcommand)]
+enum SshCommands {
+    /// Request one fixed SSH helper operation through the paired relay proxy
+    Exec(NamedSshOperation),
+    /// Send the owner's approved files to the pinned server
+    Upload(NamedTransfer),
+    /// Receive approved files into the owner's private directory
+    Download(NamedTransfer),
+    /// Validate a named SSH profile without connecting or requesting approval
+    Check {
+        profile: String,
+        /// Inspect a one-use owner grant without consuming it
+        #[arg(long)]
+        grant: Option<String>,
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+        /// Check an exact command or remote path against the profile
+        #[command(subcommand)]
+        request: Option<cli::SshRequest>,
+    },
+}
+
 #[derive(Subcommand)]
 enum OperationCommands {
     /// Approve one instance-bound operation with fresh interactive owner confirmation
@@ -516,6 +560,11 @@ enum OperationCommands {
     },
     /// Show the current OS account principal (not an agent identity or authorization)
     Identity,
+    /// Check an installed helper configuration and print the digest that the owner catalog pins
+    HelperCheck {
+        /// The helper.toml file on this destination
+        config: std::path::PathBuf,
+    },
     /// Read-only validation; does not contact targets, unlock a vault, or authorize execution
     Check {
         /// Owner-private catalog (default: the vault directory's operations.toml)
@@ -584,7 +633,7 @@ fn read_bootstrap_token_source(
     match (bootstrap_token, token_file) {
         (Some(_), Some(_)) => {
             eprintln!("Error: cannot use both <bootstrap-token> and --token-file");
-            std::process::exit(1);
+            cli::exit(1);
         }
         (Some(token), None) => {
             eprintln!(
@@ -606,13 +655,13 @@ fn read_bootstrap_token_source(
                 Ok(content) => content.trim().to_string(),
                 Err(e) => {
                     eprintln!("Error reading {}: {}", path, e);
-                    std::process::exit(1);
+                    cli::exit(1);
                 }
             }
         }
         (None, None) => {
             eprintln!("Error: provide <bootstrap-token> or --token-file");
-            std::process::exit(1);
+            cli::exit(1);
         }
     }
 }
@@ -1421,8 +1470,14 @@ async fn main() {
         )
         .init();
 
-    let parsed = match Cli::try_parse() {
-        Ok(parsed) => parsed,
+    let parsed = match Cli::command().try_get_matches() {
+        Ok(mut matches) => {
+            cli::begin_command(&matches);
+            Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| {
+                cli::finish_command(error.exit_code());
+                error.exit()
+            })
+        }
         Err(error)
             if cli::askpass_mode_enabled()
                 && !matches!(
@@ -1438,6 +1493,7 @@ async fn main() {
     cli::set_json_output(matches!(parsed.output_format, OutputFormat::Json));
 
     dispatch(parsed.command).await;
+    cli::finish_command(0);
 }
 
 async fn dispatch(command: Commands) {
@@ -1476,7 +1532,7 @@ async fn dispatch(command: Commands) {
             let resolved_value = match (&value, &value_file) {
                 (Some(_), Some(_)) => {
                     eprintln!("Error: cannot use both --value and --value-file");
-                    std::process::exit(1);
+                    cli::exit(1);
                 }
                 (_, Some(path)) => {
                     let content = if path == "-" {
@@ -1492,7 +1548,7 @@ async fn dispatch(command: Commands) {
                         Ok(content) => Some(content),
                         Err(e) => {
                             eprintln!("Error reading {}: {}", path, e);
-                            std::process::exit(1);
+                            cli::exit(1);
                         }
                     }
                 }
@@ -1564,6 +1620,69 @@ async fn dispatch(command: Commands) {
             })
             .await;
         }
+        Commands::Ssh {
+            command: SshCommands::Exec(req),
+        } => {
+            cli::handle_ssh_request(
+                req.operation,
+                req.project,
+                req.credential,
+                cli::SshAction::Exec,
+            )
+            .await
+        }
+        Commands::Ssh {
+            command:
+                SshCommands::Upload(NamedTransfer {
+                    request: req,
+                    overwrite,
+                }),
+        } => {
+            cli::handle_ssh_request(
+                req.operation,
+                req.project,
+                req.credential,
+                if overwrite {
+                    cli::SshAction::UploadOverwrite
+                } else {
+                    cli::SshAction::Upload
+                },
+            )
+            .await
+        }
+        Commands::Ssh {
+            command:
+                SshCommands::Download(NamedTransfer {
+                    request: req,
+                    overwrite,
+                }),
+        } => {
+            cli::handle_ssh_request(
+                req.operation,
+                req.project,
+                req.credential,
+                if overwrite {
+                    cli::SshAction::DownloadOverwrite
+                } else {
+                    cli::SshAction::Download
+                },
+            )
+            .await
+        }
+        Commands::Ssh {
+            command:
+                SshCommands::Check {
+                    profile,
+                    grant,
+                    config,
+                    request,
+                },
+        } => cli::handle_ssh_check(
+            config.as_deref(),
+            &profile,
+            request.as_ref(),
+            grant.as_deref(),
+        ),
         Commands::Operation { command } => match command {
             OperationCommands::Authorize { operation, seconds } => {
                 cli::handle_operation_authorize(&operation, seconds)
@@ -1589,6 +1708,9 @@ async fn dispatch(command: Commands) {
             OperationCommands::Reconcile { attempt } => cli::handle_operation_reconcile(&attempt),
             OperationCommands::Audit { limit } => cli::handle_operation_audit(limit),
             OperationCommands::Identity => cli::handle_operation_identity(),
+            OperationCommands::HelperCheck { config } => {
+                cli::handle_operation_helper_check(&config);
+            }
             OperationCommands::Check { config, operation } => {
                 cli::handle_operation_check(config.as_deref(), operation.as_deref());
             }
@@ -1726,7 +1848,7 @@ async fn dispatch(command: Commands) {
                     ),
                     Err(error) => {
                         eprintln!("Error: {error}");
-                        std::process::exit(1);
+                        cli::exit(1);
                     }
                 }
             }

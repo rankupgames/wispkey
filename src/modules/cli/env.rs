@@ -34,7 +34,7 @@ pub async fn handle_env_list(directory: &str) {
         }
         Err(error) => {
             eprintln!("Error scanning {directory}: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -50,7 +50,7 @@ pub async fn handle_env_attach(
         Ok(vault) => vault,
         Err(error) => {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -80,7 +80,7 @@ pub async fn handle_env_attach(
         }
         Err(error) => {
             eprintln!("Error attaching {path}: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }

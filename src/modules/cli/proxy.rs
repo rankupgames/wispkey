@@ -18,7 +18,7 @@ pub async fn handle_serve(
         Ok(vault) => Some(vault),
         Err(e) if crate::env_sideload::list_available().is_empty() => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         Err(e) => {
             eprintln!(
@@ -66,14 +66,14 @@ pub async fn handle_serve(
             eprintln!(
                 "Error: --require-identity and --no-require-identity cannot be used together"
             );
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let listener_configs = match build_listener_configs(port, &listen_specs, identity) {
         Ok(configs) => configs,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -119,7 +119,7 @@ pub async fn handle_serve(
                 "Error: a relay-mode proxy is already running (PID {}, port {}). Stop it with `wispkey proxy stop` first.",
                 metadata.pid, metadata.port
             );
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         Ok(StartProxyOutcome::AlreadyRunning(metadata)) => {
             println!(
@@ -151,7 +151,7 @@ pub async fn handle_serve(
                 );
             }
             eprintln!("Proxy error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -183,14 +183,14 @@ pub async fn handle_relay_serve(port: u16, daemon: bool) {
                 "Error: a {} proxy is already running (PID {}, port {}). Stop it with `wispkey proxy stop` first.",
                 metadata.mode, metadata.pid, metadata.port
             );
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         Ok(StartProxyOutcome::Stopped { port }) => {
             println!("WispKey relay proxy stopped (port {}).", port);
         }
         Err(e) => {
             eprintln!("Proxy error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -223,7 +223,7 @@ pub async fn handle_proxy_stop() {
             } else {
                 eprintln!("Error: {}", e);
             }
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -247,7 +247,7 @@ pub async fn handle_proxy_cleanup() {
             } else {
                 eprintln!("Error: {}", e);
             }
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -294,7 +294,7 @@ fn spawn_daemon(
 ) {
     let executable = std::env::current_exe().unwrap_or_else(|e| {
         eprintln!("Error: cannot find executable path: {}", e);
-        std::process::exit(1);
+        crate::cli::exit(1);
     });
 
     let log_path = Vault::vault_dir().join("proxy.log");
@@ -302,7 +302,7 @@ fn spawn_daemon(
         && let Err(e) = crate::secure_files::ensure_private_directory(parent)
     {
         eprintln!("Error: cannot prepare vault directory: {}", e);
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 
     let log_file = std::fs::OpenOptions::new()
@@ -311,12 +311,12 @@ fn spawn_daemon(
         .open(&log_path)
         .unwrap_or_else(|e| {
             eprintln!("Error: cannot open log file {}: {}", log_path.display(), e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         });
 
     let stderr_file = log_file.try_clone().unwrap_or_else(|e| {
         eprintln!("Error: cannot clone log file handle: {}", e);
-        std::process::exit(1);
+        crate::cli::exit(1);
     });
 
     let mut args: Vec<String> = vec!["serve".into()];
@@ -361,7 +361,7 @@ fn spawn_daemon(
         }
         Err(e) => {
             eprintln!("Error: failed to spawn daemon: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }

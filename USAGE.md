@@ -23,6 +23,52 @@ Use `wispkey policy check` to test host, path, method, identity, time, and rate 
 
 Use `wispkey audit export` for JSON or JSONL, or `audit tail --follow` for a local stream. For old fallback logs, `audit remediate-fallback` sanitizes an offline snapshot into a new owner-only file. Rotate affected capabilities separately. [Legacy audit remediation](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/audit-remediation.md)
 
+### Review tool use locally
+
+Run this on the device that handled the call. Use the same `WISPKEY_VAULT_PATH` as the CLI, MCP server or proxy. The existing private JSONL audit file stores local events with source `local-tools`. Each path contains a surface (`cli`, `mcp`, `relay` or `proxy`), a registered command or route, and a new call UUID. Unknown MCP tools share the label `unknown`. These events exclude arguments, caller IDs, URLs, credentials, headers, returned content and raw errors.
+
+To count calls by tool, step and status, run
+
+```sh
+wispkey audit export --encoding jsonl | jq -n '
+  [inputs | select(.source == "local-tools")]
+  | group_by([(.target_path | split("/")[0:2]), .event_type, .response_status])[]
+  | {tool: (.[0].target_path | split("/")[0:2] | join("/")),
+     step: .[0].event_type, status: .[0].response_status,
+     calls: (unique_by(.target_path) | length)}'
+```
+
+For one call, filter the export by its full `target_path`. Each step shares that ID. Count distinct IDs when measuring usage.
+
+| Surface | How to interpret the result |
+| --- | --- |
+| CLI | `ToolSucceeded` or `ToolFailed` records the command exit and its numeric code when it fits in 16 bits. Child commands also record spawn progress. Audit and log reads record completion after reading. |
+| MCP | The tool result and the write to standard output are separate. `ToolReplyWritten` can deliver an error. A successful queue request only means the request was queued. |
+| Proxy | `ToolResponseReady` records the HTTP status prepared for the client. Check forwarding, upstream, body read and tunnel events for transport failures. |
+| Relay | Check the remote outcome and upstream status independently of the local proxy HTTP status. A released HTTPS request can return a non-2xx status. |
+
+Records are best effort in an existing local directory. Help, parse errors before dispatch and protocol notifications do not start calls. A missing terminal event can indicate an interrupted process, a running service or an unavailable audit sink. Check the destination before retrying. The file grows with use. No analytics are uploaded.
+
+### Review named SSH operations locally
+
+The owner records SSH relay steps in the existing vault audit log. Group events by `target_path` (operation ID and request UUID) and read them in time order. To list steps without printing other audit data, run
+
+```sh
+wispkey audit export --encoding jsonl | jq -c 'select(.event_type | startswith("RelaySsh")) | {timestamp,target_path,event_type,deny_reason}'
+```
+
+`RelaySshSucceeded` confirms execution. `RelaySshReplyConfirmed` means Cloud acknowledged the result, which can also be a failure. It does not prove the requester read the reply. Check the last step and the fixed reason on `RelaySshFailed` when troubleshooting. If a reply is missing or the outcome is unknown, verify the destination before retrying. Local diagnostic writes are best effort. They include no credential values, command arguments, remote paths or output.
+
+To count distinct requests per step and failure code, add a date range to limit the local export as needed.
+
+```sh
+wispkey audit export --encoding jsonl | jq -n '
+  [inputs | select(.event_type | startswith("RelaySsh"))]
+  | group_by([(.target_path | split("/")[0]), .event_type, .deny_reason])[]
+  | {operation: (.[0].target_path | split("/")[0]), step: .[0].event_type,
+     reason: .[0].deny_reason, requests: (unique_by(.target_path) | length)}'
+```
+
 ## Worktree environments
 
 Use `wispkey env list .` to find `.env*` files. Use `wispkey env attach .env --project P --key OPENAI_API_KEY --hosts api.openai.com` to store a selected value and replace it in the same file. For HTTP clients, use the substitution path in the [README](README.md#get-started). Use `run`, `exec`, or `inject` for non-HTTP consumers.
@@ -117,9 +163,57 @@ The owner saves the entire batch as API keys for process injection with HTTP sub
 
 For a named SSH helper operation, run `wispkey serve --relay` on the requester. The relay MCP tool `wispkey_relay_operation_request` uses that loopback proxy and returns only the request ID and outcome. The owner adds an `ssh-helper` entry to the private version 2 operation catalog with `requester_principal = "relay:<requester signing public key>"`. The catalog binds the operation ID, project ID, API-key ID and pinned SSH helper. Approve each request once in the owner tray. If the credential is `critical`, the tray also asks for the approval passphrase. Only the fixed destination process receives the credential on stdin.
 
-The `[operation.ssh]` table names one SSH identity: `identity_file` for a dedicated key on disk, or `identity_credential_id` for a key in the vault. Both `ssh-helper` and `ssh-credential-set` accept either one. Use an Ed25519 key. RSA keys are not supported and fail at sign-in. Store the vault key as an unencrypted OpenSSH private key with `--type api_key --value-file` in the operation's project. WispKey loads a vault key only after the host key matches its pin. It uses the key to authenticate and never sends, writes or prints it. The key keeps its ring. For a `critical` key, the tray asks for the approval passphrase on each request, and `wispkey operation authorize` asks for the vault master password. A changed key needs a new approval. The identity cannot also be a delivered credential.
+On the paired requester, run `wispkey ssh exec <operation-id> --project <project> --credential <credential-name>` for the same named operation as the MCP tool. The owner catalog and destination helper fix the program, arguments and credential bindings. The CLI never starts a local shell. Only `released` returns exit code zero. If Cloud loses the creation reply, the requester sends the identical sealed SSH request once more with the same request ID and deadline. A failed status read gets one more read. If the outcome remains uncertain, check with the owner or destination before retrying.
 
-Use an `ssh-credential-set` entry when one fixed process needs one basic login and up to two bearer tokens. Only a paired relay requester can use this kind. The first binding must be the operation's `credential_id`, and the requester names that credential. One tray approval covers the complete set and names each credential. WispKey checks every credential again at release and sends the entire set or none. If any credential is `critical`, the tray asks for the approval passphrase on each request. Credentials must have no auth registry entry. As with `ssh-helper`, credential host limits do not apply to the SSH destination.
+Run `wispkey ssh check <operation-id>` to check a vault-backed SSH profile in the owner's private `operations.toml`. Use `--config <path>` to check another private catalog. In that catalog, the profile must be a version 2 `ssh-helper`, `ssh-credential-set` or `sftp` entry with `identity_credential_id`. This checks file permissions and catalog metadata only. It does not read the key, authenticate the requester, contact the host or grant access. Use `wispkey operation check` for file-backed identities.
+
+For an instance-bound SSH helper, run `wispkey ssh check <operation-id> --grant <grant-id>` on the owner. This reads grant metadata without consuming the grant or opening a session. It rejects expired, used, canceled and mismatched grants. A successful check does not authorize execution. Paired relay operations check their own signed approval at use.
+
+For a version 3 token helper, keep the version 2 operation catalog and add a private `ssh-profiles.toml` in the owner vault directory. Match the operation ID, project, requester, SSH target and helper digest. The operation must expire no later than its profile and cannot allow a longer grant. Specify exactly one `exec` rule matching the fixed helper program and arguments. The owner checks the profile at discovery, approval and delivery. A changed profile file requires fresh approval. The helper confirms the command digest before token release.
+
+Run `wispkey ssh check <id> --config <path-to-ssh-profiles.toml>` to validate the profile file alone. Run `wispkey ssh check <id>` to check the operation against the owner profile.
+
+To compare a proposed request with the profile, append `exec <absolute-program> [args...]`, `upload <remote-path> [--overwrite]` or `download <remote-path> [--overwrite]` after the configuration path. A match checks the exact argument list or the remote path components. It cannot detect remote symlinks. Keep roots for the same direction disjoint. Request checks do not contact the destination or authorize dispatch.
+
+Set `version = 3` and add one or more `[[profile]]` entries. Each uses the version 2 operation fields `id`, `project_id`, `requester_principal`, `expires_at` and `max_grant_seconds`. For an exec rule, set `helper_config_sha256` to the lowercase SHA-256 digest of the reviewed helper configuration. Under `[profile.ssh]`, use the SSH fields below with a vault identity. Add at least one permission per profile. Use only nonsecret arguments.
+
+```toml
+[[profile.allow]]
+kind = "exec"
+program = "/usr/bin/true"
+args = []
+
+[[profile.allow]]
+kind = "upload"
+root = "C:/Work/input"
+overwrite = false
+
+[[profile.allow]]
+kind = "download"
+root = "/work/output"
+```
+
+For a named transfer, use a separate version 2 operation with `kind = "sftp"` and a matching version 3 profile. Use a relay requester and set `credential_id` to the SSH identity ID. Match the pinned SSH settings in both files. Omit `helper_path`, `helper_config_sha256` and exec rules. Enable the SFTP subsystem on the destination. Add a transfer table to the operation. This example pins the three bytes `abc` with no newline.
+
+```toml
+[operation.transfer]
+direction = "upload"
+remote_root = "C:/Work/input"
+overwrite = false
+files = [{ path = "sample.txt", size = 3, sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }]
+```
+
+Use the upload rule above for this example. For downloads, use a download rule and set the manifest direction and root accordingly. Prepare the remote root and the owner’s private `ssh-files/<operation-id>/` in the vault directory. List each file relative to those roots. WispKey creates missing destination subdirectories for listed files. Empty directories are excluded. Keep both trees private and free of concurrent writers. Links are rejected, but path checks cannot prevent another writer from swapping a parent directory. Use only nonsecret files. A manifest accepts 1–256 files up to 64 MiB each. Both directions verify length and SHA-256 before publication.
+
+WispKey stages the entire manifest, then publishes new files before replacing an existing file. A batch can replace at most one existing file. Split additional replacements into separate operations. On failure or cancellation WispKey attempts to remove staged files, new files and new empty directories. A lost connection can prevent cleanup or leave a rename unconfirmed. If the result is uncertain, inspect both directories before retrying.
+
+On the paired requester, use `wispkey ssh upload <operation-id> --project <project> --credential <identity-name>` or replace `upload` with `download`. To replace files, set `overwrite = true` in both the profile rule and manifest and pass `--overwrite`. Remote replacement requires the POSIX rename extension. The MCP operation tool accepts `action` values `upload`, `download`, `upload-overwrite` and `download-overwrite`. The default is `exec`. Each signed request must match the manifest and needs one owner approval. The requester receives only an outcome and request ID.
+
+The `[operation.ssh]` table names one SSH identity: `identity_file` for a dedicated key on disk, or `identity_credential_id` for a key in the vault. Version 1 and 2 helpers accept either identity. Version 3 requires a vault identity. Use an Ed25519 key. RSA keys are not supported and fail at sign-in. Store the vault key as an unencrypted OpenSSH private key with `--type api_key --value-file` in the operation's project. WispKey loads a vault key only after the host key matches its pin. It uses the key to authenticate and never sends, writes or prints it. The key keeps its ring. For a `critical` key, the tray asks for the approval passphrase on each request, and `wispkey operation authorize` asks for the vault master password. A changed key needs a new approval. The identity cannot also be a delivered credential.
+
+Use an `ssh-credential-set` entry for a fixed program with independent credential inputs. By default the helper expects one basic login and up to two bearer tokens. For one to three bearer tokens without a login, keep the owner catalog at version 2, set `helper_version = 3` under `[operation.credential_set]`, set `version = 3` in the destination helper configuration and use `identity_credential_id`. Give each token a distinct binding name, credential ID and environment variable. Pin the updated helper configuration digest. A version mismatch stops delivery before the helper receives any token.
+
+Only a paired relay requester can use this kind. The first binding must be the operation's `credential_id`, and the requester names that credential. One tray approval covers the complete set and names each credential. WispKey checks every credential again at release and sends the entire set or none. If any credential is `critical`, the tray asks for the approval passphrase on each request. Credentials must have no auth registry entry. As with `ssh-helper`, credential host limits do not apply to the SSH destination.
 
 ```toml
 [operation.credential_set]
@@ -154,6 +248,8 @@ binding = [
 ]
 ```
 
-Keep the bindings in the same order in both files. Pin the program, the stdin file and each absolute path in `args`. The same owner and permission rules apply to every pinned file as to `program`. The owner releases nothing until the helper proves the pinned configuration digest, and the helper stops if a pinned file changed. After an approved change to `helper.toml`, update `helper_config_sha256`. Pins do not cover other files that the program loads, so also pin a script's local modules. The child starts with only these variables, in `/` on Unix. Other processes of the same account or an administrator can read a process environment on the destination. Update the helper before you add this kind. An older helper or owner refuses it.
+Keep the bindings in the same order in both files. Pin the program, the stdin file and each absolute path in `args`. The same owner and permission rules apply to every pinned file as to `program`. The owner releases nothing until the helper proves the pinned configuration digest, and the helper stops if a pinned file changed. After an approved change to `helper.toml`, run `wispkey operation helper-check <path to helper.toml>` on the destination, with `sudo` on Unix. It checks the file, the program and every pinned file, names the cause of a refusal, and prints the new `helper_config_sha256` for the owner catalog. It does not check `attempts.db` or the install location. Pins do not cover other files that the program loads, so also pin a script's local modules. The child starts with only these variables, in `/` on Unix. Other processes of the same account or an administrator can read a process environment on the destination. Update the helper before you add this kind. An older helper or owner refuses it.
+
+The SSH destination must offer hybrid key exchange with `mlkem768x25519-sha256`, which OpenSSH supports from version 9.9. WispKey rejects a server without this algorithm before authentication. The host key pin uses `ssh-ed25519`.
 
 On Windows, install the helper, fixed consumer, `helper.toml` and an empty `attempts.db` in the same private directory. Configure the existing SSH identity to force the helper. Use a drive-qualified path with forward slashes for `program` and `helper_path`. The helper keeps its child processes running only when startup succeeds.

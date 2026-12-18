@@ -28,6 +28,6 @@ pub(super) fn require_attempt(
     .is_err()
     {
         eprintln!("Error: cannot record owner egress attempt; no secret released");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }

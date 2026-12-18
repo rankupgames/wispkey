@@ -27,7 +27,7 @@ pub async fn handle_generate(args: GenerateLoginArgs<'_>) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -41,7 +41,7 @@ pub async fn handle_generate(args: GenerateLoginArgs<'_>) {
             Ok(review_at) => Some(review_at),
             Err(error) => {
                 eprintln!("Error: {error}");
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
         },
         None => Some(Utc::now() + Duration::days(180)),
@@ -110,7 +110,7 @@ pub async fn handle_generate(args: GenerateLoginArgs<'_>) {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -132,7 +132,7 @@ pub async fn handle_list(project: Option<&str>, all_projects: bool, due: bool) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -189,7 +189,7 @@ pub async fn handle_list(project: Option<&str>, all_projects: bool, due: bool) {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -199,7 +199,7 @@ async fn set_lifecycle(name: &str, lifecycle: &str, event: &str, project: Option
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let active_project = resolve_project(project);
@@ -230,7 +230,7 @@ async fn set_lifecycle(name: &str, lifecycle: &str, event: &str, project: Option
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
