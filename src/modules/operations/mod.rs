@@ -12,8 +12,11 @@ mod process_handoff_destination;
 #[cfg(all(test, unix))]
 mod process_handoff_tests;
 pub(crate) mod relay;
+mod relay_audit;
 pub(crate) mod runtime;
 pub(crate) mod ssh;
+mod ssh_profile;
+mod transfer;
 
 pub(crate) use identity::read_private_catalog as read_private_identity;
 
@@ -42,6 +45,61 @@ pub(crate) fn check(path: &Path, operation: Option<&str>) -> Result<CheckReport,
     let raw = identity::read_private_catalog(path)?;
     let catalog = catalog::parse_catalog(&raw)?;
     check_catalog(&catalog, &principal, operation, Utc::now())
+}
+
+pub use ssh_profile::SshRequest;
+
+pub(crate) fn check_ssh(
+    path: &Path,
+    profile: &str,
+    request: Option<&SshRequest>,
+    grant: Option<&str>,
+) -> Result<CheckReport, &'static str> {
+    let raw = identity::read_private_catalog(path)?;
+    #[derive(serde::Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    let version: Version = toml::from_str(&raw).map_err(|_| "invalid SSH configuration")?;
+    if version.version == 3 {
+        if grant.is_some() {
+            return Err("grant checks require an instance operation catalog");
+        }
+        return ssh_profile::check(&raw, profile, request);
+    }
+    if request.is_some() {
+        return Err("request checks require a version 3 SSH profile");
+    }
+    let catalog = catalog::parse_catalog(&raw)?;
+    validate_ssh_profile(&catalog, profile)?;
+    if let Some(id) = grant {
+        let (_, binding) = runtime::bind_operation(&catalog, profile)?;
+        crate::core::operation_grants::check_pending_grant(id, &binding)?;
+    }
+    check_catalog(&catalog, &current_principal()?, Some(profile), Utc::now())
+}
+
+fn validate_ssh_profile(catalog: &catalog::Catalog, profile: &str) -> Result<(), &'static str> {
+    use catalog::OperationKind;
+    if catalog.version != 2 {
+        return Err("SSH profiles require a version 2 operation catalog");
+    }
+    let entry = catalog
+        .operations
+        .iter()
+        .find(|op| op.id == profile)
+        .ok_or("SSH profile not found")?;
+    let target = match &entry.kind {
+        OperationKind::SshHelper(target) | OperationKind::Sftp(target, _) => target,
+        OperationKind::SshCredentialSet(set) => &set.ssh,
+        _ => return Err("operation is not an SSH profile"),
+    };
+    if target.identity_credential_id.is_none() || target.identity_file.is_some() {
+        return Err("SSH profile requires a vault identity");
+    }
+    ssh_profile::bind_transfer(entry)?;
+    ssh_profile::bind_command(entry)?;
+    Ok(())
 }
 
 fn check_catalog(
@@ -110,7 +168,7 @@ mod tests {
                     account: "maintenance".into(),
                     host_key_algorithm: "ssh-ed25519".into(),
                     host_key_sha256: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-                    helper_path: "/usr/local/libexec/maintenance".into(),
+                    helper_path: Some("/usr/local/libexec/maintenance".into()),
                     identity_file: Some("/private/restricted-key".into()),
                     identity_credential_id: None,
                 }),
@@ -138,6 +196,24 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn ssh_profile_requires_a_named_vault_identity_in_a_runtime_catalog() {
+        let mut catalog = fixture();
+        let name = "maintenance";
+        assert!(validate_ssh_profile(&catalog, name).is_err());
+        catalog.version = 2;
+        catalog.operations[0].requester_principal =
+            "instance:00000000-0000-4000-8000-000000000001".into();
+        assert!(validate_ssh_profile(&catalog, name).is_err());
+        let OperationKind::SshHelper(target) = &mut catalog.operations[0].kind else {
+            unreachable!()
+        };
+        target.identity_file = None;
+        target.identity_credential_id = Some("00000000-0000-4000-8000-000000000009".into());
+        assert!(validate_ssh_profile(&catalog, "missing").is_err());
+        assert_eq!(validate_ssh_profile(&catalog, name), Ok(()));
     }
 
     #[test]

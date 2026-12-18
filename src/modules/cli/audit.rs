@@ -29,7 +29,7 @@ pub async fn handle_audit_export(
             Ok(file) => Box::new(file),
             Err(error) => {
                 eprintln!("Error: cannot write {path}: {error}");
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
         },
         None => Box::new(io::stdout()),
@@ -37,7 +37,7 @@ pub async fn handle_audit_export(
 
     if let Err(error) = write_entries(&mut writer, &entries, format) {
         eprintln!("Error: failed to write audit export: {error}");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }
 
@@ -86,7 +86,7 @@ fn open_optional_vault() -> Option<Vault> {
         Err(VaultError::NotFound) => None,
         Err(error) => {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -116,7 +116,7 @@ fn print_jsonl(entry: &AuditEntry) {
         Ok(line) => println!("{line}"),
         Err(error) => {
             eprintln!("Error: failed to encode audit entry: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }

@@ -12,7 +12,7 @@ pub async fn handle_partition_create(name: &str, description: &str, project: Opt
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     match vault.create_partition(name, description, project) {
@@ -47,7 +47,7 @@ pub async fn handle_partition_create(name: &str, description: &str, project: Opt
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -58,7 +58,7 @@ pub async fn handle_partition_list(all_projects: bool) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -104,7 +104,7 @@ pub async fn handle_partition_list(all_projects: bool) {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -115,7 +115,7 @@ pub async fn handle_partition_delete(name: &str) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     match vault.delete_partition(name) {
@@ -147,7 +147,7 @@ pub async fn handle_partition_delete(name: &str) {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -158,7 +158,7 @@ pub async fn handle_partition_assign(credential: &str, partition_name: &str) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     match vault.assign_credential_to_partition(credential, partition_name) {
@@ -178,7 +178,7 @@ pub async fn handle_partition_assign(credential: &str, partition_name: &str) {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -189,7 +189,7 @@ pub async fn handle_partition_export(name: &str, output: &str, passphrase_file: 
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let passphrase = prompt_export_bundle_passphrase(passphrase_file);
@@ -224,7 +224,7 @@ pub async fn handle_partition_export(name: &str, output: &str, passphrase_file: 
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -235,7 +235,7 @@ pub async fn handle_partition_import(path: &str, passphrase_file: Option<&str>) 
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let passphrase = prompt_import_bundle_passphrase(passphrase_file);
@@ -271,7 +271,7 @@ pub async fn handle_partition_import(path: &str, passphrase_file: Option<&str>) 
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }

@@ -5,7 +5,7 @@
 //! generation, requester key, client request ID and deadline. Every later
 //! call uses only that binding: the flow never looks up a new owner for an
 //! existing receipt, so an owner transfer ends it as `cancelled` or
-//! `outcome_unknown`. Mutations are never retried automatically. After an
+//! `outcome_unknown`. SSH reconciles one ambiguous create using the same sealed bytes. After an
 //! unconfirmed create the receipt has no server ID and keeps only the sealed
 //! ciphertext, so the caller can make one exact idempotent replay with
 //! [`RequesterFlow::reconcile`] before the deadline.
@@ -419,8 +419,8 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         self.submit_sealed(receipt, &sealed).await
     }
 
-    /// Seals `request` to the bound owner and creates it once. An unconfirmed
-    /// create returns a receipt without a server ID; call `reconcile`.
+    /// SSH reconciles an ambiguous create once. Other callers retain their
+    /// original receipt and decide whether to reconcile explicitly.
     pub(crate) async fn submit(
         &self,
         request: &RelayRequest,
@@ -450,7 +450,11 @@ impl<T: RequesterTransport> RequesterFlow<T> {
                 request,
             )
             .map_err(|_| RequesterError::InvalidRequest)?;
-        self.submit_sealed(receipt, &sealed).await
+        let mut receipt = self.submit_sealed(receipt, &sealed).await?;
+        if request.is_ssh_operation() && receipt.server_id.is_none() {
+            self.reconcile(&mut receipt).await?;
+        }
+        Ok(receipt)
     }
 
     /// Sends an explicit pairing intent to the current owner for one project.
@@ -622,10 +626,19 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         if interval.as_millis() == 0 {
             return Err(RequesterError::InvalidPollInterval);
         }
+        let mut recover_read =
+            receipt.expected_body == Some(crate::operations::relay::SUCCESS_BODY);
         loop {
             let past_deadline = now_ms() >= receipt.expires_at_ms;
-            if let RequesterPoll::Terminal(callback) = self.poll(receipt).await? {
-                return Ok(callback);
+            match self.poll(receipt).await {
+                Ok(RequesterPoll::Terminal(callback)) => return Ok(callback),
+                Ok(RequesterPoll::Waiting) => {}
+                Err(RequesterError::Transport(RelayError::Network(_)))
+                    if recover_read && !past_deadline =>
+                {
+                    recover_read = false
+                }
+                Err(error) => return Err(error),
             }
             if past_deadline {
                 return Err(RequesterError::DeadlinePassed);

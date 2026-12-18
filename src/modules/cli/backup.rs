@@ -27,7 +27,7 @@ pub fn parse_exclude_list(raw: Option<&str>) -> BackupScope {
             .collect();
         if let Err(error) = scope.exclude_names(&names) {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
     scope
@@ -42,7 +42,7 @@ pub async fn handle_backup_create(
         Ok(vault) => vault,
         Err(error) => {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let passphrase = prompt_export_bundle_passphrase(passphrase_file);
@@ -88,7 +88,7 @@ pub async fn handle_backup_create(
         }
         Err(error) => {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -143,7 +143,7 @@ pub async fn handle_backup_inspect(path: &str, passphrase_file: Option<&str>) {
         }
         Err(error) => {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -164,7 +164,7 @@ pub async fn handle_backup_verify(path: &str, passphrase_file: Option<&str>) {
                     "errors": verify.errors,
                 }));
                 if !verify.ok {
-                    std::process::exit(1);
+                    crate::cli::exit(1);
                 }
                 return;
             }
@@ -179,12 +179,12 @@ pub async fn handle_backup_verify(path: &str, passphrase_file: Option<&str>) {
                 for error in verify.errors {
                     eprintln!("- {error}");
                 }
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
         }
         Err(error) => {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -203,7 +203,7 @@ pub async fn handle_backup_restore(
         "skip" => ConflictPolicy::Skip,
         other => {
             eprintln!("Error: unknown --on-conflict value '{other}' (use fail or skip)");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let target_dir = target.map(PathBuf::from).unwrap_or_else(Vault::vault_dir);
@@ -269,7 +269,7 @@ pub async fn handle_backup_restore(
         }
         Err(error) => {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }

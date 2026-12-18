@@ -396,7 +396,7 @@ pub(super) fn select(
 pub fn handle_env_bind(project: &str, environment: &str, manifest: &str, replace: bool) {
     if let Err(error) = bind(project, environment, manifest, replace) {
         eprintln!("Error: {error}");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
     if json_output() {
         print_json(

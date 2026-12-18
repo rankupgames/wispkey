@@ -217,6 +217,26 @@ fn critical_ssh_key_needs_the_typed_owner_password() {
     assert!(approved.success());
     assert!(output.contains("grant_id"));
     assert_eq!(grant_events(&vault_dir).len(), before.len() + 1);
+    let db = rusqlite::Connection::open(vault_dir.join("vault.db")).unwrap();
+    let grant: String = db
+        .query_row("SELECT id FROM operation_grants", [], |row| row.get(0))
+        .unwrap();
+    let check = || {
+        run_wispkey(
+            &vault_dir,
+            &["ssh", "check", "maintenance", "--grant", &grant],
+        )
+    };
+    assert!(check().status.success());
+    db.execute(
+        "UPDATE operation_grants SET expires_at='2000-01-01T00:00:00Z' WHERE id=?1",
+        [&grant],
+    )
+    .unwrap();
+    let expired = check();
+    assert!(!expired.status.success());
+    assert!(String::from_utf8_lossy(&expired.stderr).contains("approval expired"));
+    assert_eq!(grant_events(&vault_dir).len(), before.len() + 1);
     let ring = run_wispkey(&vault_dir, &["ring", "deploy-ssh-key"]);
     assert!(String::from_utf8_lossy(&ring.stdout).contains("critical"));
 }

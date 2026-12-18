@@ -32,12 +32,12 @@ pub struct ExecArgs<'a> {
 pub async fn handle_exec(args: ExecArgs<'_>) {
     if !args.stdin && args.env.is_empty() && !args.askpass {
         eprintln!("Error: at least one channel is required: --stdin, --env, or --askpass");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 
     if args.command.is_empty() {
         eprintln!("Error: missing child command after --");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 
     let project = args
@@ -49,7 +49,7 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
         Ok(value) => Zeroizing::new(value),
         Err(error) => {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -86,12 +86,16 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
         None
     };
 
+    super::command_step("ToolChildStarting");
     let mut child = match command.spawn() {
-        Ok(child) => child,
+        Ok(child) => {
+            super::command_step("ToolChildStarted");
+            child
+        }
         Err(e) => {
             cleanup_askpass_handoff(askpass_handoff.as_deref());
             eprintln!("Error: failed to spawn child command: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
 
@@ -111,7 +115,7 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
                         Some(1),
                         &project,
                     );
-                    std::process::exit(1);
+                    crate::cli::exit(1);
                 }
             }
             None => {
@@ -127,7 +131,7 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
                     Some(1),
                     &project,
                 );
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
         }
     }
@@ -137,7 +141,7 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
         Err(e) => {
             cleanup_askpass_handoff(askpass_handoff.as_deref());
             eprintln!("Error: failed to wait for child command: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     cleanup_askpass_handoff(askpass_handoff.as_deref());
@@ -150,7 +154,7 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
         Some(exit_code),
         &project,
     );
-    std::process::exit(exit_code);
+    crate::cli::exit(exit_code);
 }
 
 pub async fn handle_askpass() {
@@ -158,7 +162,7 @@ pub async fn handle_askpass() {
         Ok(handoff) => handoff,
         Err(error) => {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let vault = open_unlocked_vault();
@@ -167,7 +171,7 @@ pub async fn handle_askpass() {
             Ok(value) => value,
             Err(e) => {
                 eprintln!("Error: {}", e);
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
         };
 
@@ -200,7 +204,7 @@ pub(super) fn open_unlocked_vault() -> Vault {
         Ok(vault) => vault,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -210,7 +214,7 @@ fn configure_askpass_env(command: &mut Command, credential: &str, project: &str)
         Ok(path) => path,
         Err(e) => {
             eprintln!("Error: failed to locate askpass helper: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let handoff_path = create_askpass_handoff(credential, project);
@@ -229,7 +233,7 @@ fn create_askpass_handoff(credential: &str, project: &str) -> PathBuf {
         Ok(capability) => capability,
         Err(e) => {
             eprintln!("Error: failed to create askpass handoff: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let handoff = AskpassHandoff {
@@ -241,7 +245,7 @@ fn create_askpass_handoff(credential: &str, project: &str) -> PathBuf {
         Ok(payload) => payload,
         Err(e) => {
             eprintln!("Error: failed to encode askpass handoff: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let path = Vault::vault_dir()
@@ -249,7 +253,7 @@ fn create_askpass_handoff(credential: &str, project: &str) -> PathBuf {
         .join(format!("{capability}.json"));
     if let Err(e) = secure_files::write_private(&path, &payload) {
         eprintln!("Error: failed to write askpass handoff: {}", e);
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
     path
 }

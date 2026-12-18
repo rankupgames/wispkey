@@ -9,7 +9,8 @@ use zeroize::Zeroizing;
 use crate::core::CredentialType;
 use crate::core::relay::valid_operation_id as valid_slug;
 
-pub(crate) const PROTOCOL_VERSION: u8 = 2;
+pub(super) const LOGIN_PROTOCOL: u8 = 2;
+pub(super) const TOKEN_PROTOCOL: u8 = 3;
 const MAX_CREDENTIAL_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -47,8 +48,9 @@ impl BindingType {
     }
 }
 
-/// One basic login and up to two bearer tokens, each with its own name.
+/// Version 2 requires a login. Version 3 accepts only independent bearer tokens.
 pub(super) fn valid_bindings<'a>(
+    version: u8,
     bindings: impl ExactSizeIterator<Item = (&'a str, BindingType)>,
 ) -> bool {
     if !(1..=3).contains(&bindings.len()) {
@@ -62,7 +64,11 @@ pub(super) fn valid_bindings<'a>(
         }
         basic_logins += usize::from(binding_type == BindingType::BasicAuth);
     }
-    basic_logins == 1
+    match version {
+        LOGIN_PROTOCOL => basic_logins == 1,
+        TOKEN_PROTOCOL => basic_logins == 0,
+        _ => false,
+    }
 }
 
 pub(super) fn valid_sha256(value: &str) -> bool {
@@ -70,6 +76,11 @@ pub(super) fn valid_sha256(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// The JSON tuple preserves argument boundaries, including empty arguments.
+pub(super) fn command_digest(program: &str, args: &[String]) -> String {
+    sha256_hex(&serde_json::to_vec(&(program, args)).expect("strings serialize to JSON"))
 }
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {

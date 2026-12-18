@@ -75,6 +75,19 @@ impl VaultFixture {
         output
     }
 
+    fn tool_events(&self, path: &str) -> Vec<Value> {
+        let events = self.cli(&["audit", "export", "--encoding", "json"], b"");
+        let rows: Vec<Value> = serde_json::from_slice(&events.stdout).unwrap();
+        rows.into_iter()
+            .filter(|row| {
+                row["source"] == "local-tools"
+                    && row["target_path"]
+                        .as_str()
+                        .is_some_and(|target| target.starts_with(&format!("{path}/")))
+            })
+            .collect()
+    }
+
     fn rpc(&self, relay: bool, method: &str, params: Value) -> Value {
         let request = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
         let args = if relay {
@@ -222,6 +235,30 @@ fn cli_scopes_credentials_and_injects_the_current_value() {
         let result = vault.cli(&args, b"");
         assert!(result.stdout.is_empty());
     }
+    for name in ["exec", "run"] {
+        let rows = vault.tool_events(&format!("cli/{name}"));
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["event_type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "ToolStarted",
+                "ToolChildStarting",
+                "ToolChildStarted",
+                "ToolSucceeded"
+            ]
+        );
+        assert_eq!(rows.last().unwrap()["response_status"], 0);
+        assert!(
+            !serde_json::to_string(&rows)
+                .unwrap()
+                .contains("FIXTURE_API")
+        );
+    }
+    assert_eq!(
+        vault.tool_events("cli/project.create").last().unwrap()["event_type"],
+        "ToolSucceeded"
+    );
     let output = vault.cli(
         &["inject", "-i", "-", "--stdout"],
         b"{{ cred:fixture-api }}",
@@ -237,6 +274,12 @@ fn cli_scopes_credentials_and_injects_the_current_value() {
     assert!(!audit.contains("synthetic-rotated-api-value"));
     vault.cli(&["remove", "fixture-api"], b"");
     assert!(!vault.command(&["get", "fixture-api"], b"").status.success());
+    let last = vault.cli(&["--format", "json", "log", "--last", "1"], b"");
+    let row = &serde_json::from_slice::<Value>(&last.stdout).unwrap()["entries"][0];
+    assert!(row["target_path"].as_str().unwrap().starts_with("cli/get/"));
+    let failures = vault.tool_events("cli/get");
+    assert_eq!(failures.last().unwrap()["event_type"], "ToolFailed");
+    assert_eq!(failures.last().unwrap()["response_status"], 1);
 }
 
 #[test]
@@ -504,6 +547,32 @@ fn relay_tools_require_a_paired_requester_and_never_use_a_local_vault() {
         json!({"project":"default","credential":"fixture-api","url":"https://api.example.test/","method":"POST"}), true));
     assert_eq!(invalid_method["error"], "method_unsupported");
 
+    for (action, name, error) in [
+        ("exec", "read-fixture", "relay_proxy_unavailable"),
+        ("upload", "read-fixture", "relay_proxy_unavailable"),
+        ("download", "read-fixture", "relay_proxy_unavailable"),
+        ("exec", "invalid operation", "operation_invalid"),
+    ] {
+        let result = vault.command(
+            &[
+                "--format",
+                "json",
+                "ssh",
+                action,
+                name,
+                "--project",
+                "default",
+                "--credential",
+                "fixture-api",
+            ],
+            b"",
+        );
+        assert!(!result.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+            json!({"error": error})
+        );
+    }
     let no_proxy = body(vault.tool(
         true,
         "wispkey_relay_operation_request",
@@ -614,4 +683,65 @@ fn proxy_substitutes_only_at_the_loopback_destination() {
     let mut response = String::new();
     client.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 204") && !response.contains(SECRET));
+    let rows = vault.tool_events("proxy/forward");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["event_type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "ToolStarted",
+            "ToolForwarding",
+            "ToolUpstreamReplied",
+            "ToolResponseReady"
+        ]
+    );
+    assert_eq!(rows.last().unwrap()["response_status"], 204);
+    assert!(!serde_json::to_string(&rows).unwrap().contains(token));
+}
+
+#[test]
+fn local_tool_audit_tracks_results_without_caller_text() {
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    vault.tool(false, "wispkey_list", json!({}), false);
+    vault.tool(
+        true,
+        "wispkey_relay_http_request",
+        json!({"url": SECRET}),
+        true,
+    );
+    vault.rpc(
+        false,
+        "tools/call",
+        json!({"name": SECRET, "arguments": {"value": SECRET}}),
+    );
+    let events = vault.cli(&["audit", "export", "--encoding", "json"], b"");
+    let rows: Vec<Value> = serde_json::from_slice(&events.stdout).unwrap();
+    for (tool, outcome) in [
+        ("mcp/wispkey_list", "ToolSucceeded"),
+        ("relay/wispkey_relay_http_request", "ToolFailed"),
+        ("mcp/unknown", "ToolFailed"),
+    ] {
+        let calls: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row["target_path"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with(&format!("{tool}/")))
+            })
+            .collect();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|row| row["event_type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["ToolStarted", outcome, "ToolReplyWritten"]
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|row| row["target_path"] == calls[0]["target_path"])
+        );
+    }
+    assert!(!String::from_utf8(events.stdout).unwrap().contains(SECRET));
 }

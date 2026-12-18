@@ -29,6 +29,7 @@ use crate::core::Vault;
 use crate::secure_files;
 
 pub mod remediation;
+pub(crate) mod tools;
 
 pub const SIDELOAD_FALLBACK_AUDIT_FILE: &str = "sideload-audit.jsonl";
 const AUDIT_FINGERPRINT_KEY_FILE: &str = "audit-fingerprint.key";

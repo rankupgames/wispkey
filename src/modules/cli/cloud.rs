@@ -13,7 +13,7 @@ pub async fn handle_cloud_status(remote: bool) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     if config.has_active_session() && Vault::exists() {
@@ -36,24 +36,24 @@ pub async fn handle_cloud_status(remote: bool) {
                     }
                     Err(error) => {
                         print_cloud_error(&error);
-                        std::process::exit(1);
+                        crate::cli::exit(1);
                     }
                 }
             }
             Err(error) => {
                 eprintln!("Error: {error}");
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
         }
     } else if remote {
         eprintln!("Error: remote status requires an authenticated session and an unlocked vault");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
     let status = match cloud::summarize_local_cloud_status(&config) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     if json_output() {
@@ -113,7 +113,7 @@ pub async fn handle_cloud_login() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let mut client = CloudClient::new(config);
@@ -127,7 +127,7 @@ pub async fn handle_cloud_login() {
         }
         Err(e) => {
             print_cloud_error(&e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -138,7 +138,7 @@ pub async fn handle_cloud_logout() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let mut client = CloudClient::new(config);
@@ -156,7 +156,7 @@ pub async fn handle_cloud_logout() {
         }
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -164,7 +164,7 @@ pub async fn handle_cloud_logout() {
 fn relay_client() -> CloudClient {
     CloudClient::for_relay().unwrap_or_else(|error| {
         print_cloud_error(&error);
-        std::process::exit(1)
+        crate::cli::exit(1)
     })
 }
 
@@ -204,7 +204,7 @@ fn print_relay_status(status: &cloud::RelayStatus, requester: Option<&cloud::Req
 fn exit_on_cloud_error<T>(result: Result<T, CloudError>) -> T {
     result.unwrap_or_else(|error| {
         print_cloud_error(&error);
-        std::process::exit(1)
+        crate::cli::exit(1)
     })
 }
 
@@ -287,7 +287,7 @@ pub async fn handle_cloud_relay_import(path: &std::path::Path, keys: &[String]) 
     let (flow, project) = exit_on_cloud_error(cloud::RequesterFlow::load_for_import());
     let batch = crate::local_import::read_relay_import(path, keys).unwrap_or_else(|error| {
         eprintln!("Error: {error}");
-        std::process::exit(1);
+        crate::cli::exit(1);
     });
     let receipt = exit_on_requester_error(
         flow.submit_import(&project, batch, RELAY_CLI_LIFETIME)
@@ -314,7 +314,7 @@ pub async fn handle_cloud_relay_request(project: &str, credential: &str, method:
         "head" => "http.head",
         _ => {
             eprintln!("Error: relay requests support GET and HEAD");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     };
     let flow = exit_on_cloud_error(cloud::RequesterFlow::load());
@@ -346,7 +346,7 @@ fn confirmed_relay_request_id(receipt: &cloud::RequesterReceipt) -> uuid::Uuid {
 fn exit_on_requester_error<T>(result: Result<T, cloud::RequesterError>) -> T {
     result.unwrap_or_else(|error| {
         eprintln!("Error: {error}");
-        std::process::exit(1);
+        crate::cli::exit(1);
     })
 }
 
@@ -369,7 +369,7 @@ fn print_requester_outcome(id: uuid::Uuid, callback: &cloud::RequesterCallback, 
         }
     }
     if !released {
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }
 
@@ -397,7 +397,7 @@ pub async fn handle_cloud_relay_logout() {
         }
         Err(error) => {
             print_cloud_error(&error);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -411,11 +411,11 @@ pub async fn handle_cloud_transfer(
 ) {
     let vault = Vault::open_with_session().unwrap_or_else(|error| {
         eprintln!("Error: {error}");
-        std::process::exit(1)
+        crate::cli::exit(1)
     });
     let config = cloud::load_config().unwrap_or_else(|error| {
         print_cloud_error(&error);
-        std::process::exit(1)
+        crate::cli::exit(1)
     });
     let passphrase = super::shared::prompt_export_bundle_passphrase(passphrase_file);
     let client = CloudClient::new(config);
@@ -458,7 +458,7 @@ pub async fn handle_cloud_transfer(
             } else {
                 print_cloud_error(&error);
             }
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -472,7 +472,7 @@ pub async fn handle_cloud_download(
 ) {
     let config = cloud::load_config().unwrap_or_else(|error| {
         print_cloud_error(&error);
-        std::process::exit(1)
+        crate::cli::exit(1)
     });
     let mut client = CloudClient::new(config);
     match client
@@ -491,7 +491,7 @@ pub async fn handle_cloud_download(
         ),
         Err(error) => {
             print_cloud_error(&error);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -507,7 +507,7 @@ fn cloud_tier_label(tier: &CloudTier) -> &'static str {
 pub fn handle_cloud_recover(path: &str, passphrase_file: Option<&str>) {
     let vault = Vault::open_with_session().unwrap_or_else(|error| {
         eprintln!("Error: {error}");
-        std::process::exit(1)
+        crate::cli::exit(1)
     });
     let passphrase = super::shared::prompt_import_bundle_passphrase(passphrase_file);
     match cloud::recover_partition(&vault, std::path::Path::new(path), &passphrase) {
@@ -523,7 +523,7 @@ pub fn handle_cloud_recover(path: &str, passphrase_file: Option<&str>) {
         }
         Err(error) => {
             print_cloud_error(&error);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -543,14 +543,14 @@ pub async fn handle_cloud_watch(partition: &str, passphrase_file: &str, seconds:
             .map(zeroize::Zeroizing::new)
             .unwrap_or_else(|_| {
                 eprintln!("Error: watch_passphrase_file_unavailable");
-                std::process::exit(1)
+                crate::cli::exit(1)
             });
     let passphrase = zeroize::Zeroizing::new(contents.trim_end_matches(['\n', '\r']).to_owned());
     if passphrase.chars().count() < 12 {
         drop(passphrase);
         drop(contents);
         eprintln!("Error: watch_passphrase_too_short");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
     let result = cloud::watch::watch_partition(partition, &passphrase, seconds).await;
     // Ensure passphrase buffers are wiped before any process::exit path.
@@ -560,7 +560,7 @@ pub async fn handle_cloud_watch(partition: &str, passphrase_file: &str, seconds:
         Ok(report) => print_json(serde_json::json!({"ok":true,"watch":report})),
         Err(error) => {
             print_cloud_error(&error);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }

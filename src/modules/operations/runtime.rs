@@ -23,6 +23,13 @@ pub(crate) fn load_operation(
 ) -> Result<(catalog::Operation, OperationBinding)> {
     let raw = identity::read_private_catalog(path)?;
     let parsed = catalog::parse_catalog(&raw)?;
+    bind_operation(&parsed, id)
+}
+
+pub(super) fn bind_operation(
+    parsed: &catalog::Catalog,
+    id: &str,
+) -> Result<(catalog::Operation, OperationBinding)> {
     if parsed.version != 2 {
         return Err("execution requires a version 2 instance-bound catalog");
     }
@@ -32,7 +39,7 @@ pub(crate) fn load_operation(
         .find(|op| op.id == id)
         .ok_or("operation unavailable")?
         .clone();
-    let encoded = serde_json::to_vec(&parsed).map_err(|_| "catalog unavailable")?;
+    let encoded = serde_json::to_vec(parsed).map_err(|_| "catalog unavailable")?;
     let mut revision = ring::digest::Context::new(&ring::digest::SHA256);
     revision.update(b"wispkey-operation-catalog-v2\0");
     revision.update(&encoded);
@@ -48,7 +55,7 @@ pub(crate) fn load_operation(
     let (provider_credential_id, provider_project_id, old_password_credential_id) =
         match &entry.kind {
             catalog::OperationKind::SshHelper(_) => (None, None, None),
-            catalog::OperationKind::SshCredentialSet(_) => {
+            catalog::OperationKind::SshCredentialSet(_) | catalog::OperationKind::Sftp(..) => {
                 return Err("operation requires a relay requester");
             }
             catalog::OperationKind::KubernetesSecret(target) => {
@@ -223,7 +230,9 @@ async fn execute(
                 };
                 (state, observed.exit_code)
             }
-            catalog::OperationKind::SshCredentialSet(_) => (GrantState::FailedChild, None),
+            catalog::OperationKind::SshCredentialSet(_) | catalog::OperationKind::Sftp(..) => {
+                (GrantState::FailedChild, None)
+            }
             catalog::OperationKind::KubernetesSecret(target) => {
                 let revision = (|| {
                     let (_, binding) = load_operation(&catalog_path(), &entry.id)?;

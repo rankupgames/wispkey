@@ -1,4 +1,4 @@
-use super::super::{Config, attempt_exists, parse_config, run_with};
+use super::super::{Config, attempt_exists, inspect_config, parse_config, run_with};
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -300,4 +300,46 @@ async fn changed_program_after_ready_never_receives_credentials() {
     assert!(ready.contains("\"ready\""));
     assert!(fixture.observed().is_none());
     assert_ne!(status, 0);
+}
+
+#[test]
+fn configuration_check_rejects_unprotected_paths_before_reading() {
+    let fixture = fixture();
+    // Temporary files are not protected from the current account, so the check
+    // must refuse them before it reads this pipe, which has no writer.
+    let request = fixture.directory.path().join("request.json");
+    std::fs::remove_file(&request).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&request)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        inspect_config(&fixture.raw).err(),
+        Some("the program or a pinned file is missing or not protected")
+    );
+    assert_eq!(
+        inspect_config(&fixture.raw.replacen("version = 2", "version = 1", 1)).err(),
+        Some("helper configuration is invalid")
+    );
+}
+
+#[test]
+fn configuration_check_reports_the_catalog_digest_and_rejects_changed_files() {
+    for filename in ["fixed-child", "request.json"] {
+        let fixture = fixture();
+        let report = super::super::inspect_pinned_files(fixture.config()).unwrap();
+        assert_eq!(
+            report.helper_config_sha256,
+            Some(sha256_hex(fixture.raw.as_bytes()))
+        );
+        std::fs::write(fixture.directory.path().join(filename), b"changed").unwrap();
+        assert_eq!(
+            super::super::inspect_pinned_files(fixture.config()).err(),
+            Some("a pinned file is too large or changed"),
+            "{filename}"
+        );
+    }
 }

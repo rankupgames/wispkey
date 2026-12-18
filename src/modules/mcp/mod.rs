@@ -53,6 +53,17 @@ async fn serve(mode: Mode) -> ServeResult {
 
     tracing::info!("MCP server started (stdio transport)");
 
+    // The server's own inventory is the allowlist. Never log a caller-supplied tool name.
+    let inventory = handle_jsonrpc(&json!({"method":"tools/list","id":0}), mode)
+        .await
+        .unwrap();
+    let names: Vec<_> = inventory["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -73,10 +84,44 @@ async fn serve(mode: Mode) -> ServeResult {
             }
         };
 
-        if let Some(response) = handle_jsonrpc(&request, mode).await {
-            let response_str = serde_json::to_string(&response)?;
-            writeln!(stdout, "{}", response_str)?;
-            stdout.flush()?;
+        let respond = async {
+            if let Some(response) = handle_jsonrpc(&request, mode).await {
+                let failed =
+                    response["result"]["isError"] == true || response.get("error").is_some();
+                audit::tools::step(
+                    if failed {
+                        "ToolFailed"
+                    } else {
+                        "ToolSucceeded"
+                    },
+                    None,
+                );
+                let response_str = serde_json::to_string(&response)?;
+                let written = writeln!(stdout, "{}", response_str).and_then(|()| stdout.flush());
+                audit::tools::step(
+                    if written.is_ok() {
+                        "ToolReplyWritten"
+                    } else {
+                        "ToolReplyFailed"
+                    },
+                    None,
+                );
+                written?;
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        if request["method"] == "tools/call" && request.get("id").is_some() {
+            let name = names
+                .iter()
+                .copied()
+                .find(|name| request["params"]["name"] == *name)
+                .unwrap_or("unknown");
+            let surface = if mode == Mode::Relay { "relay" } else { "mcp" };
+            audit::tools::CURRENT
+                .scope(audit::tools::Call::start(surface, name), respond)
+                .await?;
+        } else {
+            respond.await?;
         }
     }
 

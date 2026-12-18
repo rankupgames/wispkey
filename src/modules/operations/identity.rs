@@ -54,7 +54,7 @@ pub(crate) fn read_private_catalog(path: &Path) -> Result<String, &'static str> 
     String::from_utf8(bytes).map_err(|_| INVALID_CATALOG)
 }
 
-fn reject_linked_components(path: &Path) -> Result<(), &'static str> {
+pub(super) fn reject_linked_components(path: &Path) -> Result<(), &'static str> {
     use std::path::{Component, PathBuf};
     let absolute = if path.is_absolute() {
         path.to_path_buf()

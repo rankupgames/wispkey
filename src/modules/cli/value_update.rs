@@ -65,7 +65,7 @@ pub fn handle_replace_value(name: &str, project: &str, partition: &str, stdin: b
         Ok(()) => println!("Credential value replaced; identity and metadata preserved."),
         Err(error) => {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }

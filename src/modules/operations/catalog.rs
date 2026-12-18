@@ -41,19 +41,21 @@ pub struct Operation {
 #[derive(Clone, Serialize)]
 pub enum OperationKind {
     SshHelper(SshTarget),
+    Sftp(SshTarget, super::transfer::Manifest),
     SshCredentialSet(SshCredentialSet),
     KubernetesSecret(super::environment::KubernetesTarget),
     PostgresPassword(super::postgres::PostgresTarget),
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, PartialEq, Eq)]
 pub struct SshTarget {
     pub address: IpAddr,
     pub port: u16,
     pub account: String,
     pub host_key_algorithm: String,
     pub host_key_sha256: String,
-    pub helper_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub helper_path: Option<String>,
     /// Dedicated client key on disk. Exactly one identity source is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity_file: Option<String>,
@@ -66,6 +68,8 @@ pub struct SshTarget {
 /// One pinned helper that receives every listed credential or none of them.
 #[derive(Clone, Serialize)]
 pub struct SshCredentialSet {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub helper_version: Option<u8>,
     pub ssh: SshTarget,
     pub helper_config_sha256: String,
     pub bindings: Vec<CredentialBinding>,
@@ -104,6 +108,7 @@ struct RawOperation {
     max_concurrency: u32,
     ssh: Option<RawSshTarget>,
     credential_set: Option<RawCredentialSet>,
+    transfer: Option<super::transfer::Manifest>,
     kubernetes: Option<super::environment::KubernetesTarget>,
     postgres: Option<super::postgres::PostgresTarget>,
 }
@@ -111,19 +116,20 @@ struct RawOperation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCredentialSet {
+    helper_version: Option<u8>,
     helper_config_sha256: String,
     binding: Vec<CredentialBinding>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawSshTarget {
+pub(super) struct RawSshTarget {
     address: String,
     port: u16,
     account: String,
     host_key_algorithm: String,
     host_key_sha256: String,
-    helper_path: String,
+    helper_path: Option<String>,
     identity_file: Option<String>,
     identity_credential_id: Option<String>,
 }
@@ -156,7 +162,7 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
             && !(parsed.version == 2
                 && matches!(
                     operation.kind.as_str(),
-                    "kubernetes-secret" | "postgres-password" | "ssh-credential-set"
+                    "kubernetes-secret" | "postgres-password" | "ssh-credential-set" | "sftp"
                 ))
         {
             return Err("unsupported operation kind");
@@ -167,17 +173,18 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
         if !canonical_uuid(&operation.credential_id) {
             return Err("invalid credential id");
         }
-        let instance_principal = operation.kind != "ssh-credential-set"
+        let instance_principal = !matches!(operation.kind.as_str(), "ssh-credential-set" | "sftp")
             && operation
                 .requester_principal
                 .strip_prefix("instance:")
                 .is_some_and(canonical_uuid);
-        let relay_principal =
-            matches!(operation.kind.as_str(), "ssh-helper" | "ssh-credential-set")
-                && operation
-                    .requester_principal
-                    .strip_prefix("relay:")
-                    .is_some_and(valid_relay_key);
+        let relay_principal = matches!(
+            operation.kind.as_str(),
+            "ssh-helper" | "ssh-credential-set" | "sftp"
+        ) && operation
+            .requester_principal
+            .strip_prefix("relay:")
+            .is_some_and(valid_relay_key);
         if (parsed.version == 1 && !valid_principal(&operation.requester_principal))
             || (parsed.version == 2 && !instance_principal && !relay_principal)
         {
@@ -202,6 +209,9 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
         {
             return Err("invalid operation bounds");
         }
+        if operation.transfer.is_some() != (operation.kind == "sftp") {
+            return Err("invalid transfer configuration");
+        }
         let kind = match (
             operation.kind.as_str(),
             operation.ssh,
@@ -209,6 +219,17 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
             operation.kubernetes,
             operation.postgres,
         ) {
+            ("sftp", Some(ssh), None, None, None) => {
+                let target = parse_ssh_target(ssh, &[])?;
+                if target.helper_path.is_some()
+                    || target.identity_credential_id.as_deref() != Some(&operation.credential_id)
+                {
+                    return Err("SFTP requires the approved vault identity");
+                }
+                let manifest = operation.transfer.ok_or("missing transfer")?;
+                manifest.validate()?;
+                OperationKind::Sftp(target, manifest)
+            }
             ("ssh-helper", Some(ssh), None, None, None) => {
                 OperationKind::SshHelper(parse_ssh_target(ssh, &[&operation.credential_id])?)
             }
@@ -270,7 +291,11 @@ fn parse_credential_set(
         return Err("invalid helper configuration digest");
     }
     let mut credential_ids = HashSet::new();
+    let version = set
+        .helper_version
+        .unwrap_or(super::credential_set::LOGIN_PROTOCOL);
     if !valid_bindings(
+        version,
         set.binding
             .iter()
             .map(|binding| (binding.name.as_str(), binding.binding_type)),
@@ -285,8 +310,13 @@ fn parse_credential_set(
         .iter()
         .map(|binding| binding.credential_id.as_str())
         .collect();
+    let ssh = parse_ssh_target(ssh, &released)?;
+    if version == super::credential_set::TOKEN_PROTOCOL && ssh.identity_credential_id.is_none() {
+        return Err("token delivery requires a vault identity");
+    }
     Ok(SshCredentialSet {
-        ssh: parse_ssh_target(ssh, &released)?,
+        helper_version: set.helper_version,
+        ssh,
         helper_config_sha256: set.helper_config_sha256,
         bindings: set.binding,
     })
@@ -294,7 +324,10 @@ fn parse_credential_set(
 
 /// `released` lists the credentials this operation delivers. The identity is
 /// never delivered, so it cannot also be one of them.
-fn parse_ssh_target(raw: RawSshTarget, released: &[&str]) -> Result<SshTarget, &'static str> {
+pub(super) fn parse_ssh_target(
+    raw: RawSshTarget,
+    released: &[&str],
+) -> Result<SshTarget, &'static str> {
     if !bounded_ascii(&raw.address) || raw.address.contains('%') || raw.port == 0 {
         return Err("invalid ssh destination");
     }
@@ -324,11 +357,16 @@ fn parse_ssh_target(raw: RawSshTarget, released: &[&str]) -> Result<SshTarget, &
     if decoded.len() != 32 || STANDARD_NO_PAD.encode(decoded) != fingerprint {
         return Err("invalid host key fingerprint");
     }
-    if !valid_helper_path(&raw.helper_path) {
+    if raw
+        .helper_path
+        .as_deref()
+        .is_some_and(|path| !valid_helper_path(path))
+        || (!released.is_empty() && raw.helper_path.is_none())
+    {
         return Err("invalid helper path");
     }
     match (&raw.identity_file, &raw.identity_credential_id) {
-        (Some(path), None) if valid_identity_path(path) => {}
+        (Some(path), None) if valid_file_path(path) => {}
         (Some(_), None) => return Err("invalid identity file path"),
         (None, Some(id)) if canonical_uuid(id) && !released.contains(&id.as_str()) => {}
         _ => return Err("invalid ssh identity"),
@@ -352,13 +390,13 @@ fn bounded_ascii(value: &str) -> bool {
         && !value.bytes().any(|byte| byte.is_ascii_control())
 }
 
-fn valid_relay_key(value: &str) -> bool {
+pub(super) fn valid_relay_key(value: &str) -> bool {
     URL_SAFE_NO_PAD
         .decode(value)
         .is_ok_and(|key| key.len() == 32 && URL_SAFE_NO_PAD.encode(key) == value)
 }
 
-fn canonical_uuid(value: &str) -> bool {
+pub(super) fn canonical_uuid(value: &str) -> bool {
     bounded_ascii(value)
         && Uuid::parse_str(value).is_ok_and(|id| !id.is_nil() && id.to_string() == value)
 }
@@ -410,7 +448,7 @@ fn valid_helper_path(value: &str) -> bool {
     valid_absolute_path(value, false) || (value.ends_with(".exe") && valid_windows_path(value))
 }
 
-fn valid_identity_path(value: &str) -> bool {
+pub(super) fn valid_file_path(value: &str) -> bool {
     valid_absolute_path(value, true) || valid_windows_path(value)
 }
 
@@ -426,7 +464,20 @@ pub(super) fn valid_windows_path(value: &str) -> bool {
     {
         return false;
     }
+    // Win32 also recognizes device names before extensions and strips trailing dots.
     valid_path_segments(&value[3..], true)
+        && value[3..].split('/').all(|part| {
+            let stem = part
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            !part.ends_with('.')
+                && !matches!(stem.as_str(), "CON" | "NUL" | "AUX" | "PRN")
+                && !(stem.len() == 4
+                    && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                    && stem.as_bytes()[3].is_ascii_digit())
+        })
 }
 
 fn valid_absolute_path(value: &str, identity: bool) -> bool {
@@ -685,6 +736,11 @@ identity_file = "/home/runner/.ssh/restricted_key"
         );
         assert!(parse_catalog(&raw).is_ok());
         for path in [
+            "C:/Users/runner./key",
+            "C:/Users/runner/nul.pub",
+            "C:/Users/AUX/key",
+            "C:/Users/runner/com1",
+            "C:/Users/runner/Lpt9.key",
             "C:relative/key",
             "c:/Users/runner/key",
             "C:/Users/../key",
@@ -723,6 +779,16 @@ identity_file = "/home/runner/.ssh/restricted_key"
                 &valid,
                 "/usr/local/libexec/wispkey-helper",
                 "/tmp/helper.sh",
+            ),
+            replace(
+                &valid,
+                "/usr/local/libexec/wispkey-helper",
+                "C:/Tools/CON.exe",
+            ),
+            replace(
+                &valid,
+                "/usr/local/libexec/wispkey-helper",
+                "C:/Tools./helper.exe",
             ),
             replace(&valid, "/home/runner/.ssh/restricted_key", "../key"),
         ] {
@@ -763,6 +829,26 @@ identity_file = "/home/runner/.ssh/restricted_key"
             format!("{valid}{}", valid.trim_start_matches("version = 1\n")),
             too_many,
             format!("{valid}{}", "#".repeat(MAX_CATALOG_BYTES)),
+        ] {
+            assert!(parse_catalog(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn token_only_delivery_requires_explicit_protocol_and_vault_identity() {
+        let tokens = valid_credential_set().replace("basic_auth", "bearer_token");
+        assert!(parse_catalog(&tokens).is_err());
+        let v3 = tokens.replace(
+            "[operation.credential_set]",
+            "[operation.credential_set]\nhelper_version = 3",
+        );
+        assert!(parse_catalog(&v3).is_err());
+        let pinned = vault_identity(&v3, IDENTITY);
+        assert!(parse_catalog(&pinned).is_ok());
+        for bad in [
+            pinned.replace("helper_version = 3", "helper_version = 4"),
+            pinned.replacen("bearer_token", "basic_auth", 1),
+            pinned.replace(IDENTITY, PRIMARY),
         ] {
             assert!(parse_catalog(&bad).is_err());
         }

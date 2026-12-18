@@ -275,7 +275,11 @@ async fn serve_listener(listener: BoundTransport, runtime: ProxyRuntime) {
                 let runtime = runtime.clone();
                 let listener_runtime = listener_runtime.clone();
                 let remote_label = remote_label.clone();
-                handle_request(req, remote_label, listener_runtime, runtime)
+                let route = request_route(&req);
+                audited_response(
+                    route,
+                    handle_request(req, remote_label, listener_runtime, runtime),
+                )
             });
 
             if let Err(e) = http1::Builder::new()
@@ -314,6 +318,34 @@ fn primary_http_address(listeners: &[ListenerMetadata]) -> Option<String> {
         .find(|listener| listener.transport == "tcp")
         .and_then(|listener| listener.address.strip_prefix("tcp://"))
         .map(|address| format!("http://{address}"))
+}
+
+fn request_route(req: &Request<Incoming>) -> &'static str {
+    match req.uri().path() {
+        path if path.starts_with("/api/operations/") => "operation",
+        crate::webhooks::VERIFY_PATH => "webhook",
+        path if path.starts_with("/api/") => "management",
+        _ if req.method() == Method::CONNECT => "connect",
+        _ if req.headers().contains_key("x-target-url") => "reverse",
+        _ => "forward",
+    }
+}
+
+async fn audited_response(
+    route: &'static str,
+    response: impl Future<Output = Result<Response<Full<Bytes>>, hyper::Error>>,
+) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    use crate::audit::tools::{CURRENT, Call, step};
+    CURRENT
+        .scope(Call::start("proxy", route), async {
+            let result = response.await;
+            match &result {
+                Ok(reply) => step("ToolResponseReady", Some(reply.status().as_u16())),
+                Err(_) => step("ToolFailed", None),
+            }
+            result
+        })
+        .await
 }
 
 async fn handle_request(
@@ -555,6 +587,7 @@ async fn handle_request(
         return Ok(*response);
     }
 
+    crate::audit::tools::step("ToolForwarding", None);
     let response = if target_uri.starts_with("https://") {
         runtime.https_client.request(forward_req).await
     } else {
@@ -564,11 +597,15 @@ async fn handle_request(
     match response {
         Ok(resp) => {
             let response_status = resp.status().as_u16();
+            crate::audit::tools::step("ToolUpstreamReplied", Some(response_status));
             let (resp_parts, resp_body) = resp.into_parts();
 
             let resp_bytes = match resp_body.collect().await {
                 Ok(collected) => collected.to_bytes(),
-                Err(_) => Bytes::new(),
+                Err(_) => {
+                    crate::audit::tools::step("ToolBodyReadFailed", None);
+                    Bytes::new()
+                }
             };
 
             for UsedCredential {
@@ -776,13 +813,18 @@ async fn handle_reverse_proxy(
         return *response;
     }
 
+    crate::audit::tools::step("ToolForwarding", None);
     match https_client.request(forward_req).await {
         Ok(resp) => {
             let response_status = resp.status().as_u16();
+            crate::audit::tools::step("ToolUpstreamReplied", Some(response_status));
             let (resp_parts, resp_body) = resp.into_parts();
             let resp_bytes = match resp_body.collect().await {
                 Ok(collected) => collected.to_bytes(),
-                Err(_) => Bytes::new(),
+                Err(_) => {
+                    crate::audit::tools::step("ToolBodyReadFailed", None);
+                    Bytes::new()
+                }
             };
 
             for UsedCredential {
@@ -900,10 +942,17 @@ async fn handle_connect(
 
     tracing::debug!("CONNECT tunnel to {}", host_port);
 
+    let audit = crate::audit::tools::CURRENT.try_with(Clone::clone).ok();
     tokio::task::spawn(async move {
+        let record = |event| {
+            if let Some(call) = &audit {
+                call.event(event, None);
+            }
+        };
         match upgrade::on(req).await {
             Ok(upgraded) => match tokio::net::TcpStream::connect(&host_port).await {
                 Ok(upstream) => {
+                    record("ToolTunnelOpened");
                     let (mut client_read, mut client_write) =
                         tokio::io::split(hyper_util::rt::TokioIo::new(upgraded));
                     let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
@@ -911,13 +960,21 @@ async fn handle_connect(
                     let client_to_upstream = tokio::io::copy(&mut client_read, &mut upstream_write);
                     let upstream_to_client = tokio::io::copy(&mut upstream_read, &mut client_write);
 
-                    let _ = tokio::try_join!(client_to_upstream, upstream_to_client);
+                    record(
+                        if tokio::try_join!(client_to_upstream, upstream_to_client).is_ok() {
+                            "ToolTunnelClosed"
+                        } else {
+                            "ToolTunnelFailed"
+                        },
+                    );
                 }
                 Err(e) => {
+                    record("ToolTunnelConnectFailed");
                     tracing::error!("CONNECT: failed to reach {}: {}", host_port, e);
                 }
             },
             Err(e) => {
+                record("ToolTunnelUpgradeFailed");
                 tracing::error!("CONNECT: upgrade failed: {}", e);
             }
         }
