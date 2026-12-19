@@ -36,7 +36,7 @@ pub(crate) use references::{References, reference_revision};
 mod tests;
 mod transfer;
 
-pub(crate) use approval::RelayApprovalDay;
+pub(crate) use approval::{CriticalConfirmation, RelayApprovalDay, RelayTouchIdApproval};
 pub use approval::{
     RelayApprovalView, RelayDecision, RelayPairing, RelayRequestStatus, RelayResolution,
 };

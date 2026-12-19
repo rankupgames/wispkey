@@ -25,7 +25,7 @@ need_node() {
 }
 
 build_tray_ui() {
-    (cd extensions/wispkey-tray/ui && homelab-npm-ci && npm run build)
+    (cd extensions/wispkey-tray/ui && homelab-npm-ci && npm test && npm run build)
 }
 
 # InstaBox source archives have no .git; the runner supplies the revision it verified.

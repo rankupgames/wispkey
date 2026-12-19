@@ -27,7 +27,7 @@ const PENDING: &str = "needs_approval";
 const DAILY_APPROVAL_REASON: &str = "daily relay approval";
 pub(super) const DAILY_REVISION_PREFIX: &str = "daily:";
 
-/// In-memory proof of one passphrase check. It is never accepted from IPC.
+/// In-memory proof of one passphrase or Touch ID check. It is never accepted from IPC.
 pub(crate) struct RelayApprovalDay {
     id: Uuid,
     account: String,
@@ -99,6 +99,45 @@ pub enum RelayResolution<'a> {
     /// Allows one named operation with a noncritical credential.
     AllowOperation,
     /// Denies this exact request.
+    Deny,
+}
+
+/// One critical request captured before its Touch ID scan.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) struct RelayTouchIdRequest {
+    client_request_id: String,
+    digest: String,
+    passphrase_hash: String,
+}
+
+/// Proof of one successful scan for one exact request. It is never accepted
+/// from IPC; only `RelayTouchIdRequest::scan` constructs it.
+pub(crate) struct RelayTouchIdApproval(RelayTouchIdRequest);
+
+impl RelayTouchIdRequest {
+    pub(crate) fn scan(self, scan: impl FnOnce() -> Result<()>) -> Result<RelayTouchIdApproval> {
+        scan()?;
+        Ok(RelayTouchIdApproval(self))
+    }
+}
+
+/// How the owner confirmed one critical request.
+#[derive(Clone, Copy)]
+pub(crate) enum CriticalConfirmation<'a> {
+    Passphrase(&'a str),
+    TouchId(&'a RelayTouchIdApproval),
+}
+
+impl<'a> From<&'a str> for CriticalConfirmation<'a> {
+    fn from(passphrase: &'a str) -> Self {
+        Self::Passphrase(passphrase)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Resolution<'a> {
+    Critical(CriticalConfirmation<'a>),
+    Operation,
     Deny,
 }
 
@@ -589,33 +628,45 @@ impl Vault {
         resolution: RelayResolution<'_>,
         now: DateTime<Utc>,
     ) -> Result<RelayDecision> {
+        let resolution = match resolution {
+            RelayResolution::AllowCritical { passphrase } => {
+                Resolution::Critical(passphrase.into())
+            }
+            RelayResolution::AllowOperation => Resolution::Operation,
+            RelayResolution::Deny => Resolution::Deny,
+        };
         self.relay_resolve_inner(opened, resolution, now, false)
             .map(|(decision, _)| decision)
     }
 
-    pub(crate) fn relay_resolve_for_day(
+    pub(crate) fn relay_resolve_critical(
         &self,
         opened: &OpenedRelayRequest,
-        passphrase: &str,
+        confirmation: CriticalConfirmation<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<RelayDecision> {
+        self.relay_resolve_inner(opened, Resolution::Critical(confirmation), now, false)
+            .map(|(decision, _)| decision)
+    }
+
+    pub(crate) fn relay_resolve_for_day<'a>(
+        &self,
+        opened: &OpenedRelayRequest,
+        confirmation: impl Into<CriticalConfirmation<'a>>,
         now: DateTime<Utc>,
     ) -> Result<RelayApprovalDay> {
         if opened.request().is_ssh_operation() {
             return Err(rejected("relay approval tier unsupported"));
         }
-        self.relay_resolve_inner(
-            opened,
-            RelayResolution::AllowCritical { passphrase },
-            now,
-            true,
-        )?
-        .1
-        .ok_or(rejected("daily relay approval was not established"))
+        self.relay_resolve_inner(opened, Resolution::Critical(confirmation.into()), now, true)?
+            .1
+            .ok_or(rejected("daily relay approval was not established"))
     }
 
     fn relay_resolve_inner(
         &self,
         opened: &OpenedRelayRequest,
-        resolution: RelayResolution<'_>,
+        resolution: Resolution<'_>,
         now: DateTime<Utc>,
         start_day: bool,
     ) -> Result<(RelayDecision, Option<RelayApprovalDay>)> {
@@ -625,8 +676,8 @@ impl Vault {
             return Err(rejected("relay request expired"));
         }
         // The passphrase check is slow; run it before the write lock.
-        let verified_hash = if let RelayResolution::AllowCritical { passphrase } = resolution {
-            Some(self.relay_verify_critical_passphrase(passphrase)?)
+        let verified_hash = if let Resolution::Critical(confirmation) = resolution {
+            Some(self.relay_verify_confirmation(opened, confirmation)?)
         } else {
             None
         };
@@ -646,7 +697,7 @@ impl Vault {
         if pending.outcome != PENDING || pending.digest != digest {
             return Err(rejected("relay request replayed"));
         }
-        let result = if let RelayResolution::Deny = resolution {
+        let result = if let Resolution::Deny = resolution {
             decision(RelayOutcome::Denied, "owner denied")
         } else {
             let scope = self
@@ -658,14 +709,18 @@ impl Vault {
                 return Err(rejected("relay credential changed"));
             }
             match (resolution, scope.ring) {
-                (RelayResolution::AllowOperation, AccessRing::Routine | AccessRing::Restricted)
+                (Resolution::Operation, AccessRing::Routine | AccessRing::Restricted)
                     if opened.request().is_ssh_operation() =>
                 {
                     decision(RelayOutcome::Allowed, "owner approved operation")
                 }
-                (RelayResolution::AllowCritical { .. }, AccessRing::Critical) => {
-                    decision(RelayOutcome::Allowed, "critical passphrase verified")
-                }
+                (Resolution::Critical(confirmation), AccessRing::Critical) => decision(
+                    RelayOutcome::Allowed,
+                    match confirmation {
+                        CriticalConfirmation::Passphrase(_) => "critical passphrase verified",
+                        CriticalConfirmation::TouchId(_) => "critical Touch ID verified",
+                    },
+                ),
                 _ => return Err(rejected("relay approval tier unsupported")),
             }
         };
@@ -886,7 +941,7 @@ impl Vault {
 
     /// Slow check; call it before the write lock. Returns the verified hash
     /// for `relay_critical_passphrase_unchanged` inside the transaction.
-    pub(super) fn relay_verify_critical_passphrase(&self, passphrase: &str) -> Result<String> {
+    pub(crate) fn relay_verify_critical_passphrase(&self, passphrase: &str) -> Result<String> {
         let stored = self
             .relay_critical_hash()?
             .ok_or(rejected("relay critical passphrase not enrolled"))?;
@@ -896,7 +951,45 @@ impl Vault {
         Ok(stored)
     }
 
-    pub(super) fn relay_critical_passphrase_unchanged(&self, verified_hash: &str) -> Result<()> {
+    /// Captures the exact request and passphrase enrollment before a scan.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn relay_touch_id_request(
+        &self,
+        opened: &OpenedRelayRequest,
+    ) -> Result<RelayTouchIdRequest> {
+        let _ = self.ensure_unlocked()?;
+        Ok(RelayTouchIdRequest {
+            client_request_id: opened.context().client_request_id.clone(),
+            digest: request_digest(opened),
+            passphrase_hash: self
+                .relay_critical_hash()?
+                .ok_or(rejected("relay critical passphrase not enrolled"))?,
+        })
+    }
+
+    /// Returns the passphrase hash for `relay_critical_passphrase_unchanged`.
+    pub(super) fn relay_verify_confirmation(
+        &self,
+        opened: &OpenedRelayRequest,
+        confirmation: CriticalConfirmation<'_>,
+    ) -> Result<String> {
+        match confirmation {
+            CriticalConfirmation::Passphrase(passphrase) => {
+                self.relay_verify_critical_passphrase(passphrase)
+            }
+            CriticalConfirmation::TouchId(RelayTouchIdApproval(approved)) => {
+                if approved.client_request_id != opened.context().client_request_id
+                    || approved.digest != request_digest(opened)
+                {
+                    return Err(rejected("Touch ID approved a different request"));
+                }
+                self.relay_critical_passphrase_unchanged(&approved.passphrase_hash)?;
+                Ok(approved.passphrase_hash.clone())
+            }
+        }
+    }
+
+    pub(crate) fn relay_critical_passphrase_unchanged(&self, verified_hash: &str) -> Result<()> {
         if self.relay_critical_hash()?.as_deref() != Some(verified_hash) {
             return Err(rejected("relay critical passphrase changed"));
         }

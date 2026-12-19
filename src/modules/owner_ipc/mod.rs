@@ -398,6 +398,34 @@ mod unix {
         write_metadata, write_response,
     };
 
+    /// True for setup, and for an approval that can ask for a scan because it
+    /// carries no approval passphrase.
+    #[cfg(target_os = "macos")]
+    pub(super) fn may_scan(line: &[u8], enrolled: impl FnOnce() -> bool) -> bool {
+        #[derive(Default, serde::Deserialize)]
+        struct Approval {
+            decision: Option<String>,
+            approval_passphrase: Option<serde::de::IgnoredAny>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Header {
+            method: String,
+            #[serde(default)]
+            params: Approval,
+        }
+        serde_json::from_slice::<Header>(line).is_ok_and(|header| match header.method.as_str() {
+            "enroll_touch_id" => true,
+            "relay_decide_approval" => {
+                matches!(
+                    header.params.decision.as_deref(),
+                    Some("allow" | "allow_24h")
+                ) && header.params.approval_passphrase.is_none()
+                    && enrolled()
+            }
+            _ => false,
+        })
+    }
+
     pub(super) async fn serve(path: &Path) -> Result<(), OwnerIpcError> {
         if let Some(parent) = path.parent() {
             crate::secure_files::ensure_private_directory(parent)?;
@@ -431,19 +459,12 @@ mod unix {
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    // A tray enrollment uses a dedicated connection. Keep serving
-                    // the relay and other clients while macOS waits for a scan.
-                    #[derive(serde::Deserialize)]
-                    struct Header<'a> {
-                        method: &'a str,
-                    }
-                    static ENROLLMENT: tokio::sync::Semaphore =
-                        tokio::sync::Semaphore::const_new(1);
-                    if serde_json::from_slice::<Header<'_>>(&line)
-                        .is_ok_and(|header| header.method == "enroll_touch_id")
-                    {
-                        let Ok(permit) = ENROLLMENT.try_acquire() else {
-                            write_response(&mut writer, &serde_json::json!({"ok":false,"error":{"code":"busy","message":"Touch ID setup in progress"}})).await;
+                    // The tray uses a dedicated connection for each request. Keep
+                    // serving the relay and other clients while macOS waits for a scan.
+                    static SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+                    if may_scan(&line, crate::core::touch_id::enrolled) {
+                        let Ok(permit) = SCAN.try_acquire() else {
+                            write_response(&mut writer, &serde_json::json!({"ok":false,"error":{"code":"busy","message":"Touch ID request in progress"}})).await;
                             break;
                         };
                         tokio::spawn(async move {
@@ -684,6 +705,31 @@ mod windows {
             }
         }
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn only_setup_and_approvals_without_a_passphrase_leave_the_ipc_loop() {
+    let scans = |line: &str, enrolled: bool| unix::may_scan(line.as_bytes(), || enrolled);
+    let touch =
+        r#"{"method":"relay_decide_approval","params":{"id":"synthetic","decision":"allow"}}"#;
+    let passphrase = r#"{"method":"relay_decide_approval","params":{"decision":"allow","approval_passphrase":"synthetic"}}"#;
+    assert!(!scans(
+        r#"{"method":"relay_decide_approval","params":{"decision":"deny"}}"#,
+        true
+    ));
+    assert!(scans(
+        r#"{"method":"relay_decide_approval","params":{"decision":"allow_24h"}}"#,
+        true
+    ));
+    assert!(scans(
+        r#"{"method":"enroll_touch_id","params":{"password":"synthetic"}}"#,
+        false
+    ));
+    assert!(scans(touch, true));
+    assert!(!scans(touch, false));
+    assert!(!scans(passphrase, true));
+    assert!(!scans(r#"{"method":"status"}"#, true));
 }
 
 #[cfg(test)]

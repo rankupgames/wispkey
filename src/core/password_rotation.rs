@@ -242,6 +242,7 @@ impl Vault {
 
         self.rewrap_table("credentials", true, old_key, new_key)?;
         self.rewrap_table("signup_profiles", false, old_key, new_key)?;
+        super::signing_keys::rewrap(&self.db, old_key, new_key)?;
         if super::relay::schema_present(&self.db)? {
             self.rewrap_table("relay_device_keys", false, old_key, new_key)?;
         }
@@ -579,6 +580,15 @@ mod tests {
             return;
         }
         let vault = fixture();
+        #[cfg(unix)]
+        let signing_identity = {
+            use russh::keys::{Algorithm, PrivateKey, key::safe_rng};
+            let key = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap();
+            vault
+                .store_signing_key("default", "rotation-test", &key)
+                .unwrap();
+            key.public_key().clone()
+        };
         vault.remember_protector(None).unwrap();
         #[cfg(target_os = "macos")]
         secure_files::write_private(&Vault::vault_dir().join("touch-id"), b"synthetic").unwrap();
@@ -614,6 +624,15 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert!(!touch_id::enrolled());
         let mut vault = Vault::open_with_session().unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            vault
+                .signing_key("default", "rotation-test")
+                .unwrap()
+                .0
+                .public_key(),
+            &signing_identity
+        );
         assert_eq!(snapshot_bytes(&vault), before);
         assert_eq!(
             vault.decrypt_credential_value("plain-key").unwrap(),

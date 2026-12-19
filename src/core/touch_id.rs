@@ -1,4 +1,4 @@
-//! Only the local owner can initiate biometric enrollment or unlock.
+//! Only the local owner can initiate biometric enrollment, unlock or approval.
 //! The device-bound envelope is independent of headless remembered unlock.
 use super::{Result, Vault, VaultError, secure_files, session_store::session_store};
 use ring::digest::{Context, SHA256};
@@ -7,6 +7,9 @@ use zeroize::Zeroizing;
 const MAX_ENVELOPE: usize = 8192;
 const FAILURE: VaultError = VaultError::AuthRejected(
     "Touch ID was cancelled or is unavailable. Try again or use your master password.",
+);
+const APPROVAL_FAILURE: VaultError = VaultError::AuthRejected(
+    "Touch ID was cancelled or is unavailable. Try again or use the approval passphrase.",
 );
 
 unsafe extern "C" {
@@ -21,6 +24,7 @@ unsafe extern "C" {
         input: *const u8,
         length: usize,
         binding: *const u8,
+        reason: *const std::ffi::c_char,
         key: *mut u8,
     ) -> bool;
 }
@@ -84,15 +88,17 @@ fn seal(key: &[u8; 32], binding: &[u8; 32]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn open(input: &[u8], binding: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
+fn open(input: &[u8], binding: &[u8; 32], reason: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let reason = std::ffi::CString::new(reason).map_err(|_| FAILURE)?;
     let mut key = Zeroizing::new([0; 32]);
-    // SAFETY: Swift reads the bounded envelope and digest synchronously and
+    // SAFETY: Swift reads the bounded envelope, digest and reason synchronously and
     // writes exactly 32 bytes only after authentication and AES-GCM verification.
     if unsafe {
         wispkey_touch_id_open(
             input.as_ptr(),
             input.len(),
             binding.as_ptr(),
+            reason.as_ptr(),
             key.as_mut_ptr(),
         )
     } {
@@ -134,7 +140,35 @@ fn enroll_with(
 }
 
 pub(crate) fn unlock(vault: &Vault, password: Option<&str>, minutes: i64) -> Result<()> {
-    unlock_with(vault, password, minutes, seal, open)
+    unlock_with(vault, password, minutes, seal, |input, binding| {
+        open(input, binding, "Unlock your WispKey vault")
+    })
+}
+
+/// One fresh scan for one owner decision. The scan must open the sealed key of
+/// the current session. It never creates or extends a session.
+pub(crate) fn approve(vault: &Vault, reason: &str) -> Result<()> {
+    approve_with(vault, |input, binding| open(input, binding, reason))
+}
+
+fn approve_with(
+    vault: &Vault,
+    open_key: impl FnOnce(&[u8], &[u8; 32]) -> Result<Zeroizing<[u8; 32]>>,
+) -> Result<()> {
+    let issued_at = vault.pin_current_session()?.issued_at();
+    let identity = binding(vault)?;
+    let envelope = secure_files::read_private_string(&path(), MAX_ENVELOPE as u64)
+        .map_err(|_| APPROVAL_FAILURE)?;
+    let key = open_key(envelope.as_bytes(), &identity).map_err(|_| APPROVAL_FAILURE)?;
+    let session = vault.pin_current_session()?;
+    if session.issued_at() != issued_at
+        || binding(vault)? != identity
+        || *key != *vault.ensure_unlocked()?
+        || !enrolled()
+    {
+        return Err(VaultError::SessionInvalid);
+    }
+    Ok(())
 }
 
 fn unlock_with(
@@ -173,7 +207,7 @@ mod tests {
 
     #[test]
     fn malformed_envelope_fails_before_any_biometric_prompt() {
-        assert!(open(b"{}", &[0; 32]).is_err());
+        assert!(open(b"{}", &[0; 32], "synthetic").is_err());
     }
 
     #[test]
@@ -242,7 +276,17 @@ mod tests {
         .unwrap();
         let unlocked = Vault::open_with_session().unwrap();
         assert!(unlocked.ensure_unlocked().unwrap() == &*expected);
+        let session = Vault::session_metadata().unwrap();
+        approve_with(&unlocked, |bytes, digest| {
+            assert!(bytes == b"synthetic sealed envelope" && digest == &identity);
+            Ok(expected.clone())
+        })
+        .unwrap();
+        assert!(approve_with(&unlocked, denied).is_err());
+        assert!(approve_with(&unlocked, |_, _| Ok(Zeroizing::new([7; 32]))).is_err());
+        assert_eq!(Vault::session_metadata().unwrap(), session);
         disable(&unlocked).unwrap();
+        assert!(approve_with(&unlocked, |_, _| panic!("absent envelope")).is_err());
         assert!(!enrolled());
         assert!(Vault::session_metadata().is_ok());
         Vault::lock_session().unwrap();
@@ -269,5 +313,12 @@ mod tests {
         );
         assert!(!enrolled());
         assert!(Vault::session_metadata().is_err());
+        vault.unlock(PASSWORD).unwrap();
+        secure_files::write_private(&path(), b"synthetic").unwrap();
+        let locked_during_scan = approve_with(&vault, |_, _| {
+            Vault::lock_session().unwrap();
+            Ok(expected.clone())
+        });
+        assert!(locked_during_scan.is_err());
     }
 }

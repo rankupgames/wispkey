@@ -17,7 +17,7 @@ def suites(root=ROOT):
     """Each step is (working directory, argv); never invoke a shell."""
     browser = root / "extensions/browser-extension"
     tray = root / "extensions/wispkey-tray/ui"
-    tray_build = [(tray, ["npm", "ci"]), (tray, ["npm", "run", "build"])]
+    tray_build = [(tray, ["npm", "ci"]), (tray, ["npm", "test"]), (tray, ["npm", "run", "build"])]
     tray_checks = [
         (root, ["cargo", "clippy", "--locked", "-p", "wispkey-tray", "--all-targets", "--", "-D", "warnings"]),
         (root, ["cargo", "test", "--locked", "-p", "wispkey-tray"]),

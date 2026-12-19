@@ -1,7 +1,7 @@
 <script>
   import { needsPassphrase } from "./relay.svelte.js";
   import ImportApproval from "./ImportApproval.svelte";
-  let { relay, busy, navigate, projects } = $props();
+  let { relay, busy, navigate, projects, touchIdReady } = $props();
   const titles = { import: "Import credentials", device: "Approve device", critical: "Critical request", operation: "Operation request", critical_operation: "Critical operation" };
 </script>
 
@@ -11,9 +11,9 @@
   </dl>
 {/snippet}
 
-{#snippet passphrase(id, label, autocomplete, value, update)}
+{#snippet passphrase(id, label, autocomplete, value, update, offerTouchId = false)}
   <div class="password-field">
-    <label for={id}>{label}</label>
+    <div class="title-row"><label for={id}>{label}</label>{#if offerTouchId}<button type="button" class="text-button" disabled={busy} onclick={() => relay.choosePassphrase(false)}>Use Touch ID</button>{/if}</div>
     <input {id} type="password" {value} oninput={(event) => update(event.currentTarget.value)} {autocomplete} disabled={busy} />
   </div>
 {/snippet}
@@ -64,7 +64,11 @@
           {@render metadata([["Credential", item.credential], ["Agent", `${item.agent} · ${item.device}`], ["Action", item.action], ["Destination", item.destination, true]])}
         {/if}
         {#if needsPassphrase(item.tier)}
-          {@render passphrase(`critical-${item.id}`, "Approval passphrase", "current-password", relay.secrets.critical.get(item.id) ?? "", (value) => relay.secrets.critical.set(item.id, value))}
+          {#if relay.touchId}
+            <div class="method"><span class="field-label">Approval</span><span>Touch ID</span><button class="text-button" disabled={busy} onclick={() => relay.choosePassphrase(true)}>Use approval passphrase</button></div>
+          {:else}
+            {@render passphrase(`critical-${item.id}`, "Approval passphrase", "current-password", relay.secrets.critical.get(item.id) ?? "", (value) => relay.secrets.critical.set(item.id, value), touchIdReady)}
+          {/if}
         {/if}
         <div class="actions" class:critical={item.tier === "critical"}>
           <button disabled={busy} onclick={() => relay.decide(item, "deny")}>Deny</button>
@@ -92,7 +96,7 @@
     </section>
   {/if}
   {#if !relay.approvals.length && !relay.unavailable.length}<div class="empty"><p class="muted">No pending requests</p></div>{/if}
-  <div class="actions"><button disabled={busy} onclick={() => navigate("settings")}>Back</button></div>
+  {#if !relay.approvals.length}<div class="actions"><button disabled={busy} onclick={() => navigate("settings")}>Back</button></div>{/if}
 {/if}
 
 <style>
@@ -107,6 +111,8 @@
   .unavailable-row { display: flex; align-items: center; gap: 8px; }
   .unavailable-row .grow { display: flex; flex-direction: column; gap: 2px; }
   .unavailable-row strong { font-size: 13px; line-height: 18px; font-weight: 400; }
-  .actions { flex-wrap: wrap; }
+  .method { display: flex; align-items: center; gap: 12px; min-height: 28px; font-size: 13px; line-height: 18px; }
+  .method .field-label { width: 88px; flex-shrink: 0; }
+  .method .text-button { margin-left: auto; }
   .actions.critical button { padding-inline: 8px; }
 </style>

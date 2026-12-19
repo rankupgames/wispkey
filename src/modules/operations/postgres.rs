@@ -563,6 +563,45 @@ mod tests {
         )
         .await;
         assert_eq!(rejected, Err(ISSUER_UNVERIFIED));
+        // Keep the same consumer alive across the rotation. A connection
+        // authenticated before ALTER ROLE would otherwise mask a stale secret.
+        let (reload, mut credentials) = watch::channel("synthetic_old_password_9214");
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let consumer_target = target.clone();
+        let tls = pinned_tls(std::str::from_utf8(&ca).unwrap()).unwrap();
+        let consumer = tokio::spawn(async move {
+            let mut first = Some(ready);
+            let mut previous_pid = None;
+            loop {
+                let password = *credentials.borrow_and_update();
+                let session = connect(
+                    &consumer_target,
+                    &consumer_target.app_username,
+                    password,
+                    tls.clone(),
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+                let row = session
+                    .client
+                    .query_one(
+                        "SELECT pg_backend_pid(), marker FROM public.fixture_marker",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                let pid: i32 = row.get(0);
+                assert_eq!(row.get::<_, String>(1), "preserved-row");
+                assert_ne!(previous_pid, Some(pid));
+                let Some(signal) = first.take() else { break };
+                previous_pid = Some(pid);
+                signal.send(()).unwrap();
+                credentials.changed().await.unwrap();
+                drop(session);
+            }
+        });
+        started.await.unwrap();
         let (_, cancellation) = watch::channel(false);
         let outcome = execute(
             &target,
@@ -576,24 +615,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome, PostgresOutcome::RotationVerified);
-        let tls = pinned_tls(std::str::from_utf8(&ca).unwrap()).unwrap();
-        let session = connect(
-            &target,
-            &target.app_username,
-            "synthetic_new_password_9214",
-            tls,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-        let row = session
-            .client
-            .query_one("SELECT marker FROM public.fixture_marker", &[])
-            .await
-            .unwrap();
-        let marker: String = row.get(0);
-        assert_eq!(marker, "preserved-row");
-        drop(session);
+        reload.send("synthetic_new_password_9214").unwrap();
+        consumer.await.unwrap();
         let issuer = connect(
             &target,
             &target.issuer_username,
