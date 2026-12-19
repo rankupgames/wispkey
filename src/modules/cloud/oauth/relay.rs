@@ -194,8 +194,8 @@ pub(crate) fn relay_diagnostics() -> CloudResult<(RelayStatus, bool, bool)> {
 }
 
 /// Associated data that binds a sealed refresh token to one grant generation.
-fn refresh_aad(session: &OAuthSession, generation: &str) -> Vec<u8> {
-    let mut aad = RELAY.binding_context.to_vec();
+fn refresh_aad(grant: &Grant, session: &OAuthSession, generation: &str) -> Vec<u8> {
+    let mut aad = grant.binding_context.to_vec();
     for field in [
         session.issuer.as_str(),
         session.client_id.as_str(),
@@ -217,6 +217,7 @@ fn valid_refresh_token(token: &str) -> bool {
 }
 
 pub(super) fn seal_refresh(
+    grant: &Grant,
     key: &CloudRelaySealKey,
     session: &OAuthSession,
     generation: &str,
@@ -227,20 +228,26 @@ pub(super) fn seal_refresh(
             "invalid_oauth_token_response; invalid refresh token",
         ));
     }
-    Ok(STANDARD.encode(key.seal(&refresh_aad(session, generation), token.as_bytes())?))
+    Ok(STANDARD.encode(key.seal(&refresh_aad(grant, session, generation), token.as_bytes())?))
 }
 
 pub(super) fn open_refresh(
+    grant: &Grant,
     key: &CloudRelaySealKey,
     session: &OAuthSession,
     generation: &str,
     sealed: &str,
 ) -> CloudResult<Zeroizing<String>> {
-    let unusable =
-        || invalid("cloud_relay_refresh_unusable; run `wispkey cloud relay login` again");
+    let unusable = || {
+        invalid(if grant.scope == RELAY.scope {
+            "cloud_relay_refresh_unusable; run `wispkey cloud relay login` again"
+        } else {
+            "cloud_sync_refresh_unusable; run `wispkey cloud login` again"
+        })
+    };
     let bytes = STANDARD.decode(sealed).map_err(|_| unusable())?;
     let plain = key
-        .open(&refresh_aad(session, generation), &bytes)
+        .open(&refresh_aad(grant, session, generation), &bytes)
         .map_err(|_| unusable())?;
     let token = Zeroizing::new(String::from_utf8(plain.to_vec()).map_err(|_| unusable())?);
     if !valid_refresh_token(&token) {
@@ -345,7 +352,9 @@ impl CloudClient {
         let generation = uuid::Uuid::new_v4().to_string();
         // Without an unlocked vault the refresh token is discarded, never stored in plaintext.
         let refresh_sealed = match (response.refresh_token.take().map(Zeroizing::new), seal_key) {
-            (Some(token), Some(key)) => Some(seal_refresh(key, &session, &generation, &token)?),
+            (Some(token), Some(key)) => {
+                Some(seal_refresh(&RELAY, key, &session, &generation, &token)?)
+            }
             _ => None,
         };
         Ok(RelayAuth {
@@ -460,7 +469,7 @@ impl CloudClient {
         let (Some(key), Some(generation)) = (seal_key, previous.auth_generation.as_deref()) else {
             return false;
         };
-        let Ok(token) = open_refresh(key, session, generation, sealed) else {
+        let Ok(token) = open_refresh(&RELAY, key, session, generation, sealed) else {
             return false;
         };
         let Ok(metadata) = self

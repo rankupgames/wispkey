@@ -134,7 +134,18 @@ pub async fn serve_at(path: &Path) -> Result<(), OwnerIpcError> {
             relay::expire_relay();
         }
     };
+    let sync_renewal = async {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if crate::cloud::renew_sync_if_due().await.is_err() {
+                tracing::warn!("could not renew Cloud sync sign-in");
+            }
+        }
+    };
     let result = tokio::select! {
+        () = sync_renewal => unreachable!("sync renewal runs until the server stops"),
         result = serve_platform(path) => result,
         () = expiry => unreachable!("import expiry runs until the server stops"),
         () = relay::run_worker() => unreachable!("the relay worker runs until the server stops"),
