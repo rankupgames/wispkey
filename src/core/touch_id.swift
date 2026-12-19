@@ -74,7 +74,7 @@ public func seal(_ input: UnsafePointer<UInt8>, _ binding: UnsafePointer<UInt8>,
 
 @_cdecl("wispkey_touch_id_open")
 public func openVault(_ input: UnsafePointer<UInt8>, _ length: Int, _ binding: UnsafePointer<UInt8>,
-               _ output: UnsafeMutablePointer<UInt8>) -> Bool {
+               _ reason: UnsafePointer<CChar>, _ output: UnsafeMutablePointer<UInt8>) -> Bool {
     let context = LAContext()
     defer { context.invalidate() }
     do {
@@ -82,7 +82,7 @@ public func openVault(_ input: UnsafePointer<UInt8>, _ length: Int, _ binding: U
         let box = try AES.GCM.SealedBox(combined: envelope.sealed)
         let peer = try P256.KeyAgreement.PublicKey(x963Representation: envelope.peer)
         let key = try EnclaveKey(dataRepresentation: envelope.enclave, authenticationContext: context)
-        guard authenticate(context, reason: "Unlock your WispKey vault") else { return false }
+        guard authenticate(context, reason: String(cString: reason)) else { return false }
         var plaintext = try AES.GCM.open(box, using: wrappingKey(key, peer, binding))
         defer { plaintext.resetBytes(in: 0..<plaintext.count) }
         guard plaintext.count == 32 else { return false }

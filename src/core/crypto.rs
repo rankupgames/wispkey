@@ -58,11 +58,11 @@ impl Vault {
     }
 }
 
-/// AEAD key for the owner Cloud Relay refresh token. It is derived from the
-/// unlocked master key, so a locked vault cannot read or write refresh data.
-pub(crate) struct CloudRelaySealKey(LessSafeKey);
+/// Domain-separated AEAD keys for local records with authenticated metadata.
+pub(crate) struct SealKey(LessSafeKey);
+pub(crate) type CloudRelaySealKey = SealKey;
 
-impl CloudRelaySealKey {
+impl SealKey {
     pub(crate) fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
         let mut nonce = [0u8; 12];
         SystemRandom::new()
@@ -100,7 +100,7 @@ impl CloudRelaySealKey {
 }
 
 #[cfg(test)]
-impl CloudRelaySealKey {
+impl SealKey {
     pub(crate) fn from_test_bytes(bytes: &[u8; 32]) -> Self {
         Self(LessSafeKey::new(
             UnboundKey::new(&AES_256_GCM, bytes).expect("valid key length"),
@@ -115,12 +115,17 @@ impl Vault {
     }
 }
 
-impl CloudRelaySealKey {
+impl SealKey {
     /// HKDF-SHA256 from a master key. Password rotation uses it for both keys.
     pub(super) fn derive(master_key: &[u8; 32]) -> Result<Self> {
+        Self::for_domain(master_key, b"wispkey-cloud-relay-refresh-v1")
+    }
+
+    pub(super) fn for_domain(master_key: &[u8; 32], domain: &[u8]) -> Result<Self> {
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(master_key);
+        let info = [domain];
         let okm = prk
-            .expand(&[b"wispkey-cloud-relay-refresh-v1"], &AES_256_GCM)
+            .expand(&info, &AES_256_GCM)
             .map_err(|_| VaultError::Encryption("key derivation failed".into()))?;
         Ok(Self(LessSafeKey::new(UnboundKey::from(okm))))
     }

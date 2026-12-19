@@ -607,9 +607,13 @@ impl Vault {
     }
 
     /// Owner confirmation of an operation that uses a critical credential. The
-    /// ring stays critical; this only checks the approval passphrase.
-    pub(crate) fn relay_confirm_critical_operation(&self, passphrase: &str) -> Result<()> {
-        self.relay_verify_critical_passphrase(passphrase)
+    /// ring stays critical; this only checks the owner's confirmation.
+    pub(crate) fn relay_confirm_critical_operation(
+        &self,
+        opened: &OpenedRelayRequest,
+        confirmation: super::CriticalConfirmation<'_>,
+    ) -> Result<()> {
+        self.relay_verify_confirmation(opened, confirmation)
             .map(|_| ())
     }
 

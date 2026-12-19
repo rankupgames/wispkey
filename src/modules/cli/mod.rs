@@ -7,6 +7,10 @@
  * Last Modified: 2026-08-26
  */
 
+#[cfg(unix)]
+mod agent;
+#[cfg(unix)]
+pub use agent::{AgentCommand, agent};
 mod audit;
 mod auth;
 mod backup;
