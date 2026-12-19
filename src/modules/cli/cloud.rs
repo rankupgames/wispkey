@@ -8,8 +8,19 @@ use std::time::Duration;
 const RELAY_CLI_LIFETIME: Duration = Duration::from_secs(270);
 const RELAY_CLI_POLL: Duration = Duration::from_secs(2);
 
+async fn sync_config() -> Result<cloud::CloudConfig, CloudError> {
+    if cloud::renew_sync_if_due().await.is_err() {
+        tracing::warn!("could not renew Cloud sync sign-in");
+    }
+    cloud::load_config()
+}
+
 pub async fn handle_cloud_status(remote: bool) {
-    let config = match cloud::load_config() {
+    let config = match if remote {
+        sync_config().await
+    } else {
+        cloud::load_config()
+    } {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Error: {}", e);
@@ -413,7 +424,7 @@ pub async fn handle_cloud_transfer(
         eprintln!("Error: {error}");
         crate::cli::exit(1)
     });
-    let config = cloud::load_config().unwrap_or_else(|error| {
+    let config = sync_config().await.unwrap_or_else(|error| {
         print_cloud_error(&error);
         crate::cli::exit(1)
     });
@@ -470,7 +481,7 @@ pub async fn handle_cloud_download(
     expected_revision: Option<&str>,
     destination: &str,
 ) {
-    let config = cloud::load_config().unwrap_or_else(|error| {
+    let config = sync_config().await.unwrap_or_else(|error| {
         print_cloud_error(&error);
         crate::cli::exit(1)
     });
