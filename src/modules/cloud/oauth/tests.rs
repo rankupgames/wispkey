@@ -552,7 +552,8 @@ impl Fixture {
             // Refresh-mode provider state: only the latest refresh token is accepted.
             let mut current_refresh = String::new();
             let mut rotation = 0;
-            let refresh_mode = mode.starts_with("relay_refresh");
+            let refresh_mode =
+                mode.starts_with("relay_refresh") || mode.starts_with("sync_refresh");
             while !done.load(Ordering::Relaxed) {
                 let (stream, _) = match listener.accept() {
                     Ok(s) => s,
@@ -619,6 +620,9 @@ impl Fixture {
                 let mut location = String::new();
                 let body = match path {
                     "/api/v1/auth/cli-config" => {
+                        if mode == "sync_refresh_lock" && !current_refresh.is_empty() {
+                            Vault::lock_session().unwrap();
+                        }
                         json!({"success":true,"data":{"issuer":d.issuer,"clientId":d.client_id,"resource":d.resource,"scopes":[SYNC.scope],"tokenFormat":"opaque"}})
                     }
                     "/api/v1/auth/cli-config?scope=wispkey%3Arelay" => {
@@ -661,13 +665,15 @@ impl Fixture {
                         assert!(!form.contains_key("client_secret"));
                         if form["grant_type"] == "refresh_token" {
                             assert!(refresh_mode);
-                            if form["refresh_token"] != current_refresh {
+                            if mode == "sync_refresh_revoked"
+                                || form["refresh_token"] != current_refresh
+                            {
                                 status = "400 Bad Request";
                                 json!({"error":"invalid_grant"})
                             } else {
                                 rotation += 1;
                                 current_refresh = format!("{ROTATED_REFRESH}{rotation}");
-                                json!({"access_token":format!("{ROTATED_ACCESS}{rotation}"),"token_type":"Bearer","expires_in":3600,"scope":RELAY.scope,"refresh_token":current_refresh,"id_token":ID_TOKEN_CANARY})
+                                json!({"access_token":format!("{ROTATED_ACCESS}{rotation}"),"token_type":"Bearer","expires_in":3600,"scope":if mode.starts_with("sync_refresh"){SYNC.scope}else{RELAY.scope},"refresh_token":current_refresh,"id_token":ID_TOKEN_CANARY})
                             }
                         } else {
                             assert_eq!(form["grant_type"], "authorization_code");
@@ -717,9 +723,15 @@ impl Fixture {
                             .lines()
                             .find_map(|l| l.strip_prefix("authorization: Bearer "))
                             .unwrap();
-                        assert_eq!(bearer, OPAQUE);
+                        assert!(
+                            bearer == OPAQUE
+                                || (mode.starts_with("sync_refresh")
+                                    && bearer.starts_with(ROTATED_ACCESS))
+                        );
                         let mut data = data;
-                        if mode == "wrong_account" {
+                        if mode == "wrong_account"
+                            || (mode == "sync_refresh_changed" && bearer != OPAQUE)
+                        {
                             data["clerkUserId"] = json!("user_other");
                         }
                         if mode == "wrong_client" {
@@ -787,7 +799,10 @@ impl Fixture {
         }
     }
     async fn login(&self) -> CloudResult<CloudConfig> {
-        self.client().login_inner(self.browser(SYNC.scope)).await
+        self.client()
+            .login_inner(self.browser(SYNC.scope))
+            .await
+            .map(|v| v.config)
     }
     async fn relay_login(&self, previous: &relay::RelayAuth) -> CloudResult<relay::RelayAuth> {
         self.client()
@@ -954,7 +969,12 @@ async fn persistence_logout_and_concurrent_changes_use_isolated_storage() {
             config: load_config().unwrap(),
             http_client: fixture.client.clone(),
         };
-        client.persist_login(candidate.clone()).unwrap();
+        client
+            .persist_login(StoredSync {
+                config: candidate.clone(),
+                refresh_sealed: None,
+            })
+            .unwrap();
         let loaded = load_config().unwrap();
         assert_eq!(loaded, candidate);
         let stored_json = fs::read_to_string(config_path()).unwrap();
@@ -1013,7 +1033,10 @@ async fn persistence_logout_and_concurrent_changes_use_isolated_storage() {
         assert_eq!(stored.api_url, fixture.api);
         assert!(
             stale
-                .persist_login(candidate)
+                .persist_login(StoredSync {
+                    config: candidate,
+                    refresh_sealed: None
+                })
                 .unwrap_err()
                 .to_string()
                 .contains("config_changed")
@@ -1229,17 +1252,12 @@ async fn relay_grant_persists_separately_from_sync_and_logout_clears_it() {
     );
 }
 
-#[tokio::test]
-async fn relay_refresh_rotates_sealed_token_and_fails_closed() {
-    const CHILD: &str = "WISPKEY_RELAY_REFRESH_TEST_CHILD";
+fn run_refresh_fixture(test: &str) -> bool {
+    const CHILD: &str = "WISPKEY_REFRESH_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let directory = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "modules::cloud::oauth::tests::relay_refresh_rotates_sealed_token_and_fails_closed",
-                "--nocapture",
-            ])
+            .args(["--exact", test, "--nocapture"])
             .env(CHILD, "1")
             .env("WISPKEY_VAULT_PATH", directory.path())
             .env("WISPKEY_PROTECTOR", "file")
@@ -1257,6 +1275,92 @@ async fn relay_refresh_rotates_sealed_token_and_fails_closed() {
                 assert!(!text.contains(canary));
             }
         }
+        return true;
+    }
+    false
+}
+
+#[tokio::test]
+async fn sync_renewal_is_sealed_and_bound() {
+    if run_refresh_fixture("modules::cloud::oauth::tests::sync_renewal_is_sealed_and_bound") {
+        return;
+    }
+    const MASTER: &str = "synthetic-owner-password";
+    Vault::init(MASTER).unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    let key = vault.cloud_relay_seal_key().unwrap();
+
+    for mode in [
+        "sync_refresh",
+        "sync_refresh_changed",
+        "sync_refresh_revoked",
+        "sync_refresh_lock",
+    ] {
+        let fixture = Fixture::new(mode);
+        let mut client = fixture.client();
+        save_config(&client.config).unwrap();
+        let candidate = client
+            .login_inner(fixture.browser(SYNC.scope))
+            .await
+            .unwrap();
+        let sealed = candidate.refresh_sealed.clone().unwrap();
+        let generation = candidate.config.auth_generation.clone().unwrap();
+        let session = candidate.config.oauth_session.as_ref().unwrap();
+        assert!(relay::open_refresh(&RELAY, &key, session, &generation, &sealed).is_err());
+        assert!(relay::open_refresh(&SYNC, &key, session, "other", &sealed).is_err());
+        client.persist_login(candidate).unwrap();
+        refresh::renew_sync_if_due().await.unwrap();
+        let stored = || read_private_json::<StoredSync>(&config_path(), "cloud_config").unwrap();
+        let mut expired = stored();
+        let session = expired.config.oauth_session.as_mut().unwrap();
+        session.expires_at = chrono::Utc::now().timestamp() - 1;
+        session.issued_at = session.expires_at - 60;
+        session.binding_sha256 = binding_digest(session, OPAQUE);
+        write_private_json(&config_path(), &expired).unwrap();
+        client.config = load_config().unwrap();
+        assert!(!client.config.has_active_session());
+        Vault::lock_session().unwrap();
+        client.refresh_sync().await.unwrap();
+        assert_eq!(fixture.refresh_grants(), 0);
+        assert_eq!(stored().refresh_sealed.as_ref(), Some(&sealed));
+        vault.unlock(MASTER).unwrap();
+        let result = client.refresh_sync().await;
+        if mode == "sync_refresh_lock" {
+            result.unwrap();
+            assert_eq!(fixture.refresh_grants(), 0);
+            assert_eq!(stored().refresh_sealed.as_ref(), Some(&sealed));
+            vault.unlock(MASTER).unwrap();
+        } else if mode != "sync_refresh" {
+            assert!(result.is_err());
+            assert!(stored().refresh_sealed.is_none());
+            client.refresh_sync().await.unwrap();
+            assert_eq!(fixture.refresh_grants(), 1);
+        } else {
+            result.unwrap();
+            assert!(stored().config.has_active_session());
+            assert_ne!(stored().refresh_sealed.as_ref(), Some(&sealed));
+            assert!(client.refresh_sync().await.is_err());
+            client.config = load_config().unwrap();
+            client.refresh_sync().await.unwrap();
+            assert_eq!(fixture.refresh_grants(), 2);
+            assert_eq!(
+                stored().config.auth_generation.as_deref(),
+                Some(generation.as_str())
+            );
+        }
+        let raw = fs::read_to_string(config_path()).unwrap();
+        assert!(!raw.contains(REFRESH_SEED) && !raw.contains(ROTATED_REFRESH));
+        client.logout().await.unwrap();
+        assert!(stored().refresh_sealed.is_none());
+    }
+}
+
+#[tokio::test]
+async fn relay_refresh_rotates_sealed_token_and_fails_closed() {
+    if run_refresh_fixture(
+        "modules::cloud::oauth::tests::relay_refresh_rotates_sealed_token_and_fails_closed",
+    ) {
         return;
     }
     const MASTER: &str = "synthetic-owner-password";

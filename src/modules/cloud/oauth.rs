@@ -24,15 +24,12 @@ pub(super) struct Grant {
     accepted_scopes: &'static [&'static str],
     binding_context: &'static [u8],
     config_query: &'static str,
-    /// Relay keeps a sealed refresh token so the owner host stays signed in.
-    keeps_refresh_token: bool,
 }
 pub(super) const SYNC: Grant = Grant {
     scope: "openid",
     accepted_scopes: &["openid", "openid offline_access", "offline_access openid"],
     binding_context: b"wispkey-cloud-oauth-v1",
     config_query: "",
-    keeps_refresh_token: false,
 };
 pub(super) const RELAY: Grant = Grant {
     scope: "wispkey:relay",
@@ -44,7 +41,6 @@ pub(super) const RELAY: Grant = Grant {
     ],
     binding_context: b"wispkey-cloud-relay-oauth-v1",
     config_query: "?scope=wispkey%3Arelay",
-    keeps_refresh_token: true,
 };
 
 fn invalid(message: &str) -> CloudError {
@@ -294,6 +290,16 @@ impl Metadata {
 }
 
 pub(super) fn ensure_session(config: &CloudConfig) -> CloudResult<()> {
+    let session = pinned_sync_session(config)?;
+    if session.expires_at <= chrono::Utc::now().timestamp() {
+        return Err(invalid(
+            "cloud_session_expired; run `wispkey cloud login` again",
+        ));
+    }
+    Ok(())
+}
+
+fn pinned_sync_session(config: &CloudConfig) -> CloudResult<&OAuthSession> {
     let token = config
         .clerk_session_token
         .as_deref()
@@ -303,11 +309,6 @@ pub(super) fn ensure_session(config: &CloudConfig) -> CloudResult<()> {
         .oauth_session
         .as_ref()
         .ok_or_else(|| invalid("legacy_cloud_session; run `wispkey cloud login` again"))?;
-    if session.expires_at <= chrono::Utc::now().timestamp() {
-        return Err(invalid(
-            "cloud_session_expired; run `wispkey cloud login` again",
-        ));
-    }
     if session.api_origin != config.api_url.trim_end_matches('/')
         || session.resource != format!("{}/api/v1", session.api_origin)
         || config.user_id.as_deref() != Some(&session.account_id)
@@ -325,7 +326,7 @@ pub(super) fn ensure_session(config: &CloudConfig) -> CloudResult<()> {
             "cloud_session_binding_changed; run `wispkey cloud login` again",
         ));
     }
-    Ok(())
+    Ok(session)
 }
 
 fn authorize_url(
@@ -608,6 +609,13 @@ async fn cancellable<T>(
     tokio::select! { result = work => result, _ = cancel => Err(invalid("cloud_login_cancelled")) }
 }
 
+#[derive(Default, Serialize, Deserialize, PartialEq)]
+struct StoredSync {
+    #[serde(flatten)]
+    config: CloudConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_sealed: Option<String>,
+}
 struct Exchange {
     api_origin: String,
     deployment: Deployment,
@@ -693,13 +701,7 @@ impl CloudClient {
                 ("resource", deployment.resource.as_str()),
             ]))
             .await?;
-        // OIDC may return an ID token, and Clerk may include a refresh token.
-        // Only the relay grant keeps the refresh token, and only sealed.
-        if grant.keeps_refresh_token {
-            response.discard_id_token();
-        } else {
-            response.discard_unused_tokens();
-        }
+        response.discard_id_token();
         validate_token_response(grant, &response)?;
         Ok(Exchange {
             api_origin,
@@ -712,15 +714,26 @@ impl CloudClient {
     async fn login_inner(
         &self,
         open_browser: impl FnOnce(&reqwest::Url) -> CloudResult<()>,
-    ) -> CloudResult<CloudConfig> {
+    ) -> CloudResult<StoredSync> {
+        let exchange = self
+            .exchange_code(&SYNC, self.config.oauth_session.as_ref(), open_browser)
+            .await?;
+        self.verified_sync(exchange, uuid::Uuid::new_v4().to_string(), None)
+            .await
+    }
+
+    async fn verified_sync(
+        &self,
+        exchange: Exchange,
+        generation: String,
+        prior: Option<Zeroizing<String>>,
+    ) -> CloudResult<StoredSync> {
         let Exchange {
             api_origin,
             deployment,
             mut response,
             exchanged_at,
-        } = self
-            .exchange_code(&SYNC, self.config.oauth_session.as_ref(), open_browser)
-            .await?;
+        } = exchange;
         let verified: Envelope<serde_json::Value> = self
             .oauth_json(
                 self.http_client
@@ -757,10 +770,26 @@ impl CloudClient {
         candidate.config.clerk_session_token = Some(std::mem::take(&mut response.access_token));
         candidate.config.user_id = Some(session.account_id.clone());
         candidate.config.org_id = None;
+        let refresh_sealed = match (
+            response.refresh_token.take().map(Zeroizing::new).or(prior),
+            relay::owner_seal_key(),
+        ) {
+            (Some(token), Some(key)) => Some(relay::seal_refresh(
+                &SYNC,
+                &key,
+                &session,
+                &generation,
+                &token,
+            )?),
+            _ => None,
+        };
         candidate.config.oauth_session = Some(session);
-        candidate.config.auth_generation = Some(uuid::Uuid::new_v4().to_string());
+        candidate.config.auth_generation = Some(generation);
         candidate.apply_verified_account(&verified.data)?;
-        Ok(candidate.config)
+        Ok(StoredSync {
+            config: candidate.config,
+            refresh_sealed,
+        })
     }
 
     /// Browser public OAuth code+S256 login. No credentials are saved until the API verifies identity.
@@ -794,13 +823,13 @@ impl CloudClient {
         self.persist_login(candidate).map(|_| ())
     }
 
-    fn persist_login(&mut self, candidate: CloudConfig) -> CloudResult<CloudConfig> {
+    fn persist_login(&mut self, candidate: StoredSync) -> CloudResult<CloudConfig> {
         let _lock = ConfigLock::acquire()?;
         if load_config()? != self.config {
             return Err(invalid("cloud_config_changed_during_login; retry login"));
         }
-        save_config_unlocked(&candidate)?;
-        self.config = candidate;
+        write_private_json(&config_path(), &candidate)?;
+        self.config = candidate.config;
         Ok(self.config.clone())
     }
 
