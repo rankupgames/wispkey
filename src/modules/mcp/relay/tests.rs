@@ -71,6 +71,44 @@ fn outcome_result_exposes_only_terminal_metadata() {
 }
 
 #[test]
+fn invalid_enrollment_explains_renewal_without_naming_a_cause() {
+    let rejected = RequesterError::from(RelayError::Rejected {
+        status: 401,
+        code: "invalid_enrollment".into(),
+    });
+    assert_eq!(rejected, RequesterError::EnrollmentRejected);
+    assert_eq!(rejected.public_code(), "relay_rejected");
+    let reply = body(&requester_error(&rejected, None));
+    assert_eq!(
+        reply,
+        json!({"error": "relay_rejected", "hint": crate::cloud::ENROLLMENT_REJECTED_HINT})
+    );
+    let message = rejected.to_string();
+    assert!(message.contains("--renew") && !message.contains("invalid_enrollment"));
+    assert!(
+        !message.contains("expired"),
+        "Cloud does not report the cause"
+    );
+
+    // Other rejections keep the generic code and no hint.
+    for (status, code) in [
+        (403, "invalid_enrollment"),
+        (401, "unauthorized"),
+        (429, "relay_queue_full"),
+    ] {
+        let other = RequesterError::from(RelayError::Rejected {
+            status,
+            code: code.into(),
+        });
+        assert!(other.hint().is_none(), "{status} {code}");
+        assert_eq!(
+            body(&requester_error(&other, None)),
+            json!({"error": "relay_rejected"})
+        );
+    }
+}
+
+#[test]
 fn requester_errors_map_to_fixed_codes() {
     let unavailable = RequesterError::from(RelayError::Rejected {
         status: 503,

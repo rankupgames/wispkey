@@ -183,6 +183,11 @@ fn operation_response(
     if let Some(id) = request_id {
         result["request_id"] = json!(id.to_string());
     }
+    // Pass through only the fixed guidance this proxy writes, never other text.
+    let hint = crate::cloud::ENROLLMENT_REJECTED_HINT;
+    if error == "relay_rejected" && body["hint"] == hint {
+        result["hint"] = json!(hint);
+    }
     Ok(result)
 }
 
@@ -432,7 +437,11 @@ fn requester_failure(
         RequesterError::OwnerSessionExpired => StatusCode::CONFLICT,
         _ => StatusCode::BAD_GATEWAY,
     };
-    relay_error(status, error.public_code(), request_id)
+    let mut body = relay_error_body(error.public_code(), request_id);
+    if let Some(hint) = error.hint() {
+        body["hint"] = json!(hint);
+    }
+    json_response(status, &body)
 }
 
 fn relay_error(
@@ -440,6 +449,10 @@ fn relay_error(
     code: &str,
     request_id: Option<uuid::Uuid>,
 ) -> Response<Full<Bytes>> {
+    json_response(status, &relay_error_body(code, request_id))
+}
+
+fn relay_error_body(code: &str, request_id: Option<uuid::Uuid>) -> Value {
     let mut body = json!({ "error": code });
     if let Some(id) = request_id {
         body["request_id"] = json!(id.to_string());
@@ -461,7 +474,7 @@ fn relay_error(
         }
         _ => {}
     }
-    json_response(status, &body)
+    body
 }
 
 #[cfg(test)]
@@ -512,5 +525,33 @@ mod tests {
             .unwrap(),
             json!({"request_id":id, "error":"relay_proxy_operation_unavailable"})
         );
+    }
+
+    #[test]
+    fn enrollment_rejection_keeps_its_code_and_passes_only_the_fixed_hint() {
+        use crate::cloud::relay::RelayError;
+        let rejected = RequesterError::from(RelayError::Rejected {
+            status: 401,
+            code: "invalid_enrollment".into(),
+        });
+        let response = requester_failure(&rejected, None);
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let reply =
+            json!({"error": "relay_rejected", "hint": crate::cloud::ENROLLMENT_REJECTED_HINT});
+        let parsed = |reply: Value| {
+            operation_response(
+                StatusCode::BAD_GATEWAY,
+                reply.to_string().as_bytes(),
+                |_| panic!("rejection recorded as remote result"),
+            )
+            .unwrap()
+        };
+        assert_eq!(parsed(reply.clone()), reply);
+        for other in [
+            json!({"error": "relay_rejected", "hint": "private canary"}),
+            json!({"error": "relay_owner_locked", "hint": crate::cloud::ENROLLMENT_REJECTED_HINT}),
+        ] {
+            assert!(parsed(other).get("hint").is_none());
+        }
     }
 }
