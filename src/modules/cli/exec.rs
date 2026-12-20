@@ -1,7 +1,11 @@
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ExitStatus, Stdio};
+#[cfg(unix)]
+use std::time::Duration;
+
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, ChildStdin, Command};
 
 use crate::audit;
 use crate::core::{self, Vault};
@@ -12,6 +16,12 @@ use zeroize::Zeroizing;
 
 const ASKPASS_HANDOFF_ENV: &str = "WISPKEY_ASKPASS_HANDOFF";
 const ASKPASS_HANDOFF_MAX_BYTES: u64 = 4096;
+/// How long a child may run after a forwarded terminate or hangup.
+#[cfg(unix)]
+const CHILD_STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long a child has to act on an interrupt before the wrapper forwards it.
+#[cfg(unix)]
+const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize, Serialize)]
 struct AskpassHandoff {
@@ -66,6 +76,16 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
         command.env(env_name, secret.as_str());
     }
 
+    // Register before release so a stopping session cannot end the wrapper
+    // while the child runs and leave the attempt without an outcome.
+    let mut session_signals = match SessionSignals::register() {
+        Ok(signals) => signals,
+        Err(_) => {
+            eprintln!("Error: cannot handle session signals; no secret released");
+            crate::cli::exit(1);
+        }
+    };
+
     super::egress::require_attempt(
         &vault,
         "CredentialExecAttempted",
@@ -99,48 +119,58 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
         }
     };
 
-    if args.stdin {
-        match child.stdin.take() {
-            Some(mut stdin) => {
-                if let Err(e) = writeln!(stdin, "{}", secret.as_str()) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    cleanup_askpass_handoff(askpass_handoff.as_deref());
-                    eprintln!("Error: failed to write secret to child stdin: {}", e);
-                    audit_credential_exec(
-                        &vault,
-                        args.credential,
-                        &args.command[0],
-                        &channel_summary(&args),
-                        Some(1),
-                        &project,
-                    );
-                    crate::cli::exit(1);
-                }
-            }
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                cleanup_askpass_handoff(askpass_handoff.as_deref());
-                eprintln!("Error: child stdin was unavailable");
-                audit_credential_exec(
-                    &vault,
-                    args.credential,
-                    &args.command[0],
-                    &channel_summary(&args),
-                    Some(1),
-                    &project,
-                );
-                crate::cli::exit(1);
-            }
+    let stdin = if args.stdin {
+        let stdin = child.stdin.take();
+        if stdin.is_none() {
+            let _ = child.kill().await;
+            cleanup_askpass_handoff(askpass_handoff.as_deref());
+            eprintln!("Error: child stdin was unavailable");
+            audit_credential_exec(
+                &vault,
+                args.credential,
+                &args.command[0],
+                &channel_summary(&args),
+                Some(1),
+                &project,
+            );
+            crate::cli::exit(1);
         }
-    }
+        stdin
+    } else {
+        None
+    };
 
-    let status = match child.wait() {
-        Ok(status) => status,
+    let supervise = session_signals.supervise(child.id());
+    let status = match wait_for_child(&mut child, stdin, &secret, supervise).await {
+        Ok(ChildEnd::Exited(status)) => status,
+        Ok(ChildEnd::DeliveryFailed(e)) => {
+            // Never report the child status when the secret was not fully written.
+            let _ = child.kill().await;
+            cleanup_askpass_handoff(askpass_handoff.as_deref());
+            eprintln!("Error: failed to write secret to child stdin: {}", e);
+            audit_credential_exec(
+                &vault,
+                args.credential,
+                &args.command[0],
+                &channel_summary(&args),
+                Some(1),
+                &project,
+            );
+            crate::cli::exit(1);
+        }
         Err(e) => {
+            let _ = child.kill().await;
             cleanup_askpass_handoff(askpass_handoff.as_deref());
             eprintln!("Error: failed to wait for child command: {}", e);
+            // The child result is unknown: record the outcome without a status.
+            audit_credential_exec(
+                &vault,
+                args.credential,
+                &args.command[0],
+                &channel_summary(&args),
+                None,
+                &project,
+            );
             crate::cli::exit(1);
         }
     };
@@ -318,7 +348,144 @@ fn audit_credential_exec(
     );
 }
 
-pub(super) fn exit_code(status: std::process::ExitStatus) -> i32 {
+enum ChildEnd {
+    Exited(ExitStatus),
+    DeliveryFailed(std::io::Error),
+}
+
+/// Writes the stdin secret, handles session signals and waits for the child
+/// together, so a stopping session is handled while a write is blocked.
+async fn wait_for_child(
+    child: &mut Child,
+    stdin: Option<ChildStdin>,
+    secret: &str,
+    supervise: impl std::future::Future<Output = ()>,
+) -> std::io::Result<ChildEnd> {
+    // Without a stdin channel there is nothing to deliver.
+    let mut delivered = stdin.is_none();
+    let delivery = async move {
+        if let Some(mut stdin) = stdin {
+            stdin.write_all(secret.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    tokio::pin!(delivery);
+    tokio::pin!(supervise);
+    loop {
+        tokio::select! {
+            status = child.wait() => {
+                let status = status?;
+                return Ok(if delivered {
+                    ChildEnd::Exited(status)
+                } else {
+                    ChildEnd::DeliveryFailed(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "child ended before the secret was written",
+                    ))
+                });
+            }
+            result = &mut delivery, if !delivered => match result {
+                Ok(()) => delivered = true,
+                Err(e) => return Ok(ChildEnd::DeliveryFailed(e)),
+            },
+            () = &mut supervise => {}
+        }
+    }
+}
+
+/// Keeps the wrapper alive until the child ends. Handlers reset to the default
+/// in the child at exec, so the child keeps its normal signal behavior.
+#[cfg(unix)]
+struct SessionSignals {
+    interrupt: tokio::signal::unix::Signal,
+    quit: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl SessionSignals {
+    fn register() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            quit: signal(SignalKind::quit())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    /// Acts on the child until the caller stops polling. `pid` stays valid
+    /// because the caller polls `Child::wait`, which reaps it, in the same loop.
+    ///
+    /// A terminate or hangup is forwarded, and a child still running after the
+    /// grace period is killed. A terminal interrupt or quit already reached the
+    /// child, so it is forwarded only when this process group is not in the
+    /// terminal foreground and the child is still running after a short grace.
+    async fn supervise(&mut self, pid: Option<u32>) {
+        use tokio::time::{Instant, sleep_until};
+        let send = |signal: libc::c_int| {
+            if let Some(pid) = pid {
+                unsafe { libc::kill(pid as libc::pid_t, signal) };
+            }
+        };
+        let mut interrupt: Option<(Instant, libc::c_int)> = None;
+        let mut stop_deadline: Option<Instant> = None;
+        loop {
+            let interrupted = |signal| {
+                (!terminal_foreground()).then(|| (Instant::now() + INTERRUPT_GRACE, signal))
+            };
+            tokio::select! {
+                _ = self.interrupt.recv() => {
+                    interrupt = interrupt.or_else(|| interrupted(libc::SIGINT));
+                }
+                _ = self.quit.recv() => {
+                    interrupt = interrupt.or_else(|| interrupted(libc::SIGQUIT));
+                }
+                _ = self.terminate.recv() => {
+                    send(libc::SIGTERM);
+                    stop_deadline.get_or_insert_with(|| Instant::now() + CHILD_STOP_GRACE);
+                }
+                _ = self.hangup.recv() => {
+                    send(libc::SIGHUP);
+                    stop_deadline.get_or_insert_with(|| Instant::now() + CHILD_STOP_GRACE);
+                }
+                _ = async move { sleep_until(interrupt.unwrap().0).await }, if interrupt.is_some() => {
+                    send(interrupt.take().unwrap().1);
+                }
+                _ = async move { sleep_until(stop_deadline.unwrap()).await }, if stop_deadline.is_some() => {
+                    send(libc::SIGKILL);
+                    stop_deadline = None;
+                }
+            }
+        }
+    }
+}
+
+/// True when this process group receives the controlling terminal's interrupts.
+#[cfg(unix)]
+fn terminal_foreground() -> bool {
+    use std::os::fd::AsRawFd;
+    std::fs::File::open("/dev/tty")
+        .is_ok_and(|tty| unsafe { libc::tcgetpgrp(tty.as_raw_fd()) == libc::getpgrp() })
+}
+
+#[cfg(not(unix))]
+struct SessionSignals;
+
+#[cfg(not(unix))]
+impl SessionSignals {
+    fn register() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
+    async fn supervise(&mut self, _pid: Option<u32>) {
+        std::future::pending::<()>().await
+    }
+}
+
+pub(super) fn exit_code(status: ExitStatus) -> i32 {
     if let Some(code) = status.code() {
         return code;
     }
@@ -332,5 +499,29 @@ pub(super) fn exit_code(status: std::process::ExitStatus) -> i32 {
     #[cfg(not(unix))]
     {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_exited_child_without_stdin_reports_its_status() {
+        // A cached exit status makes `child.wait()` ready on the first poll,
+        // racing the delivery branch in the randomized select.
+        // The test binary lists its tests and exits 0 on every platform.
+        let mut child = Command::new(std::env::current_exe().expect("test binary"))
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start child");
+        child.wait().await.expect("reap child");
+        for _ in 0..64 {
+            let end = wait_for_child(&mut child, None, "", std::future::pending())
+                .await
+                .expect("cached status");
+            assert!(matches!(end, ChildEnd::Exited(status) if status.success()));
+        }
     }
 }

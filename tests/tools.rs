@@ -282,6 +282,140 @@ fn cli_scopes_credentials_and_injects_the_current_value() {
     assert_eq!(failures.last().unwrap()["response_status"], 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn exec_records_one_outcome_when_the_session_stops() {
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    vault.cli(
+        &[
+            "add",
+            "fixture-api",
+            "--type",
+            "api_key",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    // Larger than a pipe buffer, so a child that never reads blocks the write.
+    let large_secret = "x".repeat(512 * 1024);
+    vault.cli(
+        &[
+            "add",
+            "fixture-large",
+            "--type",
+            "api_key",
+            "--value-file",
+            "-",
+        ],
+        large_secret.as_bytes(),
+    );
+    let env = ["--credential", "fixture-api", "--env", "FIXTURE_API"];
+    let stdin = ["--credential", "fixture-large", "--stdin"];
+    let exec = |channel: &[&str], child: &str| -> Command {
+        let mut command = vault.process();
+        command
+            .arg("exec")
+            .args(channel)
+            .args(["--", "sh", "-c", child])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        command
+    };
+    let child_pid = vault.directory.path().join("child.pid");
+    let running = "echo $$ > child.pid; exec sleep 30";
+    let ignores_terminate = "trap '' TERM; echo $$ > child.pid; exec sleep 30";
+
+    // A client stopping the session signals the wrapper only; a terminal
+    // interrupt signals the whole foreground group. A child that ignores the
+    // forwarded signal is killed after the grace period. A stop during a
+    // blocked stdin write never reports the child status as delivery success.
+    for (channel, child, signal, group, code) in [
+        (&env[..], running, libc::SIGTERM, false, 143),
+        (&env[..], running, libc::SIGINT, true, 130),
+        (&env[..], running, libc::SIGINT, false, 130),
+        (&env[..], ignores_terminate, libc::SIGTERM, false, 137),
+        (&stdin[..], running, libc::SIGTERM, false, 1),
+    ] {
+        let _ = std::fs::remove_file(&child_pid);
+        let mut wrapper = exec(channel, child)
+            .process_group(0)
+            .spawn()
+            .expect("start exec");
+        let started = Instant::now();
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&child_pid)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "child start");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let target = wrapper.id() as i32;
+        assert_eq!(
+            unsafe { libc::kill(if group { -target } else { target }, signal) },
+            0
+        );
+        let stopped = Instant::now();
+        let status = loop {
+            if let Some(status) = wrapper.try_wait().expect("exec state") {
+                break status;
+            }
+            if stopped.elapsed() > Duration::from_secs(20) {
+                let _ = wrapper.kill();
+                let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+                panic!("exec did not stop: {channel:?} {signal}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(code), "{channel:?} {child} {signal}");
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "child cleaned up");
+    }
+    assert_eq!(exec(&env, "exit 7").status().unwrap().code(), Some(7));
+    assert_eq!(exec(&env, "exit 0").status().unwrap().code(), Some(0));
+
+    let events = vault.cli(&["audit", "export", "--encoding", "json"], b"");
+    let rows: Vec<Value> = serde_json::from_slice(&events.stdout).unwrap();
+    let outcomes = |event: &str| -> Vec<Value> {
+        rows.iter()
+            .filter(|row| row["event_type"] == event)
+            .map(|row| row["response_status"].clone())
+            .collect()
+    };
+    let expected = [143, 130, 130, 137, 1, 7, 0].map(|code| json!(code));
+    assert_eq!(outcomes("CredentialExecAttempted").len(), expected.len());
+    assert_eq!(outcomes("CredentialExec"), expected);
+    let calls = vault.tool_events("cli/exec");
+    let finished: Vec<_> = calls
+        .iter()
+        .filter(|row| {
+            matches!(
+                row["event_type"].as_str(),
+                Some("ToolFailed" | "ToolSucceeded")
+            )
+        })
+        .map(|row| row["response_status"].clone())
+        .collect();
+    assert_eq!(finished, expected);
+    let audit = String::from_utf8(events.stdout).unwrap();
+    for private in [
+        SECRET,
+        &large_secret[..64],
+        "sleep",
+        "FIXTURE_API",
+        "child.pid",
+    ] {
+        assert!(!audit.contains(private), "audit metadata exposed {private}");
+    }
+}
+
 #[test]
 fn owner_tools_use_the_same_vault_as_the_cli() {
     let vault = VaultFixture::new();

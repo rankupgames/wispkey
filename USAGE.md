@@ -110,6 +110,8 @@ Bind a Git repository with `wispkey env bind --project P --environment developme
 
 `wispkey run --credential NAME=CREDENTIAL -- <command>` injects one or more credentials without a manifest file or repository binding. Repeat `--credential` for each variable. It cannot be combined with `--manifest` or `--env`.
 
+On Unix, `wispkey exec` stays running until its child ends and records the child exit status. A terminal interrupt or quit reaches the child directly. An interrupt or quit sent only to `exec`, outside the terminal foreground, goes to the child if it is still running after 1 second. A terminate or hangup signal sent to `exec` goes to the child, which is killed if it is still running after 5 seconds. This includes a child that is not reading a `--stdin` secret. A forced kill of `exec` cannot record an outcome and leaves the child running. Windows does not have this signal handling.
+
 ### GitHub HTTPS on the owner
 
 For a trusted checkout, verify the HTTPS destination and use a routine or restricted GitHub token. This example limits injection to the GitHub CLI credential helper. Git and its hooks do not inherit the injected environment variable. Replace the project, credential and repository names. Keep tracing off.
