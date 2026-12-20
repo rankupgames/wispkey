@@ -85,11 +85,7 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
         command.env(env_name, secret.as_str());
     }
 
-    // A session that stopped before release ends the command without a child.
-    if session_signals.take_reports() {
-        eprintln!("Error: stopped by a signal; no secret released");
-        session_signals.exit(1, None);
-    }
+    stop_before_release(&mut session_signals, None);
 
     super::egress::require_attempt(
         &vault,
@@ -112,6 +108,7 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
     };
 
     super::command_step("ToolChildStarting");
+    stop_before_release(&mut session_signals, askpass_handoff.as_deref());
     let mut child = match command.spawn() {
         Ok(child) => {
             super::command_step("ToolChildStarted");
@@ -171,6 +168,19 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
         &project,
     );
     session_signals.exit(audited.unwrap_or(1), status)
+}
+
+/// Ends the command without a child when the session stopped before release,
+/// or when its signal reports cannot be read. This covers signals up to this
+/// check only: a later one is handled after the child starts.
+fn stop_before_release(session_signals: &mut SessionSignals, askpass_handoff: Option<&Path>) {
+    match session_signals.take_reports() {
+        Ok(false) => return,
+        Ok(true) => eprintln!("Error: stopped by a signal; no secret released"),
+        Err(e) => eprintln!("Error: cannot read session signals: {e}; no secret released"),
+    }
+    cleanup_askpass_handoff(askpass_handoff);
+    session_signals.exit(1, None)
 }
 
 pub async fn handle_askpass() {
@@ -539,14 +549,31 @@ impl SessionSignals {
         }
     }
 
-    /// Records reports that `supervise` has not read. True when the wrapper
-    /// received a session signal.
-    fn take_reports(&mut self) -> bool {
+    /// Records reports that `supervise` has not read, without waiting. True
+    /// when the wrapper received a session signal.
+    fn take_reports(&mut self) -> std::io::Result<bool> {
+        use std::os::fd::AsRawFd;
         let mut report = [0u8];
-        while let Ok(1) = self.reports.try_read(&mut report) {
-            self.received = Some(libc::c_int::from(report[0] & !SENT_BY_PROCESS));
+        loop {
+            // Read the pipe itself: Tokio reports it empty until its driver
+            // has seen the pipe become readable.
+            let read =
+                unsafe { libc::read(self.reports.as_raw_fd(), report.as_mut_ptr().cast(), 1) };
+            if read == 1 {
+                self.received = Some(libc::c_int::from(report[0] & !SENT_BY_PROCESS));
+                continue;
+            }
+            if read == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            match error.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => break,
+                _ => return Err(error),
+            }
         }
-        self.received.is_some()
+        Ok(self.received.is_some())
     }
 
     /// Exits with `code`. When the session stopped the wrapper and the child
@@ -554,9 +581,10 @@ impl SessionSignals {
     /// the signal it received, so a calling shell stops as well. A quit is
     /// not raised again: its default action can dump the wrapper's memory,
     /// which holds the secret.
-    fn exit(mut self, code: i32, status: Option<ExitStatus>) -> ! {
+    fn exit(&mut self, code: i32, status: Option<ExitStatus>) -> ! {
         use std::os::unix::process::ExitStatusExt;
-        self.take_reports();
+        // An unreadable report leaves the received signal as it was.
+        let _ = self.take_reports();
         let child_signaled = status.is_none_or(|status| status.signal().is_some());
         let Some(signal) = self
             .received
@@ -590,11 +618,11 @@ impl SessionSignals {
         std::future::pending::<()>().await
     }
 
-    fn take_reports(&mut self) -> bool {
-        false
+    fn take_reports(&mut self) -> std::io::Result<bool> {
+        Ok(false)
     }
 
-    fn exit(self, code: i32, _status: Option<ExitStatus>) -> ! {
+    fn exit(&mut self, code: i32, _status: Option<ExitStatus>) -> ! {
         crate::cli::exit(code)
     }
 }
@@ -658,6 +686,31 @@ mod tests {
             assert!(sent_by_process(SI_USER, 42));
             assert!(!sent_by_process(SI_USER, 0));
         }
+    }
+
+    /// A report queued before the I/O driver has polled the pipe still counts.
+    #[cfg(unix)]
+    #[test]
+    fn queued_signal_reports_are_read_before_the_driver_runs() {
+        use std::io::Write;
+        // The runtime is never driven, so Tokio never sees the pipe readable.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .expect("runtime");
+        let _context = runtime.enter();
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        let mut signals = SessionSignals {
+            reports: tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())
+                .expect("receiver"),
+            received: None,
+        };
+        assert!(!signals.take_reports().expect("empty pipe"));
+        writer
+            .write_all(&[libc::SIGINT as u8, libc::SIGTERM as u8 | SENT_BY_PROCESS])
+            .expect("queue reports");
+        assert!(signals.take_reports().expect("queued reports"));
+        assert_eq!(signals.received, Some(libc::SIGTERM));
     }
 
     const CONSUME_STDIN: &str = "WISPKEY_TEST_CONSUME_STDIN";
