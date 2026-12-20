@@ -258,6 +258,18 @@ pub(crate) struct RequesterFlow<T> {
 }
 
 impl RequesterFlow<RelayClient> {
+    pub(crate) async fn dot(&self, body: serde_json::Value) -> Result<String, RequesterError> {
+        let id = body["id"].clone();
+        let data = self.transport.dot(&self.signer, body).await?;
+        if data["id"] != id {
+            return Err(RequesterError::ResultMismatch);
+        }
+        data["state"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(RequesterError::ResultMismatch)
+    }
+
     pub(crate) fn load_connector() -> CloudResult<(Self, String)> {
         let (invite, signer) = super::enrollment::load_enrollment()?
             .ok_or_else(|| super::store_error("relay_connector_enrollment_required"))?;

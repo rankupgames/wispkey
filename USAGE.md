@@ -66,6 +66,23 @@ If the tool returns `relay_owner_unavailable`, Cloud reported the owner offline 
 
 For a headless requester, use `wispkey cloud relay invite --project PROJECT --output INVITE` on the signed-in, unlocked owner. Deliver the private invite file through your trusted provisioning channel to the requester. The requester runs `wispkey cloud relay enroll --invite-file INVITE --label DEVICE`. Compare the code printed by the requester with the code in the owner tray, then approve there. The requester keeps its own private key and can start the relay proxy without a browser. An invite lasts ten minutes and admits one pairing. An approved device grant lasts seven days. Use `wispkey cloud relay revoke-enrollment --invite-file INVITE` on the owner to revoke it. The requester can clear its saved enrollment with `wispkey cloud relay logout`.
 
+### Dot requester
+
+Use a separate project invitation and a fresh Dot profile for each machine. Keep the current WispKey CLI on PATH for enrollment, discovery, HTTPS, SSH, SFTP and encrypted imports. This branch predates some of those commands. Until the CLI includes both command sets, point `WISPKEY_DOT_CLI` at the absolute path of this branch's CLI for signed hosted offers only. Both use the same private Dot profile.
+
+Run these commands from `plugins/wispkey/skills/wispkey` with Python 3.10 or later. Transfer the private invite through a trusted provisioning channel. Compare the code on the Mac and approve a regular requester. Never reuse another agent's invitation.
+
+```sh
+python scripts/dot.py enroll INVITE_PATH
+python scripts/dot.py status
+python scripts/dot.py list
+python scripts/dot.py --offer check-build http head CREDENTIAL HTTPS_URL
+```
+
+The last command waits for one hosted request. The operator sets the action and arguments. Only the action name, ticket and state go through the hosted MCP tools. The existing encrypted relay carries the actual request to the owner. If the operator closes the command, check status before offering it again. Revoke the enrollment with the original invite on the Mac.
+
+To submit selected keys, run `python scripts/dot.py import ENV_FILE KEY` or put `--offer save-keys` before `import` for a hosted request. Create the `dots` partition on the owner first if required. Review the project and choose `dots` or `default` in the owner tray. Imported keys do not grant HTTP access. For SSH and SFTP run `python scripts/dot.py serve` in the Dot profile first.
+
 ### Devin Agent Vault pilot
 
 1. Create a fresh headless enrollment for the test project. Select **Approve as connector** after matching the code in the Mac tray.

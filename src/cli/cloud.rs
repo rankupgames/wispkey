@@ -220,6 +220,38 @@ pub async fn handle_cloud_relay_login(requester: bool) {
     print_relay_status(&status, identity.as_ref());
 }
 
+/// One local offer, one claim. Never resubmit an uncertain claim.
+pub async fn handle_dot_offer(action: &str) {
+    let (flow, _) = exit_on_cloud_error(cloud::RequesterFlow::load_connector());
+    let id = uuid::Uuid::new_v4().to_string();
+    let offer = serde_json::json!({"op":"offer","id":id,"action":action});
+    if exit_on_requester_error(flow.dot(offer).await) != "available" {
+        exit_on_requester_error::<()>(Err(cloud::RequesterError::ResultMismatch));
+    }
+    let deadline = tokio::time::Instant::now() + RELAY_CLI_LIFETIME;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(RELAY_CLI_POLL).await;
+        let claim = serde_json::json!({"op":"claim","id":id});
+        match exit_on_requester_error(flow.dot(claim).await).as_str() {
+            "available" => continue,
+            "claimed" => {
+                print_json(serde_json::json!({"id":id}));
+                return;
+            }
+            _ => break,
+        }
+    }
+    exit_on_requester_error::<()>(Err(cloud::RequesterError::Unconfirmed));
+}
+
+pub async fn handle_dot_finish(id: uuid::Uuid, state: &str) {
+    let (flow, _) = exit_on_cloud_error(cloud::RequesterFlow::load_connector());
+    let finish = serde_json::json!({"op":"finish","id":id.to_string(),"state":state});
+    if exit_on_requester_error(flow.dot(finish).await) != state {
+        exit_on_requester_error::<()>(Err(cloud::RequesterError::ResultMismatch));
+    }
+}
+
 /// Shows relay sign-in metadata and public requester keys. Never creates keys.
 pub fn handle_cloud_relay_status() {
     let status = exit_on_cloud_error(cloud::relay_status());

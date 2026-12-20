@@ -839,6 +839,26 @@ impl RelayClient {
         Ok(request)
     }
 
+    pub(crate) async fn dot(
+        &self,
+        signer: &dyn RelaySigner,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, RelayError> {
+        if !matches!(self.auth, RelayAuthSource::Enrollment { .. }) {
+            return Err(RelayError::InvalidInput("enrollment_required"));
+        }
+        let (_, data) = self
+            .send(
+                reqwest::Method::POST,
+                "/api/v1/relay/dot",
+                Some(json_bytes(&body)?),
+                &[requester_proof("dot", signer)],
+                true,
+            )
+            .await?;
+        Ok(data)
+    }
+
     async fn send(
         &self,
         method: reqwest::Method,

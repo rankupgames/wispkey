@@ -11,6 +11,7 @@ mod audit;
 mod auth;
 mod backup;
 mod cloud;
+pub use cloud::{handle_dot_finish, handle_dot_offer};
 mod credential_sharing;
 mod credentials;
 mod existing_login;

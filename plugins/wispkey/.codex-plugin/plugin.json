@@ -1,0 +1,20 @@
+{
+  "name": "wispkey",
+  "author": { "name": "Miguel Lopez" },
+  "version": "0.2.0",
+  "description": "Check WispKey Cloud status and request owner-approved operations from a paired Dot machine.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "WispKey",
+    "developerName": "Miguel Lopez",
+    "shortDescription": "Use WispKey from Dot",
+    "longDescription": "Check the connected Cloud account and sync status. On a paired machine, request HTTPS checks, named operations and encrypted credential imports through the owner tray.",
+    "category": "Developer Tools",
+    "capabilities": ["Read", "Write"],
+    "defaultPrompt": [
+      "Check my WispKey connection.",
+      "Show what this Dot machine can request."
+    ]
+  }
+}

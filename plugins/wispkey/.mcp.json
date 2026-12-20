@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "wispkey-cloud": {
+      "type": "http",
+      "url": "https://api.wispkey.com/mcp",
+      "oauth_resource": "https://api.wispkey.com/mcp"
+    }
+  }
+}
