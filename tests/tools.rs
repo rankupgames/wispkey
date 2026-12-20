@@ -364,6 +364,7 @@ fn exec_records_one_outcome_when_the_session_stops() {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        default_signals(&mut command);
         command
     };
     let child_pid = vault.directory.path().join("child.pid");
@@ -470,6 +471,7 @@ fn exec_keeps_shell_nohup_and_terminal_signal_semantics() {
             .args(["--", "sh", "-c", child])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        default_signals(&mut command);
         command
     };
     let running = "echo $$ > child.pid; exec sleep 30";
@@ -500,6 +502,7 @@ fn exec_keeps_shell_nohup_and_terminal_signal_semantics() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0);
+        default_signals(&mut script);
         let mut script = script.spawn().expect("start script");
         let pid = wait_for_pid(&child_pid);
         assert_eq!(
@@ -622,6 +625,32 @@ fn exec_keeps_shell_nohup_and_terminal_signal_semantics() {
         .map(|row| row["response_status"].clone())
         .collect();
     assert_eq!(outcomes, [130, 0, 0, 143, 129, 131].map(|code| json!(code)));
+}
+
+/// Gives `command` the default action for the signals these tests send, unblocked.
+/// A test runner can start the tests with some ignored or blocked, and the
+/// wrapper rightly keeps that for its child.
+#[cfg(unix)]
+fn default_signals(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    const SENT: [libc::c_int; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP];
+    unsafe {
+        command.pre_exec(|| {
+            let mut sent = std::mem::zeroed();
+            libc::sigemptyset(&mut sent);
+            for signal in SENT {
+                libc::sigaddset(&mut sent, signal);
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            if libc::sigprocmask(libc::SIG_UNBLOCK, &sent, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Starts `command` as the session leader of a new terminal, in its
