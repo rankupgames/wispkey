@@ -458,7 +458,21 @@ fn sent_by_process(info: &libc::siginfo_t) -> bool {
         }
         let foreground = libc::tcgetpgrp(terminal) == libc::getpgrp();
         libc::close(terminal);
-        !foreground || sender > 0 && libc::getsid(sender) == libc::getsid(0)
+        !foreground || sender_is_process(sender)
+    }
+}
+
+/// True unless the sender is the terminal: no PID, or a live process in another
+/// session. A sender that has already been reaped could have been anywhere, so
+/// the signal is forwarded rather than lost. Async-signal-safe.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn sender_is_process(sender: libc::pid_t) -> bool {
+    if sender <= 0 {
+        return false;
+    }
+    match unsafe { libc::getsid(sender) } {
+        -1 => std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+        session => session == unsafe { libc::getsid(0) },
     }
 }
 
@@ -692,6 +706,20 @@ mod tests {
         assert!(report(libc::SI_USER));
         assert!(report(libc::SI_TKILL));
         assert!(!report(libc::SI_KERNEL));
+    }
+
+    /// No PID or a live sender in another session is the terminal; a sender in
+    /// this session, or one already reaped, is a process.
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    #[test]
+    fn signal_sender_session_decides_forwarding() {
+        let mut reaped = std::process::Command::new("true").spawn().unwrap();
+        let reaped_pid = reaped.id() as libc::pid_t;
+        reaped.wait().unwrap();
+        assert!(sender_is_process(reaped_pid));
+        assert!(sender_is_process(std::process::id() as libc::pid_t));
+        assert!(!sender_is_process(0));
+        assert!(!sender_is_process(1));
     }
 
     /// A report queued before the I/O driver has polled the pipe still counts.
