@@ -1,7 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-#[cfg(unix)]
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
@@ -22,6 +21,9 @@ const CHILD_STOP_GRACE: Duration = Duration::from_secs(5);
 /// How long a child has to act on an interrupt before the wrapper forwards it.
 #[cfg(unix)]
 const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
+/// How long a stdin write may finish after the child ends, so its result,
+/// not the order of completion, decides delivery.
+const DELIVERY_DRAIN: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize, Serialize)]
 struct AskpassHandoff {
@@ -367,6 +369,9 @@ async fn wait_for_child(
         if let Some(mut stdin) = stdin {
             stdin.write_all(secret.as_bytes()).await?;
             stdin.write_all(b"\n").await?;
+            // On Windows a write can return while it is still queued; the
+            // flush returns its result.
+            stdin.flush().await?;
         }
         Ok::<(), std::io::Error>(())
     };
@@ -376,13 +381,18 @@ async fn wait_for_child(
         tokio::select! {
             status = child.wait() => {
                 let status = status?;
-                return Ok(if delivered {
-                    ChildEnd::Exited(status)
-                } else {
-                    ChildEnd::DeliveryFailed(std::io::Error::new(
+                if delivered {
+                    return Ok(ChildEnd::Exited(status));
+                }
+                // A child can read the whole secret and exit before the write
+                // completes here. A write that cannot finish fails closed.
+                return Ok(match tokio::time::timeout(DELIVERY_DRAIN, &mut delivery).await {
+                    Ok(Ok(())) => ChildEnd::Exited(status),
+                    Ok(Err(e)) => ChildEnd::DeliveryFailed(e),
+                    Err(_) => ChildEnd::DeliveryFailed(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         "child ended before the secret was written",
-                    ))
+                    )),
                 });
             }
             result = &mut delivery, if !delivered => match result {
@@ -522,6 +532,51 @@ mod tests {
                 .await
                 .expect("cached status");
             assert!(matches!(end, ChildEnd::Exited(status) if status.success()));
+        }
+    }
+
+    const CONSUME_STDIN: &str = "WISPKEY_TEST_CONSUME_STDIN";
+
+    /// Child helper: reads all of stdin when started by the delivery test.
+    #[test]
+    fn stdin_consumer() {
+        if std::env::var_os(CONSUME_STDIN).is_some() {
+            std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).expect("read stdin");
+        }
+    }
+
+    /// Delivery is decided by the write result, on every platform: a child
+    /// that closes stdin early fails it, and a child that reads all of it and
+    /// exits at once succeeds.
+    #[tokio::test]
+    async fn stdin_delivery_reports_the_write_result() {
+        // Larger than a pipe buffer, so the write is still in flight.
+        let secret = "x".repeat(512 * 1024);
+        let helper = module_path!().split_once("::").expect("crate path").1;
+        for (consume, delivered) in [(false, false), (true, true)] {
+            for _ in 0..8 {
+                let mut command = Command::new(std::env::current_exe().expect("test binary"));
+                if consume {
+                    command
+                        .args(["--exact", &format!("{helper}::stdin_consumer")])
+                        .env(CONSUME_STDIN, "1");
+                } else {
+                    command.arg("--list");
+                }
+                let mut child = command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .expect("start child");
+                let stdin = child.stdin.take();
+                let end = wait_for_child(&mut child, stdin, &secret, std::future::pending())
+                    .await
+                    .expect("child status");
+                match end {
+                    ChildEnd::Exited(status) => assert!(delivered && status.success()),
+                    ChildEnd::DeliveryFailed(_) => assert!(!delivered),
+                }
+            }
         }
     }
 }
