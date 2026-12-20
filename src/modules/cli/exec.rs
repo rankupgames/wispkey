@@ -18,9 +18,6 @@ const ASKPASS_HANDOFF_MAX_BYTES: u64 = 4096;
 /// How long a child may run after a forwarded terminate or hangup.
 #[cfg(unix)]
 const CHILD_STOP_GRACE: Duration = Duration::from_secs(5);
-/// How long a child has to act on an interrupt before the wrapper forwards it.
-#[cfg(unix)]
-const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 /// How long a stdin write may finish after the child ends, so its result,
 /// not the order of completion, decides delivery.
 const DELIVERY_DRAIN: Duration = Duration::from_secs(1);
@@ -143,50 +140,31 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
     };
 
     let supervise = session_signals.supervise(child.id());
-    let status = match wait_for_child(&mut child, stdin, &secret, supervise).await {
-        Ok(ChildEnd::Exited(status)) => status,
+    // `audited` is None when the child result is unknown.
+    let (status, audited) = match wait_for_child(&mut child, stdin, &secret, supervise).await {
+        Ok(ChildEnd::Exited(status)) => (Some(status), Some(exit_code(status))),
         Ok(ChildEnd::DeliveryFailed(e)) => {
             // Never report the child status when the secret was not fully written.
             let _ = child.kill().await;
-            cleanup_askpass_handoff(askpass_handoff.as_deref());
             eprintln!("Error: failed to write secret to child stdin: {}", e);
-            audit_credential_exec(
-                &vault,
-                args.credential,
-                &args.command[0],
-                &channel_summary(&args),
-                Some(1),
-                &project,
-            );
-            crate::cli::exit(1);
+            (None, Some(1))
         }
         Err(e) => {
             let _ = child.kill().await;
-            cleanup_askpass_handoff(askpass_handoff.as_deref());
             eprintln!("Error: failed to wait for child command: {}", e);
-            // The child result is unknown: record the outcome without a status.
-            audit_credential_exec(
-                &vault,
-                args.credential,
-                &args.command[0],
-                &channel_summary(&args),
-                None,
-                &project,
-            );
-            crate::cli::exit(1);
+            (None, None)
         }
     };
     cleanup_askpass_handoff(askpass_handoff.as_deref());
-    let exit_code = exit_code(status);
     audit_credential_exec(
         &vault,
         args.credential,
         &args.command[0],
         &channel_summary(&args),
-        Some(exit_code),
+        audited,
         &project,
     );
-    crate::cli::exit(exit_code);
+    session_signals.exit(audited.unwrap_or(1), status)
 }
 
 pub async fn handle_askpass() {
@@ -404,81 +382,161 @@ async fn wait_for_child(
     }
 }
 
+/// Session signals that the wrapper acts on. An inherited ignored signal stays
+/// ignored, for the wrapper and the child, so `nohup` and background jobs keep
+/// their behavior.
+#[cfg(unix)]
+const SESSION_SIGNALS: [libc::c_int; 4] =
+    [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP];
+/// Marks a signal that a process sent with `kill`, not the terminal.
+#[cfg(unix)]
+const SENT_BY_PROCESS: u8 = 0x80;
+/// Write end of the pipe that the signal handler reports to.
+#[cfg(unix)]
+static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Reports one signal and its origin to the pipe. Async-signal-safe.
+#[cfg(unix)]
+extern "C" fn report_signal(
+    signal: libc::c_int,
+    info: *mut libc::siginfo_t,
+    _context: *mut libc::c_void,
+) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let errno = unsafe { libc::__errno_location() };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let errno = unsafe { libc::__error() };
+    unsafe {
+        let saved = *errno;
+        // A terminal signal has no sending process.
+        let sent_by_process = !info.is_null() && (*info).si_pid() > 0;
+        let report = signal as u8 | if sent_by_process { SENT_BY_PROCESS } else { 0 };
+        let pipe = SIGNAL_PIPE.load(std::sync::atomic::Ordering::Relaxed);
+        libc::write(pipe, (&report as *const u8).cast(), 1);
+        *errno = saved;
+    }
+}
+
 /// Keeps the wrapper alive until the child ends. Handlers reset to the default
 /// in the child at exec, so the child keeps its normal signal behavior.
 #[cfg(unix)]
 struct SessionSignals {
-    interrupt: tokio::signal::unix::Signal,
-    quit: tokio::signal::unix::Signal,
-    terminate: tokio::signal::unix::Signal,
-    hangup: tokio::signal::unix::Signal,
+    reports: tokio::net::unix::pipe::Receiver,
+    /// The latest session signal the wrapper received.
+    received: Option<libc::c_int>,
 }
 
 #[cfg(unix)]
 impl SessionSignals {
     fn register() -> std::io::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
+        use std::os::fd::{IntoRawFd, OwnedFd};
+        let (reader, writer) = std::io::pipe()?;
+        let writer = OwnedFd::from(writer);
+        // A full pipe drops a report instead of blocking the handler.
+        if unsafe {
+            libc::fcntl(
+                std::os::fd::AsRawFd::as_raw_fd(&writer),
+                libc::F_SETFL,
+                libc::O_NONBLOCK,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let reports = tokio::net::unix::pipe::Receiver::from_owned_fd(OwnedFd::from(reader))?;
+        SIGNAL_PIPE.store(writer.into_raw_fd(), std::sync::atomic::Ordering::Relaxed);
+        for signal in SESSION_SIGNALS {
+            unsafe {
+                let mut previous: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, std::ptr::null(), &mut previous) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if previous.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = report_signal as *const () as libc::sighandler_t;
+                action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+        }
         Ok(Self {
-            interrupt: signal(SignalKind::interrupt())?,
-            quit: signal(SignalKind::quit())?,
-            terminate: signal(SignalKind::terminate())?,
-            hangup: signal(SignalKind::hangup())?,
+            reports,
+            received: None,
         })
     }
 
     /// Acts on the child until the caller stops polling. `pid` stays valid
     /// because the caller polls `Child::wait`, which reaps it, in the same loop.
     ///
-    /// A terminate or hangup is forwarded, and a child still running after the
-    /// grace period is killed. A terminal interrupt or quit already reached the
-    /// child, so it is forwarded only when this process group is not in the
-    /// terminal foreground and the child is still running after a short grace.
+    /// A terminal signal already reached the child's process group, so only a
+    /// signal sent by a process is forwarded. A child still running after the
+    /// grace period of a forwarded terminate or hangup is killed.
     async fn supervise(&mut self, pid: Option<u32>) {
+        use tokio::io::AsyncReadExt;
         use tokio::time::{Instant, sleep_until};
         let send = |signal: libc::c_int| {
             if let Some(pid) = pid {
                 unsafe { libc::kill(pid as libc::pid_t, signal) };
             }
         };
-        let mut interrupt: Option<(Instant, libc::c_int)> = None;
-        let mut stop_deadline: Option<Instant> = None;
+        let (reports, received) = (&mut self.reports, &mut self.received);
+        let mut report = [0u8];
+        let mut listening = true;
+        let mut kill_deadline: Option<Instant> = None;
         loop {
-            let interrupted = |signal| {
-                (!terminal_foreground()).then(|| (Instant::now() + INTERRUPT_GRACE, signal))
-            };
             tokio::select! {
-                _ = self.interrupt.recv() => {
-                    interrupt = interrupt.or_else(|| interrupted(libc::SIGINT));
+                read = reports.read_exact(&mut report), if listening => {
+                    if read.is_err() {
+                        listening = false;
+                        continue;
+                    }
+                    let signal = libc::c_int::from(report[0] & !SENT_BY_PROCESS);
+                    *received = Some(signal);
+                    if report[0] & SENT_BY_PROCESS != 0 {
+                        send(signal);
+                        if matches!(signal, libc::SIGTERM | libc::SIGHUP) {
+                            kill_deadline.get_or_insert_with(|| Instant::now() + CHILD_STOP_GRACE);
+                        }
+                    }
                 }
-                _ = self.quit.recv() => {
-                    interrupt = interrupt.or_else(|| interrupted(libc::SIGQUIT));
-                }
-                _ = self.terminate.recv() => {
-                    send(libc::SIGTERM);
-                    stop_deadline.get_or_insert_with(|| Instant::now() + CHILD_STOP_GRACE);
-                }
-                _ = self.hangup.recv() => {
-                    send(libc::SIGHUP);
-                    stop_deadline.get_or_insert_with(|| Instant::now() + CHILD_STOP_GRACE);
-                }
-                _ = async move { sleep_until(interrupt.unwrap().0).await }, if interrupt.is_some() => {
-                    send(interrupt.take().unwrap().1);
-                }
-                _ = async move { sleep_until(stop_deadline.unwrap()).await }, if stop_deadline.is_some() => {
+                () = async move { sleep_until(kill_deadline.unwrap()).await }, if kill_deadline.is_some() => {
                     send(libc::SIGKILL);
-                    stop_deadline = None;
+                    kill_deadline = None;
                 }
+                else => std::future::pending().await,
             }
         }
     }
-}
 
-/// True when this process group receives the controlling terminal's interrupts.
-#[cfg(unix)]
-fn terminal_foreground() -> bool {
-    use std::os::fd::AsRawFd;
-    std::fs::File::open("/dev/tty")
-        .is_ok_and(|tty| unsafe { libc::tcgetpgrp(tty.as_raw_fd()) == libc::getpgrp() })
+    /// Exits with `code`. When the session stopped the wrapper and the child
+    /// ended by a signal, or was killed after a failed delivery, the wrapper
+    /// ends by the signal it received, so a calling shell stops as well.
+    fn exit(mut self, code: i32, status: Option<ExitStatus>) -> ! {
+        use std::os::unix::process::ExitStatusExt;
+        // Include a signal that arrived as the child ended.
+        let mut report = [0u8];
+        while let Ok(1) = self.reports.try_read(&mut report) {
+            self.received = Some(libc::c_int::from(report[0] & !SENT_BY_PROCESS));
+        }
+        let child_signaled = status.is_none_or(|status| status.signal().is_some());
+        let Some(signal) = self.received.filter(|_| child_signaled) else {
+            crate::cli::exit(code);
+        };
+        super::finish_command(code);
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            let mut unblock: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut unblock);
+            libc::sigaddset(&mut unblock, signal);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &unblock, std::ptr::null_mut());
+            libc::raise(signal);
+        }
+        std::process::exit(code)
+    }
 }
 
 #[cfg(not(unix))]
@@ -492,6 +550,10 @@ impl SessionSignals {
 
     async fn supervise(&mut self, _pid: Option<u32>) {
         std::future::pending::<()>().await
+    }
+
+    fn exit(self, code: i32, _status: Option<ExitStatus>) -> ! {
+        crate::cli::exit(code)
     }
 }
 
