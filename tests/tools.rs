@@ -536,11 +536,12 @@ fn exec_keeps_shell_nohup_and_terminal_signal_semantics() {
     assert_eq!(wait_for_exit(&mut wrapper, pid).code(), Some(0));
 
     // In the terminal foreground, Ctrl-C reaches the child once from the
-    // terminal, and an interrupt sent to the wrapper, as `timeout --foreground`
-    // does, is forwarded once.
+    // terminal, and an interrupt that a process in the session sends to the
+    // wrapper, as `timeout --foreground` does, is forwarded once.
     let _ = std::fs::remove_file(&child_pid);
     let (master, mut wrapper) = foreground(exec(
-        "n=0; trap 'n=$((n+1)); echo $n > count' INT; echo $$ > child.pid; while :; do sleep 0.05; done",
+        "n=0; trap 'n=$((n+1)); echo $n > count' INT; echo $$ > child.pid; \
+         while :; do if [ -f poke ]; then rm poke; kill -INT $PPID; fi; sleep 0.05; done",
     ));
     let pid = wait_for_pid(&child_pid);
     let count = directory.join("count");
@@ -563,13 +564,16 @@ fn exec_keeps_shell_nohup_and_terminal_signal_semantics() {
         assert_eq!(interrupts(), expected);
     };
     let control_c = [0x03u8];
-    assert_eq!(
-        unsafe { libc::write(master.as_raw_fd(), control_c.as_ptr().cast(), 1) },
-        1
-    );
-    interrupt_count("1");
-    assert_eq!(unsafe { libc::kill(wrapper.id() as i32, libc::SIGINT) }, 0);
-    interrupt_count("2");
+    for expected in ["1", "2"] {
+        assert_eq!(
+            unsafe { libc::write(master.as_raw_fd(), control_c.as_ptr().cast(), 1) },
+            1
+        );
+        interrupt_count(expected);
+    }
+    // The child asks a process in the session to interrupt the wrapper.
+    std::fs::write(directory.join("poke"), b"").unwrap();
+    interrupt_count("3");
     assert_eq!(unsafe { libc::kill(wrapper.id() as i32, libc::SIGTERM) }, 0);
     assert_eq!(
         wait_for_exit(&mut wrapper, pid).signal(),

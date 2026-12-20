@@ -424,7 +424,7 @@ extern "C" fn report_signal(
     let errno = unsafe { libc::__error() };
     unsafe {
         let saved = *errno;
-        let sent_by_process = !info.is_null() && sent_by_process((*info).si_code, (*info).si_pid());
+        let sent_by_process = !info.is_null() && sent_by_process(&*info);
         let report = signal as u8 | if sent_by_process { SENT_BY_PROCESS } else { 0 };
         let pipe = SIGNAL_PIPE.load(std::sync::atomic::Ordering::Relaxed);
         libc::write(pipe, (&report as *const u8).cast(), 1);
@@ -434,19 +434,31 @@ extern "C" fn report_signal(
 
 /// True when a process sent the signal, not the terminal or kernel. Linux
 /// reports user-space senders with a non-positive code, and hides a sender in
-/// an ancestor PID namespace as PID 0. Other systems report a terminal signal
-/// without a sender PID.
-#[cfg(unix)]
-fn sent_by_process(code: libc::c_int, sender: libc::pid_t) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let _ = sender;
-        code <= 0
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        let _ = code;
-        sender > 0
+/// an ancestor PID namespace as PID 0.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn sent_by_process(info: &libc::siginfo_t) -> bool {
+    info.si_code <= 0
+}
+
+/// True when a process sent the signal, not the terminal. These systems give
+/// a terminal signal the same code as `kill`, with the PID of the process that
+/// wrote the key, such as the terminal host, or no PID. A terminal signal
+/// reaches only the foreground process group, and its host is outside this
+/// session. Async-signal-safe.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn sent_by_process(info: &libc::siginfo_t) -> bool {
+    let sender = unsafe { info.si_pid() };
+    unsafe {
+        let terminal = libc::open(
+            c"/dev/tty".as_ptr(),
+            libc::O_RDONLY | libc::O_NOCTTY | libc::O_CLOEXEC,
+        );
+        if terminal < 0 {
+            return true;
+        }
+        let foreground = libc::tcgetpgrp(terminal) == libc::getpgrp();
+        libc::close(terminal);
+        !foreground || sender > 0 && libc::getsid(sender) == libc::getsid(0)
     }
 }
 
@@ -667,25 +679,19 @@ mod tests {
         }
     }
 
-    /// A sender in an ancestor Linux PID namespace is reported as PID 0 with
-    /// a user-space code; a terminal signal has a kernel code.
-    #[cfg(unix)]
+    /// The code decides, so a sender in an ancestor PID namespace, reported
+    /// as PID 0 with a user-space code, counts as a process.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
-    fn signal_origin_follows_the_platform_report() {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            assert!(sent_by_process(libc::SI_USER, 0));
-            assert!(sent_by_process(libc::SI_TKILL, 0));
-            assert!(sent_by_process(libc::SI_USER, 42));
-            assert!(!sent_by_process(libc::SI_KERNEL, 0));
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            // Darwin's SI_USER, which the libc crate does not define.
-            const SI_USER: libc::c_int = 0x10001;
-            assert!(sent_by_process(SI_USER, 42));
-            assert!(!sent_by_process(SI_USER, 0));
-        }
+    fn signal_origin_follows_the_linux_code() {
+        let report = |code| {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            info.si_code = code;
+            sent_by_process(&info)
+        };
+        assert!(report(libc::SI_USER));
+        assert!(report(libc::SI_TKILL));
+        assert!(!report(libc::SI_KERNEL));
     }
 
     /// A report queued before the I/O driver has polled the pipe still counts.
