@@ -438,7 +438,7 @@ fn exec_records_one_outcome_when_the_session_stops() {
 #[cfg(unix)]
 #[test]
 fn exec_keeps_shell_nohup_and_terminal_signal_semantics() {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::time::Duration;
 
@@ -538,50 +538,10 @@ fn exec_keeps_shell_nohup_and_terminal_signal_semantics() {
     // In the terminal foreground, Ctrl-C reaches the child once from the
     // terminal, and an interrupt sent to the wrapper, as `timeout --foreground`
     // does, is forwarded once.
-    let (mut master, mut slave) = (0, 0);
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
-    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-    // Nothing reads the terminal output, and an exiting session leader waits
-    // for it to drain, so the terminal does not echo.
-    unsafe {
-        let mut settings: libc::termios = std::mem::zeroed();
-        assert_eq!(libc::tcgetattr(slave.as_raw_fd(), &mut settings), 0);
-        settings.c_lflag &= !libc::ECHO;
-        assert_eq!(
-            libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &settings),
-            0
-        );
-    }
     let _ = std::fs::remove_file(&child_pid);
-    let mut foreground = exec(
+    let (master, mut wrapper) = foreground(exec(
         "n=0; trap 'n=$((n+1)); echo $n > count' INT; echo $$ > child.pid; while :; do sleep 0.05; done",
-    );
-    let terminal = slave.as_raw_fd();
-    unsafe {
-        foreground.stdin(Stdio::from(slave.try_clone().unwrap()));
-        foreground.pre_exec(move || {
-            if libc::setsid() < 0
-                || libc::ioctl(terminal, libc::TIOCSCTTY as _, 0) < 0
-                || libc::tcsetpgrp(terminal, libc::getpid()) < 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut wrapper = foreground.spawn().expect("start exec");
-    drop(slave);
+    ));
     let pid = wait_for_pid(&child_pid);
     let count = directory.join("count");
     let interrupts = || {
@@ -591,7 +551,8 @@ fn exec_keeps_shell_nohup_and_terminal_signal_semantics() {
             .to_string()
     };
     let interrupt_count = |expected: &str| {
-        for _ in 0..200 {
+        // As long as the other waits, for a loaded test host.
+        for _ in 0..1000 {
             if interrupts() == expected {
                 break;
             }
@@ -615,6 +576,104 @@ fn exec_keeps_shell_nohup_and_terminal_signal_semantics() {
         Some(libc::SIGTERM)
     );
     drop(master);
+
+    // Closing the terminal can hang up the session leader alone. The child is
+    // stopped and the outcome is recorded.
+    let _ = std::fs::remove_file(&child_pid);
+    let (master, mut wrapper) = foreground(exec(running));
+    let pid = wait_for_pid(&child_pid);
+    drop(master);
+    assert_eq!(
+        wait_for_exit(&mut wrapper, pid).signal(),
+        Some(libc::SIGHUP)
+    );
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "child cleaned up");
+
+    // A quit that ends the child ends the wrapper with the numeric status,
+    // never by a quit that could dump its memory. Core files are disabled.
+    let _ = std::fs::remove_file(&child_pid);
+    let mut quit = exec(running);
+    unsafe {
+        quit.pre_exec(|| {
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::setrlimit(libc::RLIMIT_CORE, &none) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut wrapper = quit.process_group(0).spawn().expect("start exec");
+    let pid = wait_for_pid(&child_pid);
+    assert_eq!(unsafe { libc::kill(wrapper.id() as i32, libc::SIGQUIT) }, 0);
+    assert_eq!(wait_for_exit(&mut wrapper, pid).code(), Some(131));
+
+    let events = vault.cli(&["audit", "export", "--encoding", "json"], b"");
+    let rows: Vec<Value> = serde_json::from_slice(&events.stdout).unwrap();
+    let outcomes: Vec<_> = rows
+        .iter()
+        .filter(|row| row["event_type"] == "CredentialExec")
+        .map(|row| row["response_status"].clone())
+        .collect();
+    assert_eq!(outcomes, [130, 0, 0, 143, 129, 131].map(|code| json!(code)));
+}
+
+/// Starts `command` as the session leader of a new terminal, in its
+/// foreground. Only the returned master keeps the terminal open.
+#[cfg(unix)]
+fn foreground(mut command: Command) -> (std::os::fd::OwnedFd, std::process::Child) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+
+    let (mut master, mut slave) = (0, 0);
+    let (master, slave) = unsafe {
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+            0
+        );
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    };
+    unsafe {
+        // The child must not inherit the master, or closing it here would not
+        // hang up the terminal.
+        for fd in [&master, &slave] {
+            assert_eq!(
+                libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC),
+                0
+            );
+        }
+        // Nothing reads the terminal output, and an exiting session leader
+        // waits for it to drain, so the terminal does not echo.
+        let mut settings: libc::termios = std::mem::zeroed();
+        assert_eq!(libc::tcgetattr(slave.as_raw_fd(), &mut settings), 0);
+        settings.c_lflag &= !libc::ECHO;
+        assert_eq!(
+            libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &settings),
+            0
+        );
+        command.stdin(Stdio::from(slave));
+        command.pre_exec(|| {
+            if libc::setsid() < 0
+                || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0
+                || libc::tcsetpgrp(0, libc::getpid()) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let wrapper = command.spawn().expect("start exec");
+    // `command` keeps no terminal descriptor after spawn returns.
+    drop(command);
+    (master, wrapper)
 }
 
 #[cfg(unix)]

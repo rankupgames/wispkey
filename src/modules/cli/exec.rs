@@ -53,6 +53,16 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
         .project
         .map(String::from)
         .unwrap_or_else(core::resolve_active_project);
+    // Register before decryption, so a quit cannot dump the secret, and before
+    // release, so a stopping session cannot end the wrapper while the child
+    // runs and leave the attempt without an outcome.
+    let mut session_signals = match SessionSignals::register() {
+        Ok(signals) => signals,
+        Err(_) => {
+            eprintln!("Error: cannot handle session signals; no secret released");
+            crate::cli::exit(1);
+        }
+    };
     let vault = open_unlocked_vault();
     let secret = match vault.decrypt_credential_for_owner_egress(&project, args.credential) {
         Ok(value) => Zeroizing::new(value),
@@ -75,15 +85,11 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
         command.env(env_name, secret.as_str());
     }
 
-    // Register before release so a stopping session cannot end the wrapper
-    // while the child runs and leave the attempt without an outcome.
-    let mut session_signals = match SessionSignals::register() {
-        Ok(signals) => signals,
-        Err(_) => {
-            eprintln!("Error: cannot handle session signals; no secret released");
-            crate::cli::exit(1);
-        }
-    };
+    // A session that stopped before release ends the command without a child.
+    if session_signals.take_reports() {
+        eprintln!("Error: stopped by a signal; no secret released");
+        session_signals.exit(1, None);
+    }
 
     super::egress::require_attempt(
         &vault,
@@ -408,12 +414,29 @@ extern "C" fn report_signal(
     let errno = unsafe { libc::__error() };
     unsafe {
         let saved = *errno;
-        // A terminal signal has no sending process.
-        let sent_by_process = !info.is_null() && (*info).si_pid() > 0;
+        let sent_by_process = !info.is_null() && sent_by_process((*info).si_code, (*info).si_pid());
         let report = signal as u8 | if sent_by_process { SENT_BY_PROCESS } else { 0 };
         let pipe = SIGNAL_PIPE.load(std::sync::atomic::Ordering::Relaxed);
         libc::write(pipe, (&report as *const u8).cast(), 1);
         *errno = saved;
+    }
+}
+
+/// True when a process sent the signal, not the terminal or kernel. Linux
+/// reports user-space senders with a non-positive code, and hides a sender in
+/// an ancestor PID namespace as PID 0. Other systems report a terminal signal
+/// without a sender PID.
+#[cfg(unix)]
+fn sent_by_process(code: libc::c_int, sender: libc::pid_t) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let _ = sender;
+        code <= 0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = code;
+        sender > 0
     }
 }
 
@@ -472,9 +495,10 @@ impl SessionSignals {
     /// Acts on the child until the caller stops polling. `pid` stays valid
     /// because the caller polls `Child::wait`, which reaps it, in the same loop.
     ///
-    /// A terminal signal already reached the child's process group, so only a
-    /// signal sent by a process is forwarded. A child still running after the
-    /// grace period of a forwarded terminate or hangup is killed.
+    /// A terminate or hangup is always forwarded, and a child still running
+    /// after the grace period is killed. A terminal interrupt or quit already
+    /// reached the child's process group, so only one a process sent is
+    /// forwarded.
     async fn supervise(&mut self, pid: Option<u32>) {
         use tokio::io::AsyncReadExt;
         use tokio::time::{Instant, sleep_until};
@@ -496,11 +520,14 @@ impl SessionSignals {
                     }
                     let signal = libc::c_int::from(report[0] & !SENT_BY_PROCESS);
                     *received = Some(signal);
-                    if report[0] & SENT_BY_PROCESS != 0 {
+                    // The kernel can send a terminal hangup to the session
+                    // leader alone, so a stop always reaches the child.
+                    let stop = matches!(signal, libc::SIGTERM | libc::SIGHUP);
+                    if stop || report[0] & SENT_BY_PROCESS != 0 {
                         send(signal);
-                        if matches!(signal, libc::SIGTERM | libc::SIGHUP) {
-                            kill_deadline.get_or_insert_with(|| Instant::now() + CHILD_STOP_GRACE);
-                        }
+                    }
+                    if stop {
+                        kill_deadline.get_or_insert_with(|| Instant::now() + CHILD_STOP_GRACE);
                     }
                 }
                 () = async move { sleep_until(kill_deadline.unwrap()).await }, if kill_deadline.is_some() => {
@@ -512,18 +539,29 @@ impl SessionSignals {
         }
     }
 
-    /// Exits with `code`. When the session stopped the wrapper and the child
-    /// ended by a signal, or was killed after a failed delivery, the wrapper
-    /// ends by the signal it received, so a calling shell stops as well.
-    fn exit(mut self, code: i32, status: Option<ExitStatus>) -> ! {
-        use std::os::unix::process::ExitStatusExt;
-        // Include a signal that arrived as the child ended.
+    /// Records reports that `supervise` has not read. True when the wrapper
+    /// received a session signal.
+    fn take_reports(&mut self) -> bool {
         let mut report = [0u8];
         while let Ok(1) = self.reports.try_read(&mut report) {
             self.received = Some(libc::c_int::from(report[0] & !SENT_BY_PROCESS));
         }
+        self.received.is_some()
+    }
+
+    /// Exits with `code`. When the session stopped the wrapper and the child
+    /// ended by a signal, or was stopped by the wrapper, the wrapper ends by
+    /// the signal it received, so a calling shell stops as well. A quit is
+    /// not raised again: its default action can dump the wrapper's memory,
+    /// which holds the secret.
+    fn exit(mut self, code: i32, status: Option<ExitStatus>) -> ! {
+        use std::os::unix::process::ExitStatusExt;
+        self.take_reports();
         let child_signaled = status.is_none_or(|status| status.signal().is_some());
-        let Some(signal) = self.received.filter(|_| child_signaled) else {
+        let Some(signal) = self
+            .received
+            .filter(|&signal| child_signaled && signal != libc::SIGQUIT)
+        else {
             crate::cli::exit(code);
         };
         super::finish_command(code);
@@ -550,6 +588,10 @@ impl SessionSignals {
 
     async fn supervise(&mut self, _pid: Option<u32>) {
         std::future::pending::<()>().await
+    }
+
+    fn take_reports(&mut self) -> bool {
+        false
     }
 
     fn exit(self, code: i32, _status: Option<ExitStatus>) -> ! {
@@ -594,6 +636,27 @@ mod tests {
                 .await
                 .expect("cached status");
             assert!(matches!(end, ChildEnd::Exited(status) if status.success()));
+        }
+    }
+
+    /// A sender in an ancestor Linux PID namespace is reported as PID 0 with
+    /// a user-space code; a terminal signal has a kernel code.
+    #[cfg(unix)]
+    #[test]
+    fn signal_origin_follows_the_platform_report() {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert!(sent_by_process(libc::SI_USER, 0));
+            assert!(sent_by_process(libc::SI_TKILL, 0));
+            assert!(sent_by_process(libc::SI_USER, 42));
+            assert!(!sent_by_process(libc::SI_KERNEL, 0));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            // Darwin's SI_USER, which the libc crate does not define.
+            const SI_USER: libc::c_int = 0x10001;
+            assert!(sent_by_process(SI_USER, 42));
+            assert!(!sent_by_process(SI_USER, 0));
         }
     }
 
