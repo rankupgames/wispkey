@@ -47,6 +47,14 @@ For one call, filter the export by its full `target_path`. Each step shares that
 | Proxy | `ToolResponseReady` records the HTTP status prepared for the client. Check forwarding, upstream, body read and tunnel events for transport failures. |
 | Relay | Check the remote outcome and upstream status independently of the local proxy HTTP status. A released HTTPS request can return a non-2xx status. |
 
+For `wispkey exec`, the last recorded step shows how far a failed call got. Events are best effort, so a missing event does not prove that a step did not happen.
+
+| Last steps after `ToolStarted` | Where the call stopped |
+| --- | --- |
+| `ToolFailed`, with no `CredentialExecAttempted` | Before launch: session, credential lookup, policy or audit write. These share one result. |
+| `ToolChildStarting`, then `ToolFailed` | The child program did not start. The vault audit has `CredentialExecAttempted` and no `CredentialExec`. |
+| `ToolChildStarted`, then `ToolFailed` or `ToolSucceeded` | The child started. The vault audit `CredentialExec` holds the same status: the child exit code, 128 plus the signal number, or 1 when a `--stdin` write did not finish. A started child does not prove that a `--stdin` or askpass secret was read. |
+
 Records are best effort in an existing local directory. Help, parse errors before dispatch and protocol notifications do not start calls. A missing terminal event can indicate an interrupted process, a running service or an unavailable audit sink. Check the destination before retrying. The file grows with use. No analytics are uploaded.
 
 ### Review named SSH operations locally

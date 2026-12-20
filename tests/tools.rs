@@ -416,6 +416,98 @@ fn exec_records_one_outcome_when_the_session_stops() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn exec_stage_events_separate_preflight_launch_and_child_failures() {
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    vault.cli(
+        &[
+            "add",
+            "fixture-api",
+            "--type",
+            "api_key",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let missing_program = vault.directory.path().join("missing-program");
+    let missing_program = missing_program.to_str().unwrap();
+    let cases = [
+        // Credential resolution denied before any release.
+        (
+            "missing-credential",
+            "true",
+            vec!["ToolStarted", "ToolFailed"],
+            false,
+            false,
+        ),
+        // Released for launch, but the program never started.
+        (
+            "fixture-api",
+            missing_program,
+            vec!["ToolStarted", "ToolChildStarting", "ToolFailed"],
+            true,
+            false,
+        ),
+        // The child ran and returned its own failure.
+        (
+            "fixture-api",
+            "false",
+            vec![
+                "ToolStarted",
+                "ToolChildStarting",
+                "ToolChildStarted",
+                "ToolFailed",
+            ],
+            true,
+            true,
+        ),
+    ];
+    for (credential, program, stages, attempted, completed) in cases {
+        let audit_before = vault.cli(&["audit", "export", "--encoding", "json"], b"");
+        let before: Vec<Value> = serde_json::from_slice(&audit_before.stdout).unwrap();
+        let result = vault.command(
+            &[
+                "exec",
+                "--credential",
+                credential,
+                "--env",
+                "FIXTURE_API",
+                "--",
+                program,
+            ],
+            b"",
+        );
+        assert_eq!(result.status.code(), Some(1), "{program}");
+        let calls = vault.tool_events("cli/exec");
+        let last_call = calls.last().unwrap()["target_path"].clone();
+        let sequence: Vec<_> = calls
+            .iter()
+            .filter(|row| row["target_path"] == last_call)
+            .map(|row| row["event_type"].as_str().unwrap())
+            .collect();
+        assert_eq!(sequence, stages);
+        let audit_after = vault.cli(&["audit", "export", "--encoding", "json"], b"");
+        let after: Vec<Value> = serde_json::from_slice(&audit_after.stdout).unwrap();
+        let added = |event: &str| {
+            after
+                .iter()
+                .filter(|row| row["event_type"] == event)
+                .count()
+                - before
+                    .iter()
+                    .filter(|row| row["event_type"] == event)
+                    .count()
+        };
+        assert_eq!(added("CredentialExecAttempted"), usize::from(attempted));
+        assert_eq!(added("CredentialExec"), usize::from(completed));
+        let audit = String::from_utf8(audit_after.stdout).unwrap();
+        assert!(!audit.contains(SECRET));
+    }
+}
+
 #[test]
 fn owner_tools_use_the_same_vault_as_the_cli() {
     let vault = VaultFixture::new();
