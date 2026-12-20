@@ -28,7 +28,15 @@ impl VaultFixture {
 
     fn process(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_wispkey"));
-        for (key, _) in env::vars_os() {
+        self.isolate(&mut command);
+        command
+    }
+
+    /// Points a command and its descendants at this fixture only. Removes every
+    /// inherited or preset WispKey variable first.
+    fn isolate(&self, command: &mut Command) {
+        let preset: Vec<_> = command.get_envs().map(|(key, _)| key.to_owned()).collect();
+        for key in env::vars_os().map(|(key, _)| key).chain(preset) {
             if key
                 .to_string_lossy()
                 .to_ascii_uppercase()
@@ -41,7 +49,6 @@ impl VaultFixture {
             .current_dir(self.directory.path())
             .env("WISPKEY_VAULT_PATH", self.directory.path().join("vault"))
             .env("WISPKEY_PROTECTOR", "file");
-        command
     }
 
     fn command(&self, args: &[&str], input: &[u8]) -> Output {
@@ -466,6 +473,8 @@ fn exec_keeps_shell_nohup_and_terminal_signal_semantics() {
         command
     };
     let running = "echo $$ > child.pid; exec sleep 30";
+    let sentinel_root = tempfile::tempdir().expect("sentinel");
+    let sentinel = sentinel_root.path().join("vault");
 
     // A script interrupted with its group stops after the interrupted command.
     // A child that handles the interrupt and succeeds lets the script go on.
@@ -480,28 +489,17 @@ fn exec_keeps_shell_nohup_and_terminal_signal_semantics() {
         let _ = std::fs::remove_file(directory.join("after"));
         let exec = exec(child);
         let mut script = Command::new("bash");
+        // An inherited vault path must not reach the script's WispKey.
+        script.env("WISPKEY_VAULT_PATH", &sentinel);
+        vault.isolate(&mut script);
         script
             .args(["-c", r#""$@"; echo > after"#, "script"])
             .arg(exec.get_program())
             .args(exec.get_args())
-            .envs(
-                exec.get_envs()
-                    .filter_map(|(key, value)| Some((key, value?))),
-            )
-            .current_dir(directory)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0);
-        for (key, _) in env::vars_os() {
-            if key
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("WISPKEY_")
-            {
-                script.env_remove(&key);
-            }
-        }
         let mut script = script.spawn().expect("start script");
         let pid = wait_for_pid(&child_pid);
         assert_eq!(
@@ -514,6 +512,11 @@ fn exec_keeps_shell_nohup_and_terminal_signal_semantics() {
             assert_eq!(status.signal(), Some(libc::SIGINT));
         }
     }
+
+    assert!(
+        !sentinel.exists(),
+        "the script used an inherited vault path"
+    );
 
     // `nohup` ignores a hangup for the wrapper and the child.
     let _ = std::fs::remove_file(&child_pid);
