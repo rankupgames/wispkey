@@ -1,5 +1,15 @@
 # Changes
 
+## 0.8.8
+
+- Paired devices can discover project references through `wispkey_relay_list`.
+  The requester saves an encrypted reply and checks it with the owner on each
+  lookup. The owner applies current policy and credentials on every delivery.
+- Relay tools distinguish a locked owner from an offline owner or expired
+  Cloud sign-in. Local status shows the relay login and renewal state.
+- Rust features and desktop extensions have separate directories. Local and
+  CI checks use disposable vaults and synthetic credentials.
+
 ## 0.8.4
 
 - The tray shows the installed version in Settings. When a newer desktop release

@@ -44,6 +44,7 @@ pub(super) fn test_vault(password: &str) -> Vault {
         db,
         master_key: Some(master_key),
         session_timeout_override: None,
+        loaded_session: None.into(),
         _lifecycle_lease: None,
     }
 }
@@ -290,6 +291,113 @@ fn token_lookup_waits_for_writer_before_reading_and_updates_last_use() {
             .unwrap()
             .last_used_at
             .is_some()
+    );
+}
+
+#[test]
+fn attach_skips_unselected_shell_concatenation() {
+    let vault = test_vault("pw");
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join(".env.local");
+    let prefix = concat!(
+        "PATH=\"$HOME/bin\":$PATH\n",
+        "CONTINUED=\"first\":\\\n'second\nAPI_TOKEN=hidden\nlast'\n",
+        "OTHER=\"first\":'second\nAPI_TOKEN=hidden\nlast':$OTHER # don't parse comments\n",
+        "HASH=\"first\":'second'#'third\nAPI_TOKEN=hidden\nlast'\n",
+        "MIXED=plain:\"first\":'second'#'third\nAPI_TOKEN=hidden\nlast'\n",
+    );
+    let original = format!("{prefix}API_TOKEN=synthetic-value\n");
+    let attach = |keys: &[String]| {
+        crate::migrate::attach_env_file(
+            &vault,
+            path.to_str().unwrap(),
+            keys,
+            "attach-concat",
+            None,
+            Some("api.example.com"),
+        )
+    };
+    let token = ["API_TOKEN".into()];
+    let both = ["OTHER".into(), "API_TOKEN".into()];
+    for (source, keys) in [
+        (
+            "WORD=don't\nOTHER='first\nAPI_TOKEN=hidden\nlast'\n",
+            &token[..],
+        ),
+        ("OTHER=plain'x\nAPI_TOKEN=hidden\nB=y'suffix\n", &token),
+        ("OTHER=plain'x\nAPI_TOKEN=hidden\n# it's\n", &token),
+        ("OTHER='C:\\':'x\nAPI_TOKEN=hidden\ny'\n", &token),
+        ("OTHER='C:\\'#'x\nAPI_TOKEN=hidden\ny'\n", &token),
+        (
+            "OTHER=\"first\":'C:\\'#'\nAPI_TOKEN=hidden\nlast'\n",
+            &token,
+        ),
+        (
+            "OTHER=\"first\":'dir\\'p'\nAPI_TOKEN=hidden\nlast'\n",
+            &token,
+        ),
+        ("OTHER=plain:'x\nAPI_TOKEN=hidden\ny'\n", &both),
+        ("OTHER=plain\\\nAPI_TOKEN=hidden\n", &both),
+    ] {
+        fs::write(&path, source).unwrap();
+        assert!(matches!(attach(keys), Err(VaultError::InvalidEnvFile(_))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        assert_eq!(vault.credential_count().unwrap(), 0);
+        assert_eq!(vault.list_projects().unwrap().len(), 1);
+    }
+    fs::write(&path, prefix).unwrap();
+    assert!(
+        matches!(attach(&token), Err(VaultError::InvalidEnvFile(message)) if message.contains("not found"))
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), prefix);
+    fs::write(&path, &original).unwrap();
+    assert!(matches!(
+        attach(&["PATH".into()]),
+        Err(VaultError::InvalidEnvFile(_))
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let result = attach(&token).unwrap();
+    assert_eq!(result.updated, 1);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("{prefix}API_TOKEN={}\n", result.credentials[0].wisp_token)
+    );
+    assert_eq!(
+        vault
+            .decrypt_credential_value_in_project("attach-concat", "local-api-token")
+            .unwrap(),
+        "synthetic-value"
+    );
+}
+
+#[test]
+fn attach_preserves_single_quoted_paths_and_escaped_apostrophes() {
+    let vault = test_vault("pw");
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join(".env.production");
+    let prefix = "CACHE_DIR='C:\\cache\\'\r\nDISPLAY_NAME='Let\\'s go!'\r\nAPI_TOKEN='";
+    let suffix = "' # outside\r\n";
+    fs::write(&path, format!("{prefix}can\\' # wait{suffix}")).unwrap();
+    let result = crate::migrate::attach_env_file(
+        &vault,
+        path.to_str().unwrap(),
+        &["API_TOKEN".into()],
+        "attach-literal",
+        None,
+        Some("api.example.com"),
+    )
+    .unwrap();
+    assert_eq!(result.updated, 1);
+    let updated = fs::read_to_string(path).unwrap();
+    assert_eq!(
+        updated,
+        format!("{prefix}{}{suffix}", result.credentials[0].wisp_token)
+    );
+    assert_eq!(
+        vault
+            .decrypt_credential_value_in_project("attach-literal", "production-api-token")
+            .unwrap(),
+        "can' # wait"
     );
 }
 
@@ -2112,10 +2220,100 @@ fn broadening_access_ring_requires_fresh_owner_password() {
     assert_eq!(stored_ring(&vault, "unclassified"), None);
 }
 
+fn isolated_ring_vault(test: &str) -> Option<Vault> {
+    const FIXTURE: &str = "WISPKEY_CORE_RING_TEST";
+    if std::env::var(FIXTURE).as_deref() == Ok("1") {
+        return Some(Vault::init("synthetic-core-ring-password").unwrap());
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("core::tests::{test}")])
+        .env(FIXTURE, "1")
+        .env("WISPKEY_VAULT_PATH", directory.path())
+        .env("WISPKEY_SESSION_TIMEOUT", "0")
+        .env_remove("WISPKEY_SESSION_PLAINTEXT")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    None
+}
+
+#[test]
+fn access_ring_write_rejects_a_revoked_or_replaced_session() {
+    use access_ring::AccessRing;
+    let Some(mut owner) =
+        isolated_ring_vault("access_ring_write_rejects_a_revoked_or_replaced_session")
+    else {
+        return;
+    };
+    owner
+        .add_classified_credential(ring_request("session-fixture"), Some(AccessRing::Routine))
+        .unwrap();
+    let writer = Vault::open_with_session().unwrap();
+    let review = writer
+        .review_access_ring("default", "session-fixture")
+        .unwrap();
+    let state = || {
+        writer
+            .db
+            .query_row(
+                "SELECT access_ring, updated_at, (SELECT count(*) FROM audit_log)
+             FROM credentials WHERE name='session-fixture'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let before = state();
+    owner.lock().unwrap();
+    let while_locked = writer.set_reviewed_access_ring(&review, AccessRing::Critical, None);
+    assert_eq!(
+        state(),
+        before,
+        "a locked vault must keep the ring, revision and audit"
+    );
+    assert!(matches!(while_locked, Err(VaultError::Locked)));
+
+    owner.unlock("synthetic-core-ring-password").unwrap();
+    let after_unlock = writer.set_reviewed_access_ring(&review, AccessRing::Critical, None);
+    assert_eq!(
+        state(),
+        before,
+        "a replacement session must keep the ring, revision and audit"
+    );
+    assert!(matches!(after_unlock, Err(VaultError::SessionInvalid)));
+
+    assert_eq!(
+        owner
+            .set_access_ring("default", "session-fixture", AccessRing::Critical, None)
+            .unwrap(),
+        AccessRing::Routine
+    );
+    let after = state();
+    assert_eq!(after.0, "critical");
+    assert_ne!(after.1, before.1);
+    assert_eq!(after.2, before.2 + 1);
+}
+
 #[test]
 fn narrowing_access_ring_needs_no_password_and_invalidates_revision() {
     use access_ring::AccessRing;
-    let vault = test_vault("pw");
+    let Some(vault) =
+        isolated_ring_vault("narrowing_access_ring_needs_no_password_and_invalidates_revision")
+    else {
+        return;
+    };
     let created = vault
         .add_classified_credential(ring_request("narrow"), Some(AccessRing::Routine))
         .unwrap();
@@ -2157,7 +2355,9 @@ fn narrowing_access_ring_needs_no_password_and_invalidates_revision() {
 #[test]
 fn access_ring_audit_records_metadata_only() {
     use access_ring::AccessRing;
-    let vault = test_vault("pw");
+    let Some(vault) = isolated_ring_vault("access_ring_audit_records_metadata_only") else {
+        return;
+    };
     let created = vault
         .add_classified_credential(ring_request("audited"), Some(AccessRing::Routine))
         .unwrap();

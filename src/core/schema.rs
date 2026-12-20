@@ -6,7 +6,7 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-use crate::secure_files;
+use crate::core::secure_files;
 
 use super::access_ring::insert_access_ring_policy;
 use super::rows::table_has_column;
@@ -113,7 +113,7 @@ impl Vault {
         insert_access_ring_policy(&db)?;
         // A newly created audit table contains no legacy tokens. Initialize its
         // marker now so concurrent first opens do not both need to write it.
-        crate::audit::redact_legacy_audit_tokens(&db)?;
+        crate::core::audit::redact_legacy_audit_tokens(&db)?;
 
         let now = Utc::now().to_rfc3339();
         db.execute(
@@ -131,6 +131,7 @@ impl Vault {
             db,
             master_key: Some(master_key),
             session_timeout_override: None,
+            loaded_session: None.into(),
             _lifecycle_lease: Some(lifecycle_lease),
         };
         vault.write_session()?;
@@ -157,6 +158,7 @@ impl Vault {
             db,
             master_key: None,
             session_timeout_override: None,
+            loaded_session: None.into(),
             _lifecycle_lease: Some(lifecycle_lease),
         })
     }
@@ -181,7 +183,7 @@ impl Vault {
         // Most opens need no schema writes or repeated version probes. Read
         // errors (including SQLITE_BUSY) must never select an older migration.
         if version == CURRENT_SCHEMA_VERSION {
-            crate::audit::redact_legacy_audit_tokens(db)?;
+            crate::core::audit::redact_legacy_audit_tokens(db)?;
             return Ok(());
         }
 
@@ -639,29 +641,13 @@ impl Vault {
                 db.execute("ALTER TABLE credentials ADD COLUMN access_ring TEXT", [])?;
             }
             insert_access_ring_policy(db)?;
-            db.execute("UPDATE vault_meta SET value=?1 WHERE key='version'", ["17"])?;
+            db.execute("UPDATE vault_meta SET value='17' WHERE key='version'", [])?;
             migration.commit()?;
         }
 
-        let version: String = db.query_row(
-            "SELECT value FROM vault_meta WHERE key='version'",
-            [],
-            |row| row.get(0),
-        )?;
-        if version == "17" {
+        if matches!(version.as_str(), "16" | "17") {
             let migration = MigrationSavepoint::begin(db)?;
-            let pairings_present: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='relay_pairings')",
-                [],
-                |row| row.get(0),
-            )?;
-            if pairings_present && !table_has_column(db, "relay_pairings", "connector")? {
-                db.execute(
-                    "ALTER TABLE relay_pairings ADD COLUMN connector INTEGER NOT NULL DEFAULT 0
-                     CHECK (connector IN (0, 1))",
-                    [],
-                )?;
-            }
+            super::signing_keys::create_schema(db)?;
             db.execute(
                 "UPDATE vault_meta SET value=?1 WHERE key='version'",
                 [CURRENT_SCHEMA_VERSION],
@@ -672,7 +658,7 @@ impl Vault {
         // Older releases stored reusable capability tokens in audit rows. Remove
         // them on every open so databases do not retain credentials in history.
         if table_has_column(db, "audit_log", "wisp_token")? {
-            crate::audit::redact_legacy_audit_tokens(db)?;
+            crate::core::audit::redact_legacy_audit_tokens(db)?;
         }
 
         Ok(())
@@ -745,6 +731,7 @@ impl Vault {
 			);",
         )?;
         create_instance_tables(db)?;
+        super::signing_keys::create_schema(db)?;
         create_bootstrap_token_table(db)?;
         super::browser::create_schema(db)?;
         super::operation_grants::create_schema(db)?;
@@ -936,35 +923,6 @@ pub(super) fn harden_db_file(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn schema_18_preserves_legacy_relay_pairings_as_ordinary() {
-        let db = Connection::open_in_memory().unwrap();
-        Vault::create_schema(&db).unwrap();
-        db.execute_batch(
-            "INSERT INTO vault_meta VALUES ('version', '17');
-             CREATE TABLE relay_pairings (id TEXT PRIMARY KEY);
-             INSERT INTO relay_pairings VALUES ('legacy');",
-        )
-        .unwrap();
-        Vault::migrate_schema(&db).unwrap();
-        let version: String = db
-            .query_row(
-                "SELECT value FROM vault_meta WHERE key='version'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(version, CURRENT_SCHEMA_VERSION);
-        let connector: bool = db
-            .query_row(
-                "SELECT connector FROM relay_pairings WHERE id='legacy'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(!connector);
-    }
 
     #[test]
     fn schema_read_errors_never_select_legacy_migrations() {

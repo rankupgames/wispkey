@@ -1,8 +1,8 @@
 //! Owner relay core: owner device keys, sealed request/result envelopes and
-//! vault-local approval records. Transport and sign-in live in `src/cloud`.
+//! vault-local approval records. Transport and sign-in live in `src/modules/cloud`.
 //!
-//! Relay tables are created on first use. Vault schema 18 fences clients
-//! that predate connector-only pairing restrictions.
+//! The relay tables are created on first relay use with `IF NOT EXISTS`, so
+//! the vault schema version does not change and older clients ignore them.
 //! Full-vault backups exclude relay state. A restored vault needs a signed
 //! transfer to take over an existing Cloud owner binding.
 
@@ -12,16 +12,31 @@ use rusqlite::Connection;
 
 use super::{Result, VaultError};
 
+pub(crate) fn valid_operation_id(value: &str) -> bool {
+    value.len() <= 64
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
 mod approval;
 mod device;
 mod envelope;
 mod execute;
+mod import;
+pub(crate) use import::{IMPORTED, NO_HTTP_HOST, RelayImport};
 mod pairing;
+mod references;
+pub(crate) use references::{References, reference_revision};
 #[cfg(test)]
 mod tests;
 mod transfer;
 
-pub(crate) use approval::RelayApprovalDay;
+pub(crate) use approval::{CriticalConfirmation, RelayApprovalDay, RelayTouchIdApproval};
 pub use approval::{
     RelayApprovalView, RelayDecision, RelayPairing, RelayRequestStatus, RelayResolution,
 };
@@ -30,11 +45,48 @@ pub use envelope::{
     MAX_SEALED_REQUEST_BYTES, MAX_SEALED_RESULT_BYTES, OpenedRelayRequest, OpenedRelayResult,
     RelayContext, RelayOutcome, RelayRequest, RequesterKeys,
 };
-pub(crate) use execute::parse_relay_http_target;
 pub use execute::{PreparedRelayHttp, RelayDeliveryLedger, RelayDestination, RelayHttpMethod};
+pub(crate) use execute::{
+    RelayCredentialBinding, RelaySshIdentity, RelaySshTarget, parse_relay_http_target,
+};
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SshAction {
+    #[default]
+    Exec,
+    Upload,
+    Download,
+    UploadOverwrite,
+    DownloadOverwrite,
+}
+
+impl SshAction {
+    pub(crate) fn is_exec(&self) -> bool {
+        matches!(self, Self::Exec)
+    }
+    pub(crate) fn wire(self) -> &'static str {
+        match self {
+            Self::Exec => SSH_OPERATION_ACTION,
+            Self::Upload => "operation.sftp-upload",
+            Self::Download => "operation.sftp-download",
+            Self::UploadOverwrite => "operation.sftp-upload-replace",
+            Self::DownloadOverwrite => "operation.sftp-download-replace",
+        }
+    }
+    pub(crate) fn recognizes(action: &str) -> bool {
+        [
+            Self::Exec,
+            Self::Upload,
+            Self::Download,
+            Self::UploadOverwrite,
+            Self::DownloadOverwrite,
+        ]
+        .iter()
+        .any(|a| a.wire() == action)
+    }
+}
+
 pub(crate) const SSH_OPERATION_ACTION: &str = "operation.ssh-helper";
-pub(crate) const HEALTH_CHECK_ACTION: &str = "operation.https-health-check";
-pub(crate) const HEALTH_CHECK_CREDENTIAL: &str = "owner-selected";
 pub use pairing::{OpenedRelayPairIntent, RelayPairOutcome, RequesterPairIntent};
 pub use transfer::{OpenedRelayTransferIntent, RelayTransferOffer, RequesterTransferIntent};
 
@@ -69,8 +121,7 @@ pub(super) fn create_schema(db: &Connection) -> Result<()> {
             project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
             label TEXT NOT NULL,
             state TEXT NOT NULL CHECK (state IN ('active','revoked')),
-            created_at TEXT NOT NULL,
-            connector INTEGER NOT NULL DEFAULT 0 CHECK (connector IN (0, 1))
+            created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS relay_approvals (
             id TEXT PRIMARY KEY,

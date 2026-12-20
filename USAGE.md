@@ -15,60 +15,43 @@ Use `wispkey replace-value` with the explicit project and partition to replace o
 | Ring | Release paths |
 | --- | --- |
 | `routine` and `restricted` (default) | Token proxy, credential tools, and local injection while unlocked. Browser fill and one-use operations require their own owner approval. |
-| `critical` | Paired relay releases with the owner approval passphrase or a valid daily approval |
+| `critical` | Paired relay releases after the owner confirms with Touch ID or the approval passphrase. A valid daily approval covers HTTPS requests only, so each named operation asks again. As an SSH identity, a key stays in the owner process and each approved operation confirms its use. |
 
-All release paths apply their scope and policy checks. Unknown rings and unsupported policy versions deny release. Broadening a ring requires the owner password at an interactive terminal and a finite session. Owner recovery and encrypted transfer use separate access rules. [Access rings](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/access-rings.md)
+All release paths apply their scope and policy checks. Unknown rings and unsupported policy versions deny release. Broadening a ring requires a finite session and a fresh vault master password. On macOS, select the current ring in **Credentials**, choose the new ring, and confirm in the native dialog. The CLI prompts at an interactive terminal. Owner recovery and encrypted transfer use separate access rules. [Access rings](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/access-rings.md)
 
 Use `wispkey policy check` to test host, path, method, identity, time, and rate rules. Use `wispkey auth register` for provider expiry and local use deadlines, `auth revoke` for local revocation, and `auth bundle` for scoped alternative credential references. [Policy tests](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/policy-testing.md) · [Auth registry and bundles](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/auth-registry.md)
 
 Use `wispkey audit export` for JSON or JSONL, or `audit tail --follow` for a local stream. For old fallback logs, `audit remediate-fallback` sanitizes an offline snapshot into a new owner-only file. Rotate affected capabilities separately. [Legacy audit remediation](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/audit-remediation.md)
 
-## Worktree environments
+### Review tool use locally
 
-Use `wispkey env list .` to find `.env*` files. Use `wispkey env attach .env --project P --key OPENAI_API_KEY --hosts api.openai.com` to store a selected value and replace it in the same file. For HTTP clients, use the substitution path in the [README](README.md#get-started). Use `run`, `exec`, or `inject` for non-HTTP consumers.
+Run this on the device that handled the call. Use the same `WISPKEY_VAULT_PATH` as the CLI, MCP server or proxy. The existing private JSONL audit file stores local events with source `local-tools`. Each path contains a surface (`cli`, `mcp`, `relay` or `proxy`), a registered command or route, and a new call UUID. Unknown MCP tools share the label `unknown`. These events exclude arguments, caller IDs, URLs, credentials, headers, returned content and raw errors.
 
-Bind a Git repository with `wispkey env bind --project P --environment development --manifest wispkey.toml`. Run `wispkey run -- <command>` inside a registered worktree. The repository supplies the credential binding and manifest. Each worktree can override the allowed local runtime settings. [Binding and precedence](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/worktree-environments.md)
+To count calls by tool, step and status, run
 
-## Worker instances and scoped operations
+```sh
+wispkey audit export --encoding jsonl | jq -n '
+  [inputs | select(.source == "local-tools")]
+  | group_by([(.target_path | split("/")[0:2]), .event_type, .response_status])[]
+  | {tool: (.[0].target_path | split("/")[0:2] | join("/")),
+     step: .[0].event_type, status: .[0].response_status,
+     calls: (unique_by(.target_path) | length)}'
+```
 
-Use an identity-required listener and enroll each worker with the credentials it needs. Protect enrollment output as a secret. For cross-machine TCP, use authenticated encrypted transport. Bootstrap enrollment can limit scope, lifetime, and use count. Rotate instance secrets with a bounded rollout window. [Multi-instance deployment](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/multi-instance-deployment.md)
+For one call, filter the export by its full `target_path`. Each step shares that ID. Count distinct IDs when measuring usage.
 
-One-use operations require an owner-reviewed catalog, a finite session, and a fresh grant for the exact request. The supported operation kinds in source cover a fixed SSH helper, a Kubernetes Secret adapter, and a scoped PostgreSQL password change. Check the destination before approval and reconcile an uncertain post-dispatch outcome before retrying. [Runtime and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-runtime.md) · [Catalog preflight](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-preflight.md) · [PostgreSQL issuer](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/postgres-issuer.md)
+| Surface | How to interpret the result |
+| --- | --- |
+| CLI | `ToolSucceeded` or `ToolFailed` records the command exit and its numeric code when it fits in 16 bits. Child commands also record spawn progress. Audit and log reads record completion after reading. |
+| MCP | The tool result and the write to standard output are separate. `ToolReplyWritten` can deliver an error. A successful queue request only means the request was queued. |
+| Proxy | `ToolResponseReady` records the HTTP status prepared for the client. Check forwarding, upstream, body read and tunnel events for transport failures. |
+| Relay | Check the remote outcome and upstream status independently of the local proxy HTTP status. A released HTTPS request can return a non-2xx status. |
 
-Webhook verification uses a noncritical credential in the owner vault. The calling receiver owns delivery deduplication. [Webhook verification](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/webhook-verification.md)
-
-## Desktop and browser handoff
-
-Start owner IPC with `wispkey tray`. Use the native tray for credential entry, local imports, and approval prompts. The CLI remains the vault owner. Password unlock in the tray opens a 24-hour session. Locking the vault ends the session. [Tray setup and diagnostics](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/tray.md)
-
-Use `wispkey login generate` for a new login, or owner-only `login add-existing` and `login update-existing` for an account with a known password. Encrypted signup profiles supply reusable identity details when generating credentials. [Store an existing login](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/existing-website-login.md) · [Signup profiles](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/signup-profiles.md)
-
-The [browser handoff preview](browser-extension/browser-handoff.md) binds a one-use fill to the approved HTTPS origin. The owner verifies with Windows Hello or macOS Touch ID in a separate browser profile and submits the form manually.
-
-## Cloud sign-in and encrypted sync
-
-`wispkey cloud login` uses an interactive system browser and a compatible Clerk OAuth deployment. Run `wispkey cloud status --remote` to check server acknowledgment. Push, pull, and sync encrypt the partition on the client with a separate bundle passphrase. On conflict, review both devices before choosing a winner with `cloud resolve`. Use `cloud recover` for a saved encrypted recovery copy. [Cloud sign-in](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-login.md) · [Sync and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-sync.md)
-
-The default build provides manual sync. `experimental-sync` enables a bounded foreground watch with an explicit owner invocation. [Foreground watch](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/foreground-sync-watch.md)
-
-## Paired remote requests
-
-Use `wispkey mcp serve` on the vault owner device for local vault and proxy tools. Use `wispkey mcp serve --relay` on a paired Cloud requester, including Windows and WSL. `Session: locked` describes the requester's local vault only.
-
-1. Run `wispkey cloud relay status` with the `WISPKEY_VAULT_PATH` configured for the relay MCP server. Check requester identity and saved enrollment. Headless enrollment can work with relay sign-in inactive.
-2. Confirm active project pairing and the exact capability with the owner. Check the credential and allowed HTTPS method and destination, or the named operation and its bindings. Local status and the MCP tool list cannot prove that the owner allows a specific request.
-3. For a named operation, run `wispkey proxy status` on the requester. Check that the proxy is running in `relay` mode.
-4. Submit the supported request. When policy requires approval, ask the owner to approve that request in the tray.
-
-If the tool returns `relay_owner_unavailable`, Cloud reported the owner offline before the requester sent the request. Ask the owner to unlock the vault and reconnect Cloud Relay. If the tool returns `relay_unconfirmed`, check the owner tray or destination before retrying. When neither confirms the request, check the Cloud relay transport.
-
-`wispkey_relay_http_request` sends an HTTPS `GET` or `HEAD` and returns a request ID, outcome, and HTTP status. The owner checks the active pairing, credential revision, destination, and required approval each time. To read a native Jenkins console, use an approved owner-side route unless a scoped response-body capability is available. An HTTP 200 from the relay confirms the status only. [Requester setup](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-login.md#remote-requester)
-
-For a headless requester, use `wispkey cloud relay invite --project PROJECT --output INVITE` on the signed-in, unlocked owner. Deliver the private invite file through your trusted provisioning channel to the requester. The requester runs `wispkey cloud relay enroll --invite-file INVITE --label DEVICE`. Compare the code printed by the requester with the code in the owner tray, then approve there. The requester keeps its own private key and can start the relay proxy without a browser. An invite lasts ten minutes and admits one pairing. An approved device grant lasts seven days. Use `wispkey cloud relay revoke-enrollment --invite-file INVITE` on the owner to revoke it. The requester can clear its saved enrollment with `wispkey cloud relay logout`.
+Records are best effort in an existing local directory. Help, parse errors before dispatch and protocol notifications do not start calls. A missing terminal event can indicate an interrupted process, a running service or an unavailable audit sink. Check the destination before retrying. The file grows with use. No analytics are uploaded.
 
 ### Dot requester
 
-Use a separate project invitation and a fresh Dot profile for each machine. Keep the current WispKey CLI on PATH for enrollment, discovery, HTTPS, SSH, SFTP and encrypted imports. This branch predates some of those commands. Until the CLI includes both command sets, point `WISPKEY_DOT_CLI` at the absolute path of this branch's CLI for signed hosted offers only. Both use the same private Dot profile.
+Use a separate project invitation and a fresh Dot profile for each machine. Use a CLI build with both `cloud relay dot-offer` and `cloud relay import` on PATH.
 
 Run these commands from `plugins/wispkey/skills/wispkey` with Python 3.10 or later. Transfer the private invite through a trusted provisioning channel. Compare the code on the Mac and approve a regular requester. Never reuse another agent's invitation.
 
@@ -83,42 +66,244 @@ The last command waits for one hosted request. The operator sets the action and 
 
 To submit selected keys, run `python scripts/dot.py import ENV_FILE KEY` or put `--offer save-keys` before `import` for a hosted request. Create the `dots` partition on the owner first if required. Review the project and choose `dots` or `default` in the owner tray. Imported keys do not grant HTTP access. For SSH and SFTP run `python scripts/dot.py serve` in the Dot profile first.
 
-### Devin Agent Vault pilot
+### Review named SSH operations locally
 
-1. Create a fresh headless enrollment for the test project. Select **Approve as connector** after matching the code in the Mac tray.
-2. Run `wispkey cloud relay status` in Devin's requester profile. Use its public requester key in the Mac's private `operations.toml`, inside the vault directory. Use the project's ID from `wispkey --format json project list` and the credential's ID from `wispkey --format json get NAME` in the active project.
-3. Configure Devin's custom STDIO MCP server to run `wispkey mcp serve --relay --connector` with the enrolled requester's `WISPKEY_VAULT_PATH`. Give Devin the action ID.
+The owner records SSH relay steps in the existing vault audit log. Group events by `target_path` (operation ID and request UUID) and read them in time order. To list steps without printing other audit data, run
 
-Add a version 2 catalog entry on the Mac. Replace the ID, key, destination, and expiry placeholders before use. The credential must restrict the destination host and use a Bearer, Basic, or supported custom header.
+```sh
+wispkey audit export --encoding jsonl | jq -c 'select(.event_type | startswith("RelaySsh")) | {timestamp,target_path,event_type,deny_reason}'
+```
+
+`RelaySshSucceeded` confirms execution. `RelaySshReplyConfirmed` means Cloud acknowledged the result, which can also be a failure. It does not prove the requester read the reply. Check the last step and the fixed reason on `RelaySshFailed` when troubleshooting. If a reply is missing or the outcome is unknown, verify the destination before retrying. Local diagnostic writes are best effort. They include no credential values, command arguments, remote paths or output.
+
+To count distinct requests per step and failure code, add a date range to limit the local export as needed.
+
+```sh
+wispkey audit export --encoding jsonl | jq -n '
+  [inputs | select(.event_type | startswith("RelaySsh"))]
+  | group_by([(.target_path | split("/")[0]), .event_type, .deny_reason])[]
+  | {operation: (.[0].target_path | split("/")[0]), step: .[0].event_type,
+     reason: .[0].deny_reason, requests: (unique_by(.target_path) | length)}'
+```
+
+## Local SSH and Git signing
+
+On macOS and Linux, use a dedicated Ed25519 key in the active project. Schema 18 stores signing keys in a separate encrypted table. These device-local keys do not enter the credential list, token proxy, Cloud sync, exports or vault backups. Keep an independent recovery method for your accounts. Existing credentials, including critical keys, are never imported automatically.
+
+```sh
+wispkey ssh agent generate work > work.pub
+wispkey ssh agent public work
+wispkey ssh agent serve work --purpose auth --seconds 120
+```
+
+To import instead, pipe one unencrypted OpenSSH Ed25519 key from a trusted private producer into `wispkey ssh agent import work` (16 KiB maximum). Only the public key is printed. Keep the private key out of arguments, files and shell history.
+
+Use an unlocked session. Check the project, key fingerprint, purpose and time in the terminal. Enter the separate owner approval passphrase configured for relay approvals. Never enter the vault password here. Approval lasts 1–300 seconds (default 120). Any process under your OS account with the socket can request signatures for the approved purpose. Use a trusted local account. Lock, session replacement or key revocation stops new signatures. To permanently delete a key, use `wispkey ssh agent revoke work` and confirm its fingerprint. Remove its public key from authorized hosts separately. Ctrl-C stops the foreground server.
+
+In a second terminal, use the printed socket path. Install the public key on the intended server first. Keep normal host key checks enabled.
+
+```sh
+export SSH_AUTH_SOCK="$HOME/.wispkey/agent.sock"
+ssh-add -L
+ssh -F /dev/null -o IdentitiesOnly=yes -o ForwardAgent=no -i work.pub user@host
+```
+
+The agent refuses forwarded OpenSSH session bindings. It cannot verify the destination or prevent a local process relaying requests. Never forward the socket. Named relay operations continue to use their own pinned identity.
+
+For Git, stop the auth agent and start `wispkey ssh agent serve work --purpose git`. This authorizes Git-namespace SSH signatures, including tags, without verifying repository or commit contents. Verify independently with an allowed signers file containing the trusted public key.
+
+```sh
+git -c gpg.format=ssh -c user.signingkey="$PWD/work.pub" commit -S
+git -c gpg.ssh.allowedSignersFile="$PWD/allowed_signers" verify-commit HEAD
+```
+
+Review list and signing events with `wispkey log --credential work`. The agent records operation and outcome without the request payload, key material or signature.
+
+## Worktree environments
+
+Use `wispkey env list .` to find `.env*` files. Use `wispkey env attach .env --project P --key OPENAI_API_KEY --hosts api.openai.com` to store a selected value and replace it in the same file. For HTTP clients, use the substitution path in the [README](README.md#get-started). Use `run`, `exec`, or `inject` for non-HTTP consumers.
+
+Bind a Git repository with `wispkey env bind --project P --environment development --manifest wispkey.toml`. Run `wispkey run -- <command>` inside a registered worktree. The repository supplies the credential binding and manifest. Each worktree can override the allowed local runtime settings. [Binding and precedence](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/worktree-environments.md)
+
+`wispkey run --credential NAME=CREDENTIAL -- <command>` injects one or more credentials without a manifest file or repository binding. Repeat `--credential` for each variable. It cannot be combined with `--manifest` or `--env`.
+
+### GitHub HTTPS on the owner
+
+For a trusted checkout, verify the HTTPS destination and use a routine or restricted GitHub token. This example limits injection to the GitHub CLI credential helper. Git and its hooks do not inherit the injected environment variable. Replace the project, credential and repository names. Keep tracing off.
+
+```sh
+env -u GH_TOKEN -u GITHUB_TOKEN -u GH_DEBUG -u GIT_TRACE -u GIT_TRACE_CURL -u GIT_CURL_VERBOSE \
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1 \
+  git -c credential.helper= \
+    -c 'credential.https://github.com.helper=!f() { if test "$1" = get; then wispkey exec --project PROJECT --credential CREDENTIAL --env GH_TOKEN -- gh auth git-credential get; fi; }; f' \
+    -c http.followRedirects=false -c http.extraHeader= \
+    push --dry-run https://github.com/OWNER/REPO.git HEAD:refs/heads/BRANCH
+```
+
+Git consumes the helper response directly. Never run the credential helper by itself. Remove `--dry-run` only for an authorized push.
+
+## Worker instances and scoped operations
+
+Use an identity-required listener and enroll each worker with the credentials it needs. Protect enrollment output as a secret. For cross-machine TCP, use authenticated encrypted transport. Bootstrap enrollment can limit scope, lifetime, and use count. Rotate instance secrets with a bounded rollout window. [Multi-instance deployment](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/multi-instance-deployment.md)
+
+One-use operations require an owner-reviewed catalog, a finite session, and a fresh grant for the exact request. The supported operation kinds in source cover a fixed SSH helper, a fixed SSH helper with a credential set, a Kubernetes Secret adapter, and a scoped PostgreSQL password change. Check the destination before approval and reconcile an uncertain post-dispatch outcome before retrying. [Runtime and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-runtime.md) · [Catalog preflight](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-preflight.md) · [PostgreSQL issuer](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/postgres-issuer.md)
+
+Webhook verification uses a noncritical credential in the owner vault. The calling receiver owns delivery deduplication. [Webhook verification](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/webhook-verification.md)
+
+## Desktop and browser handoff
+
+Start owner IPC with `wispkey tray`. Use the native tray for credential entry, local imports, and approval prompts. The CLI remains the vault owner. Password unlock in the tray opens a 24-hour session. Locking the vault ends the session. [Tray setup and diagnostics](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/tray.md)
+
+On a Mac with Touch ID, select **Enable Touch ID** on the locked tray, enter the vault master password there and scan your finger. Next time, select **Unlock with Touch ID**. Cancelling leaves the vault locked. Use the master password if Touch ID is unavailable. To enroll again after a fingerprint change, unlock with the password, turn **Settings → Vault → Touch ID** off and set it up again. When Touch ID is on, critical relay approvals use it too. Select **Use approval passphrase** on a request to type the passphrase instead. Use **Settings → Cloud Sync** to check your account, sign in or sign out. Signing in opens your browser. **View account** opens your Cloud account page there. Sync runs when you start it. Your Cloud Relay session is separate.
+
+On a paired requester, turn off **Settings → Relay → Send requests to main device** to pause new requests. Existing requests can still be reviewed. Turn it back on to resume with the same pairing. This switch is disabled on the main device. Open **Owner approvals** there to review requests.
+
+Use `wispkey login generate` for a new login, or owner-only `login add-existing` and `login update-existing` for an account with a known password. Encrypted signup profiles supply reusable identity details when generating credentials. [Store an existing login](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/existing-website-login.md) · [Signup profiles](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/signup-profiles.md)
+
+The [browser handoff preview](extensions/browser-extension/browser-handoff.md) binds a one-use fill to the approved HTTPS origin. The owner verifies with Windows Hello or macOS Touch ID in a separate browser profile and submits the form manually.
+
+## Cloud sign-in and encrypted sync
+
+Sign in once with the vault unlocked to enable automatic renewal. If the provider issues a refresh token, WispKey encrypts it under the vault key and binds it to the sync account and deployment. Cloud Relay uses a separate grant. While unlocked, the owner checks once a minute and renews within five minutes of expiry. Remote status, transfers and downloads also check before use. Local status does not contact the provider.
+
+Older sessions need a new login to enable renewal. If the provider rejects the refresh or the exchange outcome is unknown, WispKey does not replay it. Sign in again when the access token expires. Logging out removes local renewal data.
+
+`wispkey cloud login` uses an interactive system browser and a compatible Clerk OAuth deployment. Run `wispkey cloud status --remote` to check server acknowledgment. Push, pull, and sync encrypt the partition on the client with a separate bundle passphrase. On conflict, review both devices before choosing a winner with `cloud resolve`. Use `cloud recover` for a saved encrypted recovery copy. [Cloud sign-in](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-login.md) · [Sync and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-sync.md)
+
+The default build provides manual sync. `experimental-sync` enables a bounded foreground watch with an explicit owner invocation. [Foreground watch](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/foreground-sync-watch.md)
+
+## Paired remote requests
+
+Use `wispkey mcp serve` on the vault owner device for local vault and proxy tools. Use `wispkey mcp serve --relay` on a paired Cloud requester, including Windows and WSL. `Session: locked` describes the requester's local vault only.
+
+1. Run `wispkey cloud relay status` with the `WISPKEY_VAULT_PATH` configured for the relay MCP server. Check requester identity and saved enrollment. Headless enrollment can work with relay sign-in inactive.
+2. Call `wispkey_relay_list` for the paired project. Omit `project` for a saved enrollment. Check the credential and allowed HTTPS method and destination, or the named operation and its bindings. Local status and the MCP tool list cannot prove that the owner allows a specific request.
+3. For a named operation, run `wispkey proxy status` on the requester. Check that the proxy is running in `relay` mode.
+4. Submit the supported request. When policy requires approval, ask the owner to approve that request in the tray.
+
+The enrolled relay MCP server refreshes references at startup and every three minutes after each result. Each lookup checks the owner immediately. Only a signed, encrypted reply is cached. A cache hit requires the owner to confirm the current inventory. New values take effect on the next use without a sync command. The catalog lists HTTPS credential names and requester-bound SSH operations. It grants no access. Both devices need 0.8.8 for discovery.
+
+If the tool returns `relay_owner_locked`, unlock the vault in the owner tray. If the tool returns `relay_owner_session_expired`, sign in to Cloud Relay from the owner tray. If it returns `relay_owner_unavailable`, check whether the owner tray is signed out or offline. Cloud did not queue a request in either case. If the tool returns `relay_unconfirmed`, check the owner tray or destination before retrying. When neither confirms the request, check the Cloud relay transport.
+
+`wispkey_relay_http_request` sends an HTTPS `GET` or `HEAD` and returns a request ID, outcome, and HTTP status. The owner checks the active pairing, credential revision, destination, and required approval each time. To read a native Jenkins console, use an approved owner-side route unless a scoped response-body capability is available. An HTTP 200 from the relay confirms the status only. [Requester setup](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-login.md#remote-requester)
+
+For an interactive requester, run `wispkey cloud relay login --requester`, then `wispkey cloud relay pair --project PROJECT --label DEVICE`. Cloud can hold a new pairing for up to five minutes while the owner is offline or locked. A running owner tray with a valid Cloud Relay session prompts for unlock. Open **Settings → Relay → Owner approvals** to connect, then compare the pairing code and approve.
+
+Sign-in renewal uses a token encrypted with the owner's vault key. Older sign-ins may need one browser login to acquire that token.
+
+Cloud displays the hostname sent at the first owner claim. For a headless device, choose an invite filename that is safe to display. For example, `--output private/build-linux.invite` sends only `build-linux`. WispKey omits unavailable or invalid names, including names over 64 UTF-8 bytes. Device keys identify registrations even when names match.
+
+An account can have one main device and four paired devices. Renewing a live grant uses its existing slot. If Cloud refuses to queue a pairing at the limit, remove a paired device in Cloud. Retry with the unused invite before it expires, or use a new invite with `--renew` to keep the same device key. If someone declines a pairing in the workspace, use a new invite to try again. A cancelled renewal leaves the previous grant in place.
+
+For a headless requester, use `wispkey cloud relay invite --project PROJECT --output INVITE` on the signed-in, unlocked owner. Deliver the private invite file through your trusted provisioning channel to the requester. The requester runs `wispkey cloud relay enroll --invite-file INVITE --label DEVICE`. Compare the code printed by the requester with the code in the owner tray, then approve there. The requester keeps its own private key and can start the relay proxy without a browser. An invite lasts ten minutes and admits one pairing. An approved device grant lasts seven days. Use `wispkey cloud relay revoke-enrollment --invite-file INVITE` on the owner to revoke it. The requester can clear its saved enrollment with `wispkey cloud relay logout`.
+
+If enrollment is interrupted, repeat the same command with the same private invite, label and vault path. WispKey resumes the saved request. Only one pairing can run per profile. For an expired grant or an expired pending request, get a fresh invite for the same account, owner and project and run `wispkey cloud relay enroll --renew --invite-file INVITE --label DEVICE`. Compare the new code and approve it on the owner device. Renewal keeps the device key. A revoked key cannot renew. Use separate vault profiles for independent requesters such as Windows and WSL.
+
+To send selected values from an enrolled device, use the same vault path as the paired requester. The requester needs its saved enrollment and no local vault unlock.
+
+```bash
+wispkey cloud relay import --env-file .env.local --key DATABASE_URL --key SERVICE_TOKEN
+```
+
+WispKey reads the selected assignments without changing the file. It accepts a leading UTF-8 byte order mark and quoted values that span multiple lines. It encrypts the key names and values to the owner key saved at enrollment. The file path stays on the requester. The sealed request must fit in 8 KiB. Split larger sets into separate requests.
+
+Both `env attach` and relay import skip keys inside multiline values. If quotes make a selected key ambiguous, WispKey stops before saving or changing the file. Put double quotes around the full value that contains a literal apostrophe and try again.
+
+Inside single quotes, `\'` represents an apostrophe. At the end of a line, the backslash stays literal and the quote closes the value. Before `#`, WispKey treats the apostrophe as escaped if another single quote follows on the same line. For example, `'can\' # wait'` imports as `can' # wait`.
+
+In **Owner approvals**, check the device and key names. Choose an existing destination project and partition, then select **Approve import** or **Deny**. The destination can differ from the paired project. This does not grant the device access to that project. Daily approvals do not apply.
+
+The owner saves the entire batch as API keys for process injection with HTTP substitution blocked. For example, `DATABASE_URL` in `local-test` becomes `local-test-database-url`. If the partition name has no ASCII letters or digits, WispKey uses `partition-<partition ID>` as the prefix. A name conflict stops the whole import. The requester receives a signed result without values. If confirmation is lost, check the owner vault before sending another request.
+
+For a named SSH helper operation, run `wispkey serve --relay` on the requester. The relay MCP tool `wispkey_relay_operation_request` uses that loopback proxy and returns only the request ID and outcome. The owner adds an `ssh-helper` entry to the private version 2 operation catalog with `requester_principal = "relay:<requester signing public key>"`. The catalog binds the operation ID, project ID, API-key ID and pinned SSH helper. Approve each request once in the owner tray. If the credential is `critical`, the tray also asks for Touch ID or the approval passphrase. Only the fixed destination process receives the credential on stdin.
+
+On the paired requester, run `wispkey ssh exec <operation-id> --project <project> --credential <credential-name>` for the same named operation as the MCP tool. The owner catalog and destination helper fix the program, arguments and credential bindings. The CLI never starts a local shell. Only `released` returns exit code zero. If Cloud loses the creation reply, the requester sends the identical sealed SSH request once more with the same request ID and deadline. A failed status read gets one more read. If the outcome remains uncertain, check with the owner or destination before retrying.
+
+Run `wispkey ssh check <operation-id>` to check a vault-backed SSH profile in the owner's private `operations.toml`. Use `--config <path>` to check another private catalog. In that catalog, the profile must be a version 2 `ssh-helper`, `ssh-credential-set` or `sftp` entry with `identity_credential_id`. This checks file permissions and catalog metadata only. It does not read the key, authenticate the requester, contact the host or grant access. Use `wispkey operation check` for file-backed identities.
+
+For an instance-bound SSH helper, run `wispkey ssh check <operation-id> --grant <grant-id>` on the owner. This reads grant metadata without consuming the grant or opening a session. It rejects expired, used, canceled and mismatched grants. A successful check does not authorize execution. Paired relay operations check their own signed approval at use.
+
+For a version 3 token helper, keep the version 2 operation catalog and add a private `ssh-profiles.toml` in the owner vault directory. Match the operation ID, project, requester, SSH target and helper digest. The operation must expire no later than its profile and cannot allow a longer grant. Specify exactly one `exec` rule matching the fixed helper program and arguments. The owner checks the profile at discovery, approval and delivery. A changed profile file requires fresh approval. The helper confirms the command digest before token release.
+
+Run `wispkey ssh check <id> --config <path-to-ssh-profiles.toml>` to validate the profile file alone. Run `wispkey ssh check <id>` to check the operation against the owner profile.
+
+To compare a proposed request with the profile, append `exec <absolute-program> [args...]`, `upload <remote-path> [--overwrite]` or `download <remote-path> [--overwrite]` after the configuration path. A match checks the exact argument list or the remote path components. It cannot detect remote symlinks. Keep roots for the same direction disjoint. Request checks do not contact the destination or authorize dispatch.
+
+Set `version = 3` and add one or more `[[profile]]` entries. Each uses the version 2 operation fields `id`, `project_id`, `requester_principal`, `expires_at` and `max_grant_seconds`. For an exec rule, set `helper_config_sha256` to the lowercase SHA-256 digest of the reviewed helper configuration. Under `[profile.ssh]`, use the SSH fields below with a vault identity. Add at least one permission per profile. Use only nonsecret arguments.
+
+```toml
+[[profile.allow]]
+kind = "exec"
+program = "/usr/bin/true"
+args = []
+
+[[profile.allow]]
+kind = "upload"
+root = "C:/Work/input"
+overwrite = false
+
+[[profile.allow]]
+kind = "download"
+root = "/work/output"
+```
+
+For a named transfer, use a separate version 2 operation with `kind = "sftp"` and a matching version 3 profile. Use a relay requester and set `credential_id` to the SSH identity ID. Match the pinned SSH settings in both files. Omit `helper_path`, `helper_config_sha256` and exec rules. Enable the SFTP subsystem on the destination. Add a transfer table to the operation. This example pins the three bytes `abc` with no newline.
+
+```toml
+[operation.transfer]
+direction = "upload"
+remote_root = "C:/Work/input"
+overwrite = false
+files = [{ path = "sample.txt", size = 3, sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }]
+```
+
+Use the upload rule above for this example. For downloads, use a download rule and set the manifest direction and root accordingly. Prepare the remote root and the owner’s private `ssh-files/<operation-id>/` in the vault directory. List each file relative to those roots. WispKey creates missing destination subdirectories for listed files. Empty directories are excluded. Keep both trees private and free of concurrent writers. Links are rejected, but path checks cannot prevent another writer from swapping a parent directory. Use only nonsecret files. A manifest accepts 1–256 files up to 64 MiB each. Both directions verify length and SHA-256 before publication.
+
+WispKey stages the entire manifest, then publishes new files before replacing an existing file. A batch can replace at most one existing file. Split additional replacements into separate operations. On failure or cancellation WispKey attempts to remove staged files, new files and new empty directories. A lost connection can prevent cleanup or leave a rename unconfirmed. If the result is uncertain, inspect both directories before retrying.
+
+On the paired requester, use `wispkey ssh upload <operation-id> --project <project> --credential <identity-name>` or replace `upload` with `download`. To replace files, set `overwrite = true` in both the profile rule and manifest and pass `--overwrite`. Remote replacement requires the POSIX rename extension. The MCP operation tool accepts `action` values `upload`, `download`, `upload-overwrite` and `download-overwrite`. The default is `exec`. Each signed request must match the manifest and needs one owner approval. The requester receives only an outcome and request ID.
+
+The `[operation.ssh]` table names one SSH identity: `identity_file` for a dedicated key on disk, or `identity_credential_id` for a key in the vault. Version 1 and 2 helpers accept either identity. Version 3 requires a vault identity. Use an Ed25519 key. RSA keys are not supported and fail at sign-in. Store the vault key as an unencrypted OpenSSH private key with `--type api_key --value-file` in the operation's project. WispKey loads a vault key only after the host key matches its pin. It uses the key to authenticate and never sends, writes or prints it. The key keeps its ring. For a `critical` key, the tray asks for Touch ID or the approval passphrase on each request, and `wispkey operation authorize` asks for the vault master password. A changed key needs a new approval. The identity cannot also be a delivered credential.
+
+Use an `ssh-credential-set` entry for a fixed program with independent credential inputs. By default the helper expects one basic login and up to two bearer tokens. For one to three bearer tokens without a login, keep the owner catalog at version 2, set `helper_version = 3` under `[operation.credential_set]`, set `version = 3` in the destination helper configuration and use `identity_credential_id`. Give each token a distinct binding name, credential ID and environment variable. Pin the updated helper configuration digest. A version mismatch stops delivery before the helper receives any token.
+
+Only a paired relay requester can use this kind. The first binding must be the operation's `credential_id`, and the requester names that credential. One tray approval covers the complete set and names each credential. WispKey checks every credential again at release and sends the entire set or none. If any credential is `critical`, the tray asks for Touch ID or the approval passphrase on each request. Credentials must have no auth registry entry. As with `ssh-helper`, credential host limits do not apply to the SSH destination.
+
+```toml
+[operation.credential_set]
+helper_config_sha256 = "<sha256sum of the installed helper.toml>"
+[[operation.credential_set.binding]]
+name = "build-login"
+type = "basic_auth"
+credential_id = "<credential ID>"
+# Add up to two bindings with type = "bearer_token" if needed.
+```
+
+For a registry publisher, pin the destination repository and source revision in the fixed program or its pinned input. The requester cannot supply a command. For builds longer than 60 seconds, use a fixed dispatcher that queues the job. A successful dispatch confirms submission only. Check the result in CI. CI must use its own runtime credentials.
+
+The version 2 `helper.toml` below shows all three credentials. For a registry login alone or a login with one token, update both the owner and helper and omit unused token bindings from both files. The helper fixes the program, arguments, stdin and one environment variable per credential.
 
 ```toml
 version = 2
+program = "/usr/local/libexec/dispatch"
+args = ["dispatch"]
 
-[[operation]]
-id = "service-health"
-kind = "https-health-check"
-project_id = "default"
-credential_id = "<credential-uuid>"
-requester_principal = "relay:<requester-public-key>"
-environment_id = "development"
-target_id = "example-service"
-expires_at = "<UTC-expiry>"
-max_grant_seconds = 60
-max_runtime_seconds = 10
-connect_timeout_seconds = 10
-max_concurrency = 1
-
-[operation.health_check]
-method = "HEAD"
-url = "https://api.example.test/health"
+[credential_set]
+operation = "<operation ID>"
+stdin_file = "/etc/wispkey/request.json"
+pinned_file = [
+  { path = "/usr/local/libexec/dispatch", sha256 = "<sha256>" },
+  { path = "/etc/wispkey/request.json", sha256 = "<sha256>" },
+]
+binding = [
+  { name = "build-login", type = "basic_auth", env = "BUILD_AUTH" },
+  { name = "read-token", type = "bearer_token", env = "READ_TOKEN" },
+  { name = "source-token", type = "bearer_token", env = "SOURCE_TOKEN" },
+]
 ```
 
-`wispkey_request_health_check` takes `action_id` and returns a pending request ID. Use `wispkey_health_check_status` with that ID in the same MCP session. The Mac must be online and unlocked. The tray shows the enrolled connection, action, credential, and destination and requires approval for each use. Critical credentials also need the approval passphrase. The result contains the outcome and, when available, the HTTP status. Check the Mac or destination before trying again after `relay_unconfirmed` or `outcome_unknown`.
+Keep the bindings in the same order in both files. Pin the program, the stdin file and each absolute path in `args`. The same owner and permission rules apply to every pinned file as to `program`. The owner releases nothing until the helper proves the pinned configuration digest, and the helper stops if a pinned file changed. After an approved change to `helper.toml`, run `wispkey operation helper-check <path to helper.toml>` on the destination, with `sudo` on Unix. It checks the file, the program and every pinned file, names the cause of a refusal, and prints the new `helper_config_sha256` for the owner catalog. It does not check `attempts.db` or the install location. Pins do not cover other files that the program loads, so also pin a script's local modules. The child starts with only these variables, in `/` on Unix. Other processes of the same account or an administrator can read a process environment on the destination. Update the helper before you add this kind. An older helper or owner refuses it.
 
-To revoke access, run `wispkey cloud relay revoke-connector --requester-key KEY` on the Mac first. This blocks further owner release, including requests the tray already received. Then run `wispkey cloud relay revoke-enrollment --invite-file INVITE` to cancel queued requests and revoke the Cloud grant.
-
-### Named SSH operations
-
-For a named SSH helper operation, run `wispkey serve --relay` on the requester. The relay MCP tool `wispkey_relay_operation_request` uses that loopback proxy and returns only the request ID and outcome. The owner adds an `ssh-helper` entry to the private version 2 operation catalog with `requester_principal = "relay:<requester signing public key>"`. The catalog binds the operation ID, project ID, noncritical API-key ID and pinned SSH helper. Approve each request once in the owner tray. Only the fixed destination process receives the credential on stdin.
+The SSH destination must offer hybrid key exchange with `mlkem768x25519-sha256`, which OpenSSH supports from version 9.9. WispKey rejects a server without this algorithm before authentication. The host key pin uses `ssh-ed25519`.
 
 On Windows, install the helper, fixed consumer, `helper.toml` and an empty `attempts.db` in the same private directory. Configure the existing SSH identity to force the helper. Use a drive-qualified path with forward slashes for `program` and `helper_path`. The helper keeps its child processes running only when startup succeeds.

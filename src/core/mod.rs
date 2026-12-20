@@ -19,18 +19,20 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::secure_files;
-
 pub mod access_ring;
+pub(crate) mod audit;
 pub mod auth;
 pub(crate) mod cloud_sync;
 mod crypto;
+pub(crate) mod desktop;
+pub(crate) use crypto::CloudRelaySealKey;
 mod existing_login;
 mod instances;
-mod local_import;
+pub(crate) mod local_import;
 pub(crate) mod operation_grants;
 mod operation_session;
 mod password_rotation;
+pub mod random;
 pub mod relay;
 pub use password_rotation::MasterPasswordChange;
 mod protector;
@@ -41,15 +43,20 @@ pub use existing_login::{
 mod value_update;
 pub use value_update::{MAX_REPLACEMENT_VALUE_BYTES, PreparedValueUpdate};
 mod schema;
+pub mod secure_files;
 pub(crate) use schema::{
     ensure_no_incomplete_restore, restore_lifecycle_lease, shared_lifecycle_lease,
 };
 mod session;
 mod session_store;
+mod signing_keys;
 pub mod signup;
 mod templates;
 #[cfg(test)]
 mod tests;
+#[cfg(target_os = "macos")]
+pub(crate) mod touch_id;
+pub(crate) mod webhook;
 pub(crate) mod webhook_signing;
 
 pub use instances::{
@@ -392,6 +399,7 @@ pub struct Vault {
     db: Connection,
     master_key: Option<[u8; 32]>,
     session_timeout_override: Option<i64>,
+    loaded_session: std::cell::Cell<Option<(DateTime<Utc>, i64)>>,
     // Declared after db so the connection closes before restore can acquire
     // exclusive access. Unbacked internal fixtures do not need a file lease.
     _lifecycle_lease: Option<fs::File>,
@@ -568,12 +576,12 @@ impl Vault {
                 "website login username must not be empty".into(),
             ));
         }
-        let mut policy = crate::random::PasswordPolicy::default_strong();
+        let mut policy = crate::core::random::PasswordPolicy::default_strong();
         if let Some(length) = request.length {
             policy.length = length;
         }
         policy.symbols = request.symbols;
-        let password = crate::random::generate_password(&policy)?;
+        let password = crate::core::random::generate_password(&policy)?;
         let payload = WebsiteLoginPayload {
             username: request.username.to_string(),
             password,
@@ -1238,6 +1246,15 @@ impl Vault {
         }
 
         let project = self.get_project(name)?;
+        if self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ssh_signing_keys WHERE project_id=?1)",
+            [&project.id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(VaultError::AuthRejected(
+                "project contains SSH signing keys",
+            ));
+        }
         if self
             .list_auth_inventory(name)?
             .iter()
@@ -1380,7 +1397,7 @@ impl Vault {
         let slug = slug.trim_matches('_');
 
         loop {
-            let random_part = crate::random::alphanumeric(8, true)?;
+            let random_part = crate::core::random::alphanumeric(8, true)?;
             let token = format!("wk_{}_{}", slug, random_part);
 
             let exists: bool = self.db.query_row(
