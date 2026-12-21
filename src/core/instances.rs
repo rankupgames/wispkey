@@ -20,6 +20,7 @@ const REQUEST_STATUS_DENIED: &str = "denied";
 /// Host-enrolled client identity for scoped multi-instance access.
 #[derive(Debug, Clone, Serialize)]
 pub struct Instance {
+    pub session_only: bool,
     pub id: String,
     pub name: String,
     pub status: String,
@@ -329,7 +330,7 @@ impl Vault {
     pub fn list_instances(&self) -> Result<Vec<Instance>> {
         let _ = self.ensure_unlocked()?;
         let mut stmt = self.db.prepare(
-            "SELECT id, name, status, description, created_at, updated_at, last_seen_at, secret_rotated_at, previous_secret_expires_at FROM instances ORDER BY name",
+            "SELECT id, name, status, description, created_at, updated_at, last_seen_at, secret_rotated_at, previous_secret_expires_at, session_only FROM instances ORDER BY name",
         )?;
         let basics = stmt
             .query_map([], instance_from_row)?
@@ -349,7 +350,7 @@ impl Vault {
         let mut instance = self
             .db
             .query_row(
-                "SELECT id, name, status, description, created_at, updated_at, last_seen_at, secret_rotated_at, previous_secret_expires_at FROM instances WHERE id = ?1 OR name = ?1 LIMIT 1",
+                "SELECT id, name, status, description, created_at, updated_at, last_seen_at, secret_rotated_at, previous_secret_expires_at, session_only FROM instances WHERE id = ?1 OR name = ?1 LIMIT 1",
                 params![identifier],
                 instance_from_row,
             )
@@ -528,6 +529,13 @@ impl Vault {
     /// Verifies an instance secret. Revoked instances and wrong secrets fail closed.
     #[allow(dead_code)]
     pub fn verify_instance_secret(&self, instance_id: &str, secret: &str) -> Result<bool> {
+        if self.session_only(instance_id)? {
+            return Ok(false);
+        }
+        self.verify_proxy_identity(instance_id, secret)
+    }
+
+    pub(crate) fn verify_proxy_identity(&self, instance_id: &str, secret: &str) -> Result<bool> {
         self.verify_instance_secret_inner(instance_id, secret, |_| Ok(()))
     }
 
@@ -958,7 +966,7 @@ pub(crate) fn revoke_bootstrap_tokens_after_restore(
     Ok(changed)
 }
 
-fn hash_instance_secret(secret: &str) -> Result<String> {
+pub(super) fn hash_instance_secret(secret: &str) -> Result<String> {
     let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
     argon2_hasher()
         .hash_password(secret.as_bytes(), &salt)
@@ -966,7 +974,7 @@ fn hash_instance_secret(secret: &str) -> Result<String> {
         .map_err(|e| VaultError::Encryption(e.to_string()))
 }
 
-fn verify_secret_hash(secret: &str, stored_hash: &str) -> Result<bool> {
+pub(super) fn verify_secret_hash(secret: &str, stored_hash: &str) -> Result<bool> {
     let parsed_hash = argon2::PasswordHash::new(stored_hash)
         .map_err(|e| VaultError::Encryption(e.to_string()))?;
     Ok(argon2_hasher()
@@ -996,6 +1004,7 @@ fn instance_from_row(row: &Row<'_>) -> rusqlite::Result<Instance> {
     let secret_rotated_str: String = row.get(7)?;
     let previous_secret_expires_str: Option<String> = row.get(8)?;
     Ok(Instance {
+        session_only: row.get(9)?,
         id: row.get(0)?,
         name: row.get(1)?,
         status: row.get(2)?,

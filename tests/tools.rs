@@ -87,6 +87,324 @@ fn assert_tools(vault: &VaultFixture, relay: bool, names: &[&str]) {
     assert_eq!(actual, names, "exercise each advertised tool");
 }
 
+fn start_proxy(mut command: std::process::Command) -> (common::ChildGuard, u16) {
+    use std::time::{Duration, Instant};
+    let path = command.get_current_dir().unwrap().to_owned();
+    let _proxy = common::ChildGuard(
+        command
+            .arg("--random-port")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let port = loop {
+        if let Ok(bytes) = std::fs::read(path.join("vault/proxy.json"))
+            && let Ok(info) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(port) = info["port"].as_u64()
+        {
+            break u16::try_from(port).unwrap();
+        }
+        assert!(Instant::now() < deadline, "proxy startup timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    (_proxy, port)
+}
+
+#[test]
+fn agent_session_survives_cli_restart_without_reissuing_the_capability() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("https://{}", upstream.local_addr().unwrap());
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    vault.cli(
+        &[
+            "add",
+            "pilot-key",
+            "--type",
+            "api_key",
+            "--ring",
+            "routine",
+            "--hosts",
+            "127.0.0.1",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let json_cli = |args: &[&str]| -> Value {
+        let args = [&["--format", "json"][..], args].concat();
+        serde_json::from_slice(&vault.cli(&args, b"").stdout).unwrap()
+    };
+    let until = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let registration = json_cli(&[
+        "auth",
+        "register",
+        "pilot-key",
+        "--project",
+        "default",
+        "--origin",
+        &origin,
+        "--provider",
+        "fixture",
+        "--account",
+        "test",
+        "--provider-expiry",
+        "unknown",
+        "--use-until",
+        &until,
+    ]);
+    let auth = &registration["auth"];
+    let bundle = json!({"name":"pilot","project":"default","partition":"personal","account":"test",
+        "alternatives":[{"name":"api","members":[{"auth_id":auth["id"],"revision":auth["revision"],"role":"token"}]}]});
+    std::fs::write(
+        vault.directory.path().join("bundle.json"),
+        bundle.to_string(),
+    )
+    .unwrap();
+    vault.cli(&["auth", "bundle", "set", "--file", "bundle.json"], b"");
+    let runner = json_cli(&[
+        "instance",
+        "enroll",
+        "worker",
+        "--session-only",
+        "--credential",
+        "pilot-key",
+    ]);
+    let start = json_cli(&[
+        "instance",
+        "session",
+        "start",
+        "worker",
+        "--project",
+        "default",
+        "--partition",
+        "personal",
+        "--bundle",
+        "pilot",
+        "--alternative",
+        "api",
+        "--origin",
+        &origin,
+        "--method",
+        "GET",
+        "--ttl-seconds",
+        "600",
+    ]);
+    let id = start["session"]["id"].as_str().unwrap();
+    let capability = start["capability"].as_str().unwrap();
+    assert!(capability.starts_with(&format!("{id}.")));
+    assert_eq!(start["session"]["runner"], runner["id"]);
+    let inspect = || json_cli(&["instance", "session", "inspect", id]);
+    assert_eq!(inspect()["session"], start["session"]);
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let trust = vault.directory.path().join("fixture.pem");
+    std::fs::write(&trust, cert.cert.pem()).unwrap();
+    let tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    let mut command = vault.process();
+    command
+        .arg("serve")
+        .arg("--require-identity")
+        .env("SSL_CERT_FILE", trust);
+    let (_proxy, port) = start_proxy(command);
+    let token = json_cli(&["get", "pilot-key", "--show-token"]);
+    let token = token["credential"]["wisp_token"].as_str().unwrap();
+    let request = |method: &str, cap: &str| {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(45)))
+            .unwrap();
+        let worker = runner["id"].as_str().unwrap();
+        let secret = runner["secret"].as_str().unwrap();
+        write!(client,"{method} / HTTP/1.1\r\nHost: localhost\r\nX-Target-Url: {origin}/health\r\nX-WispKey-Instance-Id: {worker}\r\nX-WispKey-Instance-Secret: {secret}\r\n{cap}Authorization: Bearer {token}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(!response.contains(SECRET) && !response.contains(capability));
+        response
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap()
+    };
+    let header = format!("X-WispKey-Run: {capability}\r\n");
+    assert_eq!(request("GET", ""), 401);
+    assert_eq!(request("POST", &header), 403);
+    let service = std::thread::spawn(move || {
+        let (stream, _) = upstream.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut peer =
+            rustls::StreamOwned::new(rustls::ServerConnection::new(tls.into()).unwrap(), stream);
+        let mut authorized = false;
+        for line in BufReader::new(&mut peer).lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            assert!(!line.to_ascii_lowercase().starts_with("x-wispkey-"));
+            authorized |= line.eq_ignore_ascii_case(&format!("Authorization: Bearer {SECRET}"));
+        }
+        assert!(authorized);
+        peer.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        peer.flush().unwrap();
+    });
+    assert_eq!(request("GET", &header), 204);
+    service.join().unwrap();
+    json_cli(&["instance", "session", "revoke", id]);
+    assert_eq!(request("GET", &header), 401);
+    assert_eq!(inspect()["session"]["revoked"], true);
+    let audit = vault.cli(&["audit", "export", "--encoding", "json"], b"");
+    let history = String::from_utf8(audit.stdout).unwrap();
+    assert!(history.contains("AgentRunRevoked") && history.contains(id));
+    assert!(history.contains("AgentRunDenied") && history.contains("AgentRunAuthorized"));
+    let inspected = inspect().to_string();
+    for private in [SECRET, capability, runner["secret"].as_str().unwrap()] {
+        assert!(!history.contains(private) && !inspected.contains(private));
+    }
+}
+
+#[test]
+fn risk_scan_is_redacted_stable_and_clears_after_remediation() {
+    let fixture = VaultFixture::new();
+    let file = fixture.directory.path().join("fixture.txt");
+    let canary = format!("ghp_{}", "Z".repeat(36));
+    let clean = format!("Bearer wk_{}\nordinary text", "x".repeat(44));
+    std::fs::write(&file, format!("{clean}\n{canary}")).unwrap();
+    let scan = || fixture.command(&["risk", "scan", "fixture.txt"], b"");
+    let result = scan();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stdout, scan().stdout);
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["report"]["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(report["report"]["findings"][0]["line"], 3);
+    assert!(!report.to_string().contains(&canary));
+    assert!(result.stderr.is_empty());
+    std::fs::write(&file, clean).unwrap();
+    assert!(scan().status.success());
+    std::fs::write(&file, vec![b'a'; 1024 * 1024 + 1]).unwrap();
+    assert_eq!(scan().status.code(), Some(2));
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("../outside", &file).unwrap();
+        assert_eq!(scan().status.code(), Some(2));
+    }
+}
+
+#[test]
+fn risk_vault_checks_only_eligible_records_and_never_prints_passwords() {
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    let login = |mode: &str, name: &str, password: &str| {
+        vault.cli(
+            &[
+                "login",
+                mode,
+                name,
+                "--project",
+                "default",
+                "--partition",
+                "personal",
+                "--origin",
+                ORIGIN,
+                "--stdin",
+            ],
+            json!({"username":IDENTITY,"password":password})
+                .to_string()
+                .as_bytes(),
+        );
+    };
+    login("add-existing", "first", "short-test");
+    login("add-existing", "second", "short-test");
+    let run = |code| {
+        let result = vault.command(&["risk", "vault"], b"");
+        assert_eq!(result.status.code(), Some(code));
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        for private in ["short-test", IDENTITY, SECRET, "first", "second"] {
+            assert!(!report.to_string().contains(private));
+        }
+        report
+    };
+    let report = run(1);
+    assert_eq!(report, run(1));
+    for kind in ["weak_password", "reused_password"] {
+        assert_eq!(
+            report["report"]["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["kind"] == kind)
+                .count(),
+            2
+        );
+    }
+    login("update-existing", "first", "first-distinct-synthetic-value");
+    login(
+        "update-existing",
+        "second",
+        "second-distinct-synthetic-value",
+    );
+    assert_eq!(run(0)["report"]["findings"], json!([]));
+    vault.cli(
+        &[
+            "add",
+            "expired-key",
+            "--hosts",
+            "account.example.test",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    vault.cli(
+        &[
+            "auth",
+            "register",
+            "expired-key",
+            "--project",
+            "default",
+            "--provider",
+            "fixture",
+            "--account",
+            "test",
+            "--origin",
+            ORIGIN,
+            "--provider-expiry",
+            "unknown",
+            "--use-until",
+            &past,
+        ],
+        b"",
+    );
+    assert_eq!(run(1)["report"]["findings"][0]["kind"], "expired");
+    vault.cli(&["login", "archive", "first"], b"");
+    let partial = run(2);
+    assert_eq!(partial["report"]["not_evaluated"], 1);
+    assert!(
+        partial["report"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "not_evaluated")
+    );
+    vault.cli(&["lock"], b"");
+    assert_eq!(run(2)["complete"], false);
+}
+
 #[test]
 fn cli_scopes_credentials_and_injects_the_current_value() {
     let vault = VaultFixture::new();
@@ -1156,25 +1474,10 @@ fn proxy_substitutes_only_at_the_loopback_destination() {
     let token = metadata["credential"]["wisp_token"].as_str().unwrap();
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = upstream.local_addr().unwrap();
-    let _proxy = common::ChildGuard(
-        vault
-            .process()
-            .args(["serve", "--random-port"])
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let mut command = vault.process();
+    command.arg("serve");
+    let (_proxy, port) = start_proxy(command);
     let deadline = Instant::now() + Duration::from_secs(10);
-    let port = loop {
-        if let Ok(bytes) = std::fs::read(vault.directory.path().join("vault/proxy.json"))
-            && let Ok(info) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(port) = info["port"].as_u64()
-        {
-            break u16::try_from(port).unwrap();
-        }
-        assert!(Instant::now() < deadline, "proxy startup timed out");
-        std::thread::sleep(Duration::from_millis(20));
-    };
     let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(10)))

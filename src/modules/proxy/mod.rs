@@ -62,6 +62,7 @@ type NativeRootsLoader = fn() -> NativeRootsResult;
 type ProxyActionResult<T> = Result<T, Box<Response<Full<Bytes>>>>;
 
 const MAX_PROXY_BODY_BYTES: usize = 10 * 1024 * 1024;
+const RUN_HEADER: &str = "x-wispkey-run";
 pub(crate) const INSTANCE_ID_HEADER: &str = "x-wispkey-instance-id";
 pub(crate) const INSTANCE_SECRET_HEADER: &str = "x-wispkey-instance-secret";
 
@@ -97,6 +98,7 @@ struct ProxyRuntime {
 
 #[derive(Debug, Clone)]
 pub(super) struct InstanceIdentity {
+    run: Option<crate::core::agent_session::AgentSession>,
     pub(super) id: String,
     pub(super) name: String,
 }
@@ -443,6 +445,28 @@ async fn handle_request(
         Err(response) => return Ok(*response),
     };
 
+    if let Some(run) = instance.as_ref().and_then(|i| i.run.as_ref()) {
+        let target = headers
+            .get("x-target-url")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<Uri>().ok());
+        if headers.get_all("x-target-url").iter().count() != 1
+            || method.as_str() != run.scope.method
+            || !target.is_some_and(|u| {
+                u.scheme_str() == Some("https")
+                    && u.authority()
+                        .is_some_and(|a| format!("https://{a}") == run.scope.origin)
+            })
+        {
+            if let Ok(vault) = Vault::open_with_session() {
+                let _ = run.audit(&vault, "AgentRunDenied", true);
+            }
+            return Ok(error_response(
+                StatusCode::FORBIDDEN,
+                "agent session denied",
+            ));
+        }
+    }
     if method == Method::CONNECT {
         return handle_connect(req, runtime.proxy_port, &runtime).await;
     }
@@ -793,6 +817,16 @@ async fn handle_reverse_proxy(
         Err(response) => return *response,
     };
 
+    if let Some(run) = instance.as_ref().and_then(|i| i.run.as_ref())
+        && !target_url.parse::<Uri>().is_ok_and(|u| {
+            u.authority() == target_uri.authority() && u.scheme() == target_uri.scheme()
+        })
+    {
+        if let Some(v) = &vault {
+            let _ = run.audit(v, "AgentRunDenied", true);
+        }
+        return error_response(StatusCode::FORBIDDEN, "agent session denied");
+    }
     let mut forward_req = Request::builder()
         .method(parts.method.clone())
         .uri(&target_url);
@@ -1012,10 +1046,20 @@ fn authenticate_instance(
         .get(INSTANCE_SECRET_HEADER)
         .and_then(|value| value.to_str().ok());
 
-    if !listener.require_identity && instance_id.is_none() && instance_secret.is_none() {
+    if !listener.require_identity
+        && !headers.contains_key(INSTANCE_ID_HEADER)
+        && !headers.contains_key(INSTANCE_SECRET_HEADER)
+        && !headers.contains_key(RUN_HEADER)
+    {
         return Ok(None);
     }
 
+    if headers.get_all(INSTANCE_ID_HEADER).iter().count() > 1
+        || headers.get_all(INSTANCE_SECRET_HEADER).iter().count() > 1
+        || headers.get_all(RUN_HEADER).iter().count() > 1
+    {
+        return Err(instance_auth_failed_response());
+    }
     let Some(instance_id) = instance_id else {
         tracing::warn!(
             "instance authentication failed on {} listener {}: missing instance id",
@@ -1040,13 +1084,45 @@ fn authenticate_instance(
         return Err(instance_auth_failed_response());
     };
     let verified = vault
-        .verify_instance_secret(&instance.id, instance_secret)
+        .verify_proxy_identity(&instance.id, instance_secret)
         .unwrap_or(false);
     if !verified {
         return Err(instance_auth_failed_response());
     }
 
+    let run = match (instance.session_only, headers.get(RUN_HEADER)) {
+        (false, None) => None,
+        (true, value) => {
+            let capability = value.and_then(|v| v.to_str().ok()).unwrap_or_default();
+            match vault.authenticate_run(&instance.id, capability) {
+                Ok(run) => Some(run),
+                Err(_) => {
+                    let id = capability
+                        .split_once('.')
+                        .and_then(|(id, _)| uuid::Uuid::parse_str(id).ok())
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| "unknown".into());
+                    audit::log_event(
+                        vault.db(),
+                        "AgentRunDenied",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        true,
+                        Some(&format!("runner={} run={}", instance.id, id)),
+                        None,
+                    );
+                    return Err(instance_auth_failed_response());
+                }
+            }
+        }
+        _ => return Err(instance_auth_failed_response()),
+    };
     Ok(Some(InstanceIdentity {
+        run,
         id: instance.id,
         name: instance.name,
     }))
@@ -1060,7 +1136,7 @@ fn instance_auth_failed_response() -> Box<Response<Full<Bytes>>> {
 }
 
 fn is_instance_auth_header(name: &hyper::header::HeaderName) -> bool {
-    name == INSTANCE_ID_HEADER || name == INSTANCE_SECRET_HEADER
+    name == INSTANCE_ID_HEADER || name == INSTANCE_SECRET_HEADER || name == RUN_HEADER
 }
 
 fn build_target_uri(uri: &Uri, headers: &hyper::HeaderMap) -> String {

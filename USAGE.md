@@ -2,6 +2,14 @@
 
 Start with the [README](README.md) and [security model](SECURITY.md). Run `wispkey <command> --help` for the options in your installed build. The detailed guides below are pinned to the source revision that preceded this consolidation.
 
+## Offline risk checks
+
+Run `wispkey risk scan app.env config.txt` to check named files under the current directory. Use relative paths to regular UTF-8 files up to 1 MiB each. The scan rejects links and parent traversal. It reports the first matching shell-guard pattern per line, using the file argument number and line number. It does not inspect Git history or contact a provider.
+
+Run `wispkey risk vault --project default` in an unlocked owner session. The check flags passed provider and local-use deadlines, eligible website passwords shorter than 12 characters or consisting of one repeated character, and password reuse within the selected project. It omits login fields and comparison tags. Archived or denied logins are unevaluated.
+
+Both commands return JSON. Exit 0 means no supported finding, 1 means findings, and 2 means incomplete evaluation. A clean result covers only the checks above. Breach feeds are never queried. Fix the source or update the login, then rerun the same command.
+
 ## Vault and recovery
 
 Use `wispkey unlock` for a bounded local session. On a trusted headless host, `wispkey unlock --remember --password-file <path>` can save a machine-bound unlock protector. Use `wispkey lock --forget` to revoke the session and remove the protector. [Headless unlock and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/headless-unlock.md)
@@ -165,6 +173,20 @@ Git consumes the helper response directly. Never run the credential helper by it
 ## Worker instances and scoped operations
 
 Use an identity-required listener and enroll each worker with the credentials it needs. Protect enrollment output as a secret. For cross-machine TCP, use authenticated encrypted transport. Bootstrap enrollment can limit scope, lifetime, and use count. Rotate instance secrets with a bounded rollout window. [Multi-instance deployment](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/multi-instance-deployment.md)
+
+For a runner that must have a finite grant, enroll with `--session-only`. Use a registered bundle with a local deadline for every selected member. The owner runs these commands in a protected terminal. Capture enrollment and start output in the runner's secret store. Both commands return secrets once.
+
+```bash
+wispkey instance enroll worker --session-only --credential service-key
+wispkey instance session start worker --project default --partition personal \
+  --bundle service --alternative api --origin https://api.example.com --method GET --ttl-seconds 900
+wispkey instance session inspect <run-id>
+wispkey instance session revoke <run-id>
+```
+
+Send the returned `capability` as `X-WispKey-Run` alongside the instance ID and secret on the identity-required reverse proxy. Use a canonical HTTPS origin in `X-Target-Url`. Requests must use a token from the selected alternative. The grant permits one method on that origin, subject to current policy, credential eligibility and runner scope. Use path rules to restrict endpoints. The proxy strips the three authentication headers before forwarding.
+
+Expiry is in Unix seconds. Runs survive a restart. Revocation affects only the selected run. A restored instance retains its session requirement but needs a new secret and fresh grants. Existing ordinary instances retain their enrollment mode.
 
 One-use operations require an owner-reviewed catalog, a finite session, and a fresh grant for the exact request. The supported operation kinds in source cover a fixed SSH helper, a fixed SSH helper with a credential set, a Kubernetes Secret adapter, and a scoped PostgreSQL password change. Check the destination before approval and reconcile an uncertain post-dispatch outcome before retrying. [Runtime and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-runtime.md) · [Catalog preflight](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-preflight.md) · [PostgreSQL issuer](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/postgres-issuer.md)
 
