@@ -44,7 +44,7 @@ async function fixture(page, view = "intake", options = {}) {
         result = { started: true };
       }
       else if (method === "update_install") result = { started: true };
-      else if (method === "unlock" || method === "initialize") {
+      else if (["unlock", "unlock_touch_id", "initialize"].includes(method)) {
         window.fixtureState.initialized = true;
         window.fixtureState.session_active = true;
         result = { initialized: true, session_active: true };
@@ -204,6 +204,63 @@ test("the preloaded tray waits for its first open before asking for vault state"
   await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
   await expect(page.locator("main")).toHaveCount(1);
   expect(await operations(page, "status")).toHaveLength(1);
+});
+
+const touchLocked = { session_active: false, touch_id_supported: true, touch_id_available: true, touch_id_enabled: true };
+
+// Matches the native tray, which repeats a request after the page loads.
+async function requestUnlock(page, number) {
+  await page.evaluate((number) => {
+    for (let delivery = 0; delivery < 2; delivery += 1) {
+      window.__wispkeyUnlockRequest = number;
+      window.dispatchEvent(new Event("wispkey-unlock"));
+    }
+  }, number);
+}
+
+test("a command's unlock request starts enabled Touch ID once and closes after success", async ({ page }) => {
+  await fixture(page, "intake", { preload: true, status: touchLocked });
+  await requestUnlock(page, 1);
+  await page.evaluate(() => {
+    window.__wispkeyOpened = true;
+    window.dispatchEvent(new Event("wispkey-open"));
+  });
+  await expect.poll(async () => (await operations(page, "close_window")).length).toBe(1);
+  await requestUnlock(page, 1);
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
+});
+
+test("a cancelled automatic Touch ID unlock waits for the owner or a new request", async ({ page }) => {
+  await page.clock.install();
+  await fixture(page, "intake", { status: touchLocked, failMethod: "unlock_touch_id" });
+  await requestUnlock(page, 1);
+  await expect(page.getByRole("alert")).toHaveText("Synthetic owner refusal");
+  await requestUnlock(page, 1);
+  await page.clock.runFor(10000);
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
+  await requestUnlock(page, 2);
+  await expect.poll(async () => (await operations(page, "unlock_touch_id")).length).toBe(2);
+  await page.getByLabel("Master password", { exact: true }).fill("synthetic-master-password");
+  await page.getByRole("button", { name: "Unlock", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Lock vault", exact: true })).toBeVisible();
+});
+
+for (const [state, change] of [["is not enabled", { touch_id_enabled: false }], ["is unavailable", { touch_id_available: false }]]) {
+  test(`an unlock request shows the password form when Touch ID ${state}`, async ({ page }) => {
+    await fixture(page, "settings", { status: { ...touchLocked, ...change } });
+    await requestUnlock(page, 1);
+    await expect(page.getByLabel("Master password", { exact: true })).toBeVisible();
+    for (const method of ["unlock_touch_id", "enable_touch_id", "enroll_touch_id"]) expect(await operations(page, method)).toHaveLength(0);
+  });
+}
+
+test("opening or locking the tray never starts Touch ID", async ({ page }) => {
+  await page.clock.install();
+  await fixture(page, "intake", { status: { ...touchLocked, session_active: true } });
+  await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Unlock with Touch ID", exact: true })).toBeVisible();
+  await page.clock.runFor(10000);
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(0);
 });
 
 test("dropzone reveals integrated actions for keyboard and hover without changing height", async ({ page }) => {
@@ -999,6 +1056,47 @@ test("approval decisions send exact request IDs and clear the critical passphras
   ]);
 });
 
+test("approval buttons stay inside their row at fractional label widths", async ({ page }) => {
+  await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, approvals: [relayRequests.approvals[1]] } });
+  await openApprovals(page);
+  const row = page.getByRole("region", { name: "Critical request" }).locator(".actions");
+  await expect(row.getByRole("button")).toHaveText(["Deny", "Approve"]);
+  // System fonts give each label a different size and fractional width.
+  const failures = await row.evaluate((node) => {
+    const bounds = node.getBoundingClientRect();
+    const buttons = [...node.children];
+    const spacings = Array.from({ length: 240 }, (_, step) => step / 200);
+    return [13, 15, 17].flatMap((size) => spacings.filter((spacing) => {
+      for (const button of buttons) Object.assign(button.style, { fontSize: `${size}px`, letterSpacing: `${spacing}px` });
+      return buttons.some((button) => {
+        const { left, right } = button.getBoundingClientRect();
+        return left < bounds.left || right > bounds.right || button.scrollWidth > button.clientWidth;
+      });
+    }).map((spacing) => ({ size, spacing })));
+  });
+  expect(failures).toEqual([]);
+});
+
+test("an automatic unlock never decides a waiting approval", async ({ page }) => {
+  const critical = relayRequests.approvals[1];
+  await fixture(page, "intake", {
+    status: { ...relayCapable, ...touchLocked, relay_pending: true, relay_attention_id: critical.id },
+    relay: { status: relayReady, approvals: [critical] },
+  });
+  await requestUnlock(page, 1);
+  const approve = page.getByRole("region", { name: "Critical request" }).getByRole("button", { name: "Approve", exact: true });
+  await expect(approve).toBeEnabled();
+  await requestUnlock(page, 2);
+  await expect(approve).toBeEnabled();
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
+  expect(await operations(page, "relay_decide_approval")).toHaveLength(0);
+  expect(await operations(page, "close_window")).toHaveLength(0);
+  await approve.click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).map((call) => call.params))
+    .toEqual([{ id: critical.id, decision: "allow" }]);
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
+});
+
 test("a critical operation needs the passphrase and offers one request only", async ({ page }) => {
   const operation = {
     id: "synthetic-operation-request", tier: "critical_operation", credential: "synthetic-deploy-key",
@@ -1285,7 +1383,7 @@ test("the last action of each long view stays reachable by keyboard below the fi
     await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, ...relayRequests } });
     await page.getByRole("button", { name: /owner approvals/ }).click();
     const decisions = page.getByRole("region", { name: "Critical request" }).locator(".actions button");
-    await expect(decisions).toHaveCount(3);
+    await expect(decisions).toHaveCount(2);
     await expect(decisions.first()).toBeVisible();
     const boxes = await decisions.evaluateAll((nodes) => nodes.map((node) => {
       const { x, y, right } = node.getBoundingClientRect();

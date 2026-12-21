@@ -7,6 +7,8 @@
  * Last Modified: 2026-11-05
  */
 
+#[cfg(target_os = "macos")]
+mod activation;
 mod bridge;
 mod owner_client;
 mod popout;
@@ -45,6 +47,8 @@ enum UserEvent {
         activity: u64,
     },
     MenuLock(Value),
+    #[cfg(target_os = "macos")]
+    Unlock,
     RelayAttention(RelayAttention),
     #[cfg(target_os = "macos")]
     WebviewLoaded(WindowId),
@@ -76,6 +80,18 @@ fn main() {
         eprintln!("Error: {error}");
         std::process::exit(1);
     }
+    #[cfg(target_os = "macos")]
+    let unlock = std::env::var_os(wispkey::owner_ipc::UNLOCK_ENV).is_some();
+    #[cfg(target_os = "macos")]
+    let instance = match activation::claim(&wispkey::core::Vault::vault_dir(), unlock) {
+        Ok(Some(instance)) => instance,
+        // The running tray shows the unlock. Do not add a second icon.
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("Error: could not show the running tray: {error}");
+            std::process::exit(1);
+        }
+    };
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     #[cfg(target_os = "macos")]
     let event_loop = {
@@ -88,6 +104,15 @@ fn main() {
     #[cfg(target_os = "macos")]
     let application_menu = macos_application_menu();
     let proxy = event_loop.create_proxy();
+    #[cfg(target_os = "macos")]
+    {
+        let proxy = proxy.clone();
+        std::thread::spawn(move || {
+            if let Err(error) = instance.listen(|| proxy.send_event(UserEvent::Unlock).is_ok()) {
+                tracing::warn!(%error, "tray cannot receive unlock requests");
+            }
+        });
+    }
     let owner = OwnerClient::start(proxy.clone());
     let menu = Menu::new();
     let open = MenuItem::new("Open WispKey", true, None);
@@ -140,6 +165,10 @@ fn main() {
                 ) {
                     let _ = proxy.send_event(UserEvent::Menu(open_id.clone()));
                 }
+                #[cfg(target_os = "macos")]
+                if unlock {
+                    let _ = proxy.send_event(UserEvent::Unlock);
+                }
             }
             Event::MainEventsCleared
                 if cfg!(target_os = "macos") && popout.is_none() && prepare_on_idle =>
@@ -168,6 +197,17 @@ fn main() {
                 }
                 if let Some(dialog) = &popout {
                     dialog.focus();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(UserEvent::Unlock) => {
+                if popout.is_none() {
+                    anchor = tray_anchor(tray.rect()).or(anchor);
+                    popout = open_popout(target, &proxy, anchor, &mut prepared);
+                }
+                if let Some(dialog) = &mut popout {
+                    dialog.focus();
+                    dialog.request_unlock();
                 }
             }
             Event::UserEvent(UserEvent::Menu(id)) if id == lock_id => {

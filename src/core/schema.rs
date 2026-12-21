@@ -52,6 +52,10 @@ impl Vault {
         if let Ok(path) = std::env::var("WISPKEY_VAULT_PATH") {
             return PathBuf::from(path);
         }
+        Self::default_vault_dir()
+    }
+
+    pub(crate) fn default_vault_dir() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".wispkey")
@@ -168,6 +172,13 @@ impl Vault {
         let mut vault = Self::open()?;
         vault.load_session()?;
         Ok(vault)
+    }
+
+    /// Like [`Self::open_with_session`], but returns `None` instead of waiting
+    /// while another process holds the session lock, such as a Touch ID scan.
+    pub(crate) fn try_open_with_session() -> Result<Option<Self>> {
+        let mut vault = Self::open()?;
+        Ok(vault.try_load_session()?.then_some(vault))
     }
 
     pub(crate) fn migrate_schema(db: &Connection) -> Result<()> {

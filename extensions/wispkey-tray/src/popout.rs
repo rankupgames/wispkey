@@ -29,6 +29,8 @@ pub(super) struct Popout {
     returning_from_native_dialog: bool,
     pub(super) touch_id_request: Option<String>,
     activity: u64,
+    #[cfg(target_os = "macos")]
+    unlock_requests: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -79,8 +81,28 @@ impl Popout {
         self.notify_opened();
     }
 
+    /// Asks the page to start an enabled Touch ID unlock once.
+    #[cfg(target_os = "macos")]
+    pub(super) fn request_unlock(&mut self) {
+        self.unlock_requests += 1;
+        self.notify_unlock();
+    }
+
+    // The page ignores a number it already handled, so a repeat after the page
+    // loads cannot start a second scan.
+    #[cfg(target_os = "macos")]
+    fn notify_unlock(&self) {
+        if self.unlock_requests > 0 {
+            self.evaluate_script(&format!(
+                "window.__wispkeyUnlockRequest = {}; window.dispatchEvent(new Event('wispkey-unlock'));",
+                self.unlock_requests
+            ));
+        }
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn notify_opened(&self) {
+        self.notify_unlock();
         self.evaluate_script(
             "window.__wispkeyOpened = true; window.dispatchEvent(new Event('wispkey-open'));",
         );
@@ -272,6 +294,8 @@ pub(super) fn prepare_popout(
         returning_from_native_dialog: false,
         touch_id_request: None,
         activity: 0,
+        #[cfg(target_os = "macos")]
+        unlock_requests: 0,
     })
 }
 
