@@ -64,6 +64,18 @@ fn local_status_cannot_open_or_migrate_the_owner_vault() {
             .success()
     );
     assert!(home.join(".wispkey-dev/vault.db").is_file());
+    let input = home.join("fixture.env");
+    fs::write(&input, "SERVICE_KEY=synthetic-test-value\n").unwrap();
+    let result = cli(home).arg("import").arg(&input).output().unwrap();
+    assert!(result.status.success());
+    let generated = fs::read_to_string(home.join("fixture.env.wispkey")).unwrap();
+    assert!(generated.contains("proxy status"));
+    assert!(!generated.contains("7700"));
+    assert!(
+        !wispkey::proxy::lifecycle::ProxyStatus::stopped()
+            .address_or_default()
+            .contains("7700")
+    );
     assert_eq!(fs::read(&db).unwrap(), before);
     assert_eq!(fs::read_dir(owner).unwrap().count(), 1);
 }

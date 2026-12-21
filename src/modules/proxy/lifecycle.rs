@@ -12,7 +12,11 @@ use crate::core::Vault;
 use crate::proxy::transport::ListenerMetadata;
 
 pub const MANAGEMENT_TOKEN_HEADER: &str = "x-wispkey-management-token";
-pub const DEFAULT_PROXY_ADDRESS: &str = "http://localhost:7700";
+pub const DEFAULT_PROXY_ADDRESS: &str = if crate::IS_DEV {
+    "<address from WispKey Dev proxy status>"
+} else {
+    "http://localhost:7700"
+};
 
 const SCHEMA_VERSION: u8 = 1;
 const STATUS_TIMEOUT_MS: u64 = 750;

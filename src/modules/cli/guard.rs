@@ -266,7 +266,7 @@ impl DenyReason {
                     "WispKey blocked: detected {description} in shell command. Use a wisp token instead."
                 ),
                 format!(
-                    "beforeShellExecution blocked this command because it contains what appears to be a real secret ({description}). Use WispKey wisp tokens instead of real credentials. Run 'wispkey list' to see available tokens, or 'wispkey get <name> --show-token' to get a specific wisp token. For HTTP requests, route through HTTP_PROXY=http://localhost:7700. For HTTPS token substitution, use reverse-proxy mode with the X-Target-Url header."
+                    "beforeShellExecution blocked this command because it contains what appears to be a real secret ({description}). Use WispKey wisp tokens instead of real credentials. Run 'wispkey list' to see available tokens, or 'wispkey get <name> --show-token' to get a specific wisp token. For HTTP requests, set HTTP_PROXY to the address reported by this build of WispKey with `proxy status`. For HTTPS token substitution, use reverse-proxy mode with the X-Target-Url header."
                 ),
             ),
             Self::EnvironmentPrint => (
