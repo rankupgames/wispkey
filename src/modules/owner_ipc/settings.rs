@@ -281,7 +281,7 @@ pub(super) fn get_settings_response(check_owner: bool) -> Result<Value, Value> {
     Ok(json!({
         "platform":std::env::consts::OS,
         "start_at_login":prefs.start_at_login,
-        "start_at_login_supported":cfg!(target_os="linux"),
+        "start_at_login_supported":!crate::IS_DEV && cfg!(target_os="linux"),
         "cloud_sync":sync_status(),
         "relay":routing(&prefs, check_owner).unwrap_or_else(|_| json!({"role":"unavailable"})),
     }))
@@ -306,6 +306,12 @@ pub(super) fn set_settings_response(params: &Value) -> Result<Value, Value> {
             .ok_or_else(|| error_body("unpaired", "Pair this device first"))?;
         prefs.paused_requester = (!enabled).then_some(key);
     } else if let Some(enabled) = params.get("start_at_login").and_then(Value::as_bool) {
+        if crate::IS_DEV {
+            return Err(error_body(
+                "unsupported",
+                "Development builds cannot change login items",
+            ));
+        }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = enabled;

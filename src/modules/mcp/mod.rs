@@ -200,7 +200,7 @@ async fn handle_jsonrpc(
                     },
                     "serverInfo": {
                         "name": "wispkey",
-                        "version": env!("CARGO_PKG_VERSION")
+                        "version": crate::BUILD_VERSION
                     },
                     "instructions": instructions
                 }

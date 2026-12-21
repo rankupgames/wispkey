@@ -125,7 +125,7 @@ impl DoctorReport {
         };
         Self {
             ok: summary.failed == 0,
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: crate::BUILD_VERSION.to_string(),
             checks,
             summary,
         }
@@ -198,7 +198,7 @@ fn check_binary_version() -> Check {
         "binary.version",
         format!(
             "wispkey {} (clients should invoke `wispkey` from PATH)",
-            env!("CARGO_PKG_VERSION")
+            crate::BUILD_VERSION
         ),
     )
 }
@@ -534,7 +534,7 @@ fn handshake_mcp_initialize() -> Result<String, String> {
         "params": {
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": { "name": "wispkey-doctor", "version": env!("CARGO_PKG_VERSION") }
+            "clientInfo": { "name": "wispkey-doctor", "version": crate::BUILD_VERSION }
         }
     });
     let mut child = mcp_command()

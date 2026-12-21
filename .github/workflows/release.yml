@@ -177,6 +177,8 @@ jobs:
           shared-key: release-${{ matrix.target }}
 
       - name: Build
+        env:
+          WISPKEY_RELEASE_VERSION: ${{ (github.ref == 'refs/heads/publish' || startsWith(github.ref, 'refs/tags/v')) && needs.verify.outputs.version || '' }}
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package archive
@@ -331,6 +333,8 @@ jobs:
           npm run build
 
       - name: Build CLI and tray
+        env:
+          WISPKEY_RELEASE_VERSION: ${{ (github.ref == 'refs/heads/publish' || startsWith(github.ref, 'refs/tags/v')) && needs.verify.outputs.version || '' }}
         run: cargo build --release --locked --target "${TARGET}" -p wispkey -p wispkey-tray --bin wispkey --bin wispkey-tray
 
       - name: Test the tray

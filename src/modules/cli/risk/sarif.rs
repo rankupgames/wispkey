@@ -14,7 +14,7 @@ pub(super) fn render(report: &Report) -> Value {
         "runs": [{
             "tool": {"driver": {
                 "name": "WispKey",
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": crate::BUILD_VERSION,
                 "rules": rules.iter().map(|id| json!({"id": id})).collect::<Vec<_>>(),
             }},
             "invocations": [{
