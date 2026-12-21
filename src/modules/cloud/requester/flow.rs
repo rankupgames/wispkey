@@ -138,6 +138,9 @@ pub(crate) enum RequesterError {
     MachineLimitReached,
     #[error("relay sign-in changed during the request")]
     BindingChanged,
+    /// Cloud does not say why. The grant may have ended, been revoked or replaced.
+    #[error("{}", ENROLLMENT_REJECTED_HINT)]
+    EnrollmentRejected,
     #[error("relay request lifetime must be 1 ms to 5 minutes")]
     InvalidLifetime,
     #[error("relay polling interval must be at least 1 ms")]
@@ -169,12 +172,27 @@ impl From<RelayError> for RequesterError {
             RelayError::Rejected { status: 409, code } if code == "machine_limit_reached" => {
                 Self::MachineLimitReached
             }
+            RelayError::Rejected { status: 401, code } if code == "invalid_enrollment" => {
+                Self::EnrollmentRejected
+            }
             _ => Self::Transport(error),
         }
     }
 }
 
+/// Shared by the CLI message and the relay `hint` field. It names no cause
+/// Cloud did not state.
+pub(crate) const ENROLLMENT_REJECTED_HINT: &str = "Cloud Relay did not accept this device's saved enrollment. Ask the owner to check this device's access in WispKey Cloud. If the access ended, renew it with a new invite and `wispkey cloud relay enroll --renew`.";
+
 impl RequesterError {
+    /// Guidance for a rejection that shares the `relay_rejected` code.
+    pub(crate) fn hint(&self) -> Option<&'static str> {
+        match self {
+            Self::EnrollmentRejected => Some(ENROLLMENT_REJECTED_HINT),
+            _ => None,
+        }
+    }
+
     pub(crate) fn load_code(error: &crate::cloud::CloudError) -> &'static str {
         match error {
             crate::cloud::CloudError::NotAuthenticated => "relay_not_signed_in",
@@ -199,9 +217,9 @@ impl RequesterError {
             Self::Unconfirmed | Self::Transport(RelayError::Unconfirmed) => "relay_unconfirmed",
             Self::DeadlinePassed => "relay_deadline_passed",
             Self::ResultMismatch => "relay_result_mismatch",
-            Self::MachineLimitReached | Self::Transport(RelayError::Rejected { .. }) => {
-                "relay_rejected"
-            }
+            Self::MachineLimitReached
+            | Self::EnrollmentRejected
+            | Self::Transport(RelayError::Rejected { .. }) => "relay_rejected",
             Self::Transport(_) => "relay_transport_failed",
         }
     }

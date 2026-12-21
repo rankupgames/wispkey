@@ -243,7 +243,8 @@ pub(crate) use enrollment::{
 };
 
 pub(crate) use flow::{
-    RequesterCallback, RequesterError, RequesterFlow, RequesterOutcome, RequesterReceipt,
+    ENROLLMENT_REJECTED_HINT, RequesterCallback, RequesterError, RequesterFlow, RequesterOutcome,
+    RequesterReceipt,
 };
 
 #[cfg(test)]
