@@ -90,6 +90,7 @@ jobs:
         run: cargo test
 
       - name: Verify distribution identity in a disposable home
+        if: ${{ github.repository == 'rankupgames/wispkey' }}
         env:
           WISPKEY_RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: cargo test --locked --test dev_isolation distribution_identity -- --ignored --exact
