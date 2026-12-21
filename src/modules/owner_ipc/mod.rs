@@ -19,6 +19,8 @@ use crate::secure_files;
 
 mod dispatch;
 mod imports;
+#[cfg(target_os = "macos")]
+mod login_item;
 mod protocol;
 mod relay;
 mod settings;
@@ -37,6 +39,8 @@ const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Set by the local CLI on `wispkey tray` to show the vault unlock at once.
 pub const UNLOCK_ENV: &str = "WISPKEY_DESKTOP_UNLOCK";
+/// The `UNLOCK_ENV` value of a login start, which prompts only for a locked vault.
+pub const LOGIN_UNLOCK: &str = "login";
 const DESKTOP_BUILD: &str = if crate::IS_DEV {
     crate::BUILD_VERSION
 } else {
@@ -125,6 +129,8 @@ pub fn redact_json(value: &Value) -> Value {
 
 /// Serves owner IPC until shutdown or a fatal listener error.
 pub async fn serve() -> Result<(), OwnerIpcError> {
+    #[cfg(target_os = "macos")]
+    settings::refresh_login_item();
     serve_at(&socket_path()).await
 }
 

@@ -10,6 +10,8 @@ use crate::core::{Vault, desktop::DesktopPreferences};
 use serde_json::{Value, json};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+#[cfg(target_os = "macos")]
+use {super::login_item::LoginItem, crate::core::VaultError};
 #[cfg(target_os = "linux")]
 use {crate::core::VaultError, std::path::PathBuf};
 
@@ -278,10 +280,15 @@ fn routing(prefs: &DesktopPreferences, check_owner: bool) -> Result<Value, Value
 pub(super) fn get_settings_response(check_owner: bool) -> Result<Value, Value> {
     let prefs = DesktopPreferences::read()
         .map_err(|_| error_body("unavailable", "Cannot read settings"))?;
+    #[cfg(target_os = "macos")]
+    let (start_at_login, supported) = LoginItem::for_default_vault()
+        .map_or((false, false), |item| (item.enabled(), item.supported()));
+    #[cfg(not(target_os = "macos"))]
+    let (start_at_login, supported) = (prefs.start_at_login, cfg!(target_os = "linux"));
     Ok(json!({
         "platform":std::env::consts::OS,
-        "start_at_login":prefs.start_at_login,
-        "start_at_login_supported":!crate::IS_DEV && cfg!(target_os="linux"),
+        "start_at_login":!crate::IS_DEV && start_at_login,
+        "start_at_login_supported":!crate::IS_DEV && supported,
         "cloud_sync":sync_status(),
         "relay":routing(&prefs, check_owner).unwrap_or_else(|_| json!({"role":"unavailable"})),
     }))
@@ -312,7 +319,19 @@ pub(super) fn set_settings_response(params: &Value) -> Result<Value, Value> {
                 "Development builds cannot change login items",
             ));
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            // The registration is the setting, so it cannot disagree with a copy.
+            LoginItem::for_default_vault()
+                .ok_or_else(|| error_body("unsupported", "Start at login needs the default vault"))?
+                .set(enabled)
+                .map_err(|error| match error {
+                    VaultError::AuthRejected(message) => error_body("unavailable", message),
+                    _ => error_body("unavailable", "Cannot change startup"),
+                })?;
+            return get_settings_response(false);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = enabled;
             return Err(error_body(
@@ -333,6 +352,20 @@ pub(super) fn set_settings_response(params: &Value) -> Result<Value, Value> {
         .save()
         .map_err(|_| error_body("unavailable", "Cannot save settings"))?;
     get_settings_response(false)
+}
+
+/// Keeps an existing login item on the installed release that is running.
+#[cfg(target_os = "macos")]
+pub(super) fn refresh_login_item() {
+    let Some(item) = LoginItem::for_default_vault().filter(LoginItem::enabled) else {
+        return;
+    };
+    let refreshed = cloud::ConfigLock::acquire()
+        .map_err(|error| error.to_string())
+        .and_then(|_guard| item.refresh().map_err(|error| error.to_string()));
+    if let Err(error) = refreshed {
+        tracing::warn!(%error, "could not refresh the login item");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -454,7 +487,16 @@ mod tests {
                 .get("presence")
                 .is_none()
         );
-        assert_eq!(read()["start_at_login"], true);
+        assert!(DesktopPreferences::read().unwrap().start_at_login);
+        if crate::IS_DEV || cfg!(target_os = "macos") {
+            // This synthetic vault must not reach the owner's login items.
+            assert_eq!(read()["start_at_login"], false);
+            assert_eq!(read()["start_at_login_supported"], false);
+            let refused = set_settings_response(&json!({"start_at_login":true}));
+            assert_eq!(refused.unwrap_err()["code"], "unsupported");
+        } else {
+            assert_eq!(read()["start_at_login"], true);
+        }
         assert_eq!(switch(true).unwrap()["relay"]["enabled"], true);
         assert!(std::fs::read(path).unwrap() == stored);
         let vault = Vault::init("synthetic-test-password").unwrap();

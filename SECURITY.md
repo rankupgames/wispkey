@@ -71,7 +71,7 @@ Secrets in IPC requests are resolved in-process and never returned in responses,
 
 Compound OVH API saves insert three `api_key` credentials in one transaction. Any empty field, duplicate name, or insert failure rolls back all three. A locked vault, unauthorized peer, missing endpoint, or malformed request fails closed. `wispkey lock` clears the session file and the in-memory master key.
 
-Closing a tray dialog must not stop the background process. Quit or the `shutdown` IPC method stops it. Start-at-login writes a user autostart desktop file on Linux; it does not change permissions on `~/.config/autostart`.
+Closing a tray dialog must not stop the background process. Quit or the `shutdown` IPC method stops it. Start-at-login writes a user autostart desktop file on Linux; it does not change permissions on `~/.config/autostart`. On macOS it writes `com.rankupgames.wispkey.tray.plist` in the user's `~/Library/LaunchAgents`, with no secrets and only for the default vault. WispKey refuses to change a file there that it did not write, that another user owns, or that others can write.
 
 The tray does not add a same-OS-user security boundary. A process running as the vault owner can still attach to the socket, inspect memory, or read local files.
 

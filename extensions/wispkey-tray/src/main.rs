@@ -88,11 +88,19 @@ fn main() {
         std::process::exit(1);
     }
     #[cfg(target_os = "macos")]
-    let unlock = std::env::var_os(wispkey::owner_ipc::UNLOCK_ENV).is_some();
+    let request = std::env::var_os(wispkey::owner_ipc::UNLOCK_ENV);
     #[cfg(target_os = "macos")]
-    let instance = match activation::claim(&wispkey::core::Vault::vault_dir(), unlock) {
+    let unlock = request.as_ref().is_some_and(|value| {
+        value != wispkey::owner_ipc::LOGIN_UNLOCK || owner_client::is_locked()
+    });
+    #[cfg(target_os = "macos")]
+    let instance = match activation::claim(
+        &wispkey::core::Vault::vault_dir(),
+        request.is_some(),
+        unlock,
+    ) {
         Ok(Some(instance)) => instance,
-        // The running tray shows the unlock. Do not add a second icon.
+        // The running tray shows any unlock. Do not add a second icon.
         Ok(None) => return,
         Err(error) => {
             eprintln!("Error: could not show the running tray: {error}");

@@ -7,6 +7,10 @@
 - Owners can register named loopback HTTP operations. Upgrade paired
   requesters before adding these operations to their catalog.
 
+- On macOS, **Settings → Startup → Start at login** starts the installed tray
+  when you sign in to the Mac. If the vault is locked, the tray shows the unlock
+  and starts Touch ID when it is on. The setting is off by default.
+
 - Use `cloud relay dot-offer --client-id` to offer an action to one allowed OAuth client.
 
 - The relay MCP server adds `wispkey_relay_status`, `wispkey_relay_api_request`
