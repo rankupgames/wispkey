@@ -1147,9 +1147,17 @@ enum PolicyCommands {
 
 #[derive(Subcommand)]
 enum InstanceCommands {
+    /// Manage a runner's finite, owner-approved grants
+    Session {
+        #[command(subcommand)]
+        command: cli::SessionCommand,
+    },
     /// Enroll a new instance and print its one-time secret
     Enroll {
         name: String,
+        /// Require a per-run capability for every proxied request
+        #[arg(long)]
+        session_only: bool,
         #[arg(long, default_value = "")]
         description: String,
         #[arg(long)]
@@ -2194,7 +2202,9 @@ async fn dispatch(command: Commands) {
             }
         },
         Commands::Instance { command } => match command {
+            InstanceCommands::Session { command } => cli::handle_session(command),
             InstanceCommands::Enroll {
+                session_only,
                 name,
                 description,
                 partition,
@@ -2203,6 +2213,7 @@ async fn dispatch(command: Commands) {
                 tag,
             } => {
                 cli::handle_instance_enroll(
+                    session_only,
                     &name,
                     &description,
                     &partition,

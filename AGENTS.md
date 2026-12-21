@@ -37,7 +37,7 @@ export HTTP_PROXY=http://localhost:7700
 
 Credentials are isolated by project. Each project contains partitions, which contain credentials.
 By default all commands scope to the active project.
-Credential names are unique within a project, not vault-wide. The same name can exist in different projects. CLI name lookups such as `get`, `remove`, and `rotate` resolve in the active project; API lookups can use an explicit `?project=` scope. Existing vaults migrate to schema v18 automatically. Device-local SSH signing keys have a dedicated encrypted table and are excluded from generic credentials, sync, and backups. Encrypted signup profiles have explicit project/partition scope; see [usage guide](USAGE.md#desktop-and-browser-handoff). Browser fill requests are short-lived metadata, omitted from encrypted backups.
+Credential names are unique within a project, not vault-wide. The same name can exist in different projects. CLI name lookups such as `get`, `remove`, and `rotate` resolve in the active project; API lookups can use an explicit `?project=` scope. Existing vaults migrate to schema v19 automatically. Enroll with `--session-only` for per-run proxy grants. See [worker instances](USAGE.md#worker-instances-and-scoped-operations). Device-local SSH signing keys have a dedicated encrypted table and are excluded from generic credentials, sync, and backups. Encrypted signup profiles have explicit project/partition scope; see [usage guide](USAGE.md#desktop-and-browser-handoff). Browser fill requests are short-lived metadata, omitted from encrypted backups.
 
 ```bash
 # Create a project

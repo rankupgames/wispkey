@@ -530,7 +530,7 @@ impl Vault {
         .collect()
     }
 
-    fn resolve_auth_reference(
+    pub(super) fn resolve_auth_reference(
         &self,
         bundle: &AuthBundle,
         member: &AuthReference,
@@ -802,6 +802,110 @@ mod tests {
                 }],
             }],
         }
+    }
+
+    #[test]
+    fn agent_session_is_bound_to_runner_bundle_and_current_authority() {
+        use crate::core::agent_session::RunScope;
+        let vault = vault();
+        let key = add(&vault, "key");
+        let other = add(&vault, "other");
+        let metadata = vault
+            .register_auth("default", "key", registration())
+            .unwrap();
+        let bundle = bundle(&metadata);
+        vault.set_auth_bundle(&bundle).unwrap();
+        let enrollment = vault
+            .enroll_session_runner(
+                "pilot",
+                "",
+                &[InstanceScopeInput::new("project", "default")],
+            )
+            .unwrap();
+        let runner = &enrollment.instance.id;
+        assert!(
+            !vault
+                .verify_instance_secret(runner, &enrollment.secret)
+                .unwrap()
+        );
+        assert!(
+            vault
+                .verify_proxy_identity(runner, &enrollment.secret)
+                .unwrap()
+        );
+        let origin = "https://api.example.com";
+        let scope = RunScope {
+            bundle,
+            alternative: "api".into(),
+            origin: origin.into(),
+            method: "GET".into(),
+        };
+        assert!(vault.start_run(runner, scope.clone(), 0).is_err());
+        let (first, secret) = vault.start_run(runner, scope.clone(), 120).unwrap();
+        let (second, another) = vault.start_run(runner, scope, 120).unwrap();
+        let capability = format!("{}.{}", first.id, secret);
+        assert!(vault.authenticate_run("foreign", &capability).is_err());
+        assert!(
+            vault
+                .authenticate_run(runner, &format!("{}.{}", second.id, secret))
+                .is_err()
+        );
+        let active = vault.authenticate_run(runner, &capability).unwrap();
+        vault
+            .authorize_run(&active, origin, "GET", Some(&key.id))
+            .unwrap();
+        assert!(
+            vault
+                .authorize_run(&active, origin, "GET", Some(&other.id))
+                .is_err()
+        );
+        assert!(
+            vault
+                .authorize_run(&active, origin, "POST", Some(&key.id))
+                .is_err()
+        );
+        assert!(
+            vault
+                .authorize_run(&active, "https://elsewhere.example", "GET", Some(&key.id))
+                .is_err()
+        );
+        vault.revoke_run(&first.id).unwrap();
+        assert!(vault.inspect_run(&first.id).unwrap().revoked);
+        assert!(vault.authenticate_run(runner, &capability).is_err());
+        assert!(
+            vault
+                .authorize_run(&active, origin, "GET", Some(&key.id))
+                .is_err()
+        );
+        let sibling = format!("{}.{}", second.id, another);
+        vault.authenticate_run(runner, &sibling).unwrap();
+        vault
+            .db
+            .execute(
+                "UPDATE agent_sessions SET expires=0 WHERE id=?1",
+                [&second.id],
+            )
+            .unwrap();
+        assert!(vault.authenticate_run(runner, &sibling).is_err());
+        let (live, _) = vault.start_run(runner, second.scope.clone(), 120).unwrap();
+        vault
+            .remove_instance_scope(runner, "project", "default")
+            .unwrap();
+        assert!(
+            vault
+                .authorize_run(&live, origin, "GET", Some(&key.id))
+                .is_err()
+        );
+        let audit: String = vault
+            .db
+            .query_row(
+                "SELECT group_concat(deny_reason) FROM audit_log WHERE event_type LIKE 'AgentRun%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(audit.contains(runner) && audit.contains(&first.id));
+        assert!(!audit.contains(&secret) && !audit.contains(&another));
     }
 
     #[test]
