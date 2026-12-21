@@ -1,6 +1,5 @@
 use super::scan::{Scanner, Source};
 use std::{
-    collections::HashSet,
     io::{BufRead, BufReader, Read, Write},
     process::{ChildStdout, Command, Stdio},
 };
@@ -67,8 +66,8 @@ pub(super) fn scan_history(scanner: &mut Scanner, max_commits: u32) {
     if commits.is_empty() {
         return;
     }
-    // -m also covers content that exists only in a merge commit.
-    let mut command = git(&["diff-tree", "--stdin", "-r", "--root", "-m"]);
+    // Combined diffs list only paths changed relative to every parent.
+    let mut command = git(&["diff-tree", "--stdin", "-r", "--root", "-c"]);
     command.args(RAW);
     scan_changes(scanner, command, &commits);
 }
@@ -221,30 +220,31 @@ fn list_changes(
         .collect();
     let mut output = output.take(MAX_LISTING_BYTES);
     let mut changes: Vec<Change> = Vec::new();
-    let mut seen = HashSet::new();
     let mut truncated = false;
     let mut commit = None;
     while let Some(entry) = field(&mut output)? {
         let entry = String::from_utf8(entry).ok()?;
-        let Some(entry) = entry.strip_prefix(':') else {
+        if !entry.starts_with(':') {
             commit = Some(*positions.get(entry.as_str())?);
             continue;
-        };
+        }
         let path = field(&mut output)??;
-        let parts: Vec<&str> = entry.split(' ').collect();
-        let [_, mode, _, blob, status] = parts[..] else {
+        // Raw diffs have one colon per parent, then all modes, all object
+        // IDs (parents first, result last) and a status for each parent.
+        let parents = entry.bytes().take_while(|b| *b == b':').count();
+        let parts: Vec<_> = entry[parents..].split(' ').collect();
+        if parts.len() != 2 * (parents + 1) + 1 {
             return None;
-        };
-        // Submodule commits belong to another repository. Deletions have no content.
-        if mode == "160000" || status == "D" {
+        }
+        let mode = parts[parents];
+        let old = &parts[parents + 1..=2 * parents];
+        let blob = parts[2 * parents + 1];
+        let status = parts[2 * parents + 2];
+        // Preserve staged unmerged entries, which can have zero IDs on both sides.
+        if mode == "160000" || status.contains('D') || (commit.is_some() && old.contains(&blob)) {
             continue;
         }
         let blob = (status != "U").then(|| blob.to_owned());
-        // Merge parents can report the same change twice. A later commit is
-        // a separate occurrence, even if it restores the exact same blob.
-        if !seen.insert((commit, blob.clone(), path.clone())) {
-            continue;
-        }
         if changes.len() == MAX_BLOBS {
             truncated = true;
             continue;

@@ -452,3 +452,26 @@ fn opaque_tokens_do_not_join_surrounding_syntax() {
     assert_eq!(findings(&report).len(), 1);
     assert_eq!(findings(&report)[0]["line"], 2);
 }
+
+#[test]
+fn history_ignores_mode_changes_and_content_inherited_from_either_parent() {
+    let fixture = Fixture::repository();
+    fixture.write("base", "clean");
+    fixture.commit("base");
+    fixture.git(&["branch", "side"]);
+    fixture.write("first", canary());
+    let first = fixture.commit("first parent");
+    fixture.git(&["config", "core.filemode", "false"]);
+    fixture.git(&["update-index", "--chmod=+x", "first"]);
+    fixture.git(&["commit", "-qm", "mode only"]);
+    fixture.git(&["checkout", "-q", "side"]);
+    fixture.write("second", canary());
+    let second = fixture.commit("second parent");
+    fixture.git(&["checkout", "-q", "main"]);
+    fixture.git(&["merge", "-q", "--no-ff", "-m", "inherit", "side"]);
+    let report = fixture.scan(&["--history"], 1);
+    assert_eq!(findings(&report).len(), 2);
+    for source in [first, second] {
+        assert!(findings(&report).iter().any(|f| f["commit"] == source));
+    }
+}
