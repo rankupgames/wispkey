@@ -503,7 +503,7 @@ fn parse_api_input(body: &[u8]) -> Result<RelayRequest, &'static str> {
         project: input.project,
         credential: input.credential,
         action: format!("api.{}", input.method.to_ascii_lowercase()),
-        target: serde_json::to_string(&input.target).map_err(|_| "arguments_invalid")?,
+        target: input.target.canonical().map_err(|_| "arguments_invalid")?,
     };
     request
         .validate_http_input()
@@ -700,6 +700,19 @@ mod tests {
         ] {
             input["target"] = target;
             assert!(parse(&input).is_err());
+        input["target"] =
+            json!({"url":"https://api.example/","json":{"name":"Jos\u{e9} \u{1f511}"}});
+        let request = parse(&input).unwrap();
+        assert!(request.target.contains(r"Jos\u00e9 \ud83d\udd11"));
+        assert_eq!(
+            request.api_target().unwrap().json.unwrap(),
+            input["target"]["json"]
+        );
+        input["target"]["json"] = Value::Null;
+        let null_body = parse(&input).unwrap().api_target().unwrap().json;
+        assert_eq!(null_body, Some(Value::Null));
+        input["method"] = json!("GET");
+        assert!(parse(&input).is_err());
         }
         assert!(parse_relay_input(br#"{"project":"default","credential":"test","method":"POST","url":"https://api.example/items"}"#).is_err());
     }
