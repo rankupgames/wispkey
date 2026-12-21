@@ -1036,19 +1036,19 @@ test("enabled Touch ID is the default approval and the passphrase stays an expli
     return { count: buttons.length, rows: new Set(buttons.map((node) => node.getBoundingClientRect().y)).size,
       outside: buttons.some((node) => node.getBoundingClientRect().left < bounds.left || node.getBoundingClientRect().right > bounds.right), clipped: buttons.some((node) => node.scrollWidth > node.clientWidth) };
   });
-  expect(fits).toEqual({ count: 3, rows: 1, outside: false, clipped: false });
-  await card.getByRole("button", { name: "Allow once", exact: true }).click();
+  expect(fits).toEqual({ count: 2, rows: 1, outside: false, clipped: false });
+  await card.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.poll(decisions).toEqual([{ id: critical.id, decision: "allow" }]);
 
   await card.getByRole("button", { name: "Use approval passphrase", exact: true }).click();
-  await card.getByRole("button", { name: "Allow once", exact: true }).click();
+  await card.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
   await passphrase.fill("synthetic-passphrase");
   await card.getByRole("button", { name: "Use Touch ID", exact: true }).click();
   await card.getByRole("button", { name: "Use approval passphrase", exact: true }).click();
   await expect(passphrase).toHaveValue("");
   await passphrase.fill("synthetic-passphrase");
-  await card.getByRole("button", { name: "Allow once", exact: true }).click();
+  await card.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.poll(decisions).toEqual([
     { id: critical.id, decision: "allow" },
     { id: critical.id, decision: "allow", approval_passphrase: "synthetic-passphrase" },
