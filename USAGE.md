@@ -178,6 +178,25 @@ Cloud displays the hostname sent at the first owner claim. For a headless device
 
 An account can have one main device and four paired devices. Renewing a live grant uses its existing slot. If Cloud refuses to queue a pairing at the limit, remove a paired device in Cloud. Retry with the unused invite before it expires, or use a new invite with `--renew` to keep the same device key. If someone declines a pairing in the workspace, use a new invite to try again. A cancelled renewal leaves the previous grant in place.
 
+For one owner-approved API call, use the paired requester's running relay proxy. Send a JSON object on stdin. Use public request data only. The owner sees the method, URL, JSON body and response selector. The owner vault adds the credential after approval.
+
+```sh
+wispkey cloud relay api <<'JSON'
+{"project":"default","credential":"service-api","method":"PATCH","target":{"url":"https://api.example/items/42","json":{"enabled":true},"select":"/result/enabled"}}
+JSON
+```
+
+The proxy accepts GET, POST, PUT, PATCH and DELETE. Omit the JSON body for GET. Each call requires its own decision, even during a daily grant. The proxy never follows redirects. Omit `select` for status only. A selector names one JSON field using slash-separated keys or array indices. Only booleans, integers and canonical UUIDs can return. A missing or blocked field or a response over 64 KiB produces `selection_unavailable` on a successful HTTP call. Check the request ID and destination before retrying a write.
+
+For one owner-approved binary or multipart upload, such as a deployment artifact, name the file and its content type. The owner sees the method, URL, content type, size and SHA-256, never the body. A body that fits in the 8 KiB sealed request travels inline. A larger one, up to 32 MiB, travels as encrypted chunks that Cloud stores only until the request ends.
+
+```sh
+wispkey cloud relay upload --project default --credential deploy-api --method put \
+  --url https://deploy.example/v1/artifacts/42 --content-type application/zip --file build.zip --select /id
+```
+
+For multipart, build the body yourself and pass its full content type, such as `multipart/form-data; boundary=BOUNDARY`. WispKey adds only the credential header. It sends no other headers.
+
 For a headless requester, use `wispkey cloud relay invite --project PROJECT --output INVITE` on the signed-in, unlocked owner. Deliver the private invite file through your trusted provisioning channel to the requester. The requester runs `wispkey cloud relay enroll --invite-file INVITE --label DEVICE`. Compare the code printed by the requester with the code in the owner tray, then approve there. The requester keeps its own private key and can start the relay proxy without a browser. An invite lasts ten minutes and admits one pairing. An approved device grant lasts seven days. Use `wispkey cloud relay revoke-enrollment --invite-file INVITE` on the owner to revoke it. The requester can clear its saved enrollment with `wispkey cloud relay logout`.
 
 If enrollment is interrupted, repeat the same command with the same private invite, label and vault path. WispKey resumes the saved request. Only one pairing can run per profile. For an expired grant or an expired pending request, get a fresh invite for the same account, owner and project and run `wispkey cloud relay enroll --renew --invite-file INVITE --label DEVICE`. Compare the new code and approve it on the owner device. Renewal keeps the device key. A revoked key cannot renew. Use separate vault profiles for independent requesters such as Windows and WSL.

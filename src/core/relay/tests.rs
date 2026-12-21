@@ -1237,11 +1237,35 @@ mod http {
                             _ => break,
                         }
                     }
+                    if head.starts_with(b"PUT ") {
+                        // Reads the whole body declared by content-length.
+                        let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                        let start = text.find("\r\n\r\n").unwrap() + 4;
+                        let length: usize = text
+                            .split("\r\n")
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .and_then(|value| value.trim().parse().ok())
+                            .unwrap_or(0);
+                        while head.len() < start + length {
+                            match stream.read(&mut chunk) {
+                                Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
+                                _ => break,
+                            }
+                        }
+                    }
+                    if head.starts_with(b"POST ") {
+                        while !head.ends_with(br#"{"enabled":true}"#) {
+                            match stream.read(&mut chunk) {
+                                Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
+                                _ => break,
+                            }
+                        }
+                    }
                     log.lock()
                         .unwrap()
                         .push(String::from_utf8_lossy(&head).to_ascii_lowercase());
                     let _ = stream.write_all(
-                        b"HTTP/1.1 200 X\r\ncontent-length: 13\r\nconnection: close\r\n\r\nupstream-body",
+                        b"HTTP/1.1 200 X\r\ncontent-length: 25\r\nconnection: close\r\n\r\n{\"ok\":true,\"private\":123}",
                     );
                     stream.conn.send_close_notify();
                     let _ = stream.flush();
@@ -1335,6 +1359,160 @@ mod http {
                 deny,
             }],
         })
+    }
+
+    #[test]
+    fn relay_upload_sends_the_reviewed_body_once() {
+        if !isolated("http::relay_upload_sends_the_reviewed_body_once") {
+            return;
+        }
+        use crate::proxy::relay::prepare_relay_upload;
+        let upstream = Upstream::start();
+        let (vault, device, keys, _) = session_paired();
+        add_bearer(&vault, "api-bearer", Some(HOST));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // 7000 bytes fit inline only because the body is raw, not base64, in the envelope.
+        for (round, size) in [(1usize, 7000usize), (2, (1 << 20) + 5)] {
+            let ledger = ledger();
+            let plain: Vec<u8> = (0..size).map(|i| b'a' + (i % 26) as u8).collect();
+            let meta = UploadMeta::for_body("application/zip", &plain);
+            let target = serde_json::to_string(&ApiTarget {
+                url: format!("https://{HOST}:{}/artifacts", upstream.port),
+                json: None,
+                upload: Some(meta.clone()),
+                select: None,
+            })
+            .unwrap();
+            let request = http_request("api-bearer", "api.put", &target);
+            request.validate_delivery_input().unwrap();
+            let id = format!("req-synthetic-upload-{round}");
+            let context = context(&keys, &id, now());
+            let (source, chunks) = if round == 1 {
+                (UploadSource::inline(&plain), Vec::new())
+            } else {
+                seal_chunks(&plain).unwrap()
+            };
+            let mut wrong = request.clone();
+            wrong.target = target.replace(&meta.sha256, &"0".repeat(64));
+            assert!(
+                keys.seal_upload_request(
+                    &device.encryption_public_key,
+                    &context,
+                    &wrong,
+                    UploadSource::inline(&plain)
+                )
+                .is_err()
+            );
+            assert!(
+                keys.seal_request(&device.encryption_public_key, &context, &request)
+                    .is_err()
+            );
+            let sealed = keys
+                .seal_upload_request(&device.encryption_public_key, &context, &request, source)
+                .unwrap();
+            let opened = vault
+                .relay_open_request(&context, &sealed, now_ms(now()))
+                .unwrap();
+            assert_eq!(opened.upload().unwrap().chunks().is_none(), round == 1);
+            assert_eq!(
+                vault.relay_authorize(&opened, now()).unwrap().outcome,
+                RelayOutcome::NeedsApproval
+            );
+            vault
+                .relay_resolve(&opened, RelayResolution::AllowOperation, now())
+                .unwrap();
+            let body = opened.upload().unwrap().body(&meta, &chunks).unwrap();
+            let prepare = |body| {
+                prepare_relay_upload(&vault, &ledger, &no_policy(), &opened, now(), None, body)
+            };
+            let mut altered = body.clone();
+            altered[0] ^= 1;
+            assert!(prepare(None).is_err());
+            assert!(prepare(Some(altered)).is_err());
+            let prepared = prepare(Some(body)).unwrap();
+            assert!(prepare(Some(zeroize::Zeroizing::new(plain.clone()))).is_err());
+            assert_eq!(
+                runtime.block_on(send_relay_http(prepared, &upstream.client)),
+                RelayHttpReport::Delivered { status: 200 }
+            );
+            let seen = upstream.seen.lock().unwrap();
+            let last = seen.last().unwrap();
+            assert_eq!(seen.len(), round);
+            assert!(last.starts_with("put /artifacts http/1.1"));
+            assert!(last.contains("content-type: application/zip\r\n"));
+            assert!(last.contains(&format!("content-length: {size}\r\n")));
+            assert!(last.contains(&format!("authorization: bearer {SECRET}")));
+            assert!(last.ends_with(std::str::from_utf8(&plain).unwrap()));
+        }
+    }
+
+    #[test]
+    fn relay_api_requires_one_exact_owner_decision() {
+        if !isolated("http::relay_api_requires_one_exact_owner_decision") {
+            return;
+        }
+        let upstream = Upstream::start();
+        let (vault, device, keys, _) = session_paired();
+        add_bearer(&vault, "api-bearer", Some(HOST));
+        let ledger = ledger();
+        let target = format!(
+            r#"{{"url":"https://{HOST}:{}/items","json":{{"enabled":true}},"select":"/ok"}}"#,
+            upstream.port
+        );
+        let request = http_request("api-bearer", "api.post", &target);
+        request.validate_delivery_input().unwrap();
+        let opened = open_http(&vault, &device, &keys, REQUEST_ID, request.clone());
+        assert_eq!(
+            vault.relay_authorize(&opened, now()).unwrap().outcome,
+            RelayOutcome::NeedsApproval
+        );
+        assert_eq!(
+            refusal(&vault, &ledger, &no_policy(), &opened),
+            "relay decision unavailable"
+        );
+        vault
+            .relay_resolve(&opened, RelayResolution::AllowOperation, now())
+            .unwrap();
+        for changed in [
+            target.replace("true", "false"),
+            target.replace("/ok", "/private"),
+        ] {
+            let mut request = request.clone();
+            request.target = changed;
+            let sealed = keys
+                .seal_request(&device.encryption_public_key, opened.context(), &request)
+                .unwrap();
+            let altered = vault
+                .relay_open_request(opened.context(), &sealed, now_ms(now()))
+                .unwrap();
+            assert!(
+                prepare_relay_http(&vault, &ledger, &no_policy(), &altered, now(), None).is_err()
+            );
+        }
+        let prepared =
+            prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), None).unwrap();
+        assert!(prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), None).is_err());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let body = runtime
+            .block_on(send_relay_http(prepared, &upstream.client))
+            .to_body();
+        assert_eq!(
+            RelayHttpReport::delivered(&body, true),
+            Some((200, Some(serde_json::json!(true))))
+        );
+        assert!(RelayHttpReport::delivered(&body, false).is_none());
+        assert!(!String::from_utf8_lossy(&body).contains("private"));
+        let seen = upstream.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].starts_with("post /items http/1.1"));
+        assert!(seen[0].ends_with(r#"{"enabled":true}"#));
+        assert!(seen[0].contains(&format!("authorization: bearer {SECRET}")));
     }
 
     #[test]

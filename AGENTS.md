@@ -174,6 +174,7 @@ wispkey inject -i .env.template -o .env.local
 | `wispkey cloud status/login/logout` | Public OAuth + S256 PKCE; see [usage guide](USAGE.md#cloud-sign-in-and-encrypted-sync) |
 | `wispkey cloud push/pull/sync` | Conditional encrypted partition sync using a separate bundle passphrase; see [usage guide](USAGE.md#cloud-sign-in-and-encrypted-sync) |
 | `wispkey cloud resolve/recover` | Explicit conflict choice with encrypted recovery copies, and atomic local recovery |
+| `wispkey cloud relay upload --project P --credential C --url URL --content-type T --file PATH|- [--method post|put|patch] [--select PTR]` | One owner-approved upload of at most 32 MiB; the owner reviews destination, method, type, size and SHA-256 |
 | `wispkey mcp serve [--relay]` | Start owner-local MCP over stdio. Use `--relay` on a paired Cloud requester. |
 
 ## Credential Types

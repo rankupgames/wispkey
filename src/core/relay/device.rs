@@ -161,7 +161,11 @@ pub(super) fn requester_proof_message(
                 && uuid.to_string() == id
         })
     });
-    if !matches!(verb, "create" | "read" | "cancel") || !enrollment_valid {
+    if !matches!(
+        verb,
+        "create" | "read" | "cancel" | "upload" | "upload-chunk"
+    ) || !enrollment_valid
+    {
         return Err(rejected("relay proof input invalid"));
     }
     proof_message(

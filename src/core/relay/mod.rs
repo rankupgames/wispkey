@@ -23,6 +23,8 @@ pub(crate) fn valid_operation_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
+mod api;
+pub(crate) use api::ApiTarget;
 mod approval;
 mod device;
 mod envelope;
@@ -35,6 +37,11 @@ pub(crate) use references::{References, reference_revision};
 #[cfg(test)]
 mod tests;
 mod transfer;
+mod upload;
+pub(crate) use upload::{
+    MAX_INLINE_ATTEMPT_BYTES, MAX_SEALED_CHUNK_BYTES, MAX_UPLOAD_BYTES, MAX_UPLOAD_CHUNKS,
+    UploadMeta, UploadSource, seal_chunks,
+};
 
 pub(crate) use approval::{CriticalConfirmation, RelayApprovalDay, RelayTouchIdApproval};
 pub use approval::{

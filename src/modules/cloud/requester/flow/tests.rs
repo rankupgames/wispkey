@@ -58,6 +58,7 @@ struct FakeCloud {
     lose_next_create_reply: Mutex<bool>,
     lose_next_read: Mutex<bool>,
     create_attempts: AtomicUsize,
+    uploads: Mutex<std::collections::HashMap<uuid::Uuid, Vec<Vec<u8>>>>,
 }
 
 impl FakeCloud {
@@ -68,6 +69,7 @@ impl FakeCloud {
             lose_next_create_reply: Mutex::new(false),
             lose_next_read: Mutex::new(false),
             create_attempts: AtomicUsize::new(0),
+            uploads: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -98,9 +100,13 @@ impl RequesterTransport for FakeCloud {
         owner_generation: u64,
         expires_at_ms: u64,
         sealed_request: &[u8],
+        upload: Option<uuid::Uuid>,
         signer: &dyn RelaySigner,
     ) -> Result<Write<CloudRequest>, RelayError> {
         self.create_attempts.fetch_add(1, Ordering::Relaxed);
+        if upload.is_some_and(|id| !self.uploads.lock().unwrap().contains_key(&id)) {
+            return Err(rejected(409, "upload_unavailable"));
+        }
         let mut rows = self.rows();
         let write = match rows
             .iter()
@@ -139,6 +145,16 @@ impl RequesterTransport for FakeCloud {
             return Err(RelayError::Unconfirmed);
         }
         Ok(write)
+    }
+
+    async fn upload(
+        &self,
+        id: uuid::Uuid,
+        chunks: &[Vec<u8>],
+        _signer: &dyn RelaySigner,
+    ) -> Result<(), RelayError> {
+        self.uploads.lock().unwrap().insert(id, chunks.to_vec());
+        Ok(())
     }
 
     async fn status(
@@ -587,6 +603,71 @@ async fn stable_requester_receives_verified_owner_callback() {
             == Some(concat!("WispKey/", env!("CARGO_PKG_VERSION")))),
         "each request sends only the product name and version"
     );
+}
+
+#[tokio::test]
+async fn uploads_stay_inline_until_the_envelope_is_full() {
+    if !isolated("uploads_stay_inline_until_the_envelope_is_full") {
+        return;
+    }
+    use crate::core::relay::{ApiTarget, UploadMeta};
+    Vault::init(MASTER).unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    let device = vault.relay_device_ensure().unwrap();
+    let (keys, _) = {
+        ensure(ORIGIN, ACCOUNT).unwrap();
+        load(ORIGIN, ACCOUNT).unwrap().unwrap()
+    };
+    let cloud = FakeCloud::new(Some(owner(
+        key(&device.signing_public_key),
+        key(&device.encryption_public_key),
+    )));
+    let flow = flow(cloud, signer(keys));
+    for (size, chunked) in [(7000, false), (9000, true)] {
+        let plain: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let meta = UploadMeta::for_body("application/octet-stream", &plain);
+        let request = RelayRequest {
+            action: "api.post".into(),
+            target: serde_json::to_string(&ApiTarget {
+                url: "https://api.example.test/v1/artifacts".into(),
+                json: None,
+                upload: Some(meta.clone()),
+                select: None,
+            })
+            .unwrap(),
+            ..relay_request()
+        };
+        assert_eq!(
+            flow.submit(&request, LIFETIME).await.unwrap_err(),
+            RequesterError::InvalidRequest
+        );
+        assert_eq!(
+            flow.submit_upload(&request, &plain[1..], LIFETIME)
+                .await
+                .unwrap_err(),
+            RequesterError::InvalidRequest
+        );
+        let receipt = flow
+            .submit_upload(&request, &plain, LIFETIME)
+            .await
+            .unwrap();
+        assert_eq!(receipt.upload.is_some(), chunked);
+        assert_eq!(
+            flow.transport.uploads.lock().unwrap().len(),
+            usize::from(chunked)
+        );
+        let opened = open_for_delivery(&vault, &flow, &receipt);
+        let sealed_len = flow.transport.rows().last().unwrap().sealed_request.len();
+        assert!(sealed_len <= crate::core::relay::MAX_SEALED_REQUEST_BYTES);
+        let chunks = receipt
+            .upload
+            .map(|id| flow.transport.uploads.lock().unwrap()[&id].clone())
+            .unwrap_or_default();
+        let source = opened.upload().unwrap();
+        assert_eq!(source.chunks().map(|(id, _)| id), receipt.upload);
+        assert_eq!(*source.body(&meta, &chunks).unwrap(), plain);
+    }
 }
 
 #[tokio::test]

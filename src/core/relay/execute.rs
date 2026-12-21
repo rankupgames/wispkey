@@ -5,7 +5,7 @@
 //! helper after the same decision, ledger and session checks.
 //!
 //! HTTP release checks, in order:
-//! 1. Before any database read: the action is `http.get` or `http.head`, and
+//! 1. Before any database read: the action is a read or reviewed API exchange, and
 //!    the target is a canonical `https` URL with a domain host and no user
 //!    info or fragment.
 //! 2. In one immediate transaction with the session pinned: the request is
@@ -48,17 +48,25 @@ use crate::core::operation_grants::credential_revision_at;
 use crate::core::rows::credential_from_row;
 use crate::core::{Credential, CredentialType, Result, Vault};
 
-/// The HTTP read actions a relay request can name.
+/// The HTTP actions a relay request can name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayHttpMethod {
     Get,
     Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
 }
 
 impl RelayHttpMethod {
     fn from_action(action: &str) -> Option<Self> {
         match action {
-            "http.get" => Some(Self::Get),
+            "http.get" | "api.get" => Some(Self::Get),
+            "api.post" => Some(Self::Post),
+            "api.put" => Some(Self::Put),
+            "api.patch" => Some(Self::Patch),
+            "api.delete" => Some(Self::Delete),
             "http.head" => Some(Self::Head),
             _ => None,
         }
@@ -68,6 +76,10 @@ impl RelayHttpMethod {
         match self {
             Self::Get => "GET",
             Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
         }
     }
 }
@@ -85,9 +97,12 @@ pub struct RelayDestination<'a> {
 /// shows no secret. The header value is zeroed on drop.
 pub struct PreparedRelayHttp {
     pub(crate) method: RelayHttpMethod,
+    pub(crate) api: Option<super::ApiTarget>,
     pub(crate) url: url::Url,
     pub(crate) header_name: String,
     pub(crate) header_value: Zeroizing<String>,
+    /// The verified upload body, if the reviewed target names one.
+    pub(crate) body: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl fmt::Debug for PreparedRelayHttp {
@@ -186,7 +201,11 @@ impl RelayRequest {
     pub(crate) fn validate_http_input(&self) -> Result<()> {
         self.validate()?;
         RelayHttpMethod::from_action(&self.action).ok_or(rejected("relay action unsupported"))?;
-        parse_relay_http_target(&self.target)?;
+        if self.is_api() {
+            self.api_target()?;
+        } else {
+            parse_relay_http_target(&self.target)?;
+        }
         Ok(())
     }
 }
@@ -289,10 +308,37 @@ impl Vault {
         now: DateTime<Utc>,
         day: Option<&RelayApprovalDay>,
     ) -> Result<PreparedRelayHttp> {
+        self.relay_prepare_http_body(opened, ledger, check_destination, now, day, None)
+    }
+
+    /// As [`Self::relay_prepare_http_with_day`], with the body of a reviewed
+    /// upload. The body must match the signed size and SHA-256 before the
+    /// once claim, and is refused for any other request.
+    pub(crate) fn relay_prepare_http_body(
+        &self,
+        opened: &OpenedRelayRequest,
+        ledger: &RelayDeliveryLedger,
+        check_destination: impl FnOnce(&RelayDestination<'_>) -> std::result::Result<(), &'static str>,
+        now: DateTime<Utc>,
+        day: Option<&RelayApprovalDay>,
+        body: Option<Zeroizing<Vec<u8>>>,
+    ) -> Result<PreparedRelayHttp> {
         let request = opened.request();
         let method = RelayHttpMethod::from_action(&request.action)
             .ok_or(rejected("relay action unsupported"))?;
-        let url = parse_relay_http_target(&request.target)?;
+        let api = request.is_api().then(|| request.api_target()).transpose()?;
+        let upload = api.as_ref().and_then(|api| api.upload.as_ref());
+        let body_matches = match (upload, &body) {
+            (None, None) => true,
+            (Some(meta), Some(body)) => {
+                body.len() as u64 == meta.size && super::upload::sha256_hex(body) == meta.sha256
+            }
+            _ => false,
+        };
+        if !body_matches {
+            return Err(rejected("relay upload invalid"));
+        }
+        let url = parse_relay_http_target(api.as_ref().map_or(&request.target, |a| &a.url))?;
         let origin = url.origin().ascii_serialization();
         let host = url.host_str().ok_or(rejected("relay target invalid"))?;
         let (header_name, header_value) = self.relay_prepare_delivery(
@@ -309,6 +355,9 @@ impl Vault {
             },
             |credential| {
                 let name = credential_header(&credential.credential_type)?;
+                if api.is_some() && name == "content-type" {
+                    return Err(rejected("relay credential type unsupported"));
+                }
                 if credential.hosts.is_empty() {
                     return Err(rejected("relay credential host restriction missing"));
                 }
@@ -329,10 +378,12 @@ impl Vault {
             },
         )?;
         Ok(PreparedRelayHttp {
+            api,
             method,
             url,
             header_name,
             header_value,
+            body,
         })
     }
 

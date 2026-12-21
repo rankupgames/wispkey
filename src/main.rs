@@ -1312,6 +1312,27 @@ enum CloudRelayCommands {
         #[arg(long = "key", required = true)]
         keys: Vec<String>,
     },
+    /// Submit a one-use HTTPS API request from JSON on stdin through the relay proxy
+    Api,
+    /// Upload a file once through the relay proxy after owner review of its size and digest
+    Upload {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        credential: String,
+        #[arg(long, default_value = "post", value_parser = ["post", "put", "patch"])]
+        method: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        content_type: String,
+        /// File to upload, or `-` for stdin
+        #[arg(long)]
+        file: std::path::PathBuf,
+        /// JSON pointer to one public scalar in a 2xx response
+        #[arg(long)]
+        select: Option<String>,
+    },
     /// Request an HTTPS read and return its status
     Request {
         #[arg(long)]
@@ -2344,6 +2365,27 @@ async fn dispatch_cloud(command: CloudCommands) {
             }
             CloudRelayCommands::Import { env_file, keys } => {
                 Box::pin(cli::handle_cloud_relay_import(&env_file, &keys)).await
+            }
+            CloudRelayCommands::Api => cli::handle_cloud_relay_api().await,
+            CloudRelayCommands::Upload {
+                project,
+                credential,
+                method,
+                url,
+                content_type,
+                file,
+                select,
+            } => {
+                cli::handle_cloud_relay_upload(cli::RelayUploadArgs {
+                    project,
+                    credential,
+                    method,
+                    url,
+                    content_type,
+                    file,
+                    select,
+                })
+                .await
             }
             CloudRelayCommands::Request {
                 project,
