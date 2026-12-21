@@ -8,7 +8,75 @@ use crate::core::{
 
 use super::shared::{json_output, print_json};
 
+#[derive(clap::Subcommand)]
+pub enum SessionCommand {
+    /// Issue one capability. Its secret is returned only at creation.
+    Start {
+        runner: String,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        partition: String,
+        #[arg(long)]
+        bundle: String,
+        #[arg(long)]
+        alternative: String,
+        #[arg(long)]
+        origin: String,
+        #[arg(long)]
+        method: String,
+        #[arg(long)]
+        ttl_seconds: u32,
+    },
+    /// Show scope, expiry (Unix seconds) and revocation state
+    Inspect { id: String },
+    /// Permanently revoke one run
+    Revoke { id: String },
+}
+
+pub fn handle_session(command: SessionCommand) {
+    use crate::core::{VaultError, agent_session::RunScope, auth::normalize_origin};
+    let vault = open_vault();
+    let execute = || -> crate::core::Result<serde_json::Value> {
+        Ok(match command {
+            SessionCommand::Start {
+                runner,
+                project,
+                partition,
+                bundle,
+                alternative,
+                origin,
+                method,
+                ttl_seconds,
+            } => {
+                let bundle = vault
+                    .list_auth_bundles(&project, &partition)?
+                    .into_iter()
+                    .find(|b| b.name == bundle)
+                    .ok_or(VaultError::AuthRejected("auth bundle unavailable"))?;
+                let scope = RunScope {
+                    bundle,
+                    alternative,
+                    origin: normalize_origin(&origin)?,
+                    method,
+                };
+                let (run, secret) = vault.start_run(&runner, scope, ttl_seconds)?;
+                serde_json::json!({"session":run,"capability":format!("{}.{}",run.id,secret)})
+            }
+            SessionCommand::Inspect { id } => {
+                serde_json::json!({"session":vault.inspect_run(&id)?})
+            }
+            SessionCommand::Revoke { id } => serde_json::json!({"session":vault.revoke_run(&id)?}),
+        })
+    };
+    match execute() {
+        Ok(value) => print_json(value),
+        Err(error) => exit_error(error),
+    }
+}
+
 pub async fn handle_instance_enroll(
+    session_only: bool,
     name: &str,
     description: &str,
     partitions: &[String],
@@ -19,7 +87,12 @@ pub async fn handle_instance_enroll(
     let vault = open_vault();
     let scopes = build_scope_inputs(partitions, projects, credentials, tags);
 
-    match vault.enroll_instance(name, description, &scopes) {
+    let enrollment = if session_only {
+        vault.enroll_session_runner(name, description, &scopes)
+    } else {
+        vault.enroll_instance(name, description, &scopes)
+    };
+    match enrollment {
         Ok(result) => {
             if json_output() {
                 print_json(enrollment_json(&result));
@@ -595,6 +668,7 @@ fn instance_json(instance: &Instance) -> serde_json::Value {
         "id": instance.id,
         "name": instance.name,
         "status": instance.status,
+        "session_only":instance.session_only,
         "description": instance.description,
         "scopes": instance.scopes.iter().map(|scope| serde_json::json!({
             "id": scope.id,

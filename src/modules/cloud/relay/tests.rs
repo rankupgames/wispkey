@@ -639,6 +639,50 @@ async fn enrolled_requester_signs_the_invite_id_without_an_oauth_bearer() {
 }
 
 #[tokio::test]
+async fn enrolled_dot_requests_pass_the_production_requester_signer() {
+    use crate::cloud::requester::RequesterSigner;
+    use crate::core::relay::RequesterKeys;
+    let requester = RequesterSigner::from_keys(RequesterKeys::generate().unwrap()).unwrap();
+    let public = requester.public_key();
+    let id = uuid::Uuid::new_v4().to_string();
+    let expected = id.clone();
+    let mut server = Server::new(move |seen| {
+        assert_eq!(
+            (seen.method.as_str(), seen.path.as_str()),
+            ("POST", "/api/v1/relay/dot")
+        );
+        assert!(seen.header("Authorization").is_none());
+        assert_eq!(seen.header("X-WispKey-Enrollment"), Some(expected.as_str()));
+        seen.verify(
+            REQUESTER_PROOF,
+            &format!("dot:{expected}"),
+            REQUESTER_HEADER,
+            "Signature",
+            &public,
+        );
+        ok(200, json!({"id": seen.json()["id"], "state": "available"}))
+    });
+    let offer = json!({"op": "offer", "id": REQUEST_ID, "action": "check-build"});
+    assert_eq!(
+        server.client.dot(&requester, offer.clone()).await,
+        Err(RelayError::InvalidInput("enrollment_required"))
+    );
+    assert!(server.seen().is_empty());
+    let owner = serde_json::from_value(json!({
+        "generation": 1,
+        "signing_key": vec![1u8; 32],
+        "encryption_key": vec![2u8; 32],
+    }))
+    .unwrap();
+    server.client.auth = RelayAuthSource::Enrollment { id, owner };
+    let reply = server.client.dot(&requester, offer.clone()).await.unwrap();
+    assert_eq!(reply, json!({"id": REQUEST_ID, "state": "available"}));
+    let seen = server.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].json(), offer);
+}
+
+#[tokio::test]
 async fn dot_offer_signs_its_client_and_requires_the_same_client_back() {
     let requester = TestKey::new();
     let public = requester.public_key();

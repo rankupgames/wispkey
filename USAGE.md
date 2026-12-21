@@ -2,6 +2,47 @@
 
 Start with the [README](README.md) and [security model](SECURITY.md). Run `wispkey <command> --help` for the options in your installed build. The detailed guides below are pinned to the source revision that preceded this consolidation.
 
+## Offline risk checks
+
+```bash
+wispkey risk scan app.env config.txt   # named files below this directory
+wispkey risk scan --staged             # staged version of each changed file
+wispkey risk scan --history            # each file version in commit history
+```
+
+Named files must be regular UTF-8 files at relative paths. The scan rejects links and parent traversal. Git scans read local objects only. They do not edit the repository, run hooks or fetch missing objects. `--history` covers commits that a ref or worktree `HEAD` can reach. It does not cover commit messages, submodules or unreachable commits. Archives and encoded content are not unpacked.
+
+Each finding has an ID, a pattern name and a line number. It also has the file argument number or commit, and the path. The scan never prints the matching text. A path that contains a match is omitted. The built-in patterns are the same ones the shell guard uses, and the first match per line is reported.
+
+Use `--rules risk.toml` to add detectors or accept a reviewed finding. The file must be below the current directory:
+
+```toml
+[[detector]]
+id = "private-key"
+pattern = '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+
+[[suppress]]
+id = "leak:<uuid from the report>"
+reason = "Synthetic test fixture"
+```
+
+A suppression applies to one pattern at one path and line, and to one commit in a history scan. Findings with a hidden path cannot be suppressed. Custom detectors check the text on each side of an opaque WispKey reference separately. A file finding keeps its ID while its path and line stay the same, so review the suppression again if that line changes.
+
+A file larger than 1 MiB is not evaluated. Raise the limit with `--max-file-mib`, up to 64. `--history` reads the newest 10,000 commits. Change that with `--max-commits`. When this limit excludes older commits, the scan checks the full tree at each selected commit with no selected parent. It compares later commits only with their selected parents. A scan stops at 10,000 findings, 200,000 file versions or 1 GiB of Git content. Reaching a limit makes the result incomplete.
+
+To block a commit with a supported finding, add this to an executable `.git/hooks/pre-commit`:
+
+```sh
+#!/bin/sh
+exec wispkey risk scan --staged
+```
+
+Use `--sarif` for SARIF 2.1.0 output. If a finding is a real credential, revoke it at the provider first. Removing it from the latest commit does not remove it from history.
+
+Run `wispkey risk vault --project default` in an unlocked owner session. The check flags passed provider and local-use deadlines, eligible website passwords shorter than 12 characters or consisting of one repeated character, and password reuse within the selected project. It omits login fields and comparison tags. Archived or denied logins are unevaluated.
+
+Both commands return JSON by default. Exit 0 means no unsuppressed supported finding, 1 means findings, and 2 means incomplete evaluation. A clean result covers only the checks above. Breach feeds are never queried. Fix the source or update the login, then rerun the same command.
+
 ## Vault and recovery
 
 Use `wispkey unlock` for a bounded local session. On a trusted headless host, `wispkey unlock --remember --password-file <path>` can save a machine-bound unlock protector. Use `wispkey lock --forget` to revoke the session and remove the protector. [Headless unlock and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/headless-unlock.md)
@@ -166,6 +207,20 @@ Git consumes the helper response directly. Never run the credential helper by it
 
 Use an identity-required listener and enroll each worker with the credentials it needs. Protect enrollment output as a secret. For cross-machine TCP, use authenticated encrypted transport. Bootstrap enrollment can limit scope, lifetime, and use count. Rotate instance secrets with a bounded rollout window. [Multi-instance deployment](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/multi-instance-deployment.md)
 
+For a runner that must have a finite grant, enroll with `--session-only`. Use a registered bundle with a local deadline for every selected member. The owner runs these commands in a protected terminal. Capture enrollment and start output in the runner's secret store. Both commands return secrets once.
+
+```bash
+wispkey instance enroll worker --session-only --credential service-key
+wispkey instance session start worker --project default --partition personal \
+  --bundle service --alternative api --origin https://api.example.com --method GET --ttl-seconds 900
+wispkey instance session inspect <run-id>
+wispkey instance session revoke <run-id>
+```
+
+Send the returned `capability` as `X-WispKey-Run` alongside the instance ID and secret on the identity-required reverse proxy. Use a canonical HTTPS origin in `X-Target-Url`. Requests must use a token from the selected alternative. The grant permits one method on that origin, subject to current policy, credential eligibility and runner scope. Use path rules to restrict endpoints. The proxy strips the three authentication headers before forwarding.
+
+Expiry is in Unix seconds. Runs survive a restart. Revocation affects only the selected run. A restored instance retains its session requirement but needs a new secret and fresh grants. Existing ordinary instances retain their enrollment mode.
+
 One-use operations require an owner-reviewed catalog, a finite session, and a fresh grant for the exact request. The supported operation kinds in source cover a fixed SSH helper, a fixed SSH helper with a credential set, a Kubernetes Secret adapter, and a scoped PostgreSQL password change. Check the destination before approval and reconcile an uncertain post-dispatch outcome before retrying. [Runtime and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-runtime.md) · [Catalog preflight](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-preflight.md) · [PostgreSQL issuer](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/postgres-issuer.md)
 
 Webhook verification uses a noncritical credential in the owner vault. The calling receiver owns delivery deduplication. [Webhook verification](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/webhook-verification.md)
@@ -227,7 +282,7 @@ wispkey cloud relay api <<'JSON'
 JSON
 ```
 
-The proxy accepts GET, POST, PUT, PATCH and DELETE. Omit the JSON body for GET. Each call requires its own decision. The proxy never follows redirects. Omit `select` for status only. A selector names one JSON field using slash-separated keys or array indices. Only booleans, integers and canonical UUIDs can return. A missing or blocked field or a response over 64 KiB produces `selection_unavailable` on a successful HTTP call. Check the request ID and destination before retrying a write.
+The proxy accepts GET, POST, PUT, PATCH and DELETE. Omit the JSON body for GET. The proxy returns `arguments_invalid` for a number whose value would change before delivery. This can occur with integers outside the 64-bit range and decimals with more than 15 significant digits. Send that value as a string if the API accepts it. Each call requires its own decision. The proxy never follows redirects. Omit `select` for status only. A selector is a JSON Pointer of at most 128 bytes, such as `/build.id`. Write `~1` for `/` and `~0` for `~` inside a key. Only booleans, integers and canonical UUIDs can return. A missing or blocked field or a response over 64 KiB produces `selection_unavailable` on a successful HTTP call. Check the request ID and destination before retrying a write.
 
 For one owner-approved binary or multipart upload, such as a deployment artifact, name the file and its content type. The owner sees the method, URL, content type, size and SHA-256, never the body. A body that fits in the 8 KiB sealed request travels inline. A larger one, up to 32 MiB, travels as encrypted chunks that Cloud stores only until the request ends.
 

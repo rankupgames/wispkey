@@ -356,6 +356,12 @@ enum Commands {
     /// Show vault and proxy status
     Status,
 
+    /// Check local files or the selected vault project without contacting providers
+    Risk {
+        #[command(subcommand)]
+        command: cli::RiskCommand,
+    },
+
     /// Run secret-safe diagnostics
     Doctor,
 
@@ -1149,9 +1155,17 @@ enum PolicyCommands {
 
 #[derive(Subcommand)]
 enum InstanceCommands {
+    /// Manage a runner's finite, owner-approved grants
+    Session {
+        #[command(subcommand)]
+        command: cli::SessionCommand,
+    },
     /// Enroll a new instance and print its one-time secret
     Enroll {
         name: String,
+        /// Require a per-run capability for every proxied request
+        #[arg(long)]
+        session_only: bool,
         #[arg(long, default_value = "")]
         description: String,
         #[arg(long)]
@@ -1877,6 +1891,7 @@ async fn dispatch(command: Commands) {
         Commands::Status => {
             cli::handle_status().await;
         }
+        Commands::Risk { command } => cli::handle_risk(command),
         Commands::Doctor => {
             Box::pin(cli::handle_doctor()).await;
         }
@@ -2239,7 +2254,9 @@ async fn dispatch(command: Commands) {
             }
         },
         Commands::Instance { command } => match command {
+            InstanceCommands::Session { command } => cli::handle_session(command),
             InstanceCommands::Enroll {
+                session_only,
                 name,
                 description,
                 partition,
@@ -2248,6 +2265,7 @@ async fn dispatch(command: Commands) {
                 tag,
             } => {
                 cli::handle_instance_enroll(
+                    session_only,
                     &name,
                     &description,
                     &partition,
