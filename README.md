@@ -44,7 +44,7 @@ The request uses a credential restricted to `api.openai.com`. Plain HTTP forward
 | Worker access | Enrolled instances, scoped bootstrap tokens, instance-secret rotation, and identity-required listeners |
 | Owner desktop | Optional tray for credential entry, imports, and owner approvals |
 | Browser handoff | Preview for owner-approved HTTPS login and signup fill with Windows Hello or macOS Touch ID. The owner submits the form. |
-| Cloud | Compatible deployments support encrypted partition sync and paired owner-device requests. Relay requests support HTTPS `GET` and `HEAD` and return status metadata. |
+| Cloud | Compatible deployments support encrypted partition sync and paired owner-device requests. Relay requests support HTTPS `GET` and `HEAD` and return status metadata. Each API call or upload needs one owner approval. |
 | Scoped operations | One-use owner grants for cataloged SSH, Kubernetes Secret delivery, and PostgreSQL password changes |
 | Certificate issuance | Sign a leaf certificate with a vault-held CA. Requests that generate a leaf key return that key to the caller. |
 

@@ -15,7 +15,6 @@ mod audit;
 mod auth;
 mod backup;
 mod cloud;
-pub use cloud::{handle_dot_finish, handle_dot_offer};
 mod credential_sharing;
 mod credentials;
 mod existing_login;
@@ -66,7 +65,7 @@ pub use cloud::{
     handle_cloud_relay_import, handle_cloud_relay_invite, handle_cloud_relay_login,
     handle_cloud_relay_logout, handle_cloud_relay_pair, handle_cloud_relay_request,
     handle_cloud_relay_revoke_enrollment, handle_cloud_relay_status, handle_cloud_relay_upload,
-    handle_cloud_status, handle_cloud_transfer,
+    handle_cloud_status, handle_cloud_transfer, handle_dot_finish, handle_dot_offer,
 };
 pub use credential_sharing::{handle_credential_export, handle_credential_import};
 pub use credentials::{
