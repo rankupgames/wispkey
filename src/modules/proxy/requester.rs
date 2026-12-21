@@ -713,6 +713,32 @@ mod tests {
             input["target"] = target;
             assert!(parse(&input).is_err());
         }
+        for (select, valid) in [
+            ("/build.id", true),
+            ("/artifact~1id", true),
+            ("/a~0b/0/two words", true),
+            ("/~01", true),
+            ("/caf\u{e9}\n", true),
+            ("/", true),
+            ("build.id", false),
+            ("/a~", false),
+            ("/a~2b", false),
+            ("/a~~1", false),
+            ("/a~/b", false),
+        ] {
+            input["target"] = json!({"url":"https://api.example/","select":select});
+            let request = parse(&input);
+            assert_eq!(request.is_ok(), valid, "{select}");
+            if let Ok(request) = request {
+                assert!(request.target.bytes().all(|b| matches!(b, b' '..=b'~')));
+                let target = request.api_target().unwrap();
+                assert_eq!(target.select.as_deref(), Some(select));
+            }
+        }
+        for (length, valid) in [(127, true), (128, false)] {
+            input["target"]["select"] = json!(format!("/{}", "a".repeat(length)));
+            assert_eq!(parse(&input).is_ok(), valid);
+        }
         input["target"] =
             json!({"url":"https://api.example/","json":{"name":"Jos\u{e9} \u{1f511}"}});
         let request = parse(&input).unwrap();

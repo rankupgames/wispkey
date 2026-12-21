@@ -1282,7 +1282,7 @@ mod http {
                         .unwrap()
                         .push(String::from_utf8_lossy(&head).to_ascii_lowercase());
                     let _ = stream.write_all(
-                        b"HTTP/1.1 200 X\r\ncontent-length: 25\r\nconnection: close\r\n\r\n{\"ok\":true,\"private\":123}",
+                        b"HTTP/1.1 200 X\r\ncontent-length: 30\r\nconnection: close\r\n\r\n{\"a/b~c.d\":true,\"private\":123}",
                     );
                     stream.conn.send_close_notify();
                     let _ = stream.flush();
@@ -1475,7 +1475,7 @@ mod http {
         add_bearer(&vault, "api-bearer", Some(HOST));
         let ledger = ledger();
         let target = format!(
-            r#"{{"url":"https://{HOST}:{}/items","json":{{"enabled":true}},"select":"/ok"}}"#,
+            r#"{{"url":"https://{HOST}:{}/items","json":{{"enabled":true}},"select":"/a~1b~0c.d"}}"#,
             upstream.port
         );
         let request = http_request("api-bearer", "api.post", &target);
@@ -1494,7 +1494,7 @@ mod http {
             .unwrap();
         for changed in [
             target.replace("true", "false"),
-            target.replace("/ok", "/private"),
+            target.replace("/a~1b~0c.d", "/private"),
         ] {
             let mut request = request.clone();
             request.target = changed;

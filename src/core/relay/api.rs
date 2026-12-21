@@ -29,6 +29,15 @@ fn present<'de, D: Deserializer<'de>>(
     Value::deserialize(deserializer).map(Some)
 }
 
+/// RFC 6901 syntax for a pointer below the root. `~` only starts `~0` or `~1`.
+fn valid_pointer(path: &str) -> bool {
+    path.starts_with('/')
+        && path
+            .split('~')
+            .skip(1)
+            .all(|rest| rest.starts_with(['0', '1']))
+}
+
 impl ApiTarget {
     /// The one signed spelling. It escapes every character outside printable
     /// ASCII, so the owner reviews exactly the text that was signed.
@@ -71,16 +80,10 @@ impl RelayRequest {
                     || !upload.valid()
                     || !matches!(self.action.as_str(), "api.post" | "api.put" | "api.patch")
             })
-            || target.select.as_ref().is_some_and(|path| {
-                !path.starts_with('/')
-                    || path.len() > 128
-                    || path[1..].split('/').any(|key| {
-                        key.is_empty()
-                            || !key
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                    })
-            })
+            || target
+                .select
+                .as_ref()
+                .is_some_and(|path| path.len() > 128 || !valid_pointer(path))
         {
             return Err(invalid());
         }
