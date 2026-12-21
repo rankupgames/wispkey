@@ -12,6 +12,28 @@ fn cli(home: &Path) -> Command {
 }
 
 #[test]
+#[ignore = "release workflow only, with distribution identity"]
+fn distribution_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    fs::create_dir(home.join("scratch")).unwrap();
+    let version = cli(home).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    assert_eq!(
+        version.stdout,
+        concat!("wispkey ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+    );
+    let status = cli(home)
+        .args(["--format", "json", "status"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(json["vault_path"], home.join(".wispkey").to_str().unwrap());
+    assert_eq!(json["initialized"], false);
+}
+
+#[test]
 fn local_status_cannot_open_or_migrate_the_owner_vault() {
     if !wispkey::IS_DEV {
         return;
