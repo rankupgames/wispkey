@@ -280,7 +280,7 @@ wispkey cloud relay api <<'JSON'
 JSON
 ```
 
-The proxy accepts GET, POST, PUT, PATCH and DELETE. Omit the JSON body for GET. Each call requires its own decision. The proxy never follows redirects. Omit `select` for status only. A selector names one JSON field using slash-separated keys or array indices. Only booleans, integers and canonical UUIDs can return. A missing or blocked field or a response over 64 KiB produces `selection_unavailable` on a successful HTTP call. Check the request ID and destination before retrying a write.
+The proxy accepts GET, POST, PUT, PATCH and DELETE. Omit the JSON body for GET. The proxy returns `arguments_invalid` for a number whose value would change before delivery. This can occur with integers outside the 64-bit range and decimals with more than 15 significant digits. Send that value as a string if the API accepts it. Each call requires its own decision. The proxy never follows redirects. Omit `select` for status only. A selector is a JSON Pointer of at most 128 bytes, such as `/build.id`. Write `~1` for `/` and `~0` for `~` inside a key. Only booleans, integers and canonical UUIDs can return. A missing or blocked field or a response over 64 KiB produces `selection_unavailable` on a successful HTTP call. Check the request ID and destination before retrying a write.
 
 For one owner-approved binary or multipart upload, such as a deployment artifact, name the file and its content type. The owner sees the method, URL, content type, size and SHA-256, never the body. A body that fits in the 8 KiB sealed request travels inline. A larger one, up to 32 MiB, travels as encrypted chunks that Cloud stores only until the request ends.
 

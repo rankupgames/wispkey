@@ -508,6 +508,10 @@ fn parse_api_input(body: &[u8]) -> Result<RelayRequest, &'static str> {
     ) {
         return Err("method_unsupported");
     }
+    // The parsed target has already lost a rounded number, so check the raw text.
+    if !crate::core::relay::numbers_are_exact(body) {
+        return Err("arguments_invalid");
+    }
     let request = RelayRequest {
         project: input.project,
         credential: input.credential,
@@ -740,6 +744,32 @@ mod tests {
             input["target"] = target;
             assert!(parse(&input).is_err());
         }
+        for (select, valid) in [
+            ("/build.id", true),
+            ("/artifact~1id", true),
+            ("/a~0b/0/two words", true),
+            ("/~01", true),
+            ("/caf\u{e9}\n", true),
+            ("/", true),
+            ("build.id", false),
+            ("/a~", false),
+            ("/a~2b", false),
+            ("/a~~1", false),
+            ("/a~/b", false),
+        ] {
+            input["target"] = json!({"url":"https://api.example/","select":select});
+            let request = parse(&input);
+            assert_eq!(request.is_ok(), valid, "{select}");
+            if let Ok(request) = request {
+                assert!(request.target.bytes().all(|b| matches!(b, b' '..=b'~')));
+                let target = request.api_target().unwrap();
+                assert_eq!(target.select.as_deref(), Some(select));
+            }
+        }
+        for (length, valid) in [(127, true), (128, false)] {
+            input["target"]["select"] = json!(format!("/{}", "a".repeat(length)));
+            assert_eq!(parse(&input).is_ok(), valid);
+        }
         input["target"] =
             json!({"url":"https://api.example/","json":{"name":"Jos\u{e9} \u{1f511}"}});
         let request = parse(&input).unwrap();
@@ -754,6 +784,63 @@ mod tests {
         input["method"] = json!("GET");
         assert!(parse(&input).is_err());
         assert!(parse_relay_input(br#"{"project":"default","credential":"test","method":"POST","url":"https://api.example/items"}"#).is_err());
+    }
+
+    #[test]
+    fn api_numbers_are_signed_exactly_or_rejected() {
+        let input = |json: &str| {
+            format!(
+                r#"{{"project":"default","credential":"test","method":"POST","target":{{"url":"https://api.example/items","json":{json}}}}}"#
+            )
+        };
+        for (sent, signed) in [
+            ("18446744073709551615", "18446744073709551615"),
+            ("-9223372036854775808", "-9223372036854775808"),
+            ("[9007199254740993,0.1]", "[9007199254740993,0.1]"),
+            (r#"{"a":[{"b":-1.25E-7}]}"#, r#"{"a":[{"b":-1.25e-7}]}"#),
+            ("[1.50,1e2,0e9,0.0]", "[1.5,100.0,0.0,0.0]"),
+            // Text that looks like a number or a parser marker stays data.
+            (
+                r#"{"\"18446744073709551617":"0.10000000000000000001\\"}"#,
+                r#"{"\"18446744073709551617":"0.10000000000000000001\\"}"#,
+            ),
+            (
+                r#"{"$serde_json::private::Number":"1e999"}"#,
+                r#"{"$serde_json::private::Number":"1e999"}"#,
+            ),
+        ] {
+            let request = parse_api_input(input(sent).as_bytes()).unwrap();
+            assert!(
+                request.target.contains(&format!(r#""json":{signed}"#)),
+                "{sent}: {}",
+                request.target
+            );
+            // The owner sends what it parses from the signed target.
+            let delivered = request.api_target().unwrap().json.unwrap().to_string();
+            assert_eq!(delivered, signed);
+        }
+        for number in [
+            "18446744073709551616",
+            "18446744073709551617",
+            "-9223372036854775809",
+            "0.10000000000000000001",
+            "1234567890.12345678901",
+            "1.8446744073709551617e19",
+            "1e-400",
+            "1e400",
+            "0e99999999999999999999",
+        ] {
+            for json in [
+                number.to_owned(),
+                format!(r#"{{"a":[1,{{"b\\":{number}}}]}}"#),
+            ] {
+                assert_eq!(
+                    parse_api_input(input(&json).as_bytes()).unwrap_err(),
+                    "arguments_invalid",
+                    "{json}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ pub(crate) fn valid_operation_id(value: &str) -> bool {
 }
 
 mod api;
-pub(crate) use api::ApiTarget;
+pub(crate) use api::{ApiTarget, numbers_are_exact};
 mod approval;
 mod device;
 mod envelope;
