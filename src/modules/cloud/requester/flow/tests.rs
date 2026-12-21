@@ -671,7 +671,8 @@ async fn uploads_stay_inline_until_the_envelope_is_full() {
 }
 
 #[tokio::test]
-async fn ssh_lost_create_reply_reuses_the_signed_request() {
+async fn lost_create_reply_reuses_the_signed_one_use_request() {
+    use crate::core::relay::{ApiTarget, UploadMeta};
     let keys = RequesterKeys::generate().unwrap();
     let flow = flow(
         FakeCloud::new(Some(owner(
@@ -680,20 +681,49 @@ async fn ssh_lost_create_reply_reuses_the_signed_request() {
         ))),
         signer(RequesterKeys::generate().unwrap()),
     );
-    let request = RelayRequest {
-        action: crate::core::relay::SshAction::Upload.wire().into(),
-        target: "upload-fixture".into(),
-        ..relay_request()
+    let body = b"synthetic-artifact";
+    let upload = ApiTarget {
+        url: "https://api.example.test/v1/artifacts".into(),
+        json: None,
+        upload: Some(UploadMeta::for_body("application/zip", body)),
+        select: None,
     };
-    *flow.transport.lose_next_create_reply.lock().unwrap() = true;
-    let receipt = flow.submit(&request, LIFETIME).await.unwrap();
-    assert!(receipt.server_id().is_some());
-    assert_eq!(flow.transport.rows().len(), 1);
-    assert_eq!(flow.transport.create_attempts.load(Ordering::Relaxed), 2);
-    assert_eq!(
-        flow.cancel(&receipt).await.unwrap().outcome(),
-        RequesterOutcome::Cancelled
-    );
+    let cases = [
+        (
+            crate::core::relay::SshAction::Upload.wire(),
+            "upload-fixture".to_owned(),
+            false,
+        ),
+        (
+            "api.post",
+            r#"{"url":"https://api.example.test/v1"}"#.to_owned(),
+            false,
+        ),
+        ("api.post", upload.canonical().unwrap(), true),
+    ];
+    for (sent, (action, target, upload)) in cases.into_iter().enumerate() {
+        let request = RelayRequest {
+            action: action.into(),
+            target,
+            ..relay_request()
+        };
+        *flow.transport.lose_next_create_reply.lock().unwrap() = true;
+        let receipt = if upload {
+            flow.submit_upload(&request, body, LIFETIME).await.unwrap()
+        } else {
+            flow.submit(&request, LIFETIME).await.unwrap()
+        };
+        assert!(receipt.server_id().is_some(), "{action}");
+        assert_eq!(flow.transport.rows().len(), sent + 1);
+        assert_eq!(
+            flow.transport.create_attempts.load(Ordering::Relaxed),
+            2 * (sent + 1)
+        );
+        assert_eq!(
+            flow.cancel(&receipt).await.unwrap().outcome(),
+            RequesterOutcome::Cancelled
+        );
+    }
 }
 
 #[tokio::test]

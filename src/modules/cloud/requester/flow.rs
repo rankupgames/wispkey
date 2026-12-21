@@ -5,8 +5,8 @@
 //! generation, requester key, client request ID and deadline. Every later
 //! call uses only that binding: the flow never looks up a new owner for an
 //! existing receipt, so an owner transfer ends it as `cancelled` or
-//! `outcome_unknown`. SSH reconciles one ambiguous create using the same sealed bytes. After an
-//! unconfirmed create the receipt has no server ID and keeps only the sealed
+//! `outcome_unknown`. A one-use SSH or API request reconciles one ambiguous create using the
+//! same sealed bytes. After any other unconfirmed create the receipt has no server ID and keeps only the sealed
 //! ciphertext, so the caller can make one exact idempotent replay with
 //! [`RequesterFlow::reconcile`] before the deadline.
 
@@ -454,8 +454,8 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         self.submit_sealed(receipt, &sealed).await
     }
 
-    /// SSH reconciles an ambiguous create once. Other callers retain their
-    /// original receipt and decide whether to reconcile explicitly.
+    /// One-use requests reconcile an ambiguous create once. Other callers retain
+    /// their original receipt and decide whether to reconcile explicitly.
     pub(crate) async fn submit(
         &self,
         request: &RelayRequest,
@@ -491,10 +491,21 @@ impl<T: RequesterTransport> RequesterFlow<T> {
                 request,
             )
             .map_err(|_| RequesterError::InvalidRequest)?;
-        let mut receipt = self.submit_sealed(receipt, &sealed).await?;
-        if request.is_ssh_operation() && receipt.server_id.is_none() {
-            self.reconcile(&mut receipt).await?;
+        if request.requires_once() {
+            self.submit_once(receipt, &sealed).await
+        } else {
+            self.submit_sealed(receipt, &sealed).await
         }
+    }
+
+    /// The owner can still approve a create whose reply was lost, so its ID must be known.
+    async fn submit_once(
+        &self,
+        receipt: RequesterReceipt,
+        sealed: &str,
+    ) -> Result<RequesterReceipt, RequesterError> {
+        let mut receipt = self.submit_sealed(receipt, sealed).await?;
+        self.reconcile(&mut receipt).await?;
         Ok(receipt)
     }
 
@@ -548,7 +559,7 @@ impl<T: RequesterTransport> RequesterFlow<T> {
                 sealed
             }
         };
-        self.submit_sealed(receipt, &sealed).await
+        self.submit_once(receipt, &sealed).await
     }
 
     /// Sends an explicit pairing intent to the current owner for one project.
