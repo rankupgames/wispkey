@@ -1061,17 +1061,18 @@ test("approval buttons stay inside their row at fractional label widths", async 
   await openApprovals(page);
   const row = page.getByRole("region", { name: "Critical request" }).locator(".actions");
   await expect(row.getByRole("button")).toHaveText(["Deny", "Approve"]);
-  // System fonts give each label a different fractional width.
+  // System fonts give each label a different size and fractional width.
   const failures = await row.evaluate((node) => {
     const bounds = node.getBoundingClientRect();
     const buttons = [...node.children];
-    return Array.from({ length: 240 }, (_, step) => step / 200).filter((spacing) => {
-      for (const button of buttons) button.style.letterSpacing = `${spacing}px`;
+    const spacings = Array.from({ length: 240 }, (_, step) => step / 200);
+    return [13, 15, 17].flatMap((size) => spacings.filter((spacing) => {
+      for (const button of buttons) Object.assign(button.style, { fontSize: `${size}px`, letterSpacing: `${spacing}px` });
       return buttons.some((button) => {
         const { left, right } = button.getBoundingClientRect();
         return left < bounds.left || right > bounds.right || button.scrollWidth > button.clientWidth;
       });
-    });
+    }).map((spacing) => ({ size, spacing })));
   });
   expect(failures).toEqual([]);
 });

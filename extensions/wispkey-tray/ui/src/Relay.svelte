@@ -106,6 +106,6 @@
   .method { display: flex; align-items: center; gap: 12px; min-height: 28px; font-size: 13px; line-height: 18px; }
   .method .field-label { width: 88px; flex-shrink: 0; }
   .method .text-button { margin-left: auto; }
-  /* Whole pixels: Firefox can round a fractional width past the row edge. */
-  .actions .primary { min-width: 96px; }
+  /* Firefox can round a fractional button edge past the row, so keep one pixel inside it. */
+  section.relay-card .actions { padding-inline-end: 1px; }
 </style>
