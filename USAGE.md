@@ -47,6 +47,14 @@ For one call, filter the export by its full `target_path`. Each step shares that
 | Proxy | `ToolResponseReady` records the HTTP status prepared for the client. Check forwarding, upstream, body read and tunnel events for transport failures. |
 | Relay | Check the remote outcome and upstream status independently of the local proxy HTTP status. A released HTTPS request can return a non-2xx status. |
 
+For `wispkey exec`, the last recorded step shows how far a failed call got. Events are best effort, so a missing event does not prove that a step did not happen.
+
+| Last steps after `ToolStarted` | Where the call stopped |
+| --- | --- |
+| `ToolFailed`, with no `CredentialExecAttempted` | Before launch: session, credential lookup, policy, audit write or a session signal. These share one result. |
+| `ToolChildStarting`, then `ToolFailed` | The child program did not start, or a session signal stopped `exec` just before launch. The vault audit has `CredentialExecAttempted` and no `CredentialExec`. |
+| `ToolChildStarted`, then `ToolFailed` or `ToolSucceeded` | The child started. The vault audit `CredentialExec` holds the same status: the child exit code, 128 plus the signal number, or 1 when a `--stdin` write did not finish. A started child does not prove that a `--stdin` or askpass secret was read. |
+
 Records are best effort in an existing local directory. Help, parse errors before dispatch and protocol notifications do not start calls. A missing terminal event can indicate an interrupted process, a running service or an unavailable audit sink. Check the destination before retrying. The file grows with use. No analytics are uploaded.
 
 ### Review named SSH operations locally
@@ -109,6 +117,8 @@ Use `wispkey env list .` to find `.env*` files. Use `wispkey env attach .env --p
 Bind a Git repository with `wispkey env bind --project P --environment development --manifest wispkey.toml`. Run `wispkey run -- <command>` inside a registered worktree. The repository supplies the credential binding and manifest. Each worktree can override the allowed local runtime settings. [Binding and precedence](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/worktree-environments.md)
 
 `wispkey run --credential NAME=CREDENTIAL -- <command>` injects one or more credentials without a manifest file or repository binding. Repeat `--credential` for each variable. It cannot be combined with `--manifest` or `--env`.
+
+On Unix, `wispkey exec` stays running until its child ends and records the child exit status. A terminate or hangup sent to `exec`, including a terminal hangup, goes to the child, which is killed if it is still running after 5 seconds. This includes a child that is not reading a `--stdin` secret. A terminal Ctrl-C or quit reaches the child directly. An interrupt or quit that another process sends to `exec`, such as `kill` or `timeout --foreground`, goes to the child. On macOS a terminal key and `kill` report the same sender, so while `exec` is in the terminal foreground it forwards an interrupt or quit only from a process in its own terminal session, or from a sender that has already ended. A process signal to the whole group, such as `kill -INT -PGID`, reaches the child twice. A signal that `exec` inherits as ignored, for example under `nohup`, stays ignored for `exec` and the child. A signal that `exec` receives before its last check before launch stops it without starting the child. A signal after that check is handled as one for the running child. When `exec` receives an interrupt, terminate or hangup and the child ends by a signal or is stopped by `exec`, `exec` records the outcome and then ends by the latest signal it received, so a calling script stops as well. When the latest signal is a quit, `exec` exits with the recorded status instead, such as 131, so it cannot write a core dump that holds the secret. A forced kill of `exec` cannot record an outcome and leaves the child running. Windows does not have this signal handling.
 
 ### GitHub HTTPS on the owner
 
@@ -181,6 +191,8 @@ An account can have one main device and four paired devices. Renewing a live gra
 For a headless requester, use `wispkey cloud relay invite --project PROJECT --output INVITE` on the signed-in, unlocked owner. Deliver the private invite file through your trusted provisioning channel to the requester. The requester runs `wispkey cloud relay enroll --invite-file INVITE --label DEVICE`. Compare the code printed by the requester with the code in the owner tray, then approve there. The requester keeps its own private key and can start the relay proxy without a browser. An invite lasts ten minutes and admits one pairing. An approved device grant lasts seven days. Use `wispkey cloud relay revoke-enrollment --invite-file INVITE` on the owner to revoke it. The requester can clear its saved enrollment with `wispkey cloud relay logout`.
 
 If enrollment is interrupted, repeat the same command with the same private invite, label and vault path. WispKey resumes the saved request. Only one pairing can run per profile. For an expired grant or an expired pending request, get a fresh invite for the same account, owner and project and run `wispkey cloud relay enroll --renew --invite-file INVITE --label DEVICE`. Compare the new code and approve it on the owner device. Renewal keeps the device key. A revoked key cannot renew. Use separate vault profiles for independent requesters such as Windows and WSL.
+
+If a request from a saved enrollment returns `relay_rejected` with a hint about the saved enrollment, Cloud did not accept this device's grant. Cloud does not say why. The grant may have ended, been revoked or been replaced. Unlocking the owner vault does not fix it. Ask the owner to check this device's access in WispKey Cloud. If it ended, renew it as above with the same vault path, so the requester keeps its device key and identity. Other `relay_rejected` results have no hint.
 
 To send selected values from an enrolled device, use the same vault path as the paired requester. The requester needs its saved enrollment and no local vault unlock.
 

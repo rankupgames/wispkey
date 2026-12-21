@@ -141,7 +141,7 @@ async fn request_owner(request: &RelayRequest) -> Value {
     crate::audit::tools::step("ToolRelaySubmitting", None);
     let receipt = match flow.submit(request, RELAY_LIFETIME).await {
         Ok(receipt) => receipt,
-        Err(error) => return relay_error(error.public_code(), None),
+        Err(error) => return requester_error(&error, None),
     };
     // No reconcile here: an unconfirmed create is reported, never replayed.
     let Some(request_id) = receipt.server_id() else {
@@ -154,7 +154,7 @@ async fn request_owner(request: &RelayRequest) -> Value {
             tool_text(json!(callback.references), false)
         }
         Ok(callback) => outcome_result(request_id, callback.outcome(), callback.http_status()),
-        Err(error) => relay_error(error.public_code(), Some(request_id)),
+        Err(error) => requester_error(&error, Some(request_id)),
     }
 }
 
@@ -239,11 +239,23 @@ fn outcome_result(
 }
 
 fn relay_error(code: &str, request_id: Option<uuid::Uuid>) -> Value {
+    tool_text(error_body(code, request_id), true)
+}
+
+fn requester_error(error: &RequesterError, request_id: Option<uuid::Uuid>) -> Value {
+    let mut body = error_body(error.public_code(), request_id);
+    if let Some(hint) = error.hint() {
+        body["hint"] = json!(hint);
+    }
+    tool_text(body, true)
+}
+
+fn error_body(code: &str, request_id: Option<uuid::Uuid>) -> Value {
     let mut body = json!({ "error": code });
     if let Some(id) = request_id {
         body["request_id"] = json!(id.to_string());
     }
-    tool_text(body, true)
+    body
 }
 
 fn relay_hint(code: &str) -> Option<&'static str> {
