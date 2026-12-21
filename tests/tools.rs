@@ -742,6 +742,210 @@ fn owner_tools_use_the_same_vault_as_the_cli() {
     );
 }
 
+/// Holds the session lock like a Touch ID scan in the tray does.
+fn hold_session(vault: &VaultFixture) -> std::fs::File {
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(vault.directory.path().join("vault/session.lock"))
+        .expect("session lock file");
+    fs2::FileExt::lock_exclusive(&lock).expect("hold session lock");
+    lock
+}
+
+#[test]
+fn owner_tools_never_act_for_a_request_from_before_the_unlock() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    for name in ["fixture-api", "fixture-kept"] {
+        vault.cli(
+            &["add", name, "--type", "api_key", "--value-file", "-"],
+            SECRET.as_bytes(),
+        );
+    }
+    vault.cli(
+        &[
+            "login",
+            "generate",
+            "fixture-login",
+            "--username",
+            IDENTITY,
+            "--url",
+            ORIGIN,
+        ],
+        b"",
+    );
+    // A plaintext session lets this test complete the unlock while it holds the
+    // lock, as a scan does.
+    let session = vault.directory.path().join("vault/session");
+    let unlocked = vault
+        .process()
+        .args(["unlock"])
+        .env("WISPKEY_PASSWORD", PASSWORD)
+        .env("WISPKEY_SESSION_PLAINTEXT", "1")
+        .output()
+        .unwrap();
+    assert!(unlocked.status.success());
+    let record = std::fs::read_to_string(&session).unwrap();
+    let mut record: Vec<_> = record.lines().map(String::from).collect();
+    assert_eq!(record.len(), 3, "plaintext session record");
+    vault.cli(&["lock"], b"");
+
+    let scan = hold_session(&vault);
+    let mut server = vault
+        .process()
+        .args(["mcp", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start MCP server");
+    let mut requests = server.stdin.take().unwrap();
+    let mut replies = BufReader::new(server.stdout.take().unwrap()).lines();
+    let mut reply = || -> Value {
+        serde_json::from_str(&replies.next().expect("reply").expect("read reply")).unwrap()
+    };
+    let call = |id: usize, name: &str, arguments: &Value| {
+        format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments}})
+        )
+    };
+    let calls = [
+        ("wispkey_delete", json!({"name":"fixture-api"})),
+        (
+            "wispkey_set",
+            json!({"name":"fixture-new","value":"synthetic-new-value"}),
+        ),
+        (
+            "wispkey_generate_login",
+            json!({"name":"fixture-second","username":IDENTITY,"url":ORIGIN}),
+        ),
+        (
+            "wispkey_request_browser_fill",
+            json!({"name":"fixture-login","origin":ORIGIN,"requester":"fixture","reason":"test"}),
+        ),
+        ("wispkey_get_token", json!({"name":"fixture-kept"})),
+        (
+            "wispkey_issue_cert",
+            json!({"ca_credential":"fixture-kept","common_name":"leaf.example.test"}),
+        ),
+    ];
+    // One write, so every request arrives while the first one waits.
+    let mut batch = String::new();
+    for (id, (name, arguments)) in calls.iter().enumerate() {
+        batch += &call(id, name, arguments);
+        batch += &format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}})
+        );
+    }
+    requests.write_all(batch.as_bytes()).unwrap();
+    let started = std::time::Instant::now();
+    while vault.tool_events("mcp/wispkey_delete").is_empty() {
+        assert!(started.elapsed().as_secs() < 20, "first request start");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    record[1] = chrono::Utc::now().to_rfc3339();
+    std::fs::write(&session, record.join("\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    drop(scan);
+
+    for (id, (name, _)) in calls.iter().enumerate() {
+        let reply = reply();
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["isError"], true, "{name}: {reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("Nothing was changed or issued"),
+            "{name}: {text}"
+        );
+    }
+    let listed = body(vault.tool(false, "wispkey_list", json!({}), false));
+    let mut names: Vec<_> = listed["credentials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|credential| credential["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["fixture-api", "fixture-kept", "fixture-login"]);
+
+    // The same request, sent again after the unlock, takes effect.
+    let (name, arguments) = &calls[0];
+    requests
+        .write_all(call(9, name, arguments).as_bytes())
+        .unwrap();
+    let retried = reply();
+    assert_eq!(retried["id"], 9);
+    assert!(retried["result"]["isError"].is_null(), "{retried}");
+    drop(requests);
+    assert!(server.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_stops_on_a_signal_while_another_process_holds_the_session() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    vault.cli(
+        &[
+            "add",
+            "fixture-api",
+            "--type",
+            "api_key",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let ran = vault.directory.path().join("ran");
+    let exec = || {
+        let mut command = vault.process();
+        command
+            .args(["exec", "--credential", "fixture-api", "--env", "FIXTURE"])
+            .args(["--", "sh", "-c", "echo > ran; exit 7"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        default_signals(&mut command);
+        command.spawn().expect("start exec")
+    };
+
+    let scan = hold_session(&vault);
+    // A signal before `exec` handles signals ends it without a message, so give
+    // a slow start more time.
+    let stopped = [200, 1000, 5000].into_iter().any(|delay| {
+        let mut wrapper = exec();
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        let pid = wrapper.id() as i32;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        let status = wait_for_exit(&mut wrapper, pid);
+        assert_eq!(status.signal(), Some(libc::SIGINT));
+        let output = wrapper.wait_with_output().unwrap();
+        String::from_utf8_lossy(&output.stderr).contains("no secret released")
+    });
+    assert!(stopped, "exec must handle the signal during the wait");
+    assert!(!ran.exists(), "the child must not start");
+
+    // Contention alone does not fail an unlocked vault.
+    let wrapper = exec();
+    drop(scan);
+    let output = wrapper.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert!(ran.exists());
+}
+
 #[test]
 fn owner_browser_tools_queue_the_login_and_return_metadata() {
     let vault = VaultFixture::new();
