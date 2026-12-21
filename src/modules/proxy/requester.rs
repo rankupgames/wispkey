@@ -123,6 +123,15 @@ pub(crate) async fn request_upload(input: &[u8], body: Vec<u8>) -> Result<Value,
     .await
 }
 
+/// Only a released 2xx call with its reviewed value succeeds.
+pub(crate) fn api_succeeded(result: &Value) -> bool {
+    result.get("error").is_none()
+        && result["outcome"] == "released"
+        && result["http_status"]
+            .as_u64()
+            .is_some_and(|status| (200..300).contains(&status))
+}
+
 async fn send_api(
     path: &str,
     request: &RelayRequest,
@@ -268,6 +277,9 @@ fn operation_response(
                     | "relay_owner_unavailable"
                     | "relay_owner_session_expired"
                     | "relay_binding_changed"
+                    | "relay_paused"
+                    | "relay_preferences_unavailable"
+                    | "relay_request_invalid"
                     | "relay_busy"
                     | "relay_unconfirmed"
                     | "relay_deadline_passed"
@@ -644,6 +656,21 @@ fn relay_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_success_needs_a_released_2xx_with_its_selection() {
+        assert!(api_succeeded(
+            &json!({"outcome":"released","http_status":204})
+        ));
+        for failed in [
+            json!({"outcome":"released","http_status":500}),
+            json!({"outcome":"released","http_status":200,"error":"selection_unavailable"}),
+            json!({"outcome":"denied","http_status":null}),
+            json!({"error":"relay_unconfirmed"}),
+        ] {
+            assert!(!api_succeeded(&failed), "{failed}");
+        }
+    }
 
     #[test]
     fn api_output_rejects_unapproved_data() {

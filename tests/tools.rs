@@ -526,9 +526,12 @@ fn relay_tools_require_a_paired_requester_and_never_use_a_local_vault() {
         &vault,
         true,
         &[
+            "wispkey_relay_api_request",
             "wispkey_relay_http_request",
             "wispkey_relay_list",
             "wispkey_relay_operation_request",
+            "wispkey_relay_status",
+            "wispkey_relay_upload_request",
         ],
     );
     let missing = body(vault.tool(true, "wispkey_relay_list", json!({}), true));
@@ -630,6 +633,142 @@ fn relay_tools_require_a_paired_requester_and_never_use_a_local_vault() {
         true,
     ));
     assert_eq!(local["error"], "tool_unavailable_in_relay_mode");
+}
+
+#[test]
+fn relay_api_tools_use_only_the_relay_proxy_and_keep_terminal_replies() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    vault.cli(
+        &[
+            "add",
+            "fixture-api",
+            "--type",
+            "api_key",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let api = json!({"project":"default","credential":"fixture-api","method":"POST",
+        "url":"https://api.example.test/items","json":{"active":true},"select":"/id"});
+    let upload = json!({"project":"default","credential":"fixture-api","method":"PUT",
+        "url":"https://api.example.test/file","content_type":"application/zip","body_base64":"AP8="});
+    let tools = [
+        ("wispkey_relay_api_request", &api),
+        ("wispkey_relay_upload_request", &upload),
+    ];
+    for (name, arguments) in tools {
+        let result = body(vault.tool(true, name, arguments.clone(), true));
+        assert_eq!(result["error"], "relay_proxy_unavailable");
+    }
+    let offline = json!({"requester":"not_signed_in","project":null,"owner":"not_checked","relay_proxy":"not_running"});
+    let status = body(vault.tool(true, "wispkey_relay_status", json!({}), false));
+    assert_eq!(status, offline);
+
+    let proxy = common::ChildGuard(
+        vault
+            .process()
+            .args(["serve", "--relay", "--random-port"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let metadata = vault.directory.path().join("vault/proxy.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut info = loop {
+        if let Ok(bytes) = std::fs::read(&metadata)
+            && let Ok(info) = serde_json::from_slice::<Value>(&bytes)
+        {
+            break info;
+        }
+        assert!(Instant::now() < deadline, "relay proxy startup timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let status = body(vault.tool(true, "wispkey_relay_status", json!({}), false));
+    assert_eq!(status["relay_proxy"], "running");
+    for (name, arguments) in tools {
+        let result = body(vault.tool(true, name, arguments.clone(), true));
+        assert_eq!(result["error"], "relay_not_signed_in");
+    }
+    drop(proxy);
+
+    // Keep the private discovery file and point it at a synthetic relay proxy.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    info["port"] = json!(listener.local_addr().unwrap().port());
+    std::fs::write(&metadata, info.to_string()).unwrap();
+    let id = "5af05c13-1c0a-4394-a7a3-7f457ff74a40";
+    let reply = |outcome: &str, status: Value, selected: Value| json!({"request_id":id,"outcome":outcome,"http_status":status,"selected":selected});
+    let (released, denied, unread) = (
+        reply("released", json!(201), json!(7)),
+        reply("denied", Value::Null, Value::Null),
+        reply("released", json!(200), Value::Null),
+    );
+    let mut flagged = unread.clone();
+    flagged["error"] = json!("selection_unavailable");
+    let raw = reply("released", json!(200), json!("synthetic-response-body"));
+    let lost = json!({"error":"relay_unconfirmed","request_id":id});
+    let paused = json!({"error":"relay_paused"});
+    let invalid = json!({"error":"relay_proxy_response_invalid"});
+    let cases = [
+        (tools[0], 200, &released, &released, false),
+        (tools[0], 200, &denied, &denied, true),
+        (tools[0], 200, &unread, &flagged, true),
+        (tools[0], 200, &raw, &invalid, true),
+        (tools[0], 502, &lost, &lost, true),
+        (tools[1], 200, &unread, &unread, false),
+        (tools[1], 200, &denied, &denied, true),
+        (tools[1], 502, &paused, &paused, true),
+    ];
+    std::thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let mut requests = Vec::new();
+            for (_, status, reply, ..) in &cases {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut reader = BufReader::new(peer.try_clone().unwrap());
+                let (mut head, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                }
+                let mut sent = vec![0; length];
+                reader.read_exact(&mut sent).unwrap();
+                let text = reply.to_string();
+                write!(peer, "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
+                requests.push((head, sent));
+            }
+            requests
+        });
+        for ((name, arguments), _, _, expected, error) in &cases {
+            let mut result = body(vault.tool(true, name, (*arguments).clone(), *error));
+            result.as_object_mut().unwrap().remove("hint");
+            assert_eq!(&result, *expected, "{name}");
+        }
+        let requests = server.join().unwrap();
+        assert!(requests[0].0.starts_with("POST /api/relay/api "));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&requests[0].1).unwrap(),
+            json!({"project":"default","credential":"fixture-api","method":"POST",
+                "target":{"url":"https://api.example.test/items","json":{"active":true},"select":"/id"}})
+        );
+        assert!(requests[5].0.starts_with("POST /api/relay/upload "));
+        assert_eq!(requests[5].1, [0, 255]);
+        for (head, sent) in &requests {
+            assert!(!head.contains(SECRET) && !String::from_utf8_lossy(sent).contains(SECRET));
+        }
+    });
 }
 
 #[test]

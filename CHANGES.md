@@ -1,5 +1,14 @@
 # Changes
 
+## Unreleased
+
+- Use `cloud relay dot-offer --client-id` to offer an action to one allowed OAuth client.
+
+- The relay MCP server adds `wispkey_relay_status`, `wispkey_relay_api_request`
+  and `wispkey_relay_upload_request`. API calls and uploads use the running relay
+  proxy and need one owner approval each. MCP uploads take inline data up to
+  64 KiB and never read files.
+
 ## 0.8.8
 
 - Paired devices can discover project references through `wispkey_relay_list`.

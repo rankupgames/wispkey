@@ -274,6 +274,11 @@ On a paired Cloud requester, use `wispkey mcp serve --relay`. A local vault lock
 - **`wispkey_relay_list`** lists the paired project’s HTTPS credential names and named operations. Omit `project` for headless enrollment. Each delivery still requires live authorization.
 - **`wispkey_relay_http_request`** accepts `project`, `credential`, `method` (`GET` or `HEAD`), and a canonical HTTPS `url`. It returns a request ID, outcome, and HTTP status only.
 - **`wispkey_relay_operation_request`** accepts `project`, `credential`, and an owner-cataloged `operation`. Check for a running relay proxy with `wispkey proxy status`. Each request requires one owner approval and returns a request ID and outcome only.
+- **`wispkey_relay_status`** takes no arguments. It returns the saved requester state, enrolled project, owner availability and relay proxy state.
+- **`wispkey_relay_api_request`** accepts `credential`, `method` (`GET`, `POST`, `PUT`, `PATCH` or `DELETE`), `url`, and optional `project`, `json` and `select`. It matches `wispkey cloud relay api`.
+- **`wispkey_relay_upload_request`** accepts `credential`, `method` (`POST`, `PUT` or `PATCH`), `url`, `content_type`, one of `body_text` or `body_base64`, and optional `project` and `select`. The body limit is 64 KiB. It accepts no file paths.
+
+API calls and uploads need a running relay proxy and one owner approval each. Omit `project` for headless enrollment. A different project returns `project_not_enrolled`. Never put secret values in the arguments. The tools return a request ID, outcome, HTTP status and an optional selected boolean, integer or UUID. If denied, stop.
 
 For native Jenkins console reads, use an approved owner-side route unless a scoped response-body capability is available. See [paired remote requests](USAGE.md#paired-remote-requests).
 

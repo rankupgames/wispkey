@@ -163,3 +163,98 @@ fn named_operations_preserve_legacy_requests_and_explicit_transfer_consent() {
     input["path"] = json!("/other/file");
     assert!(parse_operation_arguments(&input).is_err());
 }
+
+fn api_args() -> Value {
+    json!({"credential":"service-api","method":"PATCH","url":"https://api.example.com/items/42"})
+}
+
+#[test]
+fn api_arguments_stay_in_the_enrolled_project_and_keep_a_null_body() {
+    let mut input = api_args();
+    let parse = |input: &Value, enrolled| {
+        parse_api_arguments(input, enrolled)
+            .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+    assert_eq!(parse(&input, None), Err("project_required"));
+    let absent = parse(&input, Some("default")).unwrap();
+    assert_eq!(absent["project"], "default");
+    assert!(absent["target"].get("json").is_none());
+    input["json"] = Value::Null;
+    let null = parse(&input, Some("default")).unwrap();
+    assert_eq!(null["target"].get("json"), Some(&Value::Null));
+    input["project"] = json!("other");
+    assert_eq!(parse(&input, Some("default")), Err("project_not_enrolled"));
+    assert_eq!(parse(&input, None).unwrap()["project"], "other");
+}
+
+#[test]
+fn api_arguments_reject_extra_fields_bad_targets_and_large_requests() {
+    for (key, value, error) in [
+        ("headers", json!({"x":"y"}), "argument_unsupported"),
+        ("file", json!("C:/private"), "argument_unsupported"),
+        ("url", json!("http://api.example.com/"), "url_invalid"),
+        ("select", Value::Null, "argument_missing"),
+        ("json", json!("x".repeat(2048)), "request_too_large"),
+    ] {
+        let mut input = api_args();
+        input[key] = value;
+        assert_eq!(
+            parse_api_arguments(&input, Some("default")).unwrap_err(),
+            error,
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn upload_arguments_bind_one_bounded_inline_body() {
+    let mut base = api_args();
+    base["content_type"] = json!("application/octet-stream");
+    let parse = |changes: Value| {
+        let mut input = base.clone();
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(changes.as_object().unwrap().clone());
+        parse_upload_arguments(&input, Some("default"))
+    };
+    for (changes, expected) in [
+        (json!({"body_text":"caf\u{e9}"}), "caf\u{e9}".as_bytes()),
+        (json!({"body_base64":"AP8="}), &[0, 255][..]),
+    ] {
+        let (input, body) = parse(changes).unwrap();
+        assert_eq!(body, expected);
+        let input: Value = serde_json::from_slice(&input).unwrap();
+        let meta: UploadMeta = serde_json::from_value(input["target"]["upload"].clone()).unwrap();
+        assert!(meta.matches(expected));
+    }
+    let largest = "x".repeat(MAX_INLINE_UPLOAD_BYTES);
+    assert!(parse(json!({"body_text":largest})).is_ok());
+    let encode = |body: &[u8]| base64::engine::general_purpose::STANDARD.encode(body);
+    assert!(parse(json!({"body_base64":encode(largest.as_bytes())})).is_ok());
+    let over = format!("{largest}x");
+    for (changes, error) in [
+        (json!({}), "body_required_once"),
+        (
+            json!({"body_text":"a","body_base64":"YQ=="}),
+            "body_required_once",
+        ),
+        (json!({"body_text":""}), "body_invalid"),
+        (json!({"body_base64":"not base64"}), "body_invalid"),
+        (json!({"body_text":over}), "body_too_large"),
+        (
+            json!({"body_base64":encode(over.as_bytes())}),
+            "body_too_large",
+        ),
+        (
+            json!({"body_text":"a","content_type":"text"}),
+            "content_type_invalid",
+        ),
+        (
+            json!({"body_text":"a","path":"C:/private"}),
+            "argument_unsupported",
+        ),
+    ] {
+        assert_eq!(parse(changes).unwrap_err(), error);
+    }
+}
