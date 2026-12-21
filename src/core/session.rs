@@ -225,6 +225,11 @@ impl Vault {
         Ok(true)
     }
 
+    /// When the session that opened this handle was created.
+    pub(crate) fn session_issued_at(&self) -> Option<DateTime<Utc>> {
+        self.loaded_session.get().map(|(issued_at, _)| issued_at)
+    }
+
     /// Keeps legacy-format upgrades in the same lock interval as the read so
     /// an intervening lock cannot be undone by rewriting an old session.
     fn load_session_locked(&mut self, store: &SessionFileStore, guard: SessionGuard) -> Result<()> {

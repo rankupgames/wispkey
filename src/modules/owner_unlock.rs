@@ -3,6 +3,8 @@
 
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+
 use crate::core::{Result, Vault, VaultError};
 use prompt::{Prompt, Step};
 
@@ -16,10 +18,19 @@ const BUSY_POLL: Duration = Duration::from_millis(50);
 const BUSY: VaultError = VaultError::AuthRejected(
     "the vault session is busy -- finish or cancel the unlock in the tray, then try again",
 );
+const UNLOCKED_LATE: VaultError = VaultError::AuthRejected(
+    "WispKey was locked or busy when this request arrived. It is unlocked now. Nothing was changed or issued. Send the request again if you still need it.",
+);
 
-/// Opens the vault for an MCP tool that needs the owner.
-pub(crate) fn open_vault() -> Result<Vault> {
-    open_vault_while(|| {})
+/// Opens the vault for an MCP tool that changes or issues something. A locked
+/// vault prompts the owner, but a request that arrived before the unlock never
+/// takes effect: its client can have cancelled it or gone away during the wait.
+pub(crate) fn open_vault(arrived: DateTime<Utc>) -> Result<Vault> {
+    let (vault, waited) = open(|| {})?;
+    if waited || vault.session_issued_at().is_none_or(|at| at > arrived) {
+        return Err(UNLOCKED_LATE);
+    }
+    Ok(vault)
 }
 
 /// Opens the vault for a credential command. A locked vault opens the tray once
