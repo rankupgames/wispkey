@@ -23,7 +23,8 @@ def terminal_state(result):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--offer", help="Offer one named action to hosted Dot")
+    parser.add_argument("--offer", help="Offer one named action to a hosted OAuth client")
+    parser.add_argument("--client-id", help="Exact OAuth client ID for --offer. Omit it for Dot")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("status", "list", "proxy-status", "serve"):
         commands.add_parser(name)
@@ -57,6 +58,8 @@ def main():
     if args.offer is not None and (not args.offer or command not in
                                     ("import", "exec", "upload", "download", "http")):
         parser.error("Only a fixed relay request can be offered")
+    if args.client_id is not None and (not args.client_id or args.offer is None):
+        parser.error("--client-id needs a value and --offer")
     if command in ("enroll", "renew"):
         profile.mkdir(mode=0o700, exist_ok=True)
         flags = ["--renew"] if command == "renew" else []
@@ -77,7 +80,8 @@ def main():
         signer = os.environ.get("WISPKEY_DOT_CLI", "wispkey")
         if "WISPKEY_DOT_CLI" in os.environ and not Path(signer).is_absolute():
             parser.error("WISPKEY_DOT_CLI must be an absolute executable path")
-        claim = subprocess.run([signer, *relay, "dot-offer", args.offer], env=env,
+        client = [] if args.client_id is None else ["--client-id", args.client_id]
+        claim = subprocess.run([signer, *relay, "dot-offer", args.offer, *client], env=env,
                                stdout=subprocess.PIPE, check=True)
         ticket = str(UUID(json.loads(claim.stdout)["id"]))
         result = subprocess.run(["wispkey", *arguments], env=env, stdout=subprocess.PIPE, check=False)

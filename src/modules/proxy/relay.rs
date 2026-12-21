@@ -25,6 +25,10 @@ use crate::core::{Vault, VaultError};
 use crate::policy::PolicyEngine;
 
 const RELAY_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// No connection was made, so nothing was sent.
+pub(crate) const UPSTREAM_UNREACHABLE: &str = "upstream unreachable";
+/// Time kept to seal and submit a reply before the request deadline.
+pub(crate) const REPLY_RESERVE_MS: u64 = 5_000;
 /// Bounded time for one reviewed upload of at most 32 MiB.
 const RELAY_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -115,16 +119,14 @@ pub(crate) fn prepare_relay_http(
     policy: &PolicyEngine,
     opened: &OpenedRelayRequest,
     now: DateTime<Utc>,
-    day: Option<&crate::core::relay::RelayApprovalDay>,
     body: Option<zeroize::Zeroizing<Vec<u8>>>,
 ) -> Result<PreparedRelayHttp, RelayHttpReport> {
     vault
-        .relay_prepare_http_with_day(
+        .relay_prepare_http_with_body(
             opened,
             ledger,
             |destination| check_relay_destination(policy, destination),
             now,
-            day,
             body,
         )
         .map_err(|error| RelayHttpReport::Refused {
@@ -136,12 +138,24 @@ pub(crate) fn prepare_relay_http(
         })
 }
 
-/// No redirects, no environment proxy, HTTPS only, bounded time. Some upstreams
-/// reject requests without a User-Agent, so it names the product and version only.
+/// No redirects, no environment proxy, HTTPS only, bounded time.
 pub(crate) fn relay_http_client_builder() -> reqwest::ClientBuilder {
+    once_client_builder().https_only(true)
+}
+
+/// As [`relay_http_client_builder`], for a cataloged loopback address. The URL
+/// host is always an IP literal, so no name is resolved.
+pub(crate) fn loopback_http_client(connect_timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    once_client_builder()
+        .connect_timeout(connect_timeout)
+        .build()
+}
+
+/// Some upstreams reject requests without a User-Agent, so it names the
+/// product and version only.
+fn once_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(concat!("WispKey/", env!("CARGO_PKG_VERSION")))
-        .https_only(true)
         .no_proxy()
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
@@ -188,6 +202,27 @@ async fn selected_value(
     Some(value)
 }
 
+// Only owner-cataloged loopback operations use HTTP. Their limit already
+// includes both the configured runtime and the time reserved for the reply.
+fn relay_timeout(url: &url::Url, limit: Duration) -> Duration {
+    if url.scheme() == "http" {
+        limit
+    } else {
+        RELAY_HTTP_TIMEOUT.min(limit)
+    }
+}
+
+#[test]
+fn loopback_timeout_honors_catalog_and_reply_budget() {
+    let local = url::Url::parse("http://127.0.0.1:8000/").unwrap();
+    let remote = url::Url::parse("https://api.example.test/").unwrap();
+    for seconds in [3, 25] {
+        let limit = Duration::from_secs(seconds);
+        assert_eq!(relay_timeout(&local, limit), limit);
+        assert_eq!(relay_timeout(&remote, limit), RELAY_HTTP_TIMEOUT.min(limit));
+    }
+}
+
 /// Sends once, within `limit`. Only a reviewed selector permits a bounded JSON read.
 pub(crate) async fn send_relay_http(
     mut prepared: PreparedRelayHttp,
@@ -206,7 +241,7 @@ pub(crate) async fn send_relay_http(
         .request(method, prepared.url.clone())
         .header(prepared.header_name.as_str(), value);
     let mut select = None;
-    let mut timeout = RELAY_HTTP_TIMEOUT;
+    let mut timeout = relay_timeout(&prepared.url, limit);
     if let Some(api) = prepared.api {
         if let Some(json) = api.json {
             request = request.json(&json);
@@ -230,11 +265,12 @@ pub(crate) async fn send_relay_http(
                 None => RelayHttpReport::Delivered { status },
             }
         }
+        // A connect timeout is also a connect error: nothing was sent.
+        Err(error) if error.is_connect() => RelayHttpReport::Failed {
+            reason: UPSTREAM_UNREACHABLE,
+        },
         Err(error) if error.is_timeout() => RelayHttpReport::Failed {
             reason: "upstream timeout",
-        },
-        Err(error) if error.is_connect() => RelayHttpReport::Failed {
-            reason: "upstream unreachable",
         },
         Err(_) => RelayHttpReport::Failed {
             reason: "upstream failed",

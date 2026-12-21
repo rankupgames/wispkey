@@ -6,6 +6,7 @@ pub(crate) mod helper;
 mod identity;
 #[cfg(all(test, unix))]
 mod live_tests;
+mod loopback_http;
 pub(crate) mod postgres;
 #[cfg(all(test, unix))]
 mod process_handoff_destination;

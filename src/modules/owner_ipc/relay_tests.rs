@@ -16,7 +16,15 @@ fn isolated(name: &str) -> bool {
         return true;
     }
     let directory = tempfile::tempdir().unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    if name.starts_with("loopback_") {
+        // Nothing listens there, so a send that used this proxy would fail.
+        for variable in ["HTTP_PROXY", "http_proxy", "ALL_PROXY"] {
+            command.env(variable, "http://127.0.0.1:1");
+        }
+        command.env_remove("NO_PROXY").env_remove("no_proxy");
+    }
+    let output = command
         .args([
             "--exact",
             &format!("modules::owner_ipc::relay::tests::{name}"),
@@ -108,7 +116,7 @@ impl Fixture {
     }
 
     fn stage(&self, delivered: &DeliveredRequest) -> Staging {
-        stage_delivered(&self.vault, &self.binding, 1, delivered, Utc::now(), None)
+        stage_delivered(&self.vault, &self.binding, 1, delivered, Utc::now())
     }
 }
 
@@ -161,6 +169,19 @@ fn sealed_by(
         )
         .unwrap();
     delivered_with(keys, request, &sealed)
+}
+
+/// Approves a staged noncritical request as the owner does.
+fn approved(fixture: &Fixture, staging: Staging) -> Staged {
+    let Staging::Approval(staged) = staging else {
+        panic!("every credential use must wait for the owner");
+    };
+    let id = staged.request_id.to_string();
+    let mut stage_guard = bound_stage(fixture);
+    stage_guard.approvals.insert(id.clone(), *staged);
+    drop(stage_guard);
+    decide_approval(&json!({"id": id, "decision": "allow"})).unwrap();
+    stage().unwrap().releases.pop_front().unwrap()
 }
 
 fn failed_without_result(staging: Staging) {
@@ -529,20 +550,13 @@ async fn critical_credential_operation_needs_the_passphrase_for_one_request() {
             .await;
     let ledger = RelayDeliveryLedger::new(Utc::now());
     let staged = stage_ssh_helper(&fixture, &json!(server.target), "critical-key");
-    // Neither an ordinary approval nor a daily one covers it.
-    let ordinary =
+    // An ordinary approval does not cover it.
+    assert!(matches!(
         fixture
             .vault
-            .relay_resolve(&staged.opened, RelayResolution::AllowOperation, Utc::now());
-    let daily = fixture
-        .vault
-        .relay_resolve_for_day(&staged.opened, CRITICAL, Utc::now());
-    for error in [ordinary.err(), daily.err()] {
-        assert!(matches!(
-            error,
-            Some(VaultError::AuthRejected("relay approval tier unsupported"))
-        ));
-    }
+            .relay_resolve(&staged.opened, RelayResolution::AllowOnce, Utc::now()),
+        Err(VaultError::AuthRejected("relay approval tier unsupported"))
+    ));
     let id = staged.request_id.to_string();
     let epoch = {
         let mut stage = bound_stage(&fixture);
@@ -633,9 +647,7 @@ fn queued_release_checks_the_latest_policy() {
         ("http-whitespace", " \t\r\n"),
         ("http-saved", deny_policy.as_str()),
     ] {
-        let Staging::Release(staged) = fixture.stage(&fixture.delivered(id, "http-key")) else {
-            panic!("expected queued release");
-        };
+        let staged = approved(&fixture, fixture.stage(&fixture.delivered(id, "http-key")));
         std::fs::write(&path, content).unwrap();
         let outcome = runtime
             .block_on(execute_release(
@@ -693,10 +705,10 @@ fn a_release_without_time_to_reply_fails_before_sending() {
             },
         )
         .unwrap();
-    let Staging::Release(staged) = fixture.stage(&delivered_with(&fixture.keys, request, &sealed))
-    else {
-        panic!("expected queued release");
-    };
+    let staged = approved(
+        &fixture,
+        fixture.stage(&delivered_with(&fixture.keys, request, &sealed)),
+    );
     let epoch = bound_stage(&fixture).epoch;
     let http = relay_http_client_builder()
         .resolve("api.example.test", "127.0.0.1:9".parse().unwrap())
@@ -717,18 +729,18 @@ fn a_release_without_time_to_reply_fails_before_sending() {
 }
 
 #[test]
-fn delivered_requests_prompt_or_queue_by_tier() {
-    if !isolated("delivered_requests_prompt_or_queue_by_tier") {
+fn every_delivered_credential_use_prompts_the_owner() {
+    if !isolated("every_delivered_credential_use_prompts_the_owner") {
         return;
     }
     let fixture = fixture();
     assert!(matches!(
         fixture.stage(&fixture.delivered("routine-000001", "routine-key")),
-        Staging::Release(staged) if staged.ring == AccessRing::Routine
+        Staging::Approval(staged) if staged.ring == AccessRing::Routine
     ));
     assert!(matches!(
         fixture.stage(&fixture.delivered("restricted-0001", "restricted-key")),
-        Staging::Release(staged) if staged.ring == AccessRing::Restricted
+        Staging::Approval(staged) if staged.ring == AccessRing::Restricted
     ));
     match fixture.stage(&fixture.delivered("critical-000001", "critical-key")) {
         Staging::Approval(staged) => {
@@ -764,8 +776,8 @@ fn delivered_requests_prompt_or_queue_by_tier() {
 }
 
 #[test]
-fn relay_api_uses_the_owner_queue_and_never_the_daily_grant() {
-    if !isolated("relay_api_uses_the_owner_queue_and_never_the_daily_grant") {
+fn relay_api_uses_the_owner_queue() {
+    if !isolated("relay_api_uses_the_owner_queue") {
         return;
     }
     let fixture = fixture();
@@ -773,9 +785,7 @@ fn relay_api_uses_the_owner_queue_and_never_the_daily_grant() {
         .vault
         .relay_set_critical_passphrase(None, CRITICAL)
         .unwrap();
-    let daily = fixture.delivered("daily-request-00001", "critical-key");
     let mut stage = bound_stage(&fixture);
-    apply_staging(&mut stage, daily.request.id, fixture.stage(&daily));
     let mut ids = Vec::new();
     for credential in ["routine-key", "critical-key"] {
         let request = cloud_request(&format!("api-request-{credential}"));
@@ -800,10 +810,6 @@ fn relay_api_uses_the_owner_queue_and_never_the_daily_grant() {
         apply_staging(&mut stage, delivered.request.id, fixture.stage(&delivered));
     }
     drop(stage);
-    decide_approval(
-        &json!({"id":daily.request.id.to_string(),"decision":"allow_24h","approval_passphrase":CRITICAL}),
-    )
-    .unwrap();
     let listed = list_approvals().unwrap();
     let pending = listed["approvals"].as_array().unwrap();
     assert_eq!(pending.len(), 2);
@@ -905,11 +911,38 @@ fn chunked_upload_shows_review_facts_and_opens_only_intact_chunks() {
             .unwrap();
         assert_eq!(failed.outcome, Outcome::Failed);
     }
+
+    // Deny the destination while the owner waits for the intact encrypted body.
+    let mut policy = PolicyEngine::load();
+    let server = Server::new(move |_| {
+        std::fs::write(
+            crate::policy::policies_path(),
+            "[[policy]]\nname = 'deny'\ncredential = 'routine-key'\ndeny = true\n",
+        )
+        .unwrap();
+        Reply::Bytes(chunks[0].clone())
+    });
+    let failed = runtime
+        .block_on(execute_release(
+            &staged,
+            epoch,
+            &RelayDeliveryLedger::new(Utc::now()),
+            &mut policy,
+            Some(&relay_http_client_builder().build().unwrap()),
+            Some((&server.client, &signer)),
+        ))
+        .unwrap();
+    assert_eq!(failed.outcome, Outcome::Failed);
+    assert!(
+        policy
+            .evaluate("routine-key", None, "api.example.test", "/artifacts", "PUT")
+            .is_some()
+    );
 }
 
 #[test]
-fn daily_approval_admits_pending_relay_requests() {
-    if !isolated("daily_approval_admits_pending_relay_requests") {
+fn one_critical_approval_leaves_every_other_read_pending() {
+    if !isolated("one_critical_approval_leaves_every_other_read_pending") {
         return;
     }
     let fixture = fixture();
@@ -917,67 +950,23 @@ fn daily_approval_admits_pending_relay_requests() {
         .vault
         .relay_set_critical_passphrase(None, CRITICAL)
         .unwrap();
-    let next_critical = fixture.delivered("daily-other-critical", "critical-key");
-    let critical = fixture.delivered("daily-critical", "critical-key");
-    {
-        let mut stage = bound_stage(&fixture);
-        for delivered in [&next_critical, &critical] {
-            let staging = fixture.stage(delivered);
-            assert!(matches!(staging, Staging::Approval(_)));
-            apply_staging(&mut stage, delivered.request.id, staging);
-        }
-    }
-    let request = json!({
-        "id": critical.request.id.hyphenated().to_string(),
-        "decision": "allow_24h",
-        "approval_passphrase": CRITICAL,
-    });
-    assert_eq!(decide_approval(&request).unwrap()["accepted"], true);
-    {
-        let stage = stage().unwrap();
-        assert!(stage.approvals.is_empty());
-        assert_eq!(stage.releases.len(), 2);
-        let (day, deadline) = active_approval_day(&fixture.vault, &stage, Utc::now())
-            .unwrap()
-            .unwrap();
-        let (issued_at, _) = Vault::session_metadata().unwrap();
-        assert_eq!(deadline, issued_at + chrono::Duration::minutes(30));
-        assert_eq!(
-            day.effective_deadline(Vault::session_deadline(issued_at, 0).unwrap()),
-            day.effective_deadline(None)
-        );
-        let later = fixture.delivered("daily-next-critical", "critical-key");
-        assert!(matches!(
-            stage_delivered(
-                &fixture.vault,
-                &fixture.binding,
-                1,
-                &later,
-                Utc::now(),
-                Some(day)
-            ),
-            Staging::Release(_),
-        ));
-    }
-    let pending = fixture.delivered("daily-session-refresh", "critical-key");
-    let mut vault = Vault::open_with_session().unwrap();
-    vault.restore_or_refresh_session(Some(0)).unwrap();
-    {
-        let mut stage = stage().unwrap();
-        let staging = fixture.stage(&pending);
-        assert!(matches!(staging, Staging::Approval(_)));
-        apply_staging(&mut stage, pending.request.id, staging);
-        assert!(
-            active_approval_day(&vault, &stage, Utc::now())
-                .unwrap()
-                .is_none()
-        );
-        release_daily_pending(&vault, &mut stage, Utc::now());
-        assert_eq!(stage.approvals.len(), 1);
-        assert_eq!(stage.releases.len(), 2);
-    }
-    clear_relay();
-    assert!(stage().unwrap().approval_day.is_none());
+    let first = stage_critical(&fixture, "critical-read-first");
+    let second = stage_critical(&fixture, "critical-read-second");
+    let daily = json!({"id": first, "decision": "allow_24h", "approval_passphrase": CRITICAL});
+    assert_eq!(
+        decide_approval(&daily).unwrap_err()["code"],
+        "invalid_input"
+    );
+    assert_eq!(stage().unwrap().approvals.len(), 2);
+
+    decide_approval(&json!({"id": first, "decision": "allow", "approval_passphrase": CRITICAL}))
+        .unwrap();
+    let later = stage_critical(&fixture, "critical-read-later");
+    let stage = stage().unwrap();
+    assert_eq!(stage.releases.len(), 1);
+    assert_eq!(stage.releases[0].request_id.to_string(), first);
+    assert_eq!(stage.approvals.len(), 2);
+    assert!(stage.approvals.contains_key(&second) && stage.approvals.contains_key(&later));
 }
 
 #[test]
@@ -1595,7 +1584,7 @@ fn device_pairing_stages_code_and_seals_owner_decision() {
         assert_eq!(keys.open_pair_result(&intent, &sealed).unwrap(), expected);
         assert_eq!(fixture.vault.relay_pairings().unwrap(), before);
     }
-    // The newly paired requester now reaches routine credentials.
+    // The newly paired requester now reaches the owner for a routine credential.
     assert!(matches!(
         fixture.stage(&sealed_by(
             &intents[0].0,
@@ -1603,7 +1592,7 @@ fn device_pairing_stages_code_and_seals_owner_decision() {
             "paired-0000001",
             "routine-key",
         )),
-        Staging::Release(_)
+        Staging::Approval(_)
     ));
 }
 
@@ -2024,13 +2013,18 @@ fn touch_id_approves_a_critical_request_without_a_passphrase() {
     let denied = stage_critical(&fixture, "touch-deny");
     decide_approval_with(&json!({"id": denied, "decision": "deny"}), Some(unexpected)).unwrap();
 
-    let day: TouchIdScan = |_, reason| {
-        assert!(reason.starts_with("Allow paired agents for 24 hours, starting with critical-key"));
-        Ok(())
-    };
-    let daily = stage_critical(&fixture, "touch-daily");
-    decide_approval_with(&json!({"id": daily, "decision": "allow_24h"}), Some(day)).unwrap();
-    assert_eq!(stage().unwrap().releases.len(), 2);
+    // The first scan does not cover the next request, and no scan covers a day.
+    let next = stage_critical(&fixture, "touch-next");
+    assert!(
+        decide_approval_with(
+            &json!({"id": next, "decision": "allow_24h"}),
+            Some(unexpected)
+        )
+        .is_err()
+    );
+    let stage = stage().unwrap();
+    assert_eq!(stage.releases.len(), 1);
+    assert!(stage.approvals.contains_key(&next));
 }
 
 #[test]
@@ -2103,4 +2097,477 @@ fn touch_id_prompt_text_is_short_and_keeps_its_order() {
         prompt_text(&"a".repeat(121)),
         format!("{}…", "a".repeat(120))
     );
+}
+
+const LOCAL_SECRET: &str = "synthetic-local-secret";
+
+/// A plain HTTP service on loopback. It records each request it receives.
+struct LocalService {
+    port: u16,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl LocalService {
+    /// An empty reply closes the connection without an answer.
+    fn start(reply: String) -> Self {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (mut head, mut chunk) = (Vec::new(), [0; 1024]);
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
+                        _ => break,
+                    }
+                }
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&head).to_ascii_lowercase());
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        Self { port, seen }
+    }
+
+    fn replying(status: &str) -> Self {
+        Self::start(format!(
+            "HTTP/1.1 {status}\r\ncontent-length: 14\r\nconnection: close\r\n\r\nprivate-answer"
+        ))
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+fn add_local(fixture: &Fixture, name: &str, hosts: Option<&str>, ring: AccessRing) {
+    fixture
+        .vault
+        .add_classified_credential(
+            AddCredentialRequest::new(name, CredentialType::BearerToken, LOCAL_SECRET)
+                .hosts(hosts)
+                .project(Some("default")),
+            Some(ring),
+        )
+        .unwrap();
+}
+
+/// Writes the owner's one-entry catalog for `GET /v1/health` on `port`.
+fn write_local_catalog(fixture: &Fixture, credential: &str, port: u16) {
+    let credential = fixture
+        .vault
+        .get_credential_in_project("default", credential)
+        .unwrap();
+    let requester = fixture.keys.signing_public_key().unwrap();
+    let catalog = json!({
+        "version": 2,
+        "operation": [{
+            "id": "local-health", "kind": "http-loopback", "project_id": "default",
+            "credential_id": credential.id,
+            "requester_principal": format!("relay:{requester}"),
+            "environment_id": "fixture", "target_id": "local-service",
+            "expires_at": "2099-01-01T00:00:00Z", "max_grant_seconds": 60,
+            "max_runtime_seconds": 10, "connect_timeout_seconds": 2, "max_concurrency": 1,
+            "http": {"address": "127.0.0.1", "port": port, "method": "GET", "path": "/v1/health"}
+        }]
+    });
+    let path = crate::operations::runtime::catalog_path();
+    let _ = std::fs::remove_file(&path);
+    crate::secure_files::write_private(&path, toml::to_string(&catalog).unwrap().as_bytes())
+        .unwrap();
+}
+
+fn stage_named(
+    fixture: &Fixture,
+    keys: &RequesterKeys,
+    id: &str,
+    credential: &str,
+    action: &str,
+    target: &str,
+) -> Staging {
+    let request = cloud_request(id);
+    let sealed = keys
+        .seal_request(
+            &fixture.device.encryption_public_key,
+            &context(keys, &request),
+            &RelayRequest {
+                project: "default".into(),
+                credential: credential.into(),
+                action: action.into(),
+                target: target.into(),
+            },
+        )
+        .unwrap();
+    fixture.stage(&delivered_with(keys, request, &sealed))
+}
+
+fn stage_local(fixture: &Fixture, id: &str, credential: &str) -> Staging {
+    stage_named(
+        fixture,
+        &fixture.keys,
+        id,
+        credential,
+        crate::core::relay::HTTP_OPERATION_ACTION,
+        "local-health",
+    )
+}
+
+/// `None` means that the owner reports no result, so the outcome is unknown.
+fn run_release(staged: &Staged, ledger: &RelayDeliveryLedger) -> Option<Completion> {
+    let epoch = stage().unwrap().epoch;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(execute_release(
+            staged,
+            epoch,
+            ledger,
+            &mut PolicyEngine::load(),
+            None,
+            None,
+        ))
+}
+
+fn failed_unsealed(completion: Option<Completion>, case: &str) {
+    let completion = completion.expect(case);
+    assert_eq!(completion.outcome, Outcome::Failed, "{case}");
+    assert!(completion.sealed.is_none(), "{case}");
+}
+
+#[test]
+fn loopback_operation_sends_one_reviewed_request_per_approval() {
+    if !isolated("loopback_operation_sends_one_reviewed_request_per_approval") {
+        return;
+    }
+    let fixture = fixture();
+    let service = LocalService::replying("200 OK");
+    add_local(
+        &fixture,
+        "local-key",
+        Some("127.0.0.1"),
+        AccessRing::Routine,
+    );
+    write_local_catalog(&fixture, "local-key", service.port);
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+
+    let lookup = cloud_request("references-000001");
+    let ctx = context(&fixture.keys, &lookup);
+    let sealed = fixture
+        .keys
+        .seal_request(
+            &fixture.device.encryption_public_key,
+            &ctx,
+            &RelayRequest::references("default".into(), None),
+        )
+        .unwrap();
+    let mut lookup = delivered_with(&fixture.keys, lookup, &sealed);
+    lookup.enrollment_project = Some("default".into());
+    let Staging::Complete(reply) = fixture.stage(&lookup) else {
+        panic!("lookup should complete without a release")
+    };
+    let sealed = URL_SAFE_NO_PAD.encode(reply.sealed.unwrap());
+    let listed = fixture
+        .keys
+        .open_result(&fixture.device.signing_public_key, &ctx, &sealed)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(listed.body().unwrap()).unwrap()["operations"],
+        json!([{"credential": "local-key", "operation": "local-health", "action": "http"}])
+    );
+
+    for round in 1..=2 {
+        let Staging::Approval(staged) =
+            stage_local(&fixture, &format!("local-request-{round}"), "local-key")
+        else {
+            panic!("each request must wait for the owner");
+        };
+        failed_unsealed(run_release(&staged, &ledger), "no approval");
+        assert_eq!(service.seen().len(), round - 1);
+        let id = staged.request_id.to_string();
+        bound_stage(&fixture).approvals.insert(id.clone(), *staged);
+        let listed = list_approvals().unwrap();
+        assert_eq!(listed["approvals"][0]["tier"], "operation");
+        assert_eq!(
+            listed["approvals"][0]["destination"],
+            format!(
+                "local-health on local-service (GET http://127.0.0.1:{}/v1/health)",
+                service.port
+            )
+        );
+        assert!(!listed.to_string().contains(LOCAL_SECRET));
+        assert!(decide_approval(&json!({"id": id, "decision": "allow_24h"})).is_err());
+        decide_approval(&json!({"id": id, "decision": "allow"})).unwrap();
+        let staged = stage().unwrap().releases.pop_front().unwrap();
+
+        let completion = run_release(&staged, &ledger).unwrap();
+        assert_eq!(completion.outcome, Outcome::Released);
+        let result = fixture
+            .keys
+            .open_result(
+                &fixture.device.signing_public_key,
+                staged.opened.context(),
+                &URL_SAFE_NO_PAD.encode(completion.sealed.unwrap()),
+            )
+            .unwrap();
+        assert_eq!(result.body(), Some(operation_relay::SUCCESS_BODY));
+        failed_unsealed(run_release(&staged, &ledger), "replay");
+        let restarted = RelayDeliveryLedger::new(Utc::now());
+        failed_unsealed(run_release(&staged, &restarted), "replay after restart");
+
+        let seen = service.seen();
+        assert_eq!(seen.len(), round);
+        let head = seen.last().unwrap();
+        assert!(head.starts_with("get /v1/health http/1.1\r\n"));
+        assert!(head.contains(&format!("host: 127.0.0.1:{}\r\n", service.port)));
+        assert_eq!(head.matches(LOCAL_SECRET).count(), 1);
+        assert!(head.contains(&format!("authorization: bearer {LOCAL_SECRET}\r\n")));
+
+        let events: Vec<_> =
+            crate::audit::query_combined_log_range(Some(fixture.vault.db()), None, None, None)
+                .into_iter()
+                .filter(|entry| entry.target_path == Some(format!("local-health/{id}")))
+                .collect();
+        for expected in [
+            "RelayHttpRequested",
+            "RelayHttpApproved",
+            "RelayHttpSucceeded",
+        ] {
+            assert!(events.iter().any(|entry| entry.event_type == expected));
+        }
+        assert!(events.iter().all(|entry| {
+            entry.event_type.starts_with("RelayHttp") && entry.credential_name.is_none()
+        }));
+    }
+}
+
+#[test]
+fn loopback_operation_reports_only_success_and_follows_no_redirect() {
+    if !isolated("loopback_operation_reports_only_success_and_follows_no_redirect") {
+        return;
+    }
+    let fixture = fixture();
+    add_local(
+        &fixture,
+        "local-key",
+        Some("127.0.0.1"),
+        AccessRing::Routine,
+    );
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let elsewhere = LocalService::replying("200 OK");
+    let redirect = LocalService::start(format!(
+        "HTTP/1.1 307 X\r\nlocation: http://127.0.0.1:{}/stolen\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        elsewhere.port
+    ));
+    let refused = LocalService::replying("401 Unauthorized");
+    let silent = LocalService::start(String::new());
+    let send = |id: &str, port: u16| {
+        write_local_catalog(&fixture, "local-key", port);
+        let staged = approved(&fixture, stage_local(&fixture, id, "local-key"));
+        run_release(&staged, &ledger)
+    };
+    failed_unsealed(send("local-redirect", redirect.port), "redirect");
+    failed_unsealed(send("local-refused", refused.port), "status");
+    assert!(
+        send("local-silent", silent.port).is_none(),
+        "the service may have acted, so the outcome is unknown"
+    );
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    failed_unsealed(send("local-closed", closed), "unreachable");
+    for service in [&redirect, &refused, &silent] {
+        assert_eq!(service.seen().len(), 1);
+    }
+    assert!(elsewhere.seen().is_empty());
+}
+
+#[test]
+fn loopback_operation_refuses_everything_the_owner_did_not_catalog() {
+    if !isolated("loopback_operation_refuses_everything_the_owner_did_not_catalog") {
+        return;
+    }
+    use crate::core::relay::{HTTP_OPERATION_ACTION, SSH_OPERATION_ACTION};
+    let fixture = fixture();
+    let service = LocalService::replying("200 OK");
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    add_local(
+        &fixture,
+        "local-key",
+        Some("127.0.0.1"),
+        AccessRing::Routine,
+    );
+    write_local_catalog(&fixture, "local-key", service.port);
+
+    // The requester signs only the cataloged name, action and credential.
+    let url = format!("http://127.0.0.1:{}/v1/health", service.port);
+    for (index, (credential, action, target)) in [
+        ("local-key", HTTP_OPERATION_ACTION, url.as_str()),
+        ("local-key", HTTP_OPERATION_ACTION, "local-health/../admin"),
+        ("local-key", HTTP_OPERATION_ACTION, "unknown-operation"),
+        ("local-key", SSH_OPERATION_ACTION, "local-health"),
+        ("routine-key", HTTP_OPERATION_ACTION, "local-health"),
+        ("missing-key", HTTP_OPERATION_ACTION, "local-health"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("local-uncataloged-{index}");
+        match stage_named(&fixture, &fixture.keys, &id, credential, action, target) {
+            Staging::Complete(completion) | Staging::Unavailable(_, completion) => {
+                failed_unsealed(Some(completion), &id);
+            }
+            _ => panic!("{id} must not reach the owner"),
+        }
+    }
+    // An ordinary relay read cannot name the loopback service.
+    let read = stage_named(
+        &fixture,
+        &fixture.keys,
+        "local-plain-read",
+        "local-key",
+        "http.get",
+        &url,
+    );
+    if let Staging::Approval(staged) = read {
+        let staged = approved(&fixture, Staging::Approval(staged));
+        let http = relay_http_client_builder().build().unwrap();
+        let epoch = stage().unwrap().epoch;
+        let completion = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(execute_release(
+                &staged,
+                epoch,
+                &ledger,
+                &mut PolicyEngine::load(),
+                Some(&http),
+                None,
+            ));
+        failed_unsealed(completion, "plain read");
+    }
+    // Another paired requester is not the cataloged one.
+    let other = RequesterKeys::generate().unwrap();
+    let pair = sealed_by(&other, &fixture.device, "pair-request-000002", "local-key");
+    let opened = fixture
+        .vault
+        .relay_open_request(
+            &context(&other, &pair.request),
+            &URL_SAFE_NO_PAD.encode(&pair.sealed_request),
+            now_ms(),
+        )
+        .unwrap();
+    fixture
+        .vault
+        .relay_pair(&opened, "default", "other agent")
+        .unwrap();
+    failed_without_result(stage_named(
+        &fixture,
+        &other,
+        "local-other-requester",
+        "local-key",
+        HTTP_OPERATION_ACTION,
+        "local-health",
+    ));
+
+    // Only a credential that lists this exact address may go to it.
+    for (index, hosts) in [
+        None,
+        Some("*"),
+        Some("127.0.0.*"),
+        Some("localhost"),
+        Some("127.0.0.2"),
+        Some("api.example.test"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("scope-key-{index}");
+        add_local(&fixture, &name, hosts, AccessRing::Routine);
+        write_local_catalog(&fixture, &name, service.port);
+        let staged = approved(
+            &fixture,
+            stage_local(&fixture, &format!("local-scope-{index}"), &name),
+        );
+        failed_unsealed(run_release(&staged, &ledger), &name);
+    }
+
+    // The reviewed target cannot change before or after the decision.
+    write_local_catalog(&fixture, "local-key", 9);
+    let Staging::Approval(staged) = stage_local(&fixture, "local-changed-1", "local-key") else {
+        panic!("expected an owner prompt");
+    };
+    let id = staged.request_id.to_string();
+    bound_stage(&fixture).approvals.insert(id.clone(), *staged);
+    write_local_catalog(&fixture, "local-key", service.port);
+    assert!(decide_approval(&json!({"id": id, "decision": "allow"})).is_err());
+    clear_relay();
+    write_local_catalog(&fixture, "local-key", 9);
+    let staged = approved(
+        &fixture,
+        stage_local(&fixture, "local-changed-2", "local-key"),
+    );
+    write_local_catalog(&fixture, "local-key", service.port);
+    failed_unsealed(run_release(&staged, &ledger), "changed after approval");
+
+    // The latest owner policy applies at release.
+    let staged = approved(&fixture, stage_local(&fixture, "local-policy", "local-key"));
+    std::fs::write(
+        crate::policy::policies_path(),
+        "[[policy]]\nname = 'deny'\ncredential = 'local-key'\ndeny = true\n",
+    )
+    .unwrap();
+    failed_unsealed(run_release(&staged, &ledger), "policy");
+    assert!(service.seen().is_empty());
+}
+
+#[test]
+fn loopback_operation_with_a_critical_credential_needs_the_passphrase_each_time() {
+    if !isolated("loopback_operation_with_a_critical_credential_needs_the_passphrase_each_time") {
+        return;
+    }
+    let fixture = fixture();
+    fixture
+        .vault
+        .relay_set_critical_passphrase(None, CRITICAL)
+        .unwrap();
+    let service = LocalService::replying("204 No Content");
+    add_local(
+        &fixture,
+        "local-key",
+        Some("127.0.0.1"),
+        AccessRing::Critical,
+    );
+    write_local_catalog(&fixture, "local-key", service.port);
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    for round in 1..=2 {
+        let staging = stage_local(&fixture, &format!("local-critical-{round}"), "local-key");
+        let Staging::Approval(staged) = staging else {
+            panic!("expected an owner prompt");
+        };
+        let id = staged.request_id.to_string();
+        bound_stage(&fixture).approvals.insert(id.clone(), *staged);
+        let listed = list_approvals().unwrap();
+        assert_eq!(listed["approvals"][0]["tier"], "critical_operation");
+        for refused in [
+            json!({"id": id, "decision": "allow"}),
+            json!({"id": id, "decision": "allow", "approval_passphrase": "wrong passphrase"}),
+            json!({"id": id, "decision": "allow_24h", "approval_passphrase": CRITICAL}),
+        ] {
+            assert!(decide_approval(&refused).is_err());
+            assert!(stage().unwrap().releases.is_empty());
+        }
+        decide_approval(&json!({"id": id, "decision": "allow", "approval_passphrase": CRITICAL}))
+            .unwrap();
+        let staged = stage().unwrap().releases.pop_front().unwrap();
+        let completion = run_release(&staged, &ledger).unwrap();
+        assert_eq!(completion.outcome, Outcome::Released);
+        assert_eq!(service.seen().len(), round);
+    }
 }

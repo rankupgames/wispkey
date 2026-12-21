@@ -1040,22 +1040,18 @@ test("approval decisions send exact request IDs and clear the critical passphras
   await expect(critical.getByText("admin.example.test", { exact: true })).toBeVisible();
   await device.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("status")).toHaveText("Request allowed");
-  await critical.getByRole("button", { name: "Allow paired agents for 24 hours", exact: true }).click();
+  await critical.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
   expect(await operations(page, "relay_decide_approval")).toHaveLength(1);
   await critical.getByLabel("Approval passphrase", { exact: true }).fill("synthetic-passphrase");
-  await critical.getByRole("button", { name: "Allow paired agents for 24 hours", exact: true }).click();
+  await critical.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(2);
   await expect(critical.getByLabel("Approval passphrase", { exact: true })).toHaveValue("");
-  await page.evaluate(() => {
-    window.fixtureRelay.status.approval_day_expires_at = new Date(Date.now() + 86400000).toISOString();
-  });
-  await expect(page.getByText(/^Daily approval ends at /)).toBeVisible();
   await critical.getByRole("button", { name: "Deny", exact: true }).click();
   await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(3);
   expect((await operations(page, "relay_decide_approval")).map((call) => call.params)).toEqual([
     { id: "synthetic-device-request", decision: "allow" },
-    { id: "synthetic-critical-request", decision: "allow_24h", approval_passphrase: "synthetic-passphrase" },
+    { id: "synthetic-critical-request", decision: "allow", approval_passphrase: "synthetic-passphrase" },
     { id: "synthetic-critical-request", decision: "deny" },
   ]);
 });
@@ -1097,19 +1093,19 @@ test("enabled Touch ID is the default approval and the passphrase stays an expli
     return { count: buttons.length, rows: new Set(buttons.map((node) => node.getBoundingClientRect().y)).size,
       outside: buttons.some((node) => node.getBoundingClientRect().left < bounds.left || node.getBoundingClientRect().right > bounds.right), clipped: buttons.some((node) => node.scrollWidth > node.clientWidth) };
   });
-  expect(fits).toEqual({ count: 3, rows: 1, outside: false, clipped: false });
-  await card.getByRole("button", { name: "Allow once", exact: true }).click();
+  expect(fits).toEqual({ count: 2, rows: 1, outside: false, clipped: false });
+  await card.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.poll(decisions).toEqual([{ id: critical.id, decision: "allow" }]);
 
   await card.getByRole("button", { name: "Use approval passphrase", exact: true }).click();
-  await card.getByRole("button", { name: "Allow once", exact: true }).click();
+  await card.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
   await passphrase.fill("synthetic-passphrase");
   await card.getByRole("button", { name: "Use Touch ID", exact: true }).click();
   await card.getByRole("button", { name: "Use approval passphrase", exact: true }).click();
   await expect(passphrase).toHaveValue("");
   await passphrase.fill("synthetic-passphrase");
-  await card.getByRole("button", { name: "Allow once", exact: true }).click();
+  await card.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.poll(decisions).toEqual([
     { id: critical.id, decision: "allow" },
     { id: critical.id, decision: "allow", approval_passphrase: "synthetic-passphrase" },
