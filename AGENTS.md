@@ -158,6 +158,7 @@ wispkey inject -i .env.template -o .env.local
 | `wispkey env attach <path> --project P --key NAME... [--environment E]` | Attach selected secrets to a project/environment and tokenize them in-place |
 | `wispkey import <path> [--prefix P] [--partition P] [--project P]` | Legacy whole-file import that writes `.env.wispkey` |
 | `wispkey status` | Vault + session + proxy status |
+| `wispkey risk scan <files>\|--staged\|--history` / `risk vault` | Offline redacted checks of files, Git content and vault logins; see [usage guide](USAGE.md#offline-risk-checks) |
 | `wispkey doctor` | Secret-safe diagnostics (version, permissions, session, proxy, policy, audit, MCP, substitution) |
 | `wispkey operation http` | Request a named owner-loopback HTTP operation through the paired proxy |
 | `wispkey operation identity/check/helper-check/authorize/execute/status/cancel/reconcile/audit` | Owner-approved one-use SSH, Kubernetes Secret and PostgreSQL operations (see [usage guide](USAGE.md#worker-instances-and-scoped-operations)) |

@@ -4,11 +4,44 @@ Start with the [README](README.md) and [security model](SECURITY.md). Run `wispk
 
 ## Offline risk checks
 
-Run `wispkey risk scan app.env config.txt` to check named files under the current directory. Use relative paths to regular UTF-8 files up to 1 MiB each. The scan rejects links and parent traversal. It reports the first matching shell-guard pattern per line, using the file argument number and line number. It does not inspect Git history or contact a provider.
+```bash
+wispkey risk scan app.env config.txt   # named files below this directory
+wispkey risk scan --staged             # staged version of each changed file
+wispkey risk scan --history            # each file version in commit history
+```
+
+Named files must be regular UTF-8 files at relative paths. The scan rejects links and parent traversal. Git scans read local objects only. They do not edit the repository, run hooks or fetch missing objects. `--history` covers commits that a ref or worktree `HEAD` can reach. It does not cover commit messages, submodules or unreachable commits. Archives and encoded content are not unpacked.
+
+Each finding has an ID, a pattern name and a line number. It also has the file argument number or commit, and the path. The scan never prints the matching text. A path that contains a match is omitted. The built-in patterns are the same ones the shell guard uses, and the first match per line is reported.
+
+Use `--rules risk.toml` to add detectors or accept a reviewed finding. The file must be below the current directory:
+
+```toml
+[[detector]]
+id = "private-key"
+pattern = '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+
+[[suppress]]
+id = "leak:<uuid from the report>"
+reason = "Synthetic test fixture"
+```
+
+A suppression applies to one pattern at one path and line, and to one commit in a history scan. A file finding keeps its ID while its path and line stay the same, so review the suppression again if that line changes.
+
+A file larger than 1 MiB is not evaluated. Raise the limit with `--max-file-mib`, up to 64. `--history` reads the newest 10,000 commits. Change that with `--max-commits`. A scan stops at 10,000 findings, 200,000 file versions or 1 GiB of Git content. Reaching a limit makes the result incomplete.
+
+To block a commit with a supported finding, add this to an executable `.git/hooks/pre-commit`:
+
+```sh
+#!/bin/sh
+exec wispkey risk scan --staged
+```
+
+Use `--sarif` for SARIF 2.1.0 output. If a finding is a real credential, revoke it at the provider first. Removing it from the latest commit does not remove it from history.
 
 Run `wispkey risk vault --project default` in an unlocked owner session. The check flags passed provider and local-use deadlines, eligible website passwords shorter than 12 characters or consisting of one repeated character, and password reuse within the selected project. It omits login fields and comparison tags. Archived or denied logins are unevaluated.
 
-Both commands return JSON. Exit 0 means no supported finding, 1 means findings, and 2 means incomplete evaluation. A clean result covers only the checks above. Breach feeds are never queried. Fix the source or update the login, then rerun the same command.
+Both commands return JSON by default. Exit 0 means no unsuppressed supported finding, 1 means findings, and 2 means incomplete evaluation. A clean result covers only the checks above. Breach feeds are never queried. Fix the source or update the login, then rerun the same command.
 
 ## Vault and recovery
 
