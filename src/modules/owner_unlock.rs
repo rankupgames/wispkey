@@ -1,7 +1,7 @@
 //! Asks the owner to unlock in the tray when a local credential command needs it.
 //! The tray decides how: this client never scans, reads a password or approves.
 
-use crate::core::{Result, Vault, VaultError};
+use crate::core::{Result, Vault};
 
 /// Opens the vault for a credential command. A locked vault opens the tray once
 /// and waits a bounded time. Status, health and inventory reads must use
@@ -13,8 +13,13 @@ pub(crate) fn open_vault() -> Result<Vault> {
 /// `on_wait` runs before each wait, so a caller can act on a pending signal.
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 pub(crate) fn open_vault_while(on_wait: impl FnMut()) -> Result<Vault> {
+    #[cfg(not(target_os = "macos"))]
+    return Vault::open_with_session();
+
+    #[cfg(target_os = "macos")]
+    use crate::core::VaultError;
+    #[cfg(target_os = "macos")]
     match Vault::open_with_session() {
-        #[cfg(target_os = "macos")]
         Err(
             error @ (VaultError::Locked | VaultError::SessionExpired | VaultError::SessionInvalid),
         ) => prompt::from_tray(on_wait).ok_or(error),
