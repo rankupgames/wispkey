@@ -78,6 +78,15 @@ class DotRequesterTests(unittest.TestCase):
         self.assertEqual(commands[3], ["cloud", "relay", "dot-finish", ticket, "completed"])
 
     @patch("subprocess.run")
+    def test_http_request_reports_its_request_id(self, run):
+        run.return_value.stdout = '{"headless_enrollment_project":"paired"}'
+        self.invoke("http", "head", "fixture-key", "https://api.example.test/health")
+        self.assertEqual(run.call_args.args[0], [
+            "wispkey", "--format", "json", "cloud", "relay", "request", "--project", "paired",
+            "--credential", "fixture-key", "--method", "head", "--url", "https://api.example.test/health",
+        ])
+
+    @patch("subprocess.run")
     def test_named_operation_uses_enrolled_project(self, run):
         run.return_value.stdout = '{"headless_enrollment_project":"paired"}'
         self.invoke("exec", "fixture-key", "read-fixture")

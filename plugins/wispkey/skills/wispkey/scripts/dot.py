@@ -89,7 +89,7 @@ def main():
         keys = [item for key in args.keys for item in ("--key", key)]
         submit(*relay, "import", "--env-file", args.file, *keys)
     elif command == "http":
-        submit(*relay, "request", "--project", project, "--credential", args.credential,
+        submit("--format", "json", *relay, "request", "--project", project, "--credential", args.credential,
             "--method", args.method, "--url", args.url)
     else:
         submit("ssh", command, args.operation, "--project", project, "--credential", args.credential)
