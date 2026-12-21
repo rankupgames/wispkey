@@ -45,6 +45,7 @@
   let content;
   let scopeInitialized = false;
   let openedRelayAttention;
+  let handledUnlockRequest;
   const view = $derived(navigation.view);
   const busy = $derived(session.busy);
   const message = $derived(feedback.message);
@@ -233,6 +234,24 @@
     else if (view === "unlock") await enterUnlocked();
   }
 
+  // A local command needs the vault. Scan once per request, and only with an
+  // existing enrollment. After a failure the owner chooses the next step.
+  async function unlockOnRequest() {
+    const requested = window.__wispkeyUnlockRequest;
+    if (!requested || !vault || requested === handledUnlockRequest) return;
+    handledUnlockRequest = requested;
+    if (busy || unlocked) return;
+    if (view !== "unlock" && view !== "relay") await navigate("unlock");
+    if (!vault.initialized || !vault.touch_id_enabled || !vault.touch_id_available || fields.password) return;
+    await submitUnlock("unlock_touch_id");
+    if (unlocked && view === "intake") closeToHome();
+  }
+
+  async function requestUnlock() {
+    await refreshStatus();
+    await unlockOnRequest();
+  }
+
   async function disableTouchId() {
     if (busy) return;
     const owner = session.begin();
@@ -388,6 +407,7 @@
     start: async (isAlive) => {
       await refreshStatus();
       if (!isAlive()) return;
+      await unlockOnRequest();
       if (!isAlive() || !unlocked) return;
       if (view === "intake" && requestedView === "intake" && relayAvailable &&
         (vault.relay_pending === true || vault.relay_session_expired === true)) {
@@ -415,7 +435,7 @@
   }));
 </script>
 
-<svelte:window onkeydown={(event) => { escape(event); session.activity(); }} onpointerdown={session.activity} />
+<svelte:window onwispkey-unlock={requestUnlock} onkeydown={(event) => { escape(event); session.activity(); }} onpointerdown={session.activity} />
 <main>
   <header>
     <button type="button" class="logo icon-button" aria-label={unlocked ? "Intake" : "Vault"} title={unlocked ? "Intake" : "Vault"} aria-current={view === "intake" || view === "unlock" ? "page" : undefined} onclick={() => navigate(unlocked ? "intake" : "unlock")}>

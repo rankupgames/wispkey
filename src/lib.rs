@@ -20,5 +20,5 @@ pub use modules::{
     audit, backup, bundle, cli, cloud, doctor, env_sideload, integrate, local_import, mcp, migrate,
     owner_ipc, partition, pki, policy, proxy, sharing,
 };
-pub(crate) use modules::{operations, webhooks};
+pub(crate) use modules::{operations, owner_unlock, webhooks};
 pub use operations::helper::run as run_operation_helper;
