@@ -1254,7 +1254,7 @@ mod http {
                             _ => break,
                         }
                     }
-                    if head.starts_with(b"PUT ") {
+                    if head.starts_with(b"PUT ") || head.starts_with(b"POST ") {
                         // Reads the whole body declared by content-length.
                         let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
                         let start = text.find("\r\n\r\n").unwrap() + 4;
@@ -1264,14 +1264,6 @@ mod http {
                             .and_then(|value| value.trim().parse().ok())
                             .unwrap_or(0);
                         while head.len() < start + length {
-                            match stream.read(&mut chunk) {
-                                Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
-                                _ => break,
-                            }
-                        }
-                    }
-                    if head.starts_with(b"POST ") {
-                        while !head.ends_with(br#"{"enabled":true}"#) {
                             match stream.read(&mut chunk) {
                                 Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
                                 _ => break,
@@ -1475,7 +1467,7 @@ mod http {
         add_bearer(&vault, "api-bearer", Some(HOST));
         let ledger = ledger();
         let target = format!(
-            r#"{{"url":"https://{HOST}:{}/items","json":{{"enabled":true}},"select":"/a~1b~0c.d"}}"#,
+            r#"{{"url":"https://{HOST}:{}/items","json":{{"amounts":[18446744073709551615,-9007199254740993,0.1,1e-7],"enabled":true}},"select":"/a~1b~0c.d"}}"#,
             upstream.port
         );
         let request = http_request("api-bearer", "api.post", &target);
@@ -1530,7 +1522,9 @@ mod http {
         let seen = upstream.seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert!(seen[0].starts_with("post /items http/1.1"));
-        assert!(seen[0].ends_with(r#"{"enabled":true}"#));
+        assert!(seen[0].ends_with(
+            r#"{"amounts":[18446744073709551615,-9007199254740993,0.1,1e-7],"enabled":true}"#
+        ));
         assert!(seen[0].contains(&format!("authorization: bearer {SECRET}")));
     }
 

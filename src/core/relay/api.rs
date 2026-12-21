@@ -29,6 +29,57 @@ fn present<'de, D: Deserializer<'de>>(
     Value::deserialize(deserializer).map(Some)
 }
 
+/// True when every number in `json` keeps its exact decimal value once parsed
+/// and written again. `Value` stores a number as an integer or an `f64`, which
+/// rounds what neither can hold. `json` must already have parsed as JSON.
+pub(crate) fn numbers_are_exact(json: &[u8]) -> bool {
+    let mut rest = json;
+    while let Some(start) = rest
+        .iter()
+        .position(|b| matches!(b, b'"' | b'-' | b'0'..=b'9'))
+    {
+        rest = &rest[start..];
+        if rest[0] == b'"' {
+            let mut end = 1;
+            while rest.get(end).is_some_and(|b| *b != b'"') {
+                end += if rest[end] == b'\\' { 2 } else { 1 };
+            }
+            rest = rest.get(end + 1..).unwrap_or_default();
+            continue;
+        }
+        let end = rest
+            .iter()
+            .position(|b| !matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'))
+            .unwrap_or(rest.len());
+        let (token, tail) = rest.split_at(end);
+        let exact = std::str::from_utf8(token).is_ok_and(|token| {
+            decimal(token).is_some_and(|value| {
+                serde_json::from_str::<Value>(token)
+                    .is_ok_and(|number| decimal(&number.to_string()) == Some(value))
+            })
+        });
+        if !exact {
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
+/// The value of a JSON number as sign, significant digits and power of ten.
+fn decimal(number: &str) -> Option<(bool, String, i64)> {
+    let unsigned = number.trim_start_matches('-');
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{integer}{fraction}");
+    let significant = digits.trim_end_matches('0');
+    let shift = (digits.len() - significant.len()) as i64 - fraction.len() as i64;
+    let exponent = exponent.parse::<i64>().ok()?.checked_add(shift)?;
+    let significant = significant.trim_start_matches('0');
+    let exponent = if significant.is_empty() { 0 } else { exponent };
+    Some((unsigned.len() < number.len(), significant.into(), exponent))
+}
+
 /// RFC 6901 syntax for a pointer below the root. `~` only starts `~0` or `~1`.
 fn valid_pointer(path: &str) -> bool {
     path.starts_with('/')
