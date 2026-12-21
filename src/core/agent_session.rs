@@ -4,7 +4,7 @@ use super::{
     instances::{hash_instance_secret, verify_secret_hash},
     *,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 const DENIED: VaultError = VaultError::AuthRejected("agent session denied");
@@ -134,7 +134,23 @@ impl Vault {
         Ok(run)
     }
 
-    pub(crate) fn authenticate_run(&self, runner: &str, capability: &str) -> Result<AgentSession> {
+    /// Requires the runner secret and a live grant. Only both together record
+    /// activity or end secret rotation grace. `None` means the secret failed.
+    pub(crate) fn authenticate_session_runner(
+        &self,
+        runner: &str,
+        secret: &str,
+        capability: &str,
+    ) -> Result<Option<AgentSession>> {
+        let mut run = None;
+        let verified = self.verify_instance_secret_inner(runner, secret, |_| {
+            run = Some(self.authenticate_run(runner, capability)?);
+            Ok(())
+        })?;
+        Ok(run.filter(|_| verified))
+    }
+
+    pub(super) fn authenticate_run(&self, runner: &str, capability: &str) -> Result<AgentSession> {
         let (id, secret) = capability.split_once('.').ok_or(DENIED)?;
         let run = self.inspect_run(id)?;
         if run.runner != runner || secret.len() != 48 {
@@ -154,6 +170,7 @@ impl Vault {
 
     // Pin all references and revisions. Re-evaluate the entire selected alternative
     // even when this particular request uses only one of its members.
+    // The proxy never releases website logins, so they cannot satisfy a grant.
     fn check_run(&self, run: &AgentSession, credential: Option<&str>) -> Result<()> {
         let scope = &run.scope;
         let bundle = &scope.bundle;
@@ -171,7 +188,7 @@ impl Vault {
             .iter()
             .find(|a| a.name == scope.alternative)
             .ok_or(DENIED)?;
-        let mut matched = credential.is_none();
+        let mut matched = false;
         for member in &choice.members {
             let (cred, metadata) = self.resolve_auth_reference(bundle, member, false)?;
             metadata.ensure_usable_at(Utc::now(), true)?;
@@ -181,9 +198,10 @@ impl Vault {
             {
                 return Err(DENIED);
             }
-            matched |= credential == Some(cred.id.as_str());
+            matched |= cred.credential_type != CredentialType::WebsiteLogin
+                && credential.is_none_or(|id| id == cred.id);
         }
-        if !matched || choice.members.is_empty() {
+        if !matched {
             return Err(DENIED);
         }
         Ok(())
@@ -199,12 +217,28 @@ impl Vault {
         if run.scope.origin != origin || run.scope.method != method {
             return Err(DENIED);
         }
-        let tx = self.db.unchecked_transaction()?;
         let current = self.inspect_run(&run.id)?;
         if current.runner != run.runner || current.scope != run.scope {
             return Err(DENIED);
         }
-        self.check_run(&current, credential)?;
+        self.check_run(&current, credential)
+    }
+
+    /// Final check before network release. Holding the write lock orders the
+    /// recorded authorization against revocation by any other process.
+    pub(crate) fn release_run<'a>(
+        &self,
+        run: &AgentSession,
+        origin: &str,
+        method: &str,
+        credentials: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        for (id, token) in credentials {
+            self.authorize_run(run, origin, method, Some(id))?;
+            self.recheck_auth_token(id, token, origin)?;
+        }
+        run.audit(self, "AgentRunAuthorized", false)?;
         tx.commit()?;
         Ok(())
     }

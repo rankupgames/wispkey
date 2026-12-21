@@ -6,7 +6,7 @@ use hyper::{Response, StatusCode};
 use regex::Regex;
 
 use crate::audit;
-use crate::core::{CredentialType, Vault};
+use crate::core::{CredentialType, Vault, agent_session::AgentSession};
 use crate::policy::PolicyEngine;
 
 use super::management::json_response;
@@ -239,15 +239,32 @@ pub(super) fn revalidate_tokens_before_forward(
             }
         }
     }
-    if let Some(run) = context.instance.and_then(|i| i.run.as_ref())
-        && vault.is_none_or(|v| run.audit(v, "AgentRunAuthorized", false).is_err())
-    {
-        return Err(Box::new(error_response(
-            StatusCode::FORBIDDEN,
-            "agent session audit unavailable",
-        )));
-    }
     Ok(())
+}
+
+/// Recheck a run after the upstream connection is ready. Authority can end while
+/// that connection is pending, so reopen the vault to observe a lock as well.
+pub(super) fn release_run_credentials(
+    run: &AgentSession,
+    context: &TokenRequestContext<'_>,
+    used_credentials: &[UsedCredential],
+) -> ProxyActionResult<()> {
+    let released = Vault::open_with_session().and_then(|vault| {
+        let credentials = used_credentials
+            .iter()
+            .filter_map(|used| Some((used.vault_id.as_deref()?, used.token.as_str())));
+        vault
+            .release_run(run, context.target_origin, context.http_method, credentials)
+            .inspect_err(|_| {
+                let _ = run.audit(&vault, "AgentRunDenied", true);
+            })
+    });
+    released.map_err(|_| {
+        Box::new(error_response(
+            StatusCode::FORBIDDEN,
+            "agent session denied",
+        ))
+    })
 }
 
 fn replace_tokens_in_candidate(

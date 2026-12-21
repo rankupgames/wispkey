@@ -532,14 +532,11 @@ impl Vault {
         if self.session_only(instance_id)? {
             return Ok(false);
         }
-        self.verify_proxy_identity(instance_id, secret)
-    }
-
-    pub(crate) fn verify_proxy_identity(&self, instance_id: &str, secret: &str) -> Result<bool> {
         self.verify_instance_secret_inner(instance_id, secret, |_| Ok(()))
     }
 
-    fn verify_instance_secret_inner<F>(
+    /// `after_hash` can add a required factor. An error leaves rotation grace unchanged.
+    pub(super) fn verify_instance_secret_inner<F>(
         &self,
         instance_id: &str,
         secret: &str,

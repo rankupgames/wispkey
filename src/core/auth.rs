@@ -828,11 +828,6 @@ mod tests {
                 .verify_instance_secret(runner, &enrollment.secret)
                 .unwrap()
         );
-        assert!(
-            vault
-                .verify_proxy_identity(runner, &enrollment.secret)
-                .unwrap()
-        );
         let origin = "https://api.example.com";
         let scope = RunScope {
             bundle,
