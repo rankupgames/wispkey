@@ -245,11 +245,15 @@ fn staged_scan_reads_the_index_and_matches_the_file_finding() {
     let mut wide = vec![0xff, 0xfe];
     wide.extend(canary().encode_utf16().flat_map(u16::to_le_bytes));
     fixture.write("wide.txt", wide);
+    let mut big_endian = vec![0xfe, 0xff];
+    big_endian.extend(canary().encode_utf16().flat_map(u16::to_be_bytes));
+    big_endian.push(0); // A trailing partial unit must not hide the preceding match.
+    fixture.write("wide-be.txt", big_endian);
     fixture.write("data.bin", [b"\0\xff\n", canary().as_bytes()].concat());
     fixture.write("large.bin", vec![0; 1024 * 1024 + 1]);
     fixture.git(&["add", "-A"]);
     let report = fixture.scan(&["--staged"], 2);
-    assert_eq!(findings(&report).len(), 3);
+    assert_eq!(findings(&report).len(), 4);
     assert_eq!(reasons(&report), ["too_large"]);
 }
 

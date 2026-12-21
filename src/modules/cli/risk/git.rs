@@ -324,9 +324,8 @@ fn text(body: &[u8]) -> Zeroizing<String> {
         [0xfe, 0xff, ..] => u16::from_be_bytes,
         _ => return Zeroizing::new(String::from_utf8_lossy(body).into_owned()),
     };
-    let units = body[2..]
-        .chunks_exact(2)
-        .map(|pair| unit([pair[0], pair[1]]));
+    let (pairs, _) = body[2..].as_chunks::<2>();
+    let units = pairs.iter().copied().map(unit);
     Zeroizing::new(
         char::decode_utf16(units)
             .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
