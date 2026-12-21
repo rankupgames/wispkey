@@ -133,7 +133,7 @@ pub(crate) enum RequesterError {
     #[error("Cloud Relay owner sign-in expired. Sign in again from the owner tray")]
     OwnerSessionExpired,
     #[error(
-        "This account already has 5 devices. Remove a paired device in WispKey Cloud before adding another."
+        "This account has reached its device limit. Remove a paired device in WispKey Cloud before adding another."
     )]
     MachineLimitReached,
     #[error("relay sign-in changed during the request")]

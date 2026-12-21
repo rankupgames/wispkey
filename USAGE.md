@@ -193,7 +193,7 @@ Sign-in renewal uses a token encrypted with the owner's vault key. Older sign-in
 
 Cloud displays the hostname sent at the first owner claim. For a headless device, choose an invite filename that is safe to display. For example, `--output private/build-linux.invite` sends only `build-linux`. WispKey omits unavailable or invalid names, including names over 64 UTF-8 bytes. Device keys identify registrations even when names match.
 
-An account can have one main device and four paired devices. Renewing a live grant uses its existing slot. If Cloud refuses to queue a pairing at the limit, remove a paired device in Cloud. Retry with the unused invite before it expires, or use a new invite with `--renew` to keep the same device key. If someone declines a pairing in the workspace, use a new invite to try again. A cancelled renewal leaves the previous grant in place.
+An account can have one main device and four paired devices. Free Cloud allows one paired device. Renewing a live grant uses its existing slot. If Cloud refuses to queue a pairing at the limit, remove a paired device in Cloud. Retry with the unused invite before it expires, or use a new invite with `--renew` to keep the same device key. If someone declines a pairing in the workspace, use a new invite to try again. A cancelled renewal leaves the previous grant in place.
 
 For one owner-approved API call, use the paired requester's running relay proxy. Send a JSON object on stdin. Use public request data only. The owner sees the method, URL, JSON body and response selector. The owner vault adds the credential after approval.
 

@@ -314,7 +314,7 @@ async fn complete_http_delivery(
 #[test]
 fn only_the_cloud_limit_conflict_explains_how_to_free_a_device_slot() {
     let limit = RequesterError::from(rejected(409, "machine_limit_reached"));
-    assert!(limit.to_string().contains("5 devices"));
+    assert!(limit.to_string().contains("device limit"));
     assert!(limit.to_string().contains("Remove"));
     for error in [
         rejected(403, "machine_limit_reached"),
@@ -323,7 +323,7 @@ fn only_the_cloud_limit_conflict_explains_how_to_free_a_device_slot() {
         assert!(
             !RequesterError::from(error)
                 .to_string()
-                .contains("5 devices")
+                .contains("device limit")
         );
     }
 }

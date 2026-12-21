@@ -1075,7 +1075,7 @@ test("Cloud pairing refusals explain the device limit and closed requests", asyn
   await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, unavailable } });
   await openApprovals(page);
   const list = page.getByRole("region", { name: "Unavailable requests" });
-  await expect(list.getByText(/5 devices/)).toBeVisible();
+  await expect(list.getByText(/device limit/)).toBeVisible();
   await expect(list.getByText("This pairing request is closed.")).toBeVisible();
 });
 
