@@ -111,11 +111,19 @@ impl LoginItem {
         }
     }
 
-    fn write(&self, registered: Option<&str>, launcher: &Path) -> Result<()> {
-        let plist = render(launcher).ok_or(NOT_INSTALLED)?;
-        if registered == Some(plist.as_str()) {
-            return Ok(());
+    fn write(&self, registered: Option<&Path>, launcher: &Path) -> Result<()> {
+        if let Some(previous) = registered {
+            // An update restarts from the release directory with a minimal PATH.
+            // Keep a working custom link, but upgrade direct paths to stable links.
+            if previous == launcher
+                || launcher
+                    .canonicalize()
+                    .is_ok_and(|cli| previous != cli && starts_release(previous, &cli))
+            {
+                return Ok(());
+            }
         }
+        let plist = render(launcher).ok_or(NOT_INSTALLED)?;
         let dir = self.file.parent().expect("LaunchAgents directory");
         fs::DirBuilder::new()
             .recursive(true)
@@ -130,7 +138,7 @@ impl LoginItem {
 
     /// Returns the registration that WispKey wrote, or an error for any other
     /// file at this path. Callers must not change another owner's file.
-    fn registered(&self) -> Result<Option<String>> {
+    fn registered(&self) -> Result<Option<PathBuf>> {
         let dir = self.file.parent().expect("LaunchAgents directory");
         match fs::symlink_metadata(dir) {
             Ok(metadata) if metadata.is_dir() && owned(&metadata) => {}
@@ -156,7 +164,16 @@ impl LoginItem {
                     && program.ends_with("/wispkey")
                     && !program.contains('<') =>
             {
-                Ok(Some(plist))
+                let path = PathBuf::from(
+                    program
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&amp;", "&"),
+                );
+                if render(&path).as_deref() != Some(&plist) {
+                    return Err(NOT_OURS);
+                }
+                Ok(Some(path))
             }
             _ => Err(NOT_OURS),
         }
@@ -197,19 +214,20 @@ fn stable_launcher(current: &Path, bins: impl IntoIterator<Item = PathBuf>) -> O
     if !installed {
         return None;
     }
-    let starts_release = |link: &PathBuf| {
-        link.is_absolute()
-            && link.canonicalize().is_ok_and(|path| path == cli)
-            && link
-                .with_file_name("wispkey-tray")
-                .canonicalize()
-                .is_ok_and(|path| path == tray)
-    };
     bins.into_iter()
         .map(|bin| bin.join("wispkey"))
         .chain([current.to_owned()])
-        .find(starts_release)
+        .find(|link| starts_release(link, &cli))
         .or_else(|| Some(cli.clone()))
+}
+
+fn starts_release(link: &Path, cli: &Path) -> bool {
+    link.is_absolute()
+        && link.canonicalize().is_ok_and(|path| path == cli)
+        && link
+            .with_file_name("wispkey-tray")
+            .canonicalize()
+            .is_ok_and(|path| path == cli.with_file_name("wispkey-tray"))
 }
 
 #[cfg(test)]
@@ -336,6 +354,26 @@ mod tests {
         fs::set_permissions(agents, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(item.set(true).is_err());
         assert!(!item.file.exists());
+    }
+
+    #[test]
+    fn update_preserves_a_custom_link_outside_the_login_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let bin = root.join("A&B <custom>");
+        let installed = release(&root, "v1");
+        link(&installed, &bin);
+        let cli = installed.join("wispkey");
+        let custom = bin.join("wispkey");
+        item(&root, stable_launcher(&cli, [bin.clone()]))
+            .set(true)
+            .unwrap();
+        let restarted = item(&root, stable_launcher(&cli, []));
+        restarted.refresh().unwrap();
+        assert_eq!(restarted.registered().unwrap(), Some(custom));
+        fs::remove_file(bin.join("wispkey-tray")).unwrap();
+        restarted.refresh().unwrap();
+        assert_eq!(restarted.registered().unwrap(), Some(cli));
     }
 
     #[test]
