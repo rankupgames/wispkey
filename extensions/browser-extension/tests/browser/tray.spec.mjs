@@ -44,7 +44,7 @@ async function fixture(page, view = "intake", options = {}) {
         result = { started: true };
       }
       else if (method === "update_install") result = { started: true };
-      else if (method === "unlock" || method === "initialize") {
+      else if (["unlock", "unlock_touch_id", "initialize"].includes(method)) {
         window.fixtureState.initialized = true;
         window.fixtureState.session_active = true;
         result = { initialized: true, session_active: true };
@@ -204,6 +204,63 @@ test("the preloaded tray waits for its first open before asking for vault state"
   await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
   await expect(page.locator("main")).toHaveCount(1);
   expect(await operations(page, "status")).toHaveLength(1);
+});
+
+const touchLocked = { session_active: false, touch_id_supported: true, touch_id_available: true, touch_id_enabled: true };
+
+// Matches the native tray, which repeats a request after the page loads.
+async function requestUnlock(page, number) {
+  await page.evaluate((number) => {
+    for (let delivery = 0; delivery < 2; delivery += 1) {
+      window.__wispkeyUnlockRequest = number;
+      window.dispatchEvent(new Event("wispkey-unlock"));
+    }
+  }, number);
+}
+
+test("a command's unlock request starts enabled Touch ID once and closes after success", async ({ page }) => {
+  await fixture(page, "intake", { preload: true, status: touchLocked });
+  await requestUnlock(page, 1);
+  await page.evaluate(() => {
+    window.__wispkeyOpened = true;
+    window.dispatchEvent(new Event("wispkey-open"));
+  });
+  await expect.poll(async () => (await operations(page, "close_window")).length).toBe(1);
+  await requestUnlock(page, 1);
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
+});
+
+test("a cancelled automatic Touch ID unlock waits for the owner or a new request", async ({ page }) => {
+  await page.clock.install();
+  await fixture(page, "intake", { status: touchLocked, failMethod: "unlock_touch_id" });
+  await requestUnlock(page, 1);
+  await expect(page.getByRole("alert")).toHaveText("Synthetic owner refusal");
+  await requestUnlock(page, 1);
+  await page.clock.runFor(10000);
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
+  await requestUnlock(page, 2);
+  await expect.poll(async () => (await operations(page, "unlock_touch_id")).length).toBe(2);
+  await page.getByLabel("Master password", { exact: true }).fill("synthetic-master-password");
+  await page.getByRole("button", { name: "Unlock", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Lock vault", exact: true })).toBeVisible();
+});
+
+for (const [state, change] of [["is not enabled", { touch_id_enabled: false }], ["is unavailable", { touch_id_available: false }]]) {
+  test(`an unlock request shows the password form when Touch ID ${state}`, async ({ page }) => {
+    await fixture(page, "settings", { status: { ...touchLocked, ...change } });
+    await requestUnlock(page, 1);
+    await expect(page.getByLabel("Master password", { exact: true })).toBeVisible();
+    for (const method of ["unlock_touch_id", "enable_touch_id", "enroll_touch_id"]) expect(await operations(page, method)).toHaveLength(0);
+  });
+}
+
+test("opening or locking the tray never starts Touch ID", async ({ page }) => {
+  await page.clock.install();
+  await fixture(page, "intake", { status: { ...touchLocked, session_active: true } });
+  await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Unlock with Touch ID", exact: true })).toBeVisible();
+  await page.clock.runFor(10000);
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(0);
 });
 
 test("dropzone reveals integrated actions for keyboard and hover without changing height", async ({ page }) => {

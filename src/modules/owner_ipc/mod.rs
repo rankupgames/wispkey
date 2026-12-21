@@ -35,6 +35,8 @@ const OWNER_SOCK_NAME: &str = "owner.sock";
 const OWNER_META_NAME: &str = "owner.json";
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Set by the local CLI on `wispkey tray` to show the vault unlock at once.
+pub const UNLOCK_ENV: &str = "WISPKEY_DESKTOP_UNLOCK";
 const DESKTOP_BUILD: &str = match option_env!("WISPKEY_DESKTOP_BUILD_ID") {
     Some(id) => id,
     None => match option_env!("GITHUB_SHA") {
