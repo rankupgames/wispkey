@@ -9,6 +9,18 @@ import sys
 from uuid import UUID
 
 
+def terminal_state(result):
+    """Only an outcome the CLI verified as denied is a denial. Anything else is unknown."""
+    if result.returncode == 0:
+        return "completed"
+    try:
+        report = json.loads(result.stdout)
+    except ValueError:
+        return "unconfirmed"
+    denied = isinstance(report, dict) and report.get("outcome") == "denied"
+    return "denied" if denied else "unconfirmed"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--offer", help="Offer one named action to hosted Dot")
@@ -55,6 +67,9 @@ def main():
     if not isinstance(project, str) or not project.strip():
         parser.error("Dot has no saved project enrollment")
     def submit(*arguments):
+        # An offer needs the JSON outcome to tell a denial from an unknown result.
+        if args.offer is not None or command == "http":
+            arguments = ("--format", "json", *arguments)
         if args.offer is None:
             run(*arguments)
             return
@@ -65,9 +80,10 @@ def main():
         claim = subprocess.run([signer, *relay, "dot-offer", args.offer], env=env,
                                stdout=subprocess.PIPE, check=True)
         ticket = str(UUID(json.loads(claim.stdout)["id"]))
-        result = subprocess.run(["wispkey", *arguments], env=env, check=False)
-        state = "completed" if result.returncode == 0 else "unconfirmed"
-        subprocess.run([signer, *relay, "dot-finish", ticket, state], env=env, check=True)
+        result = subprocess.run(["wispkey", *arguments], env=env, stdout=subprocess.PIPE, check=False)
+        sys.stdout.buffer.write(result.stdout)
+        sys.stdout.buffer.flush()
+        subprocess.run([signer, *relay, "dot-finish", ticket, terminal_state(result)], env=env, check=True)
         result.check_returncode()
 
     if command == "status":
@@ -89,7 +105,7 @@ def main():
         keys = [item for key in args.keys for item in ("--key", key)]
         submit(*relay, "import", "--env-file", args.file, *keys)
     elif command == "http":
-        submit("--format", "json", *relay, "request", "--project", project, "--credential", args.credential,
+        submit(*relay, "request", "--project", project, "--credential", args.credential,
             "--method", args.method, "--url", args.url)
     else:
         submit("ssh", command, args.operation, "--project", project, "--credential", args.credential)

@@ -1281,7 +1281,7 @@ enum CloudRelayCommands {
     /// Report the outcome of a claimed Dot action
     DotFinish {
         id: uuid::Uuid,
-        #[arg(value_parser = ["completed", "unconfirmed"])]
+        #[arg(value_parser = ["completed", "denied", "unconfirmed"])]
         state: String,
     },
     /// Write a private one-use invitation from the owner device

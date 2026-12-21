@@ -337,9 +337,7 @@ pub async fn handle_cloud_relay_import(path: &std::path::Path, keys: &[String]) 
             .await,
     );
     let id = confirmed_relay_request_id(&receipt);
-    if !json_output() {
-        eprintln!("Review import {id} in the owner tray.");
-    }
+    eprintln!("Review import {id} in the owner tray.");
     let result = exit_on_wait_error(id, flow.wait(&receipt, RELAY_CLI_POLL).await);
     if result.outcome() != cloud::RequesterOutcome::Released {
         print_requester_outcome(id, &result, false);

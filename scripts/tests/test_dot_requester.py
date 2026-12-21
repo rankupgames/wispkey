@@ -68,14 +68,46 @@ class DotRequesterTests(unittest.TestCase):
         run.side_effect = [
             subprocess.CompletedProcess([], 0, b'{"headless_enrollment_project":"paired"}'),
             subprocess.CompletedProcess([], 0, json.dumps({"id": ticket})),
-            subprocess.CompletedProcess([], 0),
+            subprocess.CompletedProcess([], 0, b""),
             subprocess.CompletedProcess([], 0),
         ]
         self.invoke("--offer", "save", "import", "fixture.env", "FIRST")
         commands = [call.args[0][1:] for call in run.call_args_list]
         self.assertEqual(commands[1], ["cloud", "relay", "dot-offer", "save"])
-        self.assertEqual(commands[2], ["cloud", "relay", "import", "--env-file", "fixture.env", "--key", "FIRST"])
+        self.assertEqual(commands[2], ["--format", "json", "cloud", "relay", "import",
+                                       "--env-file", "fixture.env", "--key", "FIRST"])
         self.assertEqual(commands[3], ["cloud", "relay", "dot-finish", ticket, "completed"])
+
+    @patch("subprocess.run")
+    def test_only_a_reported_denial_ends_an_offer_as_denied(self, run):
+        ticket = "3bac091f-8d77-4285-912d-fbb3888ab662"
+        cases = [(b'{"request_id":"fixture","outcome":"denied"}', "denied")] + [
+            (output, "unconfirmed") for output in (
+                b'{"request_id":"fixture","outcome":"outcome_unknown"}',
+                b'{"request_id":"fixture","outcome":"failed"}',
+                b'{"request_id":"fixture","outcome":"expired"}',
+                b'{"error":"relay_unconfirmed"}', b'["denied"]', b"denied", b"\xff", b"")]
+        operations = (["import", "fixture.env", "FIRST"], ["exec", "fixture-key", "read-fixture"],
+                      ["http", "head", "fixture-key", "https://api.example.test/health"])
+        for operation in operations:
+            for output, state in cases:
+                with self.subTest(operation=operation[0], output=output), patch("sys.stdout") as shown:
+                    run.reset_mock()
+                    run.side_effect = [
+                        subprocess.CompletedProcess([], 0, b'{"headless_enrollment_project":"paired"}'),
+                        subprocess.CompletedProcess([], 0, json.dumps({"id": ticket})),
+                        subprocess.CompletedProcess([], 1, output),
+                        subprocess.CompletedProcess([], 0),
+                    ]
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        self.invoke("--offer", "check", *operation)
+                    self.assertEqual(run.call_args.args[0][1:],
+                                     ["cloud", "relay", "dot-finish", ticket, state])
+                    self.assertEqual(run.call_count, 4)
+                    submitted = run.call_args_list[2].args[0]
+                    self.assertEqual(submitted[:3], ["wispkey", "--format", "json"])
+                    self.assertEqual(submitted.count("--format"), 1)
+                    shown.buffer.write.assert_called_once_with(output)
 
     @patch("subprocess.run")
     def test_http_request_reports_its_request_id(self, run):
