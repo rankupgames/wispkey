@@ -742,6 +742,72 @@ fn owner_tools_use_the_same_vault_as_the_cli() {
     );
 }
 
+/// Holds the session lock like a Touch ID scan in the tray does.
+fn hold_session(vault: &VaultFixture) -> std::fs::File {
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(vault.directory.path().join("vault/session.lock"))
+        .expect("session lock file");
+    fs2::FileExt::lock_exclusive(&lock).expect("hold session lock");
+    lock
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_stops_on_a_signal_while_another_process_holds_the_session() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    vault.cli(
+        &[
+            "add",
+            "fixture-api",
+            "--type",
+            "api_key",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let ran = vault.directory.path().join("ran");
+    let exec = || {
+        let mut command = vault.process();
+        command
+            .args(["exec", "--credential", "fixture-api", "--env", "FIXTURE"])
+            .args(["--", "sh", "-c", "echo > ran; exit 7"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        default_signals(&mut command);
+        command.spawn().expect("start exec")
+    };
+
+    let scan = hold_session(&vault);
+    // A signal before `exec` handles signals ends it without a message, so give
+    // a slow start more time.
+    let stopped = [200, 1000, 5000].into_iter().any(|delay| {
+        let mut wrapper = exec();
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        let pid = wrapper.id() as i32;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        let status = wait_for_exit(&mut wrapper, pid);
+        assert_eq!(status.signal(), Some(libc::SIGINT));
+        let output = wrapper.wait_with_output().unwrap();
+        String::from_utf8_lossy(&output.stderr).contains("no secret released")
+    });
+    assert!(stopped, "exec must handle the signal during the wait");
+    assert!(!ran.exists(), "the child must not start");
+
+    // Contention alone does not fail an unlocked vault.
+    let wrapper = exec();
+    drop(scan);
+    let output = wrapper.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert!(ran.exists());
+}
+
 #[test]
 fn owner_browser_tools_queue_the_login_and_return_metadata() {
     let vault = VaultFixture::new();

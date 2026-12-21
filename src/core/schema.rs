@@ -174,6 +174,13 @@ impl Vault {
         Ok(vault)
     }
 
+    /// Like [`Self::open_with_session`], but returns `None` instead of waiting
+    /// while another process holds the session lock, such as a Touch ID scan.
+    pub(crate) fn try_open_with_session() -> Result<Option<Self>> {
+        let mut vault = Self::open()?;
+        Ok(vault.try_load_session()?.then_some(vault))
+    }
+
     pub(crate) fn migrate_schema(db: &Connection) -> Result<()> {
         let version: String = db
             .query_row(
