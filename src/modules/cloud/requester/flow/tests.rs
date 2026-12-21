@@ -7,7 +7,7 @@ use crate::cloud::relay::tests::{Reply, Server};
 use crate::cloud::relay::{Owner, OwnerPresence};
 use crate::core::Vault;
 use crate::core::access_ring::AccessRing;
-use crate::core::relay::{OpenedRelayRequest, RelayDeliveryLedger, RequesterKeys};
+use crate::core::relay::{OpenedRelayRequest, RelayDeliveryLedger, RelayResolution, RequesterKeys};
 use crate::core::{AddCredentialRequest, CredentialType};
 use crate::policy::PolicyEngine;
 use crate::proxy::relay::{prepare_relay_http, relay_http_client_builder, send_relay_http};
@@ -283,14 +283,16 @@ async fn complete_http_delivery(
     http: &reqwest::Client,
 ) {
     let decision = vault.relay_authorize(opened, chrono::Utc::now()).unwrap();
-    assert_eq!(decision.outcome, RelayOutcome::Allowed);
+    assert_eq!(decision.outcome, RelayOutcome::NeedsApproval);
+    vault
+        .relay_resolve(opened, RelayResolution::AllowOnce, chrono::Utc::now())
+        .unwrap();
     let prepared = prepare_relay_http(
         vault,
         ledger,
         &PolicyEngine::load(),
         opened,
         chrono::Utc::now(),
-        None,
         None,
     )
     .expect("authorize the current stored credential for the fixture destination");
@@ -589,7 +591,6 @@ async fn stable_requester_receives_verified_owner_callback() {
             &opened,
             chrono::Utc::now(),
             None,
-            None,
         )
         .is_err()
     );
@@ -692,7 +693,7 @@ async fn lost_create_reply_reuses_the_signed_one_use_request() {
     };
     let cases = [
         (
-            crate::core::relay::SshAction::Upload.wire(),
+            crate::core::relay::OperationAction::Upload.wire(),
             "upload-fixture".to_owned(),
             false,
         ),
@@ -739,7 +740,7 @@ async fn ssh_recovers_a_lost_status_without_resubmitting_or_retrying_http() {
         signer(RequesterKeys::generate().unwrap()),
     );
     let request = RelayRequest {
-        action: crate::core::relay::SshAction::Download.wire().into(),
+        action: crate::core::relay::OperationAction::Download.wire().into(),
         target: "fixture".into(),
         ..relay_request()
     };

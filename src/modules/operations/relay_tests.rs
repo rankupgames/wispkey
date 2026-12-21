@@ -195,7 +195,7 @@ impl Fixture {
         let mut target = self.load(&opened).unwrap();
         let now = Utc::now();
         self.vault
-            .relay_resolve(&opened, RelayResolution::AllowOperation, now)
+            .relay_resolve(&opened, RelayResolution::AllowOnce, now)
             .unwrap();
         target.approve_once(now, false);
         (opened, target)
@@ -207,7 +207,13 @@ impl Fixture {
         target: &ApprovedTarget,
     ) -> ssh::SshOutcome {
         target
-            .execute(opened, &uuid::Uuid::new_v4(), &self.ledger, || Ok(()))
+            .execute(
+                opened,
+                &uuid::Uuid::new_v4(),
+                &self.ledger,
+                &PolicyEngine::load(),
+                || Ok(()),
+            )
             .await
     }
 }
@@ -233,7 +239,13 @@ async fn owner_audit_distinguishes_session_and_host_key_failures() {
         let attempt = uuid::Uuid::new_v4();
         assert_eq!(
             target
-                .execute(&opened, &attempt, &fixture.ledger, || session)
+                .execute(
+                    &opened,
+                    &attempt,
+                    &fixture.ledger,
+                    &PolicyEngine::load(),
+                    || session,
+                )
                 .await,
             ssh::SshOutcome::FailedChild
         );
@@ -263,7 +275,7 @@ async fn one_approval_releases_the_complete_set_once() {
         [(
             fixture.credential_id("build-login"),
             "fixture-dispatch".to_string(),
-            CredentialType::BasicAuth
+            Some(CredentialType::BasicAuth),
         )]
     );
     let opened = fixture.open("unapproved-001");
@@ -686,7 +698,7 @@ async fn critical_member_needs_the_passphrase_for_the_complete_set() {
 #[tokio::test]
 #[ignore = "requires WISPKEY_TEST_SFTP_SERVER pointing to a local OpenSSH sftp-server"]
 async fn synthetic_sftp_roundtrip() {
-    use crate::core::relay::SshAction;
+    use crate::core::relay::OperationAction;
     if !isolated("synthetic_sftp_roundtrip") {
         return;
     }
@@ -731,9 +743,9 @@ async fn synthetic_sftp_roundtrip() {
     let digest = crate::operations::credential_set::sha256_hex(data);
     configure("upload", false, &digest);
     for (n, action) in [
-        SshAction::Exec,
-        SshAction::Download,
-        SshAction::UploadOverwrite,
+        OperationAction::Exec,
+        OperationAction::Download,
+        OperationAction::UploadOverwrite,
     ]
     .into_iter()
     .enumerate()
@@ -741,8 +753,11 @@ async fn synthetic_sftp_roundtrip() {
         let request = fixture.open_for(&format!("sftp-wrong-{n}"), "ssh-identity", action.wire());
         assert!(fixture.load(&request).is_err());
     }
-    let (request, approval) =
-        fixture.approve_for("sftp-upload-001", "ssh-identity", SshAction::Upload.wire());
+    let (request, approval) = fixture.approve_for(
+        "sftp-upload-001",
+        "ssh-identity",
+        OperationAction::Upload.wire(),
+    );
     assert_eq!(
         fixture.execute(&request, &approval).await,
         ssh::SshOutcome::Succeeded
@@ -753,15 +768,21 @@ async fn synthetic_sftp_roundtrip() {
         ssh::SshOutcome::Succeeded
     );
     std::fs::write(remote.join("sample"), b"existing").unwrap();
-    let (request, approval) =
-        fixture.approve_for("sftp-refuse-002", "ssh-identity", SshAction::Upload.wire());
+    let (request, approval) = fixture.approve_for(
+        "sftp-refuse-002",
+        "ssh-identity",
+        OperationAction::Upload.wire(),
+    );
     assert_ne!(
         fixture.execute(&request, &approval).await,
         ssh::SshOutcome::Succeeded
     );
     assert!(std::fs::read(remote.join("sample")).unwrap() == b"existing");
-    let (stale, prior) =
-        fixture.approve_for("sftp-stale-006", "ssh-identity", SshAction::Upload.wire());
+    let (stale, prior) = fixture.approve_for(
+        "sftp-stale-006",
+        "ssh-identity",
+        OperationAction::Upload.wire(),
+    );
     configure("upload", true, &digest);
     assert_ne!(
         fixture.execute(&stale, &prior).await,
@@ -792,7 +813,7 @@ async fn synthetic_sftp_roundtrip() {
     let (request, approval) = fixture.approve_for(
         "sftp-invalid-tree",
         "ssh-identity",
-        SshAction::UploadOverwrite.wire(),
+        OperationAction::UploadOverwrite.wire(),
     );
     assert_ne!(
         fixture.execute(&request, &approval).await,
@@ -804,7 +825,7 @@ async fn synthetic_sftp_roundtrip() {
     let (request, approval) = fixture.approve_for(
         "sftp-overwrite-003",
         "ssh-identity",
-        SshAction::UploadOverwrite.wire(),
+        OperationAction::UploadOverwrite.wire(),
     );
     assert_eq!(
         fixture.execute(&request, &approval).await,
@@ -815,8 +836,11 @@ async fn synthetic_sftp_roundtrip() {
     std::fs::remove_dir(local.join("nested")).unwrap();
     std::fs::remove_file(local.join("sample")).unwrap();
     configure("download", false, &"0".repeat(64));
-    let (request, approval) =
-        fixture.approve_for("sftp-bad-004", "ssh-identity", SshAction::Download.wire());
+    let (request, approval) = fixture.approve_for(
+        "sftp-bad-004",
+        "ssh-identity",
+        OperationAction::Download.wire(),
+    );
     assert_ne!(
         fixture.execute(&request, &approval).await,
         ssh::SshOutcome::Succeeded
@@ -826,7 +850,7 @@ async fn synthetic_sftp_roundtrip() {
     let (request, approval) = fixture.approve_for(
         "sftp-download-005",
         "ssh-identity",
-        SshAction::Download.wire(),
+        OperationAction::Download.wire(),
     );
     assert_eq!(
         fixture.execute(&request, &approval).await,
@@ -839,15 +863,18 @@ async fn synthetic_sftp_roundtrip() {
     let denied = fixture.open_for(
         "sftp-scope-007",
         "ssh-identity",
-        SshAction::DownloadOverwrite.wire(),
+        OperationAction::DownloadOverwrite.wire(),
     );
     assert!(fixture.load(&denied).is_err());
     configure("download", false, &digest);
     std::fs::remove_file(local.join("sample")).unwrap();
     std::fs::rename(remote.join("sample"), remote.join("other")).unwrap();
     std::os::unix::fs::symlink(remote.join("other"), remote.join("sample")).unwrap();
-    let (request, approval) =
-        fixture.approve_for("sftp-link-008", "ssh-identity", SshAction::Download.wire());
+    let (request, approval) = fixture.approve_for(
+        "sftp-link-008",
+        "ssh-identity",
+        OperationAction::Download.wire(),
+    );
     assert_ne!(
         fixture.execute(&request, &approval).await,
         ssh::SshOutcome::Succeeded
@@ -856,8 +883,11 @@ async fn synthetic_sftp_roundtrip() {
     std::fs::remove_file(remote.join("sample")).unwrap();
     std::os::unix::fs::symlink(remote.join("other"), local.join("sample")).unwrap();
     configure("upload", false, &digest);
-    let (request, approval) =
-        fixture.approve_for("sftp-link-009", "ssh-identity", SshAction::Upload.wire());
+    let (request, approval) = fixture.approve_for(
+        "sftp-link-009",
+        "ssh-identity",
+        OperationAction::Upload.wire(),
+    );
     assert_ne!(
         fixture.execute(&request, &approval).await,
         ssh::SshOutcome::Succeeded

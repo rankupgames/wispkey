@@ -1,4 +1,4 @@
-//! Named SSH operations requested by a paired Cloud relay device.
+//! Named SSH and loopback HTTP operations requested by a paired Cloud relay device.
 
 use std::time::Duration;
 
@@ -7,21 +7,27 @@ use tokio::sync::watch;
 use tokio::time::{Instant, interval};
 
 use super::relay_audit::{self, Trace, failed, step};
-use super::{catalog, identity, runtime, ssh};
+use super::{catalog, identity, loopback_http, runtime, ssh};
 use crate::core::access_ring::AccessRing;
 use crate::core::relay::{
-    OpenedRelayRequest, RelayApprovalView, RelayCredentialBinding, RelayDeliveryLedger,
-    RelaySshIdentity,
+    BoundOperation, OpenedRelayRequest, RelayApprovalView, RelayCredentialBinding,
+    RelayDeliveryLedger, RelayLoopbackHttp, RelaySshIdentity,
 };
 use crate::core::{CredentialType, Vault, VaultError};
+use crate::policy::PolicyEngine;
+use crate::proxy::relay::{
+    REPLY_RESERVE_MS, RelayHttpReport, UPSTREAM_UNREACHABLE, check_relay_destination,
+    loopback_http_client, send_relay_http,
+};
 
 pub(crate) const SUCCESS_BODY: &[u8] = br#"{"operation_status":"succeeded"}"#;
 
+/// Current operations that the owner bound to this requester.
 pub(crate) fn references(
     project_id: &str,
     requester: &str,
     now: DateTime<Utc>,
-) -> Result<Vec<(String, String, CredentialType)>, &'static str> {
+) -> Result<Vec<BoundOperation>, &'static str> {
     let path = runtime::catalog_path();
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -39,19 +45,17 @@ pub(crate) fn references(
             continue;
         }
         let required = match &entry.kind {
-            catalog::OperationKind::SshHelper(_) => CredentialType::ApiKey,
+            catalog::OperationKind::SshHelper(_) => Some(CredentialType::ApiKey),
             catalog::OperationKind::Sftp(..) => {
                 super::ssh_profile::bind_transfer(&entry)?;
-                CredentialType::ApiKey
+                Some(CredentialType::ApiKey)
             }
             catalog::OperationKind::SshCredentialSet(set) => {
                 super::ssh_profile::bind_command(&entry)?;
-                set.bindings
-                    .first()
-                    .ok_or("missing SSH binding")?
-                    .binding_type
-                    .credential_type()
+                let primary = set.bindings.first().ok_or("missing SSH binding")?;
+                Some(primary.binding_type.credential_type())
             }
+            catalog::OperationKind::HttpLoopback(_) => None,
             _ => continue,
         };
         references.push((entry.credential_id, entry.id, required));
@@ -62,7 +66,7 @@ pub(crate) fn references(
 pub(crate) struct ApprovedTarget {
     revision: ring::digest::Digest,
     operation_id: String,
-    ssh: catalog::SshTarget,
+    endpoint: Endpoint,
     credential_set: Option<ApprovedCredentialSet>,
     transfer: Option<super::transfer::Manifest>,
     credential_id: String,
@@ -76,6 +80,11 @@ pub(crate) struct ApprovedTarget {
     approved_until: Option<DateTime<Utc>>,
     runtime: Duration,
     connect_timeout: Duration,
+}
+
+enum Endpoint {
+    Ssh(catalog::SshTarget),
+    Http(loopback_http::HttpTarget),
 }
 
 /// The vault-held SSH key as the owner reviewed it.
@@ -98,8 +107,11 @@ impl crate::core::relay::RelaySshTarget for ApprovedTarget {
     fn identity_only(&self) -> bool {
         self.transfer.is_some()
     }
-    fn address(&self) -> std::net::IpAddr {
-        self.ssh.address
+    fn address(&self) -> Option<std::net::IpAddr> {
+        match &self.endpoint {
+            Endpoint::Ssh(ssh) => Some(ssh.address),
+            Endpoint::Http(_) => None,
+        }
     }
     fn max_grant_seconds(&self) -> u32 {
         self.max_grant_seconds
@@ -141,28 +153,30 @@ impl ApprovedTarget {
                         == Some(&view.requester_signing_key)
             })
             .ok_or("relay operation unavailable")?;
-        use crate::core::relay::SshAction;
+        use crate::core::relay::OperationAction;
         let expected = match &entry.kind {
             catalog::OperationKind::Sftp(_, plan) => match (plan.upload(), plan.overwrite) {
-                (true, false) => SshAction::Upload,
-                (true, true) => SshAction::UploadOverwrite,
-                (false, false) => SshAction::Download,
-                (false, true) => SshAction::DownloadOverwrite,
+                (true, false) => OperationAction::Upload,
+                (true, true) => OperationAction::UploadOverwrite,
+                (false, false) => OperationAction::Download,
+                (false, true) => OperationAction::DownloadOverwrite,
             },
-            _ => SshAction::Exec,
+            catalog::OperationKind::HttpLoopback(_) => OperationAction::Http,
+            _ => OperationAction::Exec,
         };
         if view.action != expected.wire() {
-            return Err("SSH request does not match operation");
+            return Err("relay request does not match operation");
         }
         let transfer_revision = super::ssh_profile::bind_transfer(&entry)?;
         let mut transfer = None;
         let command = super::ssh_profile::bind_command(&entry)?;
         let encoded = serde_json::to_vec(&entry).map_err(|_| "relay operation unavailable")?;
-        let (ssh, credential_set) = match entry.kind {
-            catalog::OperationKind::SshHelper(ssh) => (ssh, None),
+        let (endpoint, credential_set) = match entry.kind {
+            catalog::OperationKind::SshHelper(ssh) => (Endpoint::Ssh(ssh), None),
+            catalog::OperationKind::HttpLoopback(target) => (Endpoint::Http(target), None),
             catalog::OperationKind::Sftp(ssh, manifest) => {
                 transfer = Some(manifest);
-                (ssh, None)
+                (Endpoint::Ssh(ssh), None)
             }
             catalog::OperationKind::SshCredentialSet(set) => {
                 let now = Utc::now();
@@ -188,7 +202,7 @@ impl ApprovedTarget {
                     bindings: set.bindings,
                     reviewed,
                 };
-                (set.ssh, Some(approved))
+                (Endpoint::Ssh(set.ssh), Some(approved))
             }
             _ => return Err("relay operation unavailable"),
         };
@@ -210,7 +224,9 @@ impl ApprovedTarget {
             revision.update(cmd.revision.as_bytes());
         }
         let mut identity = None;
-        if let Some(id) = &ssh.identity_credential_id {
+        if let Endpoint::Ssh(ssh) = &endpoint
+            && let Some(id) = &ssh.identity_credential_id
+        {
             let current = crate::core::operation_grants::credential_revision_at(
                 vault.db(),
                 &project_id,
@@ -233,7 +249,7 @@ impl ApprovedTarget {
         Ok(Self {
             revision: revision.finish(),
             operation_id: entry.id,
-            ssh,
+            endpoint,
             credential_set,
             transfer,
             credential_id: entry.credential_id,
@@ -250,11 +266,15 @@ impl ApprovedTarget {
     }
 
     pub(crate) fn destination(&self) -> String {
+        let ssh = match &self.endpoint {
+            Endpoint::Ssh(ssh) => ssh,
+            Endpoint::Http(target) => return format!("{} ({})", self.target_id, target.display()),
+        };
         let mut target = format!(
             "{} ({}@{})",
             self.target_id,
-            self.ssh.account,
-            std::net::SocketAddr::new(self.ssh.address, self.ssh.port)
+            ssh.account,
+            std::net::SocketAddr::new(ssh.address, ssh.port)
         );
         if let Some(identity) = &self.identity {
             target.push_str(&format!(", SSH key: {}", identity.name));
@@ -310,7 +330,11 @@ impl ApprovedTarget {
     }
 
     pub(crate) fn audit(&self, vault: &Vault, id: uuid::Uuid, event: &'static str) {
-        relay_audit::record(vault, id, &self.operation_id, event, None);
+        relay_audit::record(vault, id, &self.operation_id, self.is_http(), event, None);
+    }
+
+    fn is_http(&self) -> bool {
+        matches!(self.endpoint, Endpoint::Http(_))
     }
 
     pub(crate) async fn execute(
@@ -318,11 +342,14 @@ impl ApprovedTarget {
         opened: &OpenedRelayRequest,
         attempt: &uuid::Uuid,
         ledger: &RelayDeliveryLedger,
+        policy: &PolicyEngine,
         session_current: impl Fn() -> Result<(), &'static str>,
     ) -> ssh::SshOutcome {
-        Trace::scope(*attempt, &self.operation_id, async {
+        Trace::scope(*attempt, &self.operation_id, self.is_http(), async {
             step("RelaySshStarted");
-            let outcome = self.deliver(opened, attempt, ledger, session_current).await;
+            let outcome = self
+                .deliver(opened, attempt, ledger, policy, session_current)
+                .await;
             step(match outcome {
                 ssh::SshOutcome::Succeeded => "RelaySshSucceeded",
                 ssh::SshOutcome::FailedChild => "RelaySshExecutionFailed",
@@ -340,6 +367,7 @@ impl ApprovedTarget {
         opened: &OpenedRelayRequest,
         attempt: &uuid::Uuid,
         ledger: &RelayDeliveryLedger,
+        policy: &PolicyEngine,
         session_current: impl Fn() -> Result<(), &'static str>,
     ) -> ssh::SshOutcome {
         let Some(approved_until) = self.approved_until else {
@@ -368,6 +396,25 @@ impl ApprovedTarget {
             return ssh::SshOutcome::FailedChild;
         }
         step("RelaySshRevalidated");
+        let ssh = match &self.endpoint {
+            Endpoint::Ssh(ssh) => ssh,
+            Endpoint::Http(target) => {
+                // Cloud refuses a late reply, so keep time to report the result.
+                let reply_by =
+                    request_expiry - chrono::Duration::milliseconds(REPLY_RESERVE_MS as i64);
+                let limit = (reply_by - now).to_std().unwrap_or_default();
+                return self
+                    .deliver_http(
+                        target,
+                        opened,
+                        ledger,
+                        policy,
+                        limit.min(self.runtime),
+                        recheck,
+                    )
+                    .await;
+            }
+        };
         let attempt_id = attempt.to_string();
         let load_identity = || {
             recheck()?
@@ -377,7 +424,7 @@ impl ApprovedTarget {
         let delivery = async {
             if let Some(plan) = &self.transfer {
                 return ssh::transfer(
-                    &self.ssh,
+                    ssh,
                     plan,
                     &self.operation_id,
                     deadline,
@@ -395,7 +442,7 @@ impl ApprovedTarget {
                     Ok(std::mem::take(&mut *secret))
                 };
                 return ssh::execute(
-                    &self.ssh,
+                    ssh,
                     &attempt_id,
                     deadline,
                     self.connect_timeout,
@@ -427,7 +474,7 @@ impl ApprovedTarget {
                     .collect())
             };
             ssh::execute_credential_set(
-                &self.ssh,
+                ssh,
                 &ssh::PinnedHelper {
                     version: set.helper_version,
                     command_sha256: set.command.as_ref().map(|cmd| cmd.digest.as_str()),
@@ -456,6 +503,72 @@ impl ApprovedTarget {
                     }
                 }
             }
+        }
+    }
+
+    /// Sends the cataloged request once. A reply status is all that is read,
+    /// and only success or failure is reported. Redirects are not followed.
+    async fn deliver_http(
+        &self,
+        target: &loopback_http::HttpTarget,
+        opened: &OpenedRelayRequest,
+        ledger: &RelayDeliveryLedger,
+        policy: &PolicyEngine,
+        limit: Duration,
+        recheck: impl Fn() -> Result<Vault, &'static str>,
+    ) -> ssh::SshOutcome {
+        if limit.is_zero() {
+            failed("deadline_too_close");
+            return ssh::SshOutcome::FailedChild;
+        }
+        let prepared = (|| {
+            let client =
+                loopback_http_client(self.connect_timeout).map_err(|_| "client_unavailable")?;
+            let url = target.url()?;
+            let prepared = recheck()?
+                .relay_prepare_loopback_http(
+                    opened,
+                    ledger,
+                    &RelayLoopbackHttp {
+                        credential_id: &self.credential_id,
+                        method: target.method(),
+                        url: &url,
+                        max_grant_seconds: self.max_grant_seconds,
+                    },
+                    |destination| check_relay_destination(policy, destination),
+                    Utc::now(),
+                )
+                .map_err(release_error)?;
+            Ok((client, prepared))
+        })();
+        let (client, prepared) = match prepared {
+            Ok(ready) => ready,
+            Err(code) => {
+                failed(code);
+                return ssh::SshOutcome::FailedChild;
+            }
+        };
+        step("RelaySshCredentialsPrepared");
+        match send_relay_http(prepared, &client, limit).await {
+            RelayHttpReport::Delivered { status } if (200..300).contains(&status) => {
+                ssh::SshOutcome::Succeeded
+            }
+            RelayHttpReport::Delivered { .. } => {
+                failed("http_status_not_success");
+                ssh::SshOutcome::FailedChild
+            }
+            RelayHttpReport::Refused { reason }
+            | RelayHttpReport::Failed {
+                reason: reason @ UPSTREAM_UNREACHABLE,
+            } => {
+                failed(reason);
+                ssh::SshOutcome::FailedChild
+            }
+            RelayHttpReport::Failed { reason } => {
+                failed(reason);
+                ssh::SshOutcome::OutcomeUnknown
+            }
+            RelayHttpReport::Selected { .. } => ssh::SshOutcome::OutcomeUnknown,
         }
     }
 }

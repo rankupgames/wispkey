@@ -47,7 +47,7 @@ mod status;
 mod tray;
 mod vault;
 
-pub use crate::core::relay::SshAction;
+pub use crate::core::relay::OperationAction;
 pub use crate::operations::SshRequest;
 pub use audit::{AuditExportFormat, handle_audit_export, handle_audit_tail};
 pub use auth::{
@@ -94,8 +94,8 @@ pub use mcp::{handle_mcp_serve, handle_relay_mcp_serve};
 pub use operations::{
     handle_operation_audit, handle_operation_authorize, handle_operation_cancel,
     handle_operation_check, handle_operation_execute, handle_operation_helper_check,
-    handle_operation_identity, handle_operation_reconcile, handle_operation_status,
-    handle_ssh_check, handle_ssh_request,
+    handle_operation_identity, handle_operation_reconcile, handle_operation_request,
+    handle_operation_status, handle_ssh_check,
 };
 pub use partitions::{
     handle_partition_assign, handle_partition_create, handle_partition_delete,

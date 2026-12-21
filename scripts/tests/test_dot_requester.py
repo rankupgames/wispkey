@@ -79,6 +79,29 @@ class DotRequesterTests(unittest.TestCase):
         self.assertEqual(commands[3], ["cloud", "relay", "dot-finish", ticket, "completed"])
 
     @patch("subprocess.run")
+    def test_named_client_reaches_only_the_signed_offer(self, run):
+        ticket = "3bac091f-8d77-4285-912d-fbb3888ab662"
+        run.side_effect = [
+            subprocess.CompletedProcess([], 0, b'{"headless_enrollment_project":"paired"}'),
+            subprocess.CompletedProcess([], 0, json.dumps({"id": ticket})),
+            subprocess.CompletedProcess([], 0, b""),
+            subprocess.CompletedProcess([], 0),
+        ]
+        self.invoke("--offer", "save", "--client-id", "second-client", "import", "fixture.env", "FIRST")
+        commands = [call.args[0][1:] for call in run.call_args_list]
+        self.assertEqual(commands[1], ["cloud", "relay", "dot-offer", "save",
+                                       "--client-id", "second-client"])
+        for command in (commands[0], commands[2], commands[3]):
+            self.assertNotIn("second-client", command)
+
+    @patch("subprocess.run")
+    def test_client_without_a_value_or_an_offer_is_rejected(self, run):
+        for flags in (["--offer", "save", "--client-id", ""], ["--client-id", "second-client"]):
+            with self.subTest(flags=flags), self.assertRaises(SystemExit), patch("sys.stderr"):
+                self.invoke(*flags, "import", "fixture.env", "FIRST")
+        run.assert_not_called()
+
+    @patch("subprocess.run")
     def test_closed_output_does_not_lose_ticket_result(self, run):
         ticket = "3bac091f-8d77-4285-912d-fbb3888ab662"
         for method in ("write", "flush"):

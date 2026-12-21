@@ -2,7 +2,7 @@ import { SvelteMap } from "svelte/reactivity";
 
 // Relay approvals are public metadata. Passphrases stay in this controller only
 // until their request is sent, and every reply is checked against the epoch.
-const tiers = new Map([["import", ["deny", "allow"]], ["device", ["deny", "allow"]], ["critical", ["deny", "allow_24h", "allow"]], ["operation", ["deny", "allow"]], ["critical_operation", ["deny", "allow"]]]);
+const tiers = new Map([["import", ["deny", "allow"]], ["device", ["deny", "allow"]], ["critical", ["deny", "allow"]], ["operation", ["deny", "allow"]], ["critical_operation", ["deny", "allow"]]]);
 export const needsPassphrase = (tier) => tier === "critical" || tier === "critical_operation";
 const reasons = new Map([
   ["expired", "Expired"],
@@ -16,15 +16,12 @@ const fields = (value, names) => value && typeof value === "object" && names.eve
 
 function projectStatus(value) {
   if (typeof value?.approval_passphrase_set !== "boolean" || typeof value.owner_signed_in !== "boolean") return null;
-  const approvalDayExpiresAt = value.approval_day_expires_at ?? null;
-  if (approvalDayExpiresAt !== null && (!text(approvalDayExpiresAt) || !Number.isFinite(Date.parse(approvalDayExpiresAt)))) return null;
   const transfer = value.transfer ?? null;
   if (transfer !== null && !(transfer.stage === "prepare" ? fields(transfer, ["id", "device", "code"]) : transfer.stage === "confirm" && fields(transfer, ["id", "from", "to", "code"]))) return null;
   return {
     approval_passphrase_set: value.approval_passphrase_set,
     owner_signed_in: value.owner_signed_in,
     sessionExpired: value.relay_session_expired === true,
-    approvalDayExpiresAt,
     transfer: transfer && (transfer.stage === "prepare"
       ? { id: transfer.id, stage: "prepare", device: transfer.device, code: transfer.code }
       : { id: transfer.id, stage: "confirm", from: transfer.from, to: transfer.to, code: transfer.code }),
@@ -243,7 +240,6 @@ export function createRelay({ session, request, feedback, fail, isAvailable, isT
     get stage() { return stage; },
     get sessionExpired() { return status?.sessionExpired === true; },
     get transfer() { return status?.transfer ?? null; },
-    get approvalDayExpiresAt() { return status?.approvalDayExpiresAt ?? null; },
     get approvals() { return approvals; },
     get unavailable() { return unavailable; },
     get touchId() { return touchId; },
