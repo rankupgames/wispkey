@@ -369,7 +369,7 @@ fn api_input(
     json: Option<Value>,
     upload: Option<UploadMeta>,
 ) -> Result<Vec<u8>, &'static str> {
-    let url = text_field(fields, "url", 512)?;
+    let url = text_field(fields, "url", MAX_API_INPUT_BYTES)?;
     if parse_relay_http_target(&url).is_err() {
         return Err("url_invalid");
     }

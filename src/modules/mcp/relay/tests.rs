@@ -263,6 +263,21 @@ fn api_arguments_reject_extra_fields_bad_targets_and_large_requests() {
 }
 
 #[test]
+fn api_and_upload_urls_share_the_serialized_request_budget() {
+    let mut input = api_args();
+    input["url"] = json!(format!("https://api.example.com/{}", "x".repeat(700)));
+    assert!(parse_api_arguments(&input, Some("default")).is_ok());
+    input["content_type"] = json!("application/octet-stream");
+    input["body_text"] = json!("sample");
+    assert!(parse_upload_arguments(&input, Some("default")).is_ok());
+    input["url"] = json!(format!("https://api.example.com/{}", "x".repeat(1950)));
+    assert_eq!(
+        parse_upload_arguments(&input, Some("default")).unwrap_err(),
+        "request_too_large"
+    );
+}
+
+#[test]
 fn upload_arguments_bind_one_bounded_inline_body() {
     let mut base = api_args();
     base["content_type"] = json!("application/octet-stream");
