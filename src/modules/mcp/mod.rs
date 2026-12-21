@@ -368,7 +368,8 @@ async fn handle_jsonrpc(
             let result = match tool_name {
                 relay::API_TOOL
                     if mode == Mode::Relay
-                        && !crate::core::relay::numbers_are_exact(line.as_bytes()) =>
+                        && arguments.get("json").is_some()
+                        && !relay::exact_api_body(line) =>
                 {
                     relay::relay_error("arguments_invalid", None)
                 }

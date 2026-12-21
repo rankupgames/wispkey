@@ -1222,17 +1222,24 @@ fn relay_api_tools_use_only_the_relay_proxy_and_keep_terminal_replies() {
         let result = body(vault.tool(true, name, arguments.clone(), true));
         assert_eq!(result["error"], "relay_proxy_unavailable");
     }
-    // A number that would round is refused before the request leaves the MCP server.
+    // Only body numbers are forwarded. Unrelated metadata must not block a call.
     for (number, error) in [
+        ("", "relay_proxy_unavailable"),
         ("18446744073709551615", "relay_proxy_unavailable"),
         ("18446744073709551617", "arguments_invalid"),
         ("0.10000000000000000001", "arguments_invalid"),
     ] {
         let mut arguments = api.clone();
-        arguments["json"] = json!({"nested":["NUMBER"]});
+        if number.is_empty() {
+            arguments["method"] = json!("GET");
+            arguments.as_object_mut().unwrap().remove("json");
+        } else {
+            arguments["json"] = json!({"nested":["NUMBER"]});
+        }
         let line = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-            "params":{"name":"wispkey_relay_api_request","arguments":arguments}})
+            "params":{"name":"wispkey_relay_api_request","arguments":arguments,"_meta":{"id":"META"}}})
         .to_string()
+        .replace("\"META\"", "18446744073709551617")
         .replace("\"NUMBER\"", number);
         let reply = vault.cli(&["mcp", "serve", "--relay"], format!("{line}\n").as_bytes());
         let reply: Value = serde_json::from_slice(&reply.stdout).unwrap();
