@@ -683,6 +683,60 @@ async fn enrolled_dot_requests_pass_the_production_requester_signer() {
 }
 
 #[tokio::test]
+async fn dot_offer_signs_its_client_and_requires_the_same_client_back() {
+    let requester = TestKey::new();
+    let public = requester.public_key();
+    let id = uuid::Uuid::new_v4().to_string();
+    let action = format!("dot:{id}");
+    let echoed = Arc::new(Mutex::new(Value::Null));
+    let reply = echoed.clone();
+    let mut server = Server::new(move |seen| {
+        seen.verify(
+            REQUESTER_PROOF,
+            &action,
+            REQUESTER_HEADER,
+            "Signature",
+            &public,
+        );
+        ok(200, reply.lock().unwrap().clone())
+    });
+    let owner = serde_json::from_value(json!({
+        "generation": 1,
+        "signing_key": vec![1u8; 32],
+        "encryption_key": vec![2u8; 32],
+    }))
+    .unwrap();
+    server.client.auth = RelayAuthSource::Enrollment { id, owner };
+    let unnamed = json!({"op":"offer","id":"ticket","action":"check"});
+    let mut named = unnamed.clone();
+    named["client_id"] = "second-client".into();
+    let plain = json!({"id":"ticket","state":"available"});
+    let mut bound = plain.clone();
+    bound["client_id"] = "second-client".into();
+    let mut other = plain.clone();
+    other["client_id"] = "other-client".into();
+    for (offer, answer, accepted) in [
+        (&unnamed, &plain, true),
+        (&named, &bound, true),
+        (&named, &plain, false),
+        (&named, &other, false),
+        (&unnamed, &other, false),
+    ] {
+        *echoed.lock().unwrap() = answer.clone();
+        let result = server.client.dot(&requester, offer.clone()).await;
+        if accepted {
+            assert_eq!(&result.unwrap(), answer);
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                RelayError::InvalidResponse("client_id")
+            );
+        }
+        assert_eq!(&server.seen().last().unwrap().json(), offer);
+    }
+}
+
+#[tokio::test]
 async fn upload_routes_sign_the_exact_bytes_and_bind_the_request() {
     let (requester, owner) = (TestKey::new(), TestKey::new());
     let (requester_key, owner_key) = (requester.public_key(), owner.public_key());

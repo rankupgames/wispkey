@@ -232,10 +232,13 @@ pub async fn handle_cloud_relay_login(requester: bool) {
 }
 
 /// One local offer, one claim. Never resubmit an uncertain claim.
-pub async fn handle_dot_offer(action: &str) {
+pub async fn handle_dot_offer(action: &str, client_id: Option<&str>) {
     let (flow, _) = exit_on_cloud_error(cloud::RequesterFlow::load_enrolled());
     let id = uuid::Uuid::new_v4().to_string();
-    let offer = serde_json::json!({"op":"offer","id":id,"action":action});
+    let mut offer = serde_json::json!({"op":"offer","id":id,"action":action});
+    if let Some(client_id) = client_id {
+        offer["client_id"] = client_id.into();
+    }
     if exit_on_requester_error(flow.dot(offer).await) != "available" {
         exit_on_requester_error::<()>(Err(cloud::RequesterError::ResultMismatch));
     }
@@ -399,24 +402,16 @@ pub async fn handle_cloud_relay_api() {
     print_relay_api_result(crate::proxy::request_api(&bytes).await);
 }
 
-/// Prints the proxy reply. Only a released 2xx call with its reviewed value succeeds.
+/// Prints the proxy reply and exits nonzero unless the reviewed call succeeded.
 fn print_relay_api_result(result: Result<serde_json::Value, &'static str>) {
     let result = result.unwrap_or_else(|error| {
         eprintln!("{error}");
         crate::cli::exit(1);
     });
     println!("{result}");
-    if !relay_api_succeeded(&result) {
+    if !crate::proxy::relay_api_succeeded(&result) {
         crate::cli::exit(1);
     }
-}
-
-fn relay_api_succeeded(result: &serde_json::Value) -> bool {
-    result.get("error").is_none()
-        && result["outcome"] == "released"
-        && result["http_status"]
-            .as_u64()
-            .is_some_and(|status| (200..300).contains(&status))
 }
 
 /// Sends one approved HTTPS read using the remote owner vault.
@@ -682,27 +677,6 @@ pub async fn handle_cloud_watch(partition: &str, passphrase_file: &str, seconds:
         Err(error) => {
             print_cloud_error(&error);
             crate::cli::exit(1);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::relay_api_succeeded;
-    use serde_json::json;
-
-    #[test]
-    fn relay_api_exit_status_needs_a_released_2xx_with_its_selection() {
-        assert!(relay_api_succeeded(
-            &json!({"outcome":"released","http_status":204})
-        ));
-        for failed in [
-            json!({"outcome":"released","http_status":500}),
-            json!({"outcome":"released","http_status":200,"error":"selection_unavailable"}),
-            json!({"outcome":"denied","http_status":null}),
-            json!({"error":"relay_unconfirmed"}),
-        ] {
-            assert!(!relay_api_succeeded(&failed), "{failed}");
         }
     }
 }

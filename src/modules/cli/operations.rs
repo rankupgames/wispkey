@@ -29,11 +29,11 @@ pub fn handle_operation_check(config: Option<&Path>, operation: Option<&str>) {
     ));
 }
 
-pub async fn handle_ssh_request(
+pub async fn handle_operation_request(
     operation: String,
     project: String,
     credential: String,
-    action: super::SshAction,
+    action: super::OperationAction,
 ) {
     let input = crate::proxy::RelayOperationInput {
         action,

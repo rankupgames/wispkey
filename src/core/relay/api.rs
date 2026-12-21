@@ -113,10 +113,6 @@ impl RelayRequest {
         self.action.starts_with("api.")
     }
 
-    pub(crate) fn requires_once(&self) -> bool {
-        self.is_ssh_operation() || self.is_api()
-    }
-
     pub(crate) fn api_target(&self) -> Result<ApiTarget> {
         let invalid = || rejected("relay API target invalid");
         let target: ApiTarget = serde_json::from_str(&self.target).map_err(|_| invalid())?;

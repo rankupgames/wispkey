@@ -427,10 +427,8 @@ mod unix {
         serde_json::from_slice::<Header>(line).is_ok_and(|header| match header.method.as_str() {
             "enroll_touch_id" => true,
             "relay_decide_approval" => {
-                matches!(
-                    header.params.decision.as_deref(),
-                    Some("allow" | "allow_24h")
-                ) && header.params.approval_passphrase.is_none()
+                header.params.decision.as_deref() == Some("allow")
+                    && header.params.approval_passphrase.is_none()
                     && enrolled()
             }
             _ => false,
@@ -729,7 +727,7 @@ fn only_setup_and_approvals_without_a_passphrase_leave_the_ipc_loop() {
         r#"{"method":"relay_decide_approval","params":{"decision":"deny"}}"#,
         true
     ));
-    assert!(scans(
+    assert!(!scans(
         r#"{"method":"relay_decide_approval","params":{"decision":"allow_24h"}}"#,
         true
     ));

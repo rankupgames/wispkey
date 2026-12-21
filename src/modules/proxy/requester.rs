@@ -31,7 +31,7 @@ use super::management::json_response;
 use super::transport::ListenerMetadata;
 use super::{StartProxyOutcome, management_request_authorized};
 use crate::cloud::{self, RequesterError, RequesterOutcome};
-use crate::core::relay::{RelayRequest, SshAction};
+use crate::core::relay::{OperationAction, RelayRequest};
 
 pub const RELAY_MODE: &str = "relay";
 const RELAY_API_PATH: &str = "/api/relay/api";
@@ -81,8 +81,8 @@ pub(crate) struct RelayOperationInput {
     pub project: String,
     pub credential: String,
     pub operation: String,
-    #[serde(default, skip_serializing_if = "SshAction::is_exec")]
-    pub action: SshAction,
+    #[serde(default, skip_serializing_if = "OperationAction::is_exec")]
+    pub action: OperationAction,
 }
 
 pub(crate) async fn request_operation(
@@ -121,6 +121,15 @@ pub(crate) async fn request_upload(input: &[u8], body: Vec<u8>) -> Result<Value,
             .body(body)
     })
     .await
+}
+
+/// Only a released 2xx call with its reviewed value succeeds.
+pub(crate) fn api_succeeded(result: &Value) -> bool {
+    result.get("error").is_none()
+        && result["outcome"] == "released"
+        && result["http_status"]
+            .as_u64()
+            .is_some_and(|status| (200..300).contains(&status))
 }
 
 async fn send_api(
@@ -268,6 +277,9 @@ fn operation_response(
                     | "relay_owner_unavailable"
                     | "relay_owner_session_expired"
                     | "relay_binding_changed"
+                    | "relay_paused"
+                    | "relay_preferences_unavailable"
+                    | "relay_request_invalid"
                     | "relay_busy"
                     | "relay_unconfirmed"
                     | "relay_deadline_passed"
@@ -589,7 +601,7 @@ async fn send_once(request: &RelayRequest, upload: Option<&[u8]>) -> Response<Fu
                 "request_id":request_id.to_string(),"outcome":callback.outcome(),"http_status":callback.http_status(),"selected":callback.selected
             }),
         ),
-        Ok(callback) if request.is_ssh_operation() => json_response(
+        Ok(callback) if request.is_named_operation() => json_response(
             StatusCode::OK,
             &json!({ "request_id": request_id.to_string(), "outcome": callback.outcome() }),
         ),
@@ -661,6 +673,21 @@ fn relay_error_body(code: &str, request_id: Option<uuid::Uuid>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_success_needs_a_released_2xx_with_its_selection() {
+        assert!(api_succeeded(
+            &json!({"outcome":"released","http_status":204})
+        ));
+        for failed in [
+            json!({"outcome":"released","http_status":500}),
+            json!({"outcome":"released","http_status":200,"error":"selection_unavailable"}),
+            json!({"outcome":"denied","http_status":null}),
+            json!({"error":"relay_unconfirmed"}),
+        ] {
+            assert!(!api_succeeded(&failed), "{failed}");
+        }
+    }
 
     #[test]
     fn api_output_rejects_unapproved_data() {

@@ -15,7 +15,7 @@ Use `wispkey replace-value` with the explicit project and partition to replace o
 | Ring | Release paths |
 | --- | --- |
 | `routine` and `restricted` (default) | Token proxy, credential tools, and local injection while unlocked. Browser fill and one-use operations require their own owner approval. |
-| `critical` | Paired relay releases after the owner confirms with Touch ID or the approval passphrase. A valid daily approval covers HTTPS requests only, so each named operation asks again. As an SSH identity, a key stays in the owner process and each approved operation confirms its use. |
+| `critical` | Paired relay releases after the owner confirms with Touch ID or the approval passphrase. Each remote credential use needs a fresh owner decision, including HTTPS reads. As an SSH identity, a key stays in the owner process and each approved operation confirms its use. |
 
 All release paths apply their scope and policy checks. Unknown rings and unsupported policy versions deny release. Broadening a ring requires a finite session and a fresh vault master password. On macOS, select the current ring in **Credentials**, choose the new ring, and confirm in the native dialog. The CLI prompts at an interactive terminal. Owner recovery and encrypted transfer use separate access rules. [Access rings](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/access-rings.md)
 
@@ -70,25 +70,35 @@ python scripts/dot.py list
 python scripts/dot.py --offer check-build http head CREDENTIAL HTTPS_URL
 ```
 
-The last command waits for one hosted request. The operator sets the action and arguments. Only the action name, ticket and state go through the hosted MCP tools. The existing encrypted relay carries the actual request to the owner. The ticket ends as `completed`, `denied` when owner policy or the owner refused the request, or `unconfirmed` for any other failure or unknown result. Reconcile an `unconfirmed` action before you repeat it. If the operator closes the command, check status before offering it again. Revoke the enrollment with the original invite on the Mac.
+The last command waits for one hosted request. The operator sets the action and arguments. Hosted MCP shows the action name, ticket, state, machine name and expiry. The existing encrypted relay carries the actual request to the owner. The ticket ends as `completed`, `denied` when owner policy or the owner refused the request, or `unconfirmed` for any other failure or unknown result. Reconcile an `unconfirmed` action before you repeat it. If the operator closes the command, check status before offering it again. Revoke the enrollment with the original invite on the Mac.
+
+Omit `--client-id` to target the default Dot client. For another client, use `python scripts/dot.py --offer check-build --client-id CLIENT_ID http head CREDENTIAL HTTPS_URL`. The device signs the exact OAuth client ID. Cloud must already allow that ID. If the offer fails, check its state before trying again and keep the same client.
 
 To submit selected keys, run `python scripts/dot.py import ENV_FILE KEY` or put `--offer save-keys` before `import` for a hosted request. Create the `dots` partition on the owner first if required. Review the project and choose `dots` or `default` in the owner tray. Imported keys do not grant HTTP access. For SSH and SFTP run `python scripts/dot.py serve` in the Dot profile first.
 
-### Review named SSH operations locally
+### Request a local HTTP operation
 
-The owner records SSH relay steps in the existing vault audit log. Group events by `target_path` (operation ID and request UUID) and read them in time order. To list steps without printing other audit data, run
+Use `wispkey_relay_operation_request` with `action` set to `http` and an owner-defined operation ID. The owner catalog fixes the loopback IP address, port, method and path in an `http-loopback` operation. The requester cannot specify a URL. The owner reviews each request. The proxy skips environment proxies and refuses redirects. Only the outcome and request ID return to the requester.
+
+Use only a trusted service that controls the configured port. Another process that takes the port could receive the credential. Bind the credential to the exact loopback IP. The service can receive bearer, basic or custom-header authentication. GET, HEAD and POST send no body or query. Only a 2xx response counts as success.
+
+Upgrade requesters before exposing loopback operations in their inventory. Older requesters cannot parse those entries.
+
+### Review named SSH and HTTP operations locally
+
+The owner records SSH and loopback HTTP relay steps in the existing vault audit log. Group events by `target_path` (operation ID and request UUID) and read them in time order. To list steps without printing other audit data, run
 
 ```sh
-wispkey audit export --encoding jsonl | jq -c 'select(.event_type | startswith("RelaySsh")) | {timestamp,target_path,event_type,deny_reason}'
+wispkey audit export --encoding jsonl | jq -c 'select(.event_type | startswith("RelaySsh") or startswith("RelayHttp")) | {timestamp,target_path,event_type,deny_reason}'
 ```
 
-`RelaySshSucceeded` confirms execution. `RelaySshReplyConfirmed` means Cloud acknowledged the result, which can also be a failure. It does not prove the requester read the reply. Check the last step and the fixed reason on `RelaySshFailed` when troubleshooting. If a reply is missing or the outcome is unknown, verify the destination before retrying. Local diagnostic writes are best effort. They include no credential values, command arguments, remote paths or output.
+HTTP steps use the `RelayHttp` prefix. For SSH, `RelaySshSucceeded` confirms execution. `RelaySshReplyConfirmed` means Cloud acknowledged the result, which can also be a failure. It does not prove the requester read the reply. Check the last step and the fixed reason on `RelaySshFailed` when troubleshooting. If a reply is missing or the outcome is unknown, verify the destination before retrying. Local diagnostic writes are best effort. They include no credential values, command arguments, remote paths or output.
 
 To count distinct requests per step and failure code, add a date range to limit the local export as needed.
 
 ```sh
 wispkey audit export --encoding jsonl | jq -n '
-  [inputs | select(.event_type | startswith("RelaySsh"))]
+  [inputs | select(.event_type | startswith("RelaySsh") or startswith("RelayHttp"))]
   | group_by([(.target_path | split("/")[0]), .event_type, .deny_reason])[]
   | {operation: (.[0].target_path | split("/")[0]), step: .[0].event_type,
      reason: .[0].deny_reason, requests: (unique_by(.target_path) | length)}'
@@ -186,12 +196,12 @@ The default build provides manual sync. `experimental-sync` enables a bounded fo
 
 Use `wispkey mcp serve` on the vault owner device for local vault and proxy tools. Use `wispkey mcp serve --relay` on a paired Cloud requester, including Windows and WSL. `Session: locked` describes the requester's local vault only.
 
-1. Run `wispkey cloud relay status` with the `WISPKEY_VAULT_PATH` configured for the relay MCP server. Check requester identity and saved enrollment. Headless enrollment can work with relay sign-in inactive.
+1. Call `wispkey_relay_status` for the requester, project, owner and relay proxy state, or run `wispkey cloud relay status` with the `WISPKEY_VAULT_PATH` configured for the relay MCP server. Check requester identity and saved enrollment. Headless enrollment can work with relay sign-in inactive.
 2. Call `wispkey_relay_list` for the paired project. Omit `project` for a saved enrollment. Check the credential and allowed HTTPS method and destination, or the named operation and its bindings. Local status and the MCP tool list cannot prove that the owner allows a specific request.
-3. For a named operation, run `wispkey proxy status` on the requester. Check that the proxy is running in `relay` mode.
+3. For an API call, upload or named operation, run `wispkey proxy status` on the requester. Check that the proxy is running in `relay` mode.
 4. Submit the supported request. When policy requires approval, ask the owner to approve that request in the tray.
 
-The enrolled relay MCP server refreshes references at startup and every three minutes after each result. Each lookup checks the owner immediately. Only a signed, encrypted reply is cached. A cache hit requires the owner to confirm the current inventory. New values take effect on the next use without a sync command. The catalog lists HTTPS credential names and requester-bound SSH operations. It grants no access. Both devices need 0.8.8 for discovery.
+The enrolled relay MCP server refreshes references at startup and every three minutes after each result. Each lookup checks the owner immediately. Only a signed, encrypted reply is cached. A cache hit requires the owner to confirm the current inventory. New values take effect on the next use without a sync command. The catalog lists HTTPS credential names and requester-bound operations. It grants no access. Both devices need 0.8.8 for discovery.
 
 If the tool returns `relay_owner_locked`, unlock the vault in the owner tray. If the tool returns `relay_owner_session_expired`, sign in to Cloud Relay from the owner tray. If it returns `relay_owner_unavailable`, check whether the owner tray is signed out or offline. Cloud did not queue a request in either case. If the tool returns `relay_unconfirmed`, check the owner tray or destination before retrying. When neither confirms the request, check the Cloud relay transport.
 
@@ -213,7 +223,7 @@ wispkey cloud relay api <<'JSON'
 JSON
 ```
 
-The proxy accepts GET, POST, PUT, PATCH and DELETE. Omit the JSON body for GET. The proxy returns `arguments_invalid` for a number whose value would change before delivery. This can occur with integers outside the 64-bit range and decimals with more than 15 significant digits. Send that value as a string if the API accepts it. Each call requires its own decision, even during a daily grant. The proxy never follows redirects. Omit `select` for status only. A selector is a JSON Pointer of at most 128 bytes, such as `/build.id`. Write `~1` for `/` and `~0` for `~` inside a key. Only booleans, integers and canonical UUIDs can return. A missing or blocked field or a response over 64 KiB produces `selection_unavailable` on a successful HTTP call. Check the request ID and destination before retrying a write.
+The proxy accepts GET, POST, PUT, PATCH and DELETE. Omit the JSON body for GET. The proxy returns `arguments_invalid` for a number whose value would change before delivery. This can occur with integers outside the 64-bit range and decimals with more than 15 significant digits. Send that value as a string if the API accepts it. Each call requires its own decision. The proxy never follows redirects. Omit `select` for status only. A selector is a JSON Pointer of at most 128 bytes, such as `/build.id`. Write `~1` for `/` and `~0` for `~` inside a key. Only booleans, integers and canonical UUIDs can return. A missing or blocked field or a response over 64 KiB produces `selection_unavailable` on a successful HTTP call. Check the request ID and destination before retrying a write.
 
 For one owner-approved binary or multipart upload, such as a deployment artifact, name the file and its content type. The owner sees the method, URL, content type, size and SHA-256, never the body. A body that fits in the 8 KiB sealed request travels inline. A larger one, up to 32 MiB, travels as encrypted chunks that Cloud stores only until the request ends.
 
@@ -223,6 +233,8 @@ wispkey cloud relay upload --project default --credential deploy-api --method pu
 ```
 
 For multipart, build the body yourself and pass its full content type, such as `multipart/form-data; boundary=BOUNDARY`. WispKey adds only the credential header. It sends no other headers.
+
+The relay MCP server offers both requests as `wispkey_relay_api_request` and `wispkey_relay_upload_request`. They use the same relay proxy, owner approval and result rules. The API tool takes `url`, `json` and `select` as top-level arguments. The upload tool takes an inline `body_text` or `body_base64` of at most 64 KiB and never reads a file. For a larger file, run the CLI command. A saved enrollment limits both tools to its project. Tool arguments pass through the agent, so never put secret values in them.
 
 For a headless requester, use `wispkey cloud relay invite --project PROJECT --output INVITE` on the signed-in, unlocked owner. Deliver the private invite file through your trusted provisioning channel to the requester. The requester runs `wispkey cloud relay enroll --invite-file INVITE --label DEVICE`. Compare the code printed by the requester with the code in the owner tray, then approve there. The requester keeps its own private key and can start the relay proxy without a browser. An invite lasts ten minutes and admits one pairing. An approved device grant lasts seven days. Use `wispkey cloud relay revoke-enrollment --invite-file INVITE` on the owner to revoke it. The requester can clear its saved enrollment with `wispkey cloud relay logout`.
 
