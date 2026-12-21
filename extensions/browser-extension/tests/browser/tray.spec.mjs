@@ -1056,6 +1056,26 @@ test("approval decisions send exact request IDs and clear the critical passphras
   ]);
 });
 
+test("approval buttons stay inside their row at fractional label widths", async ({ page }) => {
+  await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, approvals: [relayRequests.approvals[1]] } });
+  await openApprovals(page);
+  const row = page.getByRole("region", { name: "Critical request" }).locator(".actions");
+  await expect(row.getByRole("button")).toHaveText(["Deny", "Approve"]);
+  // System fonts give each label a different fractional width.
+  const failures = await row.evaluate((node) => {
+    const bounds = node.getBoundingClientRect();
+    const buttons = [...node.children];
+    return Array.from({ length: 240 }, (_, step) => step / 200).filter((spacing) => {
+      for (const button of buttons) button.style.letterSpacing = `${spacing}px`;
+      return buttons.some((button) => {
+        const { left, right } = button.getBoundingClientRect();
+        return left < bounds.left || right > bounds.right || button.scrollWidth > button.clientWidth;
+      });
+    });
+  });
+  expect(failures).toEqual([]);
+});
+
 test("an automatic unlock never decides a waiting approval", async ({ page }) => {
   const critical = relayRequests.approvals[1];
   await fixture(page, "intake", {
