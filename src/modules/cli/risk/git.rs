@@ -240,7 +240,9 @@ fn list_changes(
             continue;
         }
         let blob = (status != "U").then(|| blob.to_owned());
-        if !seen.insert((blob.clone(), path.clone())) {
+        // Merge parents can report the same change twice. A later commit is
+        // a separate occurrence, even if it restores the exact same blob.
+        if !seen.insert((commit, blob.clone(), path.clone())) {
             continue;
         }
         if changes.len() == MAX_BLOBS {

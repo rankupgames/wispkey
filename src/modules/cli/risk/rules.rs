@@ -77,14 +77,13 @@ impl Rules {
             .into_iter()
             .collect();
         if !self.detectors.is_empty() {
-            // Custom detectors must not report WispKey's opaque references.
-            let line = WISP_TOKEN
-                .get_or_init(|| Regex::new(r"\bwk_[a-z0-9_]+\b").expect("static regex"))
-                .replace_all(line, "");
+            // Keep the text on either side of a reference separate.
+            let token =
+                WISP_TOKEN.get_or_init(|| Regex::new(r"\bwk_[a-z0-9_]+\b").expect("static regex"));
             kinds.extend(
                 self.detectors
                     .iter()
-                    .filter(|(_, regex)| regex.is_match(&line))
+                    .filter(|(_, regex)| token.split(line).any(|part| regex.is_match(part)))
                     .map(|(kind, _)| Cow::Owned(kind.clone())),
             );
         }

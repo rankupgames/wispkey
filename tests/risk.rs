@@ -396,3 +396,59 @@ fn pre_commit_hook_blocks_the_content_being_committed() {
     fixture.git(&["commit", "-q", "-a", "-m", "clean again"]);
     assert_ne!(fixture.git(&["rev-parse", "HEAD"]), before);
 }
+
+fn suppress(fixture: &Fixture, finding: &Value) {
+    fixture.write(
+        "rules.toml",
+        format!(
+            "[[suppress]]\nid = {}\nreason = 'reviewed fixture'\n",
+            finding["id"]
+        ),
+    );
+}
+
+#[test]
+fn history_suppression_does_not_follow_a_restored_blob() {
+    let fixture = Fixture::repository();
+    fixture.write("app.txt", canary());
+    fixture.commit("introduce");
+    let first = fixture.scan(&["--history"], 1);
+    fixture.write("app.txt", "clean");
+    fixture.commit("remove");
+    fixture.write("app.txt", canary());
+    let restored = fixture.commit("restore");
+    suppress(&fixture, &findings(&first)[0]);
+    let report = fixture.scan(&["--rules", "rules.toml", "--history"], 1);
+    assert_eq!(report["report"]["suppressed"], 1);
+    assert_eq!(findings(&report).len(), 1);
+    assert_eq!(findings(&report)[0]["commit"], restored);
+}
+
+#[test]
+fn withheld_paths_cannot_be_suppressed_by_position() {
+    let fixture = Fixture::new();
+    let a = format!("{}.txt", canary());
+    let b = format!("{}.log", canary());
+    fixture.write(&a, "clean");
+    fixture.write(&b, "clean");
+    let first = fixture.scan(&[&a], 1);
+    suppress(&fixture, &findings(&first)[0]);
+    let report = fixture.scan(&["--rules", "rules.toml", &b], 1);
+    assert!(findings(&report)[0]["path"].is_null());
+}
+
+#[test]
+fn opaque_tokens_do_not_join_surrounding_syntax() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "rules.toml",
+        "[[detector]]\nid = 'internal'\npattern = 'token=\\S+'\n",
+    );
+    fixture.write(
+        "app.txt",
+        "token=wk_fixture_12345678;\ntoken=wk_fixture_12345678; token=itk_fixture",
+    );
+    let report = fixture.scan(&["--rules", "rules.toml", "app.txt"], 1);
+    assert_eq!(findings(&report).len(), 1);
+    assert_eq!(findings(&report)[0]["line"], 2);
+}

@@ -26,7 +26,7 @@ id = "leak:<uuid from the report>"
 reason = "Synthetic test fixture"
 ```
 
-A suppression applies to one pattern at one path and line, and to one commit in a history scan. A file finding keeps its ID while its path and line stay the same, so review the suppression again if that line changes.
+A suppression applies to one pattern at one path and line, and to one commit in a history scan. Findings with a hidden path cannot be suppressed. Custom detectors check the text on each side of an opaque WispKey reference separately. A file finding keeps its ID while its path and line stay the same, so review the suppression again if that line changes.
 
 A file larger than 1 MiB is not evaluated. Raise the limit with `--max-file-mib`, up to 64. `--history` reads the newest 10,000 commits. Change that with `--max-commits`. A scan stops at 10,000 findings, 200,000 file versions or 1 GiB of Git content. Reaching a limit makes the result incomplete.
 

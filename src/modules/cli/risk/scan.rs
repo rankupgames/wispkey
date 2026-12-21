@@ -147,7 +147,8 @@ impl Scanner {
                 kind.as_bytes(),
             ])
         );
-        if self.rules.is_suppressed(&id) {
+        // A redacted path has only a position, which can refer to another file next time.
+        if place.path.is_some() && self.rules.is_suppressed(&id) {
             self.report.suppressed += 1;
             return;
         }
