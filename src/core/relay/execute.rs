@@ -297,24 +297,13 @@ impl Vault {
         check_destination: impl FnOnce(&RelayDestination<'_>) -> std::result::Result<(), &'static str>,
         now: DateTime<Utc>,
     ) -> Result<PreparedRelayHttp> {
-        self.relay_prepare_http_with_day(opened, ledger, check_destination, now, None)
+        self.relay_prepare_http_with_day(opened, ledger, check_destination, now, None, None)
     }
 
+    /// As [`Self::relay_prepare_http`], with the active daily approval and the
+    /// body of a reviewed upload. The body must match the signed size and
+    /// SHA-256 before the once claim, and is refused for any other request.
     pub(crate) fn relay_prepare_http_with_day(
-        &self,
-        opened: &OpenedRelayRequest,
-        ledger: &RelayDeliveryLedger,
-        check_destination: impl FnOnce(&RelayDestination<'_>) -> std::result::Result<(), &'static str>,
-        now: DateTime<Utc>,
-        day: Option<&RelayApprovalDay>,
-    ) -> Result<PreparedRelayHttp> {
-        self.relay_prepare_http_body(opened, ledger, check_destination, now, day, None)
-    }
-
-    /// As [`Self::relay_prepare_http_with_day`], with the body of a reviewed
-    /// upload. The body must match the signed size and SHA-256 before the
-    /// once claim, and is refused for any other request.
-    pub(crate) fn relay_prepare_http_body(
         &self,
         opened: &OpenedRelayRequest,
         ledger: &RelayDeliveryLedger,
@@ -330,9 +319,7 @@ impl Vault {
         let upload = api.as_ref().and_then(|api| api.upload.as_ref());
         let body_matches = match (upload, &body) {
             (None, None) => true,
-            (Some(meta), Some(body)) => {
-                body.len() as u64 == meta.size && super::upload::sha256_hex(body) == meta.sha256
-            }
+            (Some(meta), Some(body)) => meta.matches(body),
             _ => false,
         };
         if !body_matches {

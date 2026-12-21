@@ -663,6 +663,60 @@ fn queued_release_checks_the_latest_policy() {
 }
 
 #[test]
+fn a_release_without_time_to_reply_fails_before_sending() {
+    if !isolated("a_release_without_time_to_reply_fails_before_sending") {
+        return;
+    }
+    let fixture = fixture();
+    fixture
+        .vault
+        .add_classified_credential(
+            AddCredentialRequest::new("http-key", CredentialType::BearerToken, "synthetic-bearer")
+                .hosts(Some("api.example.test"))
+                .project(Some("default")),
+            Some(AccessRing::Routine),
+        )
+        .unwrap();
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let mut request = cloud_request("near-expiry-request");
+    request.expires_at = now_ms() as i64 + 4000;
+    let sealed = fixture
+        .keys
+        .seal_request(
+            &fixture.device.encryption_public_key,
+            &context(&fixture.keys, &request),
+            &RelayRequest {
+                project: "default".into(),
+                credential: "http-key".into(),
+                action: "http.get".into(),
+                target: "https://api.example.test/v1".into(),
+            },
+        )
+        .unwrap();
+    let Staging::Release(staged) = fixture.stage(&delivered_with(&fixture.keys, request, &sealed))
+    else {
+        panic!("expected queued release");
+    };
+    let epoch = bound_stage(&fixture).epoch;
+    let http = relay_http_client_builder()
+        .resolve("api.example.test", "127.0.0.1:9".parse().unwrap())
+        .build()
+        .unwrap();
+    let completion = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(execute_release(
+            &staged,
+            epoch,
+            &ledger,
+            &mut PolicyEngine::load(),
+            Some(&http),
+            None,
+        ))
+        .expect("nothing was sent, so the outcome is known");
+    assert_eq!(completion.outcome, Outcome::Failed);
+}
+
+#[test]
 fn delivered_requests_prompt_or_queue_by_tier() {
     if !isolated("delivered_requests_prompt_or_queue_by_tier") {
         return;

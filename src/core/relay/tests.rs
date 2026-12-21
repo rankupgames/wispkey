@@ -837,7 +837,7 @@ fn daily_relay_approval_covers_paired_requests_and_expires() {
     );
     assert!(
         vault
-            .relay_prepare_http_with_day(&critical, &ledger, |_| Ok(()), at, Some(&day))
+            .relay_prepare_http_with_day(&critical, &ledger, |_| Ok(()), at, Some(&day), None)
             .is_ok()
     );
     assert_eq!(
@@ -960,7 +960,8 @@ fn daily_relay_approval_covers_paired_requests_and_expires() {
             &ledger,
             |_| Ok(()),
             expires_at,
-            Some(&day)
+            Some(&day),
+            None
         )),
         "daily relay approval ended"
     );
@@ -1006,7 +1007,8 @@ fn daily_relay_approval_covers_paired_requests_and_expires() {
             &ledger,
             |_| Ok(()),
             queued_at,
-            Some(&day)
+            Some(&day),
+            None
         )),
         "daily relay approval ended"
     );
@@ -1016,7 +1018,8 @@ fn daily_relay_approval_covers_paired_requests_and_expires() {
             &ledger,
             |_| Ok(()),
             queued_at,
-            Some(&fresh_day)
+            Some(&fresh_day),
+            None
         )),
         "relay credential changed"
     );
@@ -1184,6 +1187,7 @@ mod http {
 
     const HOST: &str = "api.example";
     const SECRET: &str = "synthetic-bearer-secret";
+    const SEND_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
     /// Local HTTPS upstream that records each request head.
     struct Upstream {
@@ -1329,7 +1333,7 @@ mod http {
         policy: &PolicyEngine,
         opened: &OpenedRelayRequest,
     ) -> &'static str {
-        match prepare_relay_http(vault, ledger, policy, opened, now(), None) {
+        match prepare_relay_http(vault, ledger, policy, opened, now(), None, None) {
             Err(RelayHttpReport::Refused { reason }) => reason,
             other => panic!("expected refusal, got {other:?}"),
         }
@@ -1366,7 +1370,6 @@ mod http {
         if !isolated("http::relay_upload_sends_the_reviewed_body_once") {
             return;
         }
-        use crate::proxy::relay::prepare_relay_upload;
         let upstream = Upstream::start();
         let (vault, device, keys, _) = session_paired();
         add_bearer(&vault, "api-bearer", Some(HOST));
@@ -1426,7 +1429,7 @@ mod http {
                 .unwrap();
             let body = opened.upload().unwrap().body(&meta, &chunks).unwrap();
             let prepare = |body| {
-                prepare_relay_upload(&vault, &ledger, &no_policy(), &opened, now(), None, body)
+                prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), None, body)
             };
             let mut altered = body.clone();
             altered[0] ^= 1;
@@ -1435,7 +1438,7 @@ mod http {
             let prepared = prepare(Some(body)).unwrap();
             assert!(prepare(Some(zeroize::Zeroizing::new(plain.clone()))).is_err());
             assert_eq!(
-                runtime.block_on(send_relay_http(prepared, &upstream.client)),
+                runtime.block_on(send_relay_http(prepared, &upstream.client, SEND_LIMIT)),
                 RelayHttpReport::Delivered { status: 200 }
             );
             let seen = upstream.seen.lock().unwrap();
@@ -1489,18 +1492,21 @@ mod http {
                 .relay_open_request(opened.context(), &sealed, now_ms(now()))
                 .unwrap();
             assert!(
-                prepare_relay_http(&vault, &ledger, &no_policy(), &altered, now(), None).is_err()
+                prepare_relay_http(&vault, &ledger, &no_policy(), &altered, now(), None, None)
+                    .is_err()
             );
         }
         let prepared =
-            prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), None).unwrap();
-        assert!(prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), None).is_err());
+            prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), None, None).unwrap();
+        assert!(
+            prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), None, None).is_err()
+        );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let body = runtime
-            .block_on(send_relay_http(prepared, &upstream.client))
+            .block_on(send_relay_http(prepared, &upstream.client, SEND_LIMIT))
             .to_body();
         assert_eq!(
             RelayHttpReport::delivered(&body, true),
@@ -1564,13 +1570,13 @@ mod http {
             .unwrap();
 
         let prepared =
-            prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), None).unwrap();
+            prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), None, None).unwrap();
         assert!(!format!("{prepared:?}").contains(SECRET));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let report = runtime.block_on(send_relay_http(prepared, &upstream.client));
+        let report = runtime.block_on(send_relay_http(prepared, &upstream.client, SEND_LIMIT));
         assert_eq!(report, RelayHttpReport::Delivered { status: 200 });
         let seen = upstream.seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 1);
@@ -1717,7 +1723,7 @@ mod http {
         let late =
             DateTime::from_timestamp_millis(expiring.context().expires_at_ms as i64).unwrap();
         assert!(matches!(
-            prepare_relay_http(&vault, &ledger, &policy, &expiring, late, None),
+            prepare_relay_http(&vault, &ledger, &policy, &expiring, late, None, None),
             Err(RelayHttpReport::Refused {
                 reason: "relay request expired"
             })
@@ -1792,7 +1798,9 @@ mod http {
             method: RelayHttpMethod::Head,
         };
         assert_eq!(check_relay_destination(&no_policy(), &destination), Ok(()));
-        assert!(prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), None).is_ok());
+        assert!(
+            prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), None, None).is_ok()
+        );
     }
 }
 

@@ -108,20 +108,8 @@ pub(crate) fn check_relay_destination(
     Ok(())
 }
 
-#[cfg(test)]
+/// `body` is the opened upload body, present only for a reviewed upload.
 pub(crate) fn prepare_relay_http(
-    vault: &Vault,
-    ledger: &RelayDeliveryLedger,
-    policy: &PolicyEngine,
-    opened: &OpenedRelayRequest,
-    now: DateTime<Utc>,
-    day: Option<&crate::core::relay::RelayApprovalDay>,
-) -> Result<PreparedRelayHttp, RelayHttpReport> {
-    prepare_relay_upload(vault, ledger, policy, opened, now, day, None)
-}
-
-/// As [`prepare_relay_http`], with the opened upload body for a reviewed upload.
-pub(crate) fn prepare_relay_upload(
     vault: &Vault,
     ledger: &RelayDeliveryLedger,
     policy: &PolicyEngine,
@@ -131,7 +119,7 @@ pub(crate) fn prepare_relay_upload(
     body: Option<zeroize::Zeroizing<Vec<u8>>>,
 ) -> Result<PreparedRelayHttp, RelayHttpReport> {
     vault
-        .relay_prepare_http_body(
+        .relay_prepare_http_with_day(
             opened,
             ledger,
             |destination| check_relay_destination(policy, destination),
@@ -200,10 +188,11 @@ async fn selected_value(
     Some(value)
 }
 
-/// Sends once. Only a reviewed selector permits a bounded JSON read.
+/// Sends once, within `limit`. Only a reviewed selector permits a bounded JSON read.
 pub(crate) async fn send_relay_http(
     mut prepared: PreparedRelayHttp,
     client: &reqwest::Client,
+    limit: Duration,
 ) -> RelayHttpReport {
     let Ok(mut value) = reqwest::header::HeaderValue::from_str(&prepared.header_value) else {
         return RelayHttpReport::Refused {
@@ -217,6 +206,7 @@ pub(crate) async fn send_relay_http(
         .request(method, prepared.url.clone())
         .header(prepared.header_name.as_str(), value);
     let mut select = None;
+    let mut timeout = RELAY_HTTP_TIMEOUT;
     if let Some(api) = prepared.api {
         if let Some(json) = api.json {
             request = request.json(&json);
@@ -224,20 +214,22 @@ pub(crate) async fn send_relay_http(
         if let (Some(upload), Some(mut body)) = (api.upload, prepared.body.take()) {
             request = request
                 .header(reqwest::header::CONTENT_TYPE, upload.content_type)
-                .body(std::mem::take(&mut *body))
-                .timeout(RELAY_UPLOAD_TIMEOUT);
+                .body(std::mem::take(&mut *body));
+            timeout = RELAY_UPLOAD_TIMEOUT;
         }
         select = api.select;
     }
-    match request.send().await {
-        Ok(response) if select.is_some() => RelayHttpReport::Selected {
-            status: response.status().as_u16(),
-            value: selected_value(response, select.as_deref().unwrap(), &prepared.header_value)
-                .await,
-        },
-        Ok(response) => RelayHttpReport::Delivered {
-            status: response.status().as_u16(),
-        },
+    match request.timeout(timeout.min(limit)).send().await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            match select {
+                Some(path) => RelayHttpReport::Selected {
+                    status,
+                    value: selected_value(response, &path, &prepared.header_value).await,
+                },
+                None => RelayHttpReport::Delivered { status },
+            }
+        }
         Err(error) if error.is_timeout() => RelayHttpReport::Failed {
             reason: "upstream timeout",
         },

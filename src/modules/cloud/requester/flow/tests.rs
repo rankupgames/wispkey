@@ -291,9 +291,10 @@ async fn complete_http_delivery(
         opened,
         chrono::Utc::now(),
         None,
+        None,
     )
     .expect("authorize the current stored credential for the fixture destination");
-    let report = send_relay_http(prepared, http).await;
+    let report = send_relay_http(prepared, http, LIFETIME).await;
     let sealed = vault
         .relay_seal_result(
             opened,
@@ -587,7 +588,8 @@ async fn stable_requester_receives_verified_owner_callback() {
             &PolicyEngine::load(),
             &opened,
             chrono::Utc::now(),
-            None
+            None,
+            None,
         )
         .is_err()
     );

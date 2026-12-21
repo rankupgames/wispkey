@@ -21,7 +21,7 @@ use crate::core::{Vault, VaultError};
 use crate::operations::{relay as operation_relay, ssh::SshOutcome};
 use crate::policy::PolicyEngine;
 use crate::proxy::relay::{
-    RelayHttpReport, prepare_relay_upload, relay_http_client_builder, send_relay_http,
+    RelayHttpReport, prepare_relay_http, relay_http_client_builder, send_relay_http,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -36,6 +36,8 @@ use zeroize::Zeroizing;
 mod replacement;
 use replacement::ReplacementTransfer;
 
+/// Time kept to seal and submit a reply before the request deadline.
+const REPLY_RESERVE_MS: u64 = 5_000;
 const MAX_STAGED: usize = 32;
 const MAX_COMPLETIONS: usize = 32;
 const JOB_QUEUE: usize = 4;
@@ -1469,10 +1471,21 @@ async fn execute_release(
     let Ok(body) = upload_body(staged, cloud).await else {
         return Some(staged.failed());
     };
+    // Cloud refuses a reply after the deadline, so a send that cannot be reported never starts.
+    let send_limit = std::time::Duration::from_millis(
+        staged
+            .opened
+            .context()
+            .expires_at_ms
+            .saturating_sub(now_ms() + REPLY_RESERVE_MS),
+    );
+    if send_limit.is_zero() {
+        return Some(staged.failed());
+    }
     policy.reload();
     let day = stage().ok()?.approval_day.clone();
     let prepared = Vault::open_with_session().ok().and_then(|vault| {
-        prepare_relay_upload(
+        prepare_relay_http(
             &vault,
             ledger,
             policy,
@@ -1487,7 +1500,7 @@ async fn execute_release(
         return Some(staged.failed());
     };
     session_current().ok()?;
-    let report = send_relay_http(prepared, http).await;
+    let report = send_relay_http(prepared, http, send_limit).await;
     match report {
         RelayHttpReport::Refused { .. } => Some(staged.failed()),
         RelayHttpReport::Failed { .. } => None,
