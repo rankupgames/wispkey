@@ -655,7 +655,7 @@ impl Vault {
         confirmation: impl Into<CriticalConfirmation<'a>>,
         now: DateTime<Utc>,
     ) -> Result<RelayApprovalDay> {
-        if opened.request().is_ssh_operation() {
+        if opened.request().requires_once() {
             return Err(rejected("relay approval tier unsupported"));
         }
         self.relay_resolve_inner(opened, Resolution::Critical(confirmation.into()), now, true)?
@@ -710,7 +710,7 @@ impl Vault {
             }
             match (resolution, scope.ring) {
                 (Resolution::Operation, AccessRing::Routine | AccessRing::Restricted)
-                    if opened.request().is_ssh_operation() =>
+                    if opened.request().requires_once() =>
                 {
                     decision(RelayOutcome::Allowed, "owner approved operation")
                 }
@@ -1055,7 +1055,7 @@ impl Vault {
             Ok(scope) => scope,
             Err(reason) => return Ok((decision(RelayOutcome::Denied, reason), None)),
         };
-        let result = match (opened.request().is_ssh_operation(), scope.ring) {
+        let result = match (opened.request().requires_once(), scope.ring) {
             (true, AccessRing::Routine | AccessRing::Restricted) => {
                 decision(RelayOutcome::NeedsApproval, "operation needs approval")
             }

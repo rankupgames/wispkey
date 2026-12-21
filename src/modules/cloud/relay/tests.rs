@@ -88,6 +88,7 @@ impl Seen {
 pub(crate) enum Reply {
     Json(u16, Value),
     Raw(u16, &'static str),
+    Bytes(Vec<u8>),
     Drop,
 }
 
@@ -201,16 +202,22 @@ impl Server {
                     body: bytes[end..].to_vec(),
                 };
                 log.lock().unwrap().push(seen.clone());
+                let mut content_type = "application/json";
                 let (status, body) = match handler(&seen) {
-                    Reply::Json(status, body) => (status, body.to_string()),
-                    Reply::Raw(status, body) => (status, body.to_owned()),
+                    Reply::Json(status, body) => (status, body.to_string().into_bytes()),
+                    Reply::Raw(status, body) => (status, body.as_bytes().to_vec()),
+                    Reply::Bytes(body) => {
+                        content_type = "application/octet-stream";
+                        (200, body)
+                    }
                     Reply::Drop => continue,
                 };
                 let response = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(&body);
                 stream.conn.send_close_notify();
                 let _ = stream.flush();
             }
@@ -629,6 +636,78 @@ async fn enrolled_requester_signs_the_invite_id_without_an_oauth_bearer() {
         .await
         .unwrap();
     assert!(matches!(result, Write::Created(_)));
+}
+
+#[tokio::test]
+async fn upload_routes_sign_the_exact_bytes_and_bind_the_request() {
+    let (requester, owner) = (TestKey::new(), TestKey::new());
+    let (requester_key, owner_key) = (requester.public_key(), owner.public_key());
+    let id = uuid::Uuid::new_v4();
+    let chunks = [vec![0, 255, 13, 10], vec![7; 3]];
+    let expected = chunks.clone();
+    let server = Server::new(move |seen| {
+        let requester = |action| {
+            seen.verify(
+                REQUESTER_PROOF,
+                action,
+                REQUESTER_HEADER,
+                "Signature",
+                &requester_key,
+            )
+        };
+        let base = format!("/api/v1/relay/uploads/{id}/chunks/");
+        if seen.path == UPLOAD_CREATE_PATH {
+            requester("upload");
+            assert_eq!(seen.json()["chunkCount"], 2);
+            assert_eq!(seen.json()["totalBytes"], 7);
+            ok(201, json!({"id": id.to_string()}))
+        } else if let Some(index) = seen.path.strip_prefix(&base) {
+            requester("upload-chunk");
+            assert_eq!(seen.method, "PUT");
+            assert_eq!(
+                seen.header("content-type"),
+                Some("application/octet-stream")
+            );
+            let index: usize = index.parse().unwrap();
+            assert_eq!(seen.body, expected[index]);
+            ok(200, json!({"index": index}))
+        } else if seen.path == REQUEST_CREATE_PATH {
+            requester("create");
+            assert_eq!(seen.json()["uploadId"], id.to_string());
+            ok(201, request_wire("pending", None))
+        } else {
+            seen.verify(
+                OWNER_PROOF,
+                "upload-read",
+                OWNER_HEADER,
+                "Signature",
+                &owner_key,
+            );
+            if seen.path == format!("/api/v1/relay/requests/{REQUEST_ID}/upload/1") {
+                Reply::Bytes(expected[1].clone())
+            } else {
+                Reply::Json(404, json!({"success": false, "error": "not_found"}))
+            }
+        }
+    });
+    let client = &server.client;
+    client.upload(id, &chunks, &requester).await.unwrap();
+    client
+        .create_with_upload(
+            CLIENT_REQUEST_ID,
+            1,
+            TEST_DEADLINE,
+            b"sealed",
+            Some(id),
+            &requester,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        client.upload_chunk(request_id(), 1, &owner).await.unwrap(),
+        chunks[1]
+    );
+    assert!(client.upload_chunk(request_id(), 0, &owner).await.is_err());
 }
 
 #[tokio::test]

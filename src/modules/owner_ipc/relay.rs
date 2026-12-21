@@ -21,7 +21,7 @@ use crate::core::{Vault, VaultError};
 use crate::operations::{relay as operation_relay, ssh::SshOutcome};
 use crate::policy::PolicyEngine;
 use crate::proxy::relay::{
-    RelayHttpReport, prepare_relay_http, relay_http_client_builder, send_relay_http,
+    RelayHttpReport, prepare_relay_upload, relay_http_client_builder, send_relay_http,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -461,6 +461,8 @@ pub(super) fn list_approvals() -> Result<Value, Value> {
                 "tier": match &staged.operation {
                     Some(operation) if operation.needs_passphrase() => "critical_operation",
                     Some(_) => "operation",
+                    None if request.is_api() && staged.ring == AccessRing::Critical => "critical_operation",
+                    None if request.is_api() => "operation",
                     None => staged.ring.as_str(),
                 },
                 "credential": request.credential,
@@ -672,6 +674,7 @@ fn decide_approval_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Val
     } else {
         let resolution = match (decision.as_str(), &staged.operation) {
             ("deny", _) => RelayResolution::Deny,
+            ("allow", None) if staged.opened.request().is_api() => RelayResolution::AllowOperation,
             ("allow", Some(operation)) => {
                 // Only a secondary credential or the SSH key can require it here.
                 if operation.needs_passphrase() {
@@ -812,7 +815,7 @@ fn release_daily_pending(vault: &Vault, stage: &mut Stage, now: DateTime<Utc>) {
         .approvals
         .iter()
         .filter_map(|(id, staged)| {
-            if staged.operation.is_some() || staged.opened.is_import() {
+            if staged.opened.request().requires_once() || staged.opened.is_import() {
                 return None;
             }
             let result = vault
@@ -1384,7 +1387,15 @@ async fn drain(
                     audit("RelaySshOwnerChanged");
                     continue;
                 }
-                execute_release(staged, epoch, ledger, policy, http).await
+                execute_release(
+                    staged,
+                    epoch,
+                    ledger,
+                    policy,
+                    http,
+                    Some((&client, &signer)),
+                )
+                .await
             }
             None => completion,
         };
@@ -1425,6 +1436,7 @@ async fn execute_release(
     ledger: &RelayDeliveryLedger,
     policy: &mut PolicyEngine,
     http: Option<&reqwest::Client>,
+    cloud: Option<(&RelayClient, &VaultOwnerSigner)>,
 ) -> Option<Completion> {
     let (issued_at, _) = Vault::session_metadata().ok()?;
     let session_current = || ensure_current_session(epoch, issued_at);
@@ -1454,16 +1466,20 @@ async fn execute_release(
     let Some(http) = http else {
         return Some(staged.failed());
     };
+    let Ok(body) = upload_body(staged, cloud).await else {
+        return Some(staged.failed());
+    };
     policy.reload();
     let day = stage().ok()?.approval_day.clone();
     let prepared = Vault::open_with_session().ok().and_then(|vault| {
-        prepare_relay_http(
+        prepare_relay_upload(
             &vault,
             ledger,
             policy,
             &staged.opened,
             Utc::now(),
             day.as_deref(),
+            body,
         )
         .ok()
     });
@@ -1475,8 +1491,41 @@ async fn execute_release(
     match report {
         RelayHttpReport::Refused { .. } => Some(staged.failed()),
         RelayHttpReport::Failed { .. } => None,
-        RelayHttpReport::Delivered { .. } => released(&report.to_body()),
+        RelayHttpReport::Delivered { .. } | RelayHttpReport::Selected { .. } => {
+            released(&report.to_body())
+        }
     }
+}
+
+/// Opens the reviewed upload body. Sealed chunks come only from the Cloud copy
+/// bound to this delivered request and must match the signed size and digest.
+async fn upload_body(
+    staged: &Staged,
+    cloud: Option<(&RelayClient, &VaultOwnerSigner)>,
+) -> Result<Option<Zeroizing<Vec<u8>>>, ()> {
+    let Some(source) = staged.opened.upload() else {
+        return Ok(None);
+    };
+    let meta = staged
+        .opened
+        .request()
+        .api_target()
+        .ok()
+        .and_then(|target| target.upload)
+        .ok_or(())?;
+    let mut chunks = Vec::new();
+    if let Some((_, count)) = source.chunks() {
+        let (client, signer) = cloud.ok_or(())?;
+        for index in 0..count {
+            chunks.push(
+                client
+                    .upload_chunk(staged.request_id, index, signer)
+                    .await
+                    .map_err(|_| ())?,
+            );
+        }
+    }
+    source.body(&meta, &chunks).map(Some).map_err(|_| ())
 }
 
 /// Clears `release_in_flight` when a popped release finishes or is dropped.

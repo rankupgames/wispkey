@@ -350,7 +350,88 @@ pub async fn handle_cloud_relay_import(path: &std::path::Path, keys: &[String]) 
     }
 }
 
+/// Reviewed fields of one relay upload; the body comes from `file` or stdin (`-`).
+pub struct RelayUploadArgs {
+    pub project: String,
+    pub credential: String,
+    pub method: String,
+    pub url: String,
+    pub content_type: String,
+    pub file: std::path::PathBuf,
+    pub select: Option<String>,
+}
+
+/// Sends one owner-approved HTTPS upload of at most 32 MiB through the relay proxy.
+pub async fn handle_cloud_relay_upload(args: RelayUploadArgs) {
+    use std::io::Read;
+    let limit = crate::core::relay::MAX_UPLOAD_BYTES;
+    let mut body = Vec::new();
+    let read = if args.file.as_os_str() == "-" {
+        std::io::stdin().take(limit + 1).read_to_end(&mut body)
+    } else {
+        std::fs::File::open(&args.file).and_then(|file| file.take(limit + 1).read_to_end(&mut body))
+    };
+    if read.is_err() || body.is_empty() || body.len() as u64 > limit {
+        eprintln!("Upload must be 1 byte to 32 MiB and readable");
+        crate::cli::exit(1);
+    }
+    let input = serde_json::json!({
+        "project": args.project,
+        "credential": args.credential,
+        "method": args.method.to_ascii_uppercase(),
+        "target": crate::core::relay::ApiTarget {
+            url: args.url,
+            json: None,
+            upload: Some(crate::core::relay::UploadMeta::for_body(&args.content_type, &body)),
+            select: args.select,
+        },
+    });
+    let input = serde_json::to_vec(&input).expect("upload input serializes");
+    match crate::proxy::request_upload(&input, body).await {
+        Ok(result) => {
+            println!("{result}");
+            if result["outcome"] != "released"
+                || !result["http_status"]
+                    .as_u64()
+                    .is_some_and(|status| (200..300).contains(&status))
+            {
+                crate::cli::exit(1);
+            }
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            crate::cli::exit(1);
+        }
+    }
+}
+
 /// Sends one approved HTTPS read using the remote owner vault.
+pub async fn handle_cloud_relay_api() {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    if std::io::stdin().take(2049).read_to_end(&mut bytes).is_err() || bytes.len() > 2048 {
+        eprintln!("Invalid input or request exceeds 2048 bytes");
+        crate::cli::exit(1);
+    }
+    match crate::proxy::request_api(&bytes).await {
+        Ok(result) => {
+            println!("{result}");
+            if result.get("error").is_some()
+                || result["outcome"] != "released"
+                || !result["http_status"]
+                    .as_u64()
+                    .is_some_and(|status| (200..300).contains(&status))
+            {
+                crate::cli::exit(1);
+            }
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            crate::cli::exit(1);
+        }
+    }
+}
+
 pub async fn handle_cloud_relay_request(project: &str, credential: &str, method: &str, url: &str) {
     let action = match method {
         "get" => "http.get",
