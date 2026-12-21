@@ -26,6 +26,8 @@ mod egress;
 mod env;
 mod exec;
 mod guard;
+mod risk;
+pub use risk::{RiskCommand, handle_risk};
 mod inject;
 mod instances;
 mod integrate;
@@ -78,11 +80,11 @@ pub use exec::{ExecArgs, askpass_mode_enabled, handle_askpass, handle_exec};
 pub use guard::handle_guard_shell;
 pub use inject::{InjectArgs, handle_inject};
 pub use instances::{
-    handle_instance_approve, handle_instance_bootstrap_create, handle_instance_bootstrap_list,
-    handle_instance_bootstrap_revoke, handle_instance_deny, handle_instance_enroll,
-    handle_instance_join, handle_instance_list, handle_instance_requests, handle_instance_revoke,
-    handle_instance_rotate_secret, handle_instance_scope_add, handle_instance_scope_remove,
-    handle_instance_show,
+    SessionCommand, handle_instance_approve, handle_instance_bootstrap_create,
+    handle_instance_bootstrap_list, handle_instance_bootstrap_revoke, handle_instance_deny,
+    handle_instance_enroll, handle_instance_join, handle_instance_list, handle_instance_requests,
+    handle_instance_revoke, handle_instance_rotate_secret, handle_instance_scope_add,
+    handle_instance_scope_remove, handle_instance_show, handle_session,
 };
 pub use integrate::handle_integrate;
 pub use log::handle_log;
