@@ -167,7 +167,20 @@ fn owner_proof_matches_cloud_message_and_verifies() {
     ] {
         assert!(proof_message("v", "a", method, path, account, 1, b"").is_err());
     }
-    assert!(requester_proof_message("approve", "POST", "/v1", ACCOUNT, 1, b"").is_err());
+    let enrollment = uuid::Uuid::new_v4();
+    let proof = |action: &str| requester_proof_message(action, "POST", "/v1", ACCOUNT, 1, b"");
+    assert!(proof(&format!("dot:{enrollment}")).is_ok());
+    for action in [
+        "approve".to_owned(),
+        format!("approve:{enrollment}"),
+        "dot".to_owned(),
+        "dot:".to_owned(),
+        "dot:not-a-uuid".to_owned(),
+        format!("dot:{}", enrollment.simple()),
+        format!("dots:{enrollment}"),
+    ] {
+        assert!(proof(&action).is_err(), "{action}");
+    }
 }
 
 #[test]
