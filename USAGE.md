@@ -2,6 +2,14 @@
 
 Start with the [README](README.md) and [security model](SECURITY.md). Run `wispkey <command> --help` for the options in your installed build. The detailed guides below are pinned to the source revision that preceded this consolidation.
 
+## Offline risk checks
+
+Run `wispkey risk scan app.env config.txt` to check named files under the current directory. Use relative paths to regular UTF-8 files up to 1 MiB each. The scan rejects links and parent traversal. It reports the first matching shell-guard pattern per line, using the file argument number and line number. It does not inspect Git history or contact a provider.
+
+Run `wispkey risk vault --project default` in an unlocked owner session. The check flags passed provider and local-use deadlines, eligible website passwords shorter than 12 characters or consisting of one repeated character, and password reuse within the selected project. It omits login fields and comparison tags. Archived or denied logins are unevaluated.
+
+Both commands return JSON. Exit 0 means no supported finding, 1 means findings, and 2 means incomplete evaluation. A clean result covers only the checks above. Breach feeds are never queried. Fix the source or update the login, then rerun the same command.
+
 ## Vault and recovery
 
 Use `wispkey unlock` for a bounded local session. On a trusted headless host, `wispkey unlock --remember --password-file <path>` can save a machine-bound unlock protector. Use `wispkey lock --forget` to revoke the session and remove the protector. [Headless unlock and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/headless-unlock.md)

@@ -26,6 +26,8 @@ mod egress;
 mod env;
 mod exec;
 mod guard;
+mod risk;
+pub use risk::{RiskCommand, handle_risk};
 mod inject;
 mod instances;
 mod integrate;

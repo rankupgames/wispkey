@@ -277,6 +277,135 @@ fn agent_session_survives_cli_restart_without_reissuing_the_capability() {
 }
 
 #[test]
+fn risk_scan_is_redacted_stable_and_clears_after_remediation() {
+    let fixture = VaultFixture::new();
+    let file = fixture.directory.path().join("fixture.txt");
+    let canary = format!("ghp_{}", "Z".repeat(36));
+    let clean = format!("Bearer wk_{}\nordinary text", "x".repeat(44));
+    std::fs::write(&file, format!("{clean}\n{canary}")).unwrap();
+    let scan = || fixture.command(&["risk", "scan", "fixture.txt"], b"");
+    let result = scan();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stdout, scan().stdout);
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["report"]["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(report["report"]["findings"][0]["line"], 3);
+    assert!(!report.to_string().contains(&canary));
+    assert!(result.stderr.is_empty());
+    std::fs::write(&file, clean).unwrap();
+    assert!(scan().status.success());
+    std::fs::write(&file, vec![b'a'; 1024 * 1024 + 1]).unwrap();
+    assert_eq!(scan().status.code(), Some(2));
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("../outside", &file).unwrap();
+        assert_eq!(scan().status.code(), Some(2));
+    }
+}
+
+#[test]
+fn risk_vault_checks_only_eligible_records_and_never_prints_passwords() {
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    let login = |mode: &str, name: &str, password: &str| {
+        vault.cli(
+            &[
+                "login",
+                mode,
+                name,
+                "--project",
+                "default",
+                "--partition",
+                "personal",
+                "--origin",
+                ORIGIN,
+                "--stdin",
+            ],
+            json!({"username":IDENTITY,"password":password})
+                .to_string()
+                .as_bytes(),
+        );
+    };
+    login("add-existing", "first", "short-test");
+    login("add-existing", "second", "short-test");
+    let run = |code| {
+        let result = vault.command(&["risk", "vault"], b"");
+        assert_eq!(result.status.code(), Some(code));
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        for private in ["short-test", IDENTITY, SECRET, "first", "second"] {
+            assert!(!report.to_string().contains(private));
+        }
+        report
+    };
+    let report = run(1);
+    assert_eq!(report, run(1));
+    for kind in ["weak_password", "reused_password"] {
+        assert_eq!(
+            report["report"]["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["kind"] == kind)
+                .count(),
+            2
+        );
+    }
+    login("update-existing", "first", "first-distinct-synthetic-value");
+    login(
+        "update-existing",
+        "second",
+        "second-distinct-synthetic-value",
+    );
+    assert_eq!(run(0)["report"]["findings"], json!([]));
+    vault.cli(
+        &[
+            "add",
+            "expired-key",
+            "--hosts",
+            "account.example.test",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    vault.cli(
+        &[
+            "auth",
+            "register",
+            "expired-key",
+            "--project",
+            "default",
+            "--provider",
+            "fixture",
+            "--account",
+            "test",
+            "--origin",
+            ORIGIN,
+            "--provider-expiry",
+            "unknown",
+            "--use-until",
+            &past,
+        ],
+        b"",
+    );
+    assert_eq!(run(1)["report"]["findings"][0]["kind"], "expired");
+    vault.cli(&["login", "archive", "first"], b"");
+    let partial = run(2);
+    assert_eq!(partial["report"]["not_evaluated"], 1);
+    assert!(
+        partial["report"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "not_evaluated")
+    );
+    vault.cli(&["lock"], b"");
+    assert_eq!(run(2)["complete"], false);
+}
+
+#[test]
 fn cli_scopes_credentials_and_injects_the_current_value() {
     let vault = VaultFixture::new();
     vault.cli(&["init"], b"");

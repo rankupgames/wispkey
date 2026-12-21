@@ -120,16 +120,7 @@ fn read_bounded_input<R: Read>(reader: R) -> Result<Vec<u8>, DenyReason> {
 
 fn evaluate_command(command: &str, raw_input: &str) -> HookDecision {
     let patterns = guard_patterns();
-    let scrubbed_command = patterns.wisp_token.replace_all(command, "[wisp-token]");
-    let scrubbed_payload = patterns.wisp_token.replace_all(raw_input, "[wisp-token]");
-    let scan_text = format!("{scrubbed_command}\n{scrubbed_payload}");
-
-    if let Some(description) = patterns
-        .secret
-        .iter()
-        .find(|pattern| pattern.regex.is_match(&scan_text))
-        .map(|pattern| pattern.description)
-    {
+    if let Some(description) = leaked_secret_kind(&format!("{command}\n{raw_input}")) {
         return HookDecision::Deny(DenyReason::Secret(description));
     }
 
@@ -158,6 +149,16 @@ fn is_safe_wisp_export(value: &str, wisp_token: &Regex) -> bool {
     wisp_token
         .find(value)
         .is_some_and(|matched| matched.as_str() == value)
+}
+
+pub(super) fn leaked_secret_kind(line: &str) -> Option<&'static str> {
+    let patterns = guard_patterns();
+    let scrubbed = patterns.wisp_token.replace_all(line, "[wisp-token]");
+    patterns
+        .secret
+        .iter()
+        .find(|p| p.regex.is_match(&scrubbed))
+        .map(|p| p.description)
 }
 
 fn guard_patterns() -> &'static GuardPatterns {

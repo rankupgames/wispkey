@@ -356,6 +356,12 @@ enum Commands {
     /// Show vault and proxy status
     Status,
 
+    /// Check local files or the selected vault project without contacting providers
+    Risk {
+        #[command(subcommand)]
+        command: cli::RiskCommand,
+    },
+
     /// Run secret-safe diagnostics
     Doctor,
 
@@ -1840,6 +1846,7 @@ async fn dispatch(command: Commands) {
         Commands::Status => {
             cli::handle_status().await;
         }
+        Commands::Risk { command } => cli::handle_risk(command),
         Commands::Doctor => {
             Box::pin(cli::handle_doctor()).await;
         }
