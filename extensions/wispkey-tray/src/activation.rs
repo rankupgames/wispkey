@@ -15,10 +15,10 @@ pub(super) struct Instance {
     socket: PathBuf,
 }
 
-/// Returns `None` when a running tray accepted the unlock request.
-/// A launch without a request keeps its icon: an update starts the new tray
-/// before the old one exits.
-pub(super) fn claim(vault_dir: &Path, unlock: bool) -> io::Result<Option<Instance>> {
+/// Returns `None` when a running tray keeps the only icon. `unlock` asks that
+/// tray to show the unlock. A normal launch is not `single` and keeps its icon:
+/// an update starts the new tray before the old one exits.
+pub(super) fn claim(vault_dir: &Path, single: bool, unlock: bool) -> io::Result<Option<Instance>> {
     let instance = Instance {
         lock: fs::OpenOptions::new()
             .create(true)
@@ -27,8 +27,11 @@ pub(super) fn claim(vault_dir: &Path, unlock: bool) -> io::Result<Option<Instanc
             .open(vault_dir.join("tray.lock"))?,
         socket: vault_dir.join("tray.sock"),
     };
-    if instance.lock.try_lock_exclusive().is_ok() || !unlock {
+    if instance.lock.try_lock_exclusive().is_ok() || !single {
         return Ok(Some(instance));
+    }
+    if !unlock {
+        return Ok(None);
     }
     // The running tray can hold the lock just before its socket is ready.
     let mut attempts = 0;
@@ -71,13 +74,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // A socket left by a crashed tray must not block the next one.
         drop(UnixListener::bind(dir.path().join("tray.sock")).unwrap());
-        let running = claim(dir.path(), true).unwrap().unwrap();
+        let running = claim(dir.path(), true, true).unwrap().unwrap();
         let (sender, shown) = mpsc::channel();
         std::thread::spawn(move || running.listen(|| sender.send(()).is_ok()));
 
-        assert!(claim(dir.path(), true).unwrap().is_none());
+        assert!(claim(dir.path(), true, true).unwrap().is_none());
         shown.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(claim(dir.path(), false).unwrap().is_some());
+        assert!(claim(dir.path(), false, false).unwrap().is_some());
+        // A login start with an unlocked vault adds no icon and shows nothing.
+        assert!(claim(dir.path(), true, false).unwrap().is_none());
         assert!(shown.try_recv().is_err());
     }
 }

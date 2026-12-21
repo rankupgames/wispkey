@@ -89,7 +89,15 @@ pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = parent {
         ensure_private_directory(parent)?;
     }
-    let parent = parent.unwrap_or(Path::new("."));
+    replace_private_in_existing_directory(path, bytes)
+}
+
+/// Atomically replaces a file without changing its parent's permissions.
+pub(crate) fn replace_private_in_existing_directory(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let staged = parent.join(format!(".wk-replace-{}", uuid::Uuid::new_v4()));
     if !create_private_in_existing_directory(&staged, bytes)? {
         return Err(VaultError::Io(std::io::Error::new(

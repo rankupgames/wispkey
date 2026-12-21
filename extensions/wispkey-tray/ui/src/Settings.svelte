@@ -118,7 +118,7 @@
 </section>
 <section aria-label="Startup">
   <h2>Startup</h2>
-  {@render toggle("Start at login", startup || !settings ? "" : settings.platform === "macos" ? "Not supported on macOS." : settings.platform === "windows" ? "Not supported on Windows." : "Not supported on this platform.", !!settings?.start_at_login, !startup, (enabled) => save({start_at_login: enabled}))}
+  {@render toggle("Start at login", startup || !settings ? "" : settings.platform === "macos" ? "Needs an installed desktop release and the default vault." : settings.platform === "windows" ? "Not supported on Windows." : "Not supported on this platform.", !!settings?.start_at_login, !startup, (enabled) => save({start_at_login: enabled}))}
 </section>
 
 <style>

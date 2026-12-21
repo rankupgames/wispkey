@@ -180,6 +180,20 @@ fn call_owner(request: Value, timeout: Duration) -> Value {
         })
 }
 
+/// True only when the owner confirms an existing locked vault.
+#[cfg(target_os = "macos")]
+pub(super) fn is_locked() -> bool {
+    let status = call_owner(json!({"method":"status"}), Duration::from_secs(5));
+    needs_unlock(&status)
+}
+
+#[cfg(target_os = "macos")]
+fn needs_unlock(status: &Value) -> bool {
+    status["ok"] == true
+        && status["result"]["initialized"] == true
+        && status["result"]["session_active"] == false
+}
+
 pub(super) fn wait_for_owner_endpoint() -> Result<(), &'static str> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -228,6 +242,16 @@ mod tests {
         assert!(matches!(first, RelayAttention::Approvals(_)));
         assert!(first == RelayAttention::from_status(&status("first-pairing")));
         assert!(first != next);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_login_start_unlocks_only_an_existing_locked_vault() {
+        let status = |initialized, active| json!({"ok":true,"result":{"initialized":initialized,"session_active":active}});
+        assert!(needs_unlock(&status(true, false)));
+        assert!(!needs_unlock(&status(true, true)));
+        assert!(!needs_unlock(&status(false, false)));
+        assert!(!needs_unlock(&failure("unavailable", "synthetic")));
     }
 
     #[test]
