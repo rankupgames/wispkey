@@ -1056,6 +1056,26 @@ test("approval decisions send exact request IDs and clear the critical passphras
   ]);
 });
 
+test("an automatic unlock never decides a waiting approval", async ({ page }) => {
+  const critical = relayRequests.approvals[1];
+  await fixture(page, "intake", {
+    status: { ...relayCapable, ...touchLocked, relay_pending: true, relay_attention_id: critical.id },
+    relay: { status: relayReady, approvals: [critical] },
+  });
+  await requestUnlock(page, 1);
+  const approve = page.getByRole("region", { name: "Critical request" }).getByRole("button", { name: "Approve", exact: true });
+  await expect(approve).toBeEnabled();
+  await requestUnlock(page, 2);
+  await expect(approve).toBeEnabled();
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
+  expect(await operations(page, "relay_decide_approval")).toHaveLength(0);
+  expect(await operations(page, "close_window")).toHaveLength(0);
+  await approve.click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).map((call) => call.params))
+    .toEqual([{ id: critical.id, decision: "allow" }]);
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
+});
+
 test("a critical operation needs the passphrase and offers one request only", async ({ page }) => {
   const operation = {
     id: "synthetic-operation-request", tier: "critical_operation", credential: "synthetic-deploy-key",
