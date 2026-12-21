@@ -480,7 +480,7 @@ enum AuditOutputFormat {
 }
 
 #[derive(clap::Args)]
-struct NamedSshOperation {
+struct NamedOperation {
     operation: String,
     #[arg(long)]
     project: String,
@@ -490,7 +490,7 @@ struct NamedSshOperation {
 #[derive(clap::Args)]
 struct NamedTransfer {
     #[command(flatten)]
-    request: NamedSshOperation,
+    request: NamedOperation,
     #[arg(long)]
     overwrite: bool,
 }
@@ -504,7 +504,7 @@ enum SshCommands {
         command: cli::AgentCommand,
     },
     /// Request one fixed SSH helper operation through the paired relay proxy
-    Exec(NamedSshOperation),
+    Exec(NamedOperation),
     /// Send the owner's approved files to the pinned server
     Upload(NamedTransfer),
     /// Receive approved files into the owner's private directory
@@ -525,6 +525,8 @@ enum SshCommands {
 
 #[derive(Subcommand)]
 enum OperationCommands {
+    /// Request one fixed HTTP call to a service on the owner device through the paired relay proxy
+    Http(NamedOperation),
     /// Approve one instance-bound operation with fresh interactive owner confirmation
     Authorize {
         operation: String,
@@ -1672,11 +1674,11 @@ async fn dispatch(command: Commands) {
         Commands::Ssh {
             command: SshCommands::Exec(req),
         } => {
-            cli::handle_ssh_request(
+            cli::handle_operation_request(
                 req.operation,
                 req.project,
                 req.credential,
-                cli::SshAction::Exec,
+                cli::OperationAction::Exec,
             )
             .await
         }
@@ -1687,14 +1689,14 @@ async fn dispatch(command: Commands) {
                     overwrite,
                 }),
         } => {
-            cli::handle_ssh_request(
+            cli::handle_operation_request(
                 req.operation,
                 req.project,
                 req.credential,
                 if overwrite {
-                    cli::SshAction::UploadOverwrite
+                    cli::OperationAction::UploadOverwrite
                 } else {
-                    cli::SshAction::Upload
+                    cli::OperationAction::Upload
                 },
             )
             .await
@@ -1706,14 +1708,14 @@ async fn dispatch(command: Commands) {
                     overwrite,
                 }),
         } => {
-            cli::handle_ssh_request(
+            cli::handle_operation_request(
                 req.operation,
                 req.project,
                 req.credential,
                 if overwrite {
-                    cli::SshAction::DownloadOverwrite
+                    cli::OperationAction::DownloadOverwrite
                 } else {
-                    cli::SshAction::Download
+                    cli::OperationAction::Download
                 },
             )
             .await
@@ -1733,6 +1735,15 @@ async fn dispatch(command: Commands) {
             grant.as_deref(),
         ),
         Commands::Operation { command } => match command {
+            OperationCommands::Http(req) => {
+                cli::handle_operation_request(
+                    req.operation,
+                    req.project,
+                    req.credential,
+                    cli::OperationAction::Http,
+                )
+                .await
+            }
             OperationCommands::Authorize { operation, seconds } => {
                 cli::handle_operation_authorize(&operation, seconds)
             }

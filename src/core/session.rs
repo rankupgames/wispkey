@@ -20,6 +20,7 @@ pub(crate) struct SessionPin {
 }
 
 impl SessionPin {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn issued_at(&self) -> DateTime<Utc> {
         self.issued_at
     }
@@ -270,13 +271,6 @@ impl Vault {
     pub fn session_metadata() -> Result<(DateTime<Utc>, i64)> {
         let record = session_store().load()?;
         Ok((record.issued_at, record.timeout_minutes))
-    }
-
-    pub(crate) fn session_deadline(
-        issued_at: DateTime<Utc>,
-        timeout_minutes: i64,
-    ) -> Result<Option<DateTime<Utc>>> {
-        super::session_store::session_deadline(issued_at, timeout_minutes)
     }
 
     /// Status of a remembered OS or file protector, if any.

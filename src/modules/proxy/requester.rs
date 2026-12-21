@@ -31,7 +31,7 @@ use super::management::json_response;
 use super::transport::ListenerMetadata;
 use super::{StartProxyOutcome, management_request_authorized};
 use crate::cloud::{self, RequesterError, RequesterOutcome};
-use crate::core::relay::{RelayRequest, SshAction};
+use crate::core::relay::{OperationAction, RelayRequest};
 
 pub const RELAY_MODE: &str = "relay";
 const RELAY_API_PATH: &str = "/api/relay/api";
@@ -81,8 +81,8 @@ pub(crate) struct RelayOperationInput {
     pub project: String,
     pub credential: String,
     pub operation: String,
-    #[serde(default, skip_serializing_if = "SshAction::is_exec")]
-    pub action: SshAction,
+    #[serde(default, skip_serializing_if = "OperationAction::is_exec")]
+    pub action: OperationAction,
 }
 
 pub(crate) async fn request_operation(
@@ -592,7 +592,7 @@ async fn send_once(request: &RelayRequest, upload: Option<&[u8]>) -> Response<Fu
                 "request_id":request_id.to_string(),"outcome":callback.outcome(),"http_status":callback.http_status(),"selected":callback.selected
             }),
         ),
-        Ok(callback) if request.is_ssh_operation() => json_response(
+        Ok(callback) if request.is_named_operation() => json_response(
             StatusCode::OK,
             &json!({ "request_id": request_id.to_string(), "outcome": callback.outcome() }),
         ),

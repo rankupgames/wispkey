@@ -1,8 +1,9 @@
 //! Owner-side credential release for paired relay requests.
 //!
 //! [`Vault::relay_prepare_http`] returns a [`PreparedRelayHttp`] for one
-//! proxy delivery. Named operations receive zeroizing bytes for their fixed
-//! helper after the same decision, ledger and session checks.
+//! proxy delivery. [`Vault::relay_prepare_loopback_http`] does the same for one
+//! owner-cataloged loopback request. SSH operations receive zeroizing bytes for
+//! their fixed helper after the same decision, ledger and session checks.
 //!
 //! HTTP release checks, in order:
 //! 1. Before any database read: the action is a read or reviewed API exchange, and
@@ -11,8 +12,7 @@
 //! 2. In one immediate transaction with the session pinned: the request is
 //!    unexpired, the pairing is active for the account, owner generation,
 //!    requester key and reply key, and a recorded `allowed` decision exists
-//!    for the exact request digest. A daily decision also requires its
-//!    original live owner grant.
+//!    for the exact request digest. Only an owner decision writes one.
 //! 3. The signed project and credential resolve inside the pairing project,
 //!    to the decision's credential id and revision, with a usable registry
 //!    lifecycle. Critical credentials need a passphrase-approved decision
@@ -38,9 +38,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use zeroize::Zeroizing;
 
-use super::approval::{
-    ActivePairing, DAILY_REVISION_PREFIX, RelayApprovalDay, StoredDecision, expired, request_digest,
-};
+use super::approval::{ActivePairing, StoredDecision, expired, request_digest};
 use super::envelope::{OpenedRelayRequest, RelayOutcome, RelayRequest};
 use super::rejected;
 use crate::core::access_ring::AccessRing;
@@ -180,15 +178,15 @@ pub(crate) fn parse_relay_http_target(target: &str) -> Result<url::Url> {
 }
 
 impl RelayRequest {
-    pub(crate) fn is_ssh_operation(&self) -> bool {
-        super::SshAction::recognizes(&self.action)
+    pub(crate) fn is_named_operation(&self) -> bool {
+        super::OperationAction::recognizes(&self.action)
     }
 
     pub(crate) fn validate_delivery_input(&self) -> Result<()> {
         if self.is_references() {
             return self.validate();
         }
-        if self.is_ssh_operation() {
+        if self.is_named_operation() {
             self.validate()?;
             if !super::valid_operation_id(&self.target) {
                 return Err(rejected("relay operation name invalid"));
@@ -256,9 +254,53 @@ fn header_value(credential_type: &CredentialType, secret: &str) -> Zeroizing<Str
     })
 }
 
+/// The header name and value that carry one released credential.
+type CredentialHeader = (String, Zeroizing<String>);
+
+/// Checks one HTTP destination before decryption and returns the step that
+/// turns the plaintext into its header.
+fn header_for_destination<C>(
+    credential: &Credential,
+    host: &str,
+    path: &str,
+    method: RelayHttpMethod,
+    check_destination: C,
+) -> Result<impl FnOnce(Zeroizing<Vec<u8>>) -> Result<CredentialHeader> + use<C>>
+where
+    C: FnOnce(&RelayDestination<'_>) -> std::result::Result<(), &'static str>,
+{
+    let name = credential_header(&credential.credential_type)?;
+    if credential.hosts.is_empty() {
+        return Err(rejected("relay credential host restriction missing"));
+    }
+    check_destination(&RelayDestination {
+        credential_name: &credential.name,
+        credential_hosts: &credential.hosts,
+        host,
+        path,
+        method,
+    })
+    .map_err(rejected)?;
+    let credential_type = credential.credential_type.clone();
+    Ok(move |plaintext: Zeroizing<Vec<u8>>| {
+        let secret = std::str::from_utf8(&plaintext)
+            .map_err(|_| rejected("relay credential type unsupported"))?;
+        Ok((name, header_value(&credential_type, secret)))
+    })
+}
+
+/// One loopback request from an owner-approved catalog entry.
+pub(crate) struct RelayLoopbackHttp<'a> {
+    pub(crate) credential_id: &'a str,
+    pub(crate) method: RelayHttpMethod,
+    pub(crate) url: &'a url::Url,
+    pub(crate) max_grant_seconds: u32,
+}
+
 /// Delivery constraints from an owner-approved catalog entry.
 pub(crate) trait RelaySshTarget {
-    fn address(&self) -> std::net::IpAddr;
+    /// The pinned SSH host. Any other endpoint has none and is refused.
+    fn address(&self) -> Option<std::net::IpAddr>;
     fn identity_only(&self) -> bool {
         false
     }
@@ -267,6 +309,13 @@ pub(crate) trait RelaySshTarget {
     fn identity(&self) -> Option<RelaySshIdentity<'_>>;
     /// The owner entered the approval passphrase for this one request.
     fn passphrase_confirmed(&self) -> bool;
+}
+
+fn ssh_host(operation: &impl RelaySshTarget) -> Result<String> {
+    operation
+        .address()
+        .map(|address| address.to_string())
+        .ok_or(rejected("relay action unsupported"))
 }
 
 /// The vault-held SSH key that the owner approved for one request.
@@ -297,19 +346,18 @@ impl Vault {
         check_destination: impl FnOnce(&RelayDestination<'_>) -> std::result::Result<(), &'static str>,
         now: DateTime<Utc>,
     ) -> Result<PreparedRelayHttp> {
-        self.relay_prepare_http_with_day(opened, ledger, check_destination, now, None, None)
+        self.relay_prepare_http_with_body(opened, ledger, check_destination, now, None)
     }
 
-    /// As [`Self::relay_prepare_http`], with the active daily approval and the
-    /// body of a reviewed upload. The body must match the signed size and
-    /// SHA-256 before the once claim, and is refused for any other request.
-    pub(crate) fn relay_prepare_http_with_day(
+    /// As [`Self::relay_prepare_http`], with the body of a reviewed upload. The
+    /// body must match the signed size and SHA-256 before the once claim, and is
+    /// refused for any other request.
+    pub(crate) fn relay_prepare_http_with_body(
         &self,
         opened: &OpenedRelayRequest,
         ledger: &RelayDeliveryLedger,
         check_destination: impl FnOnce(&RelayDestination<'_>) -> std::result::Result<(), &'static str>,
         now: DateTime<Utc>,
-        day: Option<&RelayApprovalDay>,
         body: Option<Zeroizing<Vec<u8>>>,
     ) -> Result<PreparedRelayHttp> {
         let request = opened.request();
@@ -332,7 +380,6 @@ impl Vault {
             opened,
             ledger,
             now,
-            day,
             RelayDeliveryTarget {
                 origin: Some(&origin),
                 host,
@@ -341,27 +388,12 @@ impl Vault {
                 max_approval_age: None,
             },
             |credential| {
-                let name = credential_header(&credential.credential_type)?;
-                if api.is_some() && name == "content-type" {
+                if api.is_some()
+                    && credential_header(&credential.credential_type)? == "content-type"
+                {
                     return Err(rejected("relay credential type unsupported"));
                 }
-                if credential.hosts.is_empty() {
-                    return Err(rejected("relay credential host restriction missing"));
-                }
-                check_destination(&RelayDestination {
-                    credential_name: &credential.name,
-                    credential_hosts: &credential.hosts,
-                    host,
-                    path: url.path(),
-                    method,
-                })
-                .map_err(rejected)?;
-                let credential_type = credential.credential_type.clone();
-                Ok(move |plaintext: Zeroizing<Vec<u8>>| {
-                    let secret = std::str::from_utf8(&plaintext)
-                        .map_err(|_| rejected("relay credential type unsupported"))?;
-                    Ok((name, header_value(&credential_type, secret)))
-                })
+                header_for_destination(credential, host, url.path(), method, check_destination)
             },
         )?;
         Ok(PreparedRelayHttp {
@@ -371,6 +403,60 @@ impl Vault {
             header_name,
             header_value,
             body,
+        })
+    }
+
+    /// Prepares the one delivery of an approved loopback operation. The target
+    /// comes only from the owner catalog; the requester signs just its name.
+    /// The credential must list this exact loopback address as a host.
+    pub(crate) fn relay_prepare_loopback_http(
+        &self,
+        opened: &OpenedRelayRequest,
+        ledger: &RelayDeliveryLedger,
+        target: &RelayLoopbackHttp<'_>,
+        check_destination: impl FnOnce(&RelayDestination<'_>) -> std::result::Result<(), &'static str>,
+        now: DateTime<Utc>,
+    ) -> Result<PreparedRelayHttp> {
+        if opened.request().action != super::HTTP_OPERATION_ACTION {
+            return Err(rejected("relay action unsupported"));
+        }
+        let host = match target.url.host() {
+            Some(url::Host::Ipv4(address)) if address.is_loopback() => address.to_string(),
+            Some(url::Host::Ipv6(address)) if address.is_loopback() => address.to_string(),
+            _ => return Err(rejected("relay operation target not loopback")),
+        };
+        let path = target.url.path();
+        let (header_name, header_value) = self.relay_prepare_delivery(
+            opened,
+            ledger,
+            now,
+            RelayDeliveryTarget {
+                origin: None,
+                host: &host,
+                path,
+                action: target.method.as_str(),
+                max_approval_age: Some(chrono::Duration::seconds(target.max_grant_seconds.into())),
+            },
+            |credential| {
+                if credential.id != target.credential_id
+                    || self.auth_metadata_for_id(&credential.id)?.is_some()
+                {
+                    return Err(rejected("relay operation credential unavailable"));
+                }
+                // A glob is not consent to send this credential to a local port.
+                if !credential.hosts.contains(&host) {
+                    return Err(rejected("relay target host not allowed"));
+                }
+                header_for_destination(credential, &host, path, target.method, check_destination)
+            },
+        )?;
+        Ok(PreparedRelayHttp {
+            api: None,
+            method: target.method,
+            url: target.url.clone(),
+            header_name,
+            header_value,
+            body: None,
         })
     }
 
@@ -385,14 +471,14 @@ impl Vault {
         if request.action != super::SSH_OPERATION_ACTION || operation.identity_only() {
             return Err(rejected("relay action unsupported"));
         }
+        let host = ssh_host(operation)?;
         self.relay_prepare_delivery(
             opened,
             ledger,
             now,
-            None,
             RelayDeliveryTarget {
                 origin: None,
-                host: &operation.address().to_string(),
+                host: &host,
                 path: &request.target,
                 action: super::SSH_OPERATION_ACTION,
                 max_approval_age: Some(chrono::Duration::seconds(
@@ -463,7 +549,7 @@ impl Vault {
         {
             return Err(rejected("relay critical credential needs passphrase"));
         }
-        let host = operation.address().to_string();
+        let host = ssh_host(operation)?;
         let project_id = self.resolve_project_id(&request.project)?;
         let check_all = || -> Result<()> {
             for binding in approved {
@@ -483,7 +569,6 @@ impl Vault {
             opened,
             ledger,
             now,
-            None,
             RelayDeliveryTarget {
                 origin: None,
                 host: &host,
@@ -564,11 +649,12 @@ impl Vault {
         let identity = operation
             .identity()
             .ok_or(rejected("relay operation identity unavailable"))?;
-        if !request.is_ssh_operation()
+        if !request.is_named_operation()
             || operation.identity_only() != (request.action != super::SSH_OPERATION_ACTION)
         {
             return Err(rejected("relay action unsupported"));
         }
+        let host = ssh_host(operation)?;
         let _ = self.ensure_unlocked()?;
         let context = opened.context();
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
@@ -631,7 +717,7 @@ impl Vault {
             "RelayOperationIdentityUsed",
             Some(&name),
             None,
-            Some(&operation.address().to_string()),
+            Some(&host),
             Some(&request.target),
             Some(&request.action),
             None,
@@ -695,7 +781,6 @@ impl Vault {
         opened: &OpenedRelayRequest,
         ledger: &RelayDeliveryLedger,
         now: DateTime<Utc>,
-        day: Option<&RelayApprovalDay>,
         target: RelayDeliveryTarget<'_>,
         prepare: Prepare,
     ) -> Result<T>
@@ -716,26 +801,8 @@ impl Vault {
         let scope = self
             .relay_credential_scope(opened, &pairing, now)?
             .map_err(rejected)?;
-        let revision = decision.revision.as_deref();
-        let bound_day =
-            if revision.is_some_and(|revision| revision.starts_with(DAILY_REVISION_PREFIX)) {
-                let day = day.ok_or(rejected("daily relay approval ended"))?;
-                if !day.active_for(
-                    self,
-                    &context.account,
-                    context.owner_generation,
-                    session.issued_at(),
-                    now.max(Utc::now()),
-                )? {
-                    return Err(rejected("daily relay approval ended"));
-                }
-                Some(day)
-            } else {
-                None
-            };
-        let expected_revision = bound_day.map(|day| day.bind_revision(&scope.revision));
         if decision.credential_id.as_deref() != Some(scope.id.as_str())
-            || revision != Some(expected_revision.as_deref().unwrap_or(&scope.revision))
+            || decision.revision.as_deref() != Some(scope.revision.as_str())
         {
             return Err(rejected("relay credential changed"));
         }
@@ -749,9 +816,6 @@ impl Vault {
         release()?;
         let credential = self.relay_credential_metadata(&pairing.project_id, &scope.id)?;
         let convert = prepare(&credential)?;
-        if bound_day.is_some_and(|day| day.expired(now.max(Utc::now()))) {
-            return Err(rejected("daily relay approval ended"));
-        }
         let now_ms = u64::try_from(now.timestamp_millis()).unwrap_or(u64::MAX);
         ledger.claim(
             &pairing.id,
@@ -776,9 +840,6 @@ impl Vault {
             Some(&request.project),
         )?;
         session.validate(self)?;
-        if bound_day.is_some_and(|day| day.expired(now.max(Utc::now()))) {
-            return Err(rejected("daily relay approval ended"));
-        }
         tx.commit()?;
         Ok(prepared)
     }

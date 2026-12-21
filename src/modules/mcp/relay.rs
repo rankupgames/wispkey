@@ -59,7 +59,7 @@ const OWNER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) fn tool_definitions() -> Value {
     json!([{
         "name": REFERENCES_TOOL,
-        "description": "List current HTTPS credential names and named SSH operations for a paired project. Omit project for a saved enrollment. Each use still requires owner policy checks.",
+        "description": "List current HTTPS credential names and named SSH, SFTP and loopback HTTP operations for a paired project. Omit project for a saved enrollment. Each use still requires owner policy checks.",
         "inputSchema": {"type":"object", "properties":{"project":{"type":"string"}}, "additionalProperties":false}
     }, {
         "name": RELAY_TOOL,
@@ -77,14 +77,14 @@ pub(super) fn tool_definitions() -> Value {
         }
     }, {
         "name": OPERATION_TOOL,
-        "description": "Request a fixed SSH helper operation or SFTP manifest from the owner catalog using a running requester proxy in relay mode. Confirm the operation ID and its project, credential, and requester binding with the owner. Ask the owner to approve the request once in the tray. Returns only the request ID and outcome. Check with the owner before retrying an uncertain outcome.",
+        "description": "Request a fixed SSH helper, SFTP transfer or loopback HTTP operation from the owner catalog using a running requester proxy in relay mode. Confirm the operation ID and its project, credential, and requester binding with the owner. Ask the owner to approve the request once in the tray. Returns only the request ID and outcome. Check with the owner before retrying an uncertain outcome.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project": { "type": "string", "description": "Project paired with this requester" },
                 "credential": { "type": "string", "description": "Credential name bound to the operation by the owner" },
                 "operation": { "type": "string", "description": "Operation ID from the owner's catalog" },
-                "action": {"type":"string","enum":["exec","upload","download","upload-overwrite","download-overwrite"],"default":"exec"}
+                "action": {"type":"string","enum":["exec","upload","download","upload-overwrite","download-overwrite","http"],"default":"exec"}
             },
             "required": OPERATION_KEYS,
             "additionalProperties": false

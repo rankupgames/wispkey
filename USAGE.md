@@ -15,7 +15,7 @@ Use `wispkey replace-value` with the explicit project and partition to replace o
 | Ring | Release paths |
 | --- | --- |
 | `routine` and `restricted` (default) | Token proxy, credential tools, and local injection while unlocked. Browser fill and one-use operations require their own owner approval. |
-| `critical` | Paired relay releases after the owner confirms with Touch ID or the approval passphrase. A valid daily approval covers HTTPS requests only, so each named operation asks again. As an SSH identity, a key stays in the owner process and each approved operation confirms its use. |
+| `critical` | Paired relay releases after the owner confirms with Touch ID or the approval passphrase. Each remote credential use needs a fresh owner decision, including HTTPS reads. As an SSH identity, a key stays in the owner process and each approved operation confirms its use. |
 
 All release paths apply their scope and policy checks. Unknown rings and unsupported policy versions deny release. Broadening a ring requires a finite session and a fresh vault master password. On macOS, select the current ring in **Credentials**, choose the new ring, and confirm in the native dialog. The CLI prompts at an interactive terminal. Owner recovery and encrypted transfer use separate access rules. [Access rings](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/access-rings.md)
 
@@ -67,6 +67,10 @@ The last command waits for one hosted request. The operator sets the action and 
 Omit `--client-id` to target the default Dot client. For another client, use `python scripts/dot.py --offer check-build --client-id CLIENT_ID http head CREDENTIAL HTTPS_URL`. The device signs the exact OAuth client ID. Cloud must already allow that ID. If the offer fails, check its state before trying again and keep the same client.
 
 To submit selected keys, run `python scripts/dot.py import ENV_FILE KEY` or put `--offer save-keys` before `import` for a hosted request. Create the `dots` partition on the owner first if required. Review the project and choose `dots` or `default` in the owner tray. Imported keys do not grant HTTP access. For SSH and SFTP run `python scripts/dot.py serve` in the Dot profile first.
+
+### Request a local HTTP operation
+
+Use `wispkey_relay_operation_request` with `action` set to `http` and an owner-defined operation ID. The owner catalog fixes the loopback IP address, port, method and path in an `http-loopback` operation. The requester cannot specify a URL. The owner reviews each request. The proxy skips environment proxies and refuses redirects. Only the outcome and request ID return to the requester.
 
 ### Review named SSH operations locally
 
@@ -183,7 +187,7 @@ Use `wispkey mcp serve` on the vault owner device for local vault and proxy tool
 3. For an API call, upload or named operation, run `wispkey proxy status` on the requester. Check that the proxy is running in `relay` mode.
 4. Submit the supported request. When policy requires approval, ask the owner to approve that request in the tray.
 
-The enrolled relay MCP server refreshes references at startup and every three minutes after each result. Each lookup checks the owner immediately. Only a signed, encrypted reply is cached. A cache hit requires the owner to confirm the current inventory. New values take effect on the next use without a sync command. The catalog lists HTTPS credential names and requester-bound SSH operations. It grants no access. Both devices need 0.8.8 for discovery.
+The enrolled relay MCP server refreshes references at startup and every three minutes after each result. Each lookup checks the owner immediately. Only a signed, encrypted reply is cached. A cache hit requires the owner to confirm the current inventory. New values take effect on the next use without a sync command. The catalog lists HTTPS credential names and requester-bound operations. It grants no access. Both devices need 0.8.8 for discovery.
 
 If the tool returns `relay_owner_locked`, unlock the vault in the owner tray. If the tool returns `relay_owner_session_expired`, sign in to Cloud Relay from the owner tray. If it returns `relay_owner_unavailable`, check whether the owner tray is signed out or offline. Cloud did not queue a request in either case. If the tool returns `relay_unconfirmed`, check the owner tray or destination before retrying. When neither confirms the request, check the Cloud relay transport.
 
@@ -205,7 +209,7 @@ wispkey cloud relay api <<'JSON'
 JSON
 ```
 
-The proxy accepts GET, POST, PUT, PATCH and DELETE. Omit the JSON body for GET. Each call requires its own decision, even during a daily grant. The proxy never follows redirects. Omit `select` for status only. A selector names one JSON field using slash-separated keys or array indices. Only booleans, integers and canonical UUIDs can return. A missing or blocked field or a response over 64 KiB produces `selection_unavailable` on a successful HTTP call. Check the request ID and destination before retrying a write.
+The proxy accepts GET, POST, PUT, PATCH and DELETE. Omit the JSON body for GET. Each call requires its own decision. The proxy never follows redirects. Omit `select` for status only. A selector names one JSON field using slash-separated keys or array indices. Only booleans, integers and canonical UUIDs can return. A missing or blocked field or a response over 64 KiB produces `selection_unavailable` on a successful HTTP call. Check the request ID and destination before retrying a write.
 
 For one owner-approved binary or multipart upload, such as a deployment artifact, name the file and its content type. The owner sees the method, URL, content type, size and SHA-256, never the body. A body that fits in the 8 KiB sealed request travels inline. A larger one, up to 32 MiB, travels as encrypted chunks that Cloud stores only until the request ends.
 

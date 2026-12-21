@@ -480,7 +480,7 @@ impl<T: RequesterTransport> RequesterFlow<T> {
                 .select
                 .is_some();
         receipt.expected_body = request
-            .is_ssh_operation()
+            .is_named_operation()
             .then_some(crate::operations::relay::SUCCESS_BODY);
         let sealed = self
             .signer
@@ -491,7 +491,7 @@ impl<T: RequesterTransport> RequesterFlow<T> {
                 request,
             )
             .map_err(|_| RequesterError::InvalidRequest)?;
-        if request.requires_once() {
+        if request.is_named_operation() || request.is_api() {
             self.submit_once(receipt, &sealed).await
         } else {
             self.submit_sealed(receipt, &sealed).await
