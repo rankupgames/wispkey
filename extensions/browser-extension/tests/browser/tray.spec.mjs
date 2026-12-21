@@ -183,6 +183,17 @@ test("a refused Start at login change restores the switch and reports the error"
   await expect(setting).toBeEnabled();
 });
 
+test("Start at login on macOS stays off and says what an unsupported install needs", async ({ page }) => {
+  await fixture(page, "settings");
+  await page.evaluate(() => { window.fixtureSettings.platform = "macos"; });
+  await page.getByRole("button", { name: "Intake", exact: true }).click();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(page.getByText("Needs an installed desktop release and the default vault.")).toBeVisible();
+  const setting = page.getByRole("switch", { name: "Start at login" });
+  await expect(setting).toBeDisabled();
+  await expect(setting).not.toBeChecked();
+});
+
 test("embedded vault unlock works without a secure web origin", async ({ page }) => {
   await fixture(page, "unlock", { insecureOrigin: true });
   expect(await page.evaluate(() => window.isSecureContext)).toBe(false);

@@ -220,10 +220,19 @@ fn host_program(name: &str) -> Option<PathBuf> {
     } else {
         name.to_string()
     };
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .filter(|dir| dir.is_absolute())
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::env::split_paths(&path);
+    #[cfg(target_os = "macos")]
+    let dirs = mac_program_dirs(dirs);
+    dirs.filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(&executable))
         .find(|path| path.is_file())
+}
+
+// A login agent does not load the owner's shell profile.
+#[cfg(target_os = "macos")]
+fn mac_program_dirs(dirs: impl Iterator<Item = PathBuf>) -> impl Iterator<Item = PathBuf> {
+    dirs.chain(["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].map(PathBuf::from))
 }
 
 fn stable_version(version: &str) -> Option<[u32; 3]> {
@@ -567,6 +576,15 @@ pub(super) fn run_helper() -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn login_path_includes_macports_after_explicit_directories() {
+        let mut dirs =
+            mac_program_dirs(std::env::split_paths(std::ffi::OsStr::new("/usr/bin:/bin")));
+        assert_eq!(dirs.next().unwrap(), Path::new("/usr/bin"));
+        assert!(dirs.any(|dir| dir.join("gh") == Path::new("/opt/local/bin/gh")));
+    }
 
     #[test]
     fn selects_highest_newer_stable_desktop_version_only() {
