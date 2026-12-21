@@ -52,6 +52,10 @@ impl Vault {
         if let Ok(path) = std::env::var("WISPKEY_VAULT_PATH") {
             return PathBuf::from(path);
         }
+        Self::default_vault_dir()
+    }
+
+    pub(crate) fn default_vault_dir() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".wispkey")

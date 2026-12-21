@@ -20,6 +20,7 @@ use crate::core::{
     self, AddCredentialRequest, CredentialType, UpdateCredentialRequest, Vault, VaultError,
 };
 use crate::env_sideload::EnvSideloadCredential;
+use crate::owner_unlock;
 use crate::pki::{IssueCertRequest, LeafKeyType, issue_certificate};
 use crate::proxy::lifecycle;
 
@@ -475,7 +476,13 @@ fn handle_tool_get_token(arguments: &Value) -> Value {
 
     let proxy_address = read_proxy_address();
 
-    match Vault::open_with_session() {
+    // A sideload needs no unlock, so only a vault credential may ask for one.
+    let vault = if crate::env_sideload::credential_for_name(name).is_some() {
+        Vault::open_with_session()
+    } else {
+        owner_unlock::open_vault()
+    };
+    match vault {
         Ok(vault) => match vault.get_credential(name) {
             Ok(cred) => {
                 if cred.credential_type == CredentialType::WebsiteLogin {
@@ -698,7 +705,7 @@ fn handle_tool_set(arguments: &Value) -> Value {
             Err(e) => return tool_error(&format!("invalid credential type: {}", e)),
         };
 
-    let vault = match Vault::open_with_session() {
+    let vault = match owner_unlock::open_vault() {
         Ok(v) => v,
         Err(e) => return tool_error(&format!("vault error: {}", e)),
     };
@@ -807,8 +814,12 @@ fn handle_tool_set(arguments: &Value) -> Value {
 
 fn handle_browser_request(arguments: &Value, status_only: bool) -> Value {
     let result = (|| -> core::browser::Result<Value> {
-        let vault = Vault::open_with_session()
-            .map_err(|_| "unlock WispKey before requesting browser fill")?;
+        let vault = if status_only {
+            Vault::open_with_session()
+        } else {
+            owner_unlock::open_vault()
+        }
+        .map_err(|_| "unlock WispKey before requesting browser fill")?;
         let field = |key: &str| {
             arguments
                 .get(key)
@@ -911,7 +922,7 @@ fn handle_tool_generate_login(arguments: &Value) -> Value {
         None => Some(chrono::Utc::now() + chrono::Duration::days(180)),
     };
 
-    let vault = match Vault::open_with_session() {
+    let vault = match owner_unlock::open_vault() {
         Ok(v) => v,
         Err(e) => return tool_error(&format!("vault error: {}", e)),
     };
@@ -1013,7 +1024,7 @@ fn handle_tool_delete(arguments: &Value) -> Value {
     };
     let project = arguments.get("project").and_then(|p| p.as_str());
 
-    let vault = match Vault::open_with_session() {
+    let vault = match owner_unlock::open_vault() {
         Ok(v) => v,
         Err(e) => return tool_error(&format!("vault error: {}", e)),
     };
@@ -1096,7 +1107,7 @@ fn handle_tool_issue_cert(arguments: &Value) -> Value {
         return tool_error("missing required argument: common_name (or provide csr)");
     }
 
-    let vault = match Vault::open_with_session() {
+    let vault = match owner_unlock::open_vault() {
         Ok(vault) => vault,
         Err(error) => return tool_error(&format!("vault error: {error}")),
     };

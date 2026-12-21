@@ -6,6 +6,7 @@ use crate::core::{
     Vault,
 };
 
+use super::exec::open_unlocked_vault;
 use super::shared::{credential_json, json_output, print_json};
 
 pub struct GenerateLoginArgs<'a> {
@@ -23,13 +24,7 @@ pub struct GenerateLoginArgs<'a> {
 }
 
 pub async fn handle_generate(args: GenerateLoginArgs<'_>) {
-    let vault = match Vault::open_with_session() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            crate::cli::exit(1);
-        }
-    };
+    let vault = open_unlocked_vault();
 
     let review_at = match args.review_after {
         Some("none") => None,
