@@ -81,9 +81,12 @@ def main():
                                stdout=subprocess.PIPE, check=True)
         ticket = str(UUID(json.loads(claim.stdout)["id"]))
         result = subprocess.run(["wispkey", *arguments], env=env, stdout=subprocess.PIPE, check=False)
-        sys.stdout.buffer.write(result.stdout)
-        sys.stdout.buffer.flush()
-        subprocess.run([signer, *relay, "dot-finish", ticket, terminal_state(result)], env=env, check=True)
+        # A closed output pipe must not lose the hosted result, and a failed finish must not hide the request ID.
+        try:
+            subprocess.run([signer, *relay, "dot-finish", ticket, terminal_state(result)], env=env, check=True)
+        finally:
+            sys.stdout.buffer.write(result.stdout)
+            sys.stdout.buffer.flush()
         result.check_returncode()
 
     if command == "status":

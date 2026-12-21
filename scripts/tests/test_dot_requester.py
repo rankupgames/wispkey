@@ -79,6 +79,42 @@ class DotRequesterTests(unittest.TestCase):
         self.assertEqual(commands[3], ["cloud", "relay", "dot-finish", ticket, "completed"])
 
     @patch("subprocess.run")
+    def test_closed_output_does_not_lose_ticket_result(self, run):
+        ticket = "3bac091f-8d77-4285-912d-fbb3888ab662"
+        for method in ("write", "flush"):
+            with self.subTest(method=method), patch("sys.stdout") as shown:
+                run.reset_mock()
+                run.side_effect = [
+                    subprocess.CompletedProcess([], 0, b'{"headless_enrollment_project":"paired"}'),
+                    subprocess.CompletedProcess([], 0, json.dumps({"id": ticket})),
+                    subprocess.CompletedProcess([], 0, b'{"outcome":"released"}'),
+                    subprocess.CompletedProcess([], 0),
+                ]
+                getattr(shown.buffer, method).side_effect = BrokenPipeError()
+                with self.assertRaises(BrokenPipeError):
+                    self.invoke("--offer", "save", "import", "fixture.env", "FIRST")
+                self.assertEqual(run.call_count, 4)
+                self.assertEqual(run.call_args.args[0][-3:], ["dot-finish", ticket, "completed"])
+
+    @patch("subprocess.run")
+    def test_failed_finish_still_shows_request_id(self, run):
+        output = b'{"request_id":"fixture","outcome":"released"}'
+        for error in (subprocess.CalledProcessError(1, "dot-finish"), OSError(), KeyboardInterrupt()):
+            with self.subTest(error=type(error)), patch("sys.stdout") as shown:
+                run.reset_mock()
+                run.side_effect = [
+                    subprocess.CompletedProcess([], 0, b'{"headless_enrollment_project":"paired"}'),
+                    subprocess.CompletedProcess([], 0, b'{"id":"3bac091f-8d77-4285-912d-fbb3888ab662"}'),
+                    subprocess.CompletedProcess([], 0, output),
+                    error,
+                ]
+                with self.assertRaises(type(error)):
+                    self.invoke("--offer", "save", "import", "fixture.env", "FIRST")
+                self.assertEqual(run.call_count, 4)
+                shown.buffer.write.assert_called_once_with(output)
+                self.assertTrue(run.call_args.kwargs["check"])
+
+    @patch("subprocess.run")
     def test_only_a_reported_denial_ends_an_offer_as_denied(self, run):
         ticket = "3bac091f-8d77-4285-912d-fbb3888ab662"
         cases = [(b'{"request_id":"fixture","outcome":"denied"}', "denied")] + [
