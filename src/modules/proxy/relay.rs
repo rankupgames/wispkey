@@ -202,6 +202,27 @@ async fn selected_value(
     Some(value)
 }
 
+// Only owner-cataloged loopback operations use HTTP. Their limit already
+// includes both the configured runtime and the time reserved for the reply.
+fn relay_timeout(url: &url::Url, limit: Duration) -> Duration {
+    if url.scheme() == "http" {
+        limit
+    } else {
+        RELAY_HTTP_TIMEOUT.min(limit)
+    }
+}
+
+#[test]
+fn loopback_timeout_honors_catalog_and_reply_budget() {
+    let local = url::Url::parse("http://127.0.0.1:8000/").unwrap();
+    let remote = url::Url::parse("https://api.example.test/").unwrap();
+    for seconds in [3, 25] {
+        let limit = Duration::from_secs(seconds);
+        assert_eq!(relay_timeout(&local, limit), limit);
+        assert_eq!(relay_timeout(&remote, limit), RELAY_HTTP_TIMEOUT.min(limit));
+    }
+}
+
 /// Sends once, within `limit`. Only a reviewed selector permits a bounded JSON read.
 pub(crate) async fn send_relay_http(
     mut prepared: PreparedRelayHttp,
@@ -220,7 +241,7 @@ pub(crate) async fn send_relay_http(
         .request(method, prepared.url.clone())
         .header(prepared.header_name.as_str(), value);
     let mut select = None;
-    let mut timeout = RELAY_HTTP_TIMEOUT;
+    let mut timeout = relay_timeout(&prepared.url, limit);
     if let Some(api) = prepared.api {
         if let Some(json) = api.json {
             request = request.json(&json);
