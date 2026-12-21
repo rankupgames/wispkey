@@ -925,6 +925,23 @@ fn relay_tools_require_a_paired_requester_and_never_use_a_local_vault() {
             json!({"error": error})
         );
     }
+    let ticket = "3bac091f-8d77-4285-912d-fbb3888ab662";
+    for (state, reported) in [
+        ("completed", true),
+        ("denied", true),
+        ("unconfirmed", true),
+        ("failed", false),
+    ] {
+        let result = vault.command(&["cloud", "relay", "dot-finish", ticket, state], b"");
+        let error = String::from_utf8_lossy(&result.stderr).into_owned();
+        assert!(!result.status.success());
+        // An accepted state reaches the enrollment check. Any other state stops at parsing.
+        assert_eq!(
+            !error.contains("invalid value"),
+            reported,
+            "{state}: {error}"
+        );
+    }
     let no_proxy = body(vault.tool(
         true,
         "wispkey_relay_operation_request",

@@ -58,6 +58,7 @@ struct FakeCloud {
     lose_next_create_reply: Mutex<bool>,
     lose_next_read: Mutex<bool>,
     create_attempts: AtomicUsize,
+    uploads: Mutex<std::collections::HashMap<uuid::Uuid, Vec<Vec<u8>>>>,
 }
 
 impl FakeCloud {
@@ -68,6 +69,7 @@ impl FakeCloud {
             lose_next_create_reply: Mutex::new(false),
             lose_next_read: Mutex::new(false),
             create_attempts: AtomicUsize::new(0),
+            uploads: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -98,9 +100,13 @@ impl RequesterTransport for FakeCloud {
         owner_generation: u64,
         expires_at_ms: u64,
         sealed_request: &[u8],
+        upload: Option<uuid::Uuid>,
         signer: &dyn RelaySigner,
     ) -> Result<Write<CloudRequest>, RelayError> {
         self.create_attempts.fetch_add(1, Ordering::Relaxed);
+        if upload.is_some_and(|id| !self.uploads.lock().unwrap().contains_key(&id)) {
+            return Err(rejected(409, "upload_unavailable"));
+        }
         let mut rows = self.rows();
         let write = match rows
             .iter()
@@ -139,6 +145,16 @@ impl RequesterTransport for FakeCloud {
             return Err(RelayError::Unconfirmed);
         }
         Ok(write)
+    }
+
+    async fn upload(
+        &self,
+        id: uuid::Uuid,
+        chunks: &[Vec<u8>],
+        _signer: &dyn RelaySigner,
+    ) -> Result<(), RelayError> {
+        self.uploads.lock().unwrap().insert(id, chunks.to_vec());
+        Ok(())
     }
 
     async fn status(
@@ -275,9 +291,10 @@ async fn complete_http_delivery(
         opened,
         chrono::Utc::now(),
         None,
+        None,
     )
     .expect("authorize the current stored credential for the fixture destination");
-    let report = send_relay_http(prepared, http).await;
+    let report = send_relay_http(prepared, http, LIFETIME).await;
     let sealed = vault
         .relay_seal_result(
             opened,
@@ -298,7 +315,7 @@ async fn complete_http_delivery(
 #[test]
 fn only_the_cloud_limit_conflict_explains_how_to_free_a_device_slot() {
     let limit = RequesterError::from(rejected(409, "machine_limit_reached"));
-    assert!(limit.to_string().contains("5 devices"));
+    assert!(limit.to_string().contains("device limit"));
     assert!(limit.to_string().contains("Remove"));
     for error in [
         rejected(403, "machine_limit_reached"),
@@ -307,7 +324,7 @@ fn only_the_cloud_limit_conflict_explains_how_to_free_a_device_slot() {
         assert!(
             !RequesterError::from(error)
                 .to_string()
-                .contains("5 devices")
+                .contains("device limit")
         );
     }
 }
@@ -571,7 +588,8 @@ async fn stable_requester_receives_verified_owner_callback() {
             &PolicyEngine::load(),
             &opened,
             chrono::Utc::now(),
-            None
+            None,
+            None,
         )
         .is_err()
     );
@@ -590,7 +608,73 @@ async fn stable_requester_receives_verified_owner_callback() {
 }
 
 #[tokio::test]
-async fn ssh_lost_create_reply_reuses_the_signed_request() {
+async fn uploads_stay_inline_until_the_envelope_is_full() {
+    if !isolated("uploads_stay_inline_until_the_envelope_is_full") {
+        return;
+    }
+    use crate::core::relay::{ApiTarget, UploadMeta};
+    Vault::init(MASTER).unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    let device = vault.relay_device_ensure().unwrap();
+    let (keys, _) = {
+        ensure(ORIGIN, ACCOUNT).unwrap();
+        load(ORIGIN, ACCOUNT).unwrap().unwrap()
+    };
+    let cloud = FakeCloud::new(Some(owner(
+        key(&device.signing_public_key),
+        key(&device.encryption_public_key),
+    )));
+    let flow = flow(cloud, signer(keys));
+    for (size, chunked) in [(7000, false), (9000, true)] {
+        let plain: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let meta = UploadMeta::for_body("application/octet-stream", &plain);
+        let request = RelayRequest {
+            action: "api.post".into(),
+            target: serde_json::to_string(&ApiTarget {
+                url: "https://api.example.test/v1/artifacts".into(),
+                json: None,
+                upload: Some(meta.clone()),
+                select: None,
+            })
+            .unwrap(),
+            ..relay_request()
+        };
+        assert_eq!(
+            flow.submit(&request, LIFETIME).await.unwrap_err(),
+            RequesterError::InvalidRequest
+        );
+        assert_eq!(
+            flow.submit_upload(&request, &plain[1..], LIFETIME)
+                .await
+                .unwrap_err(),
+            RequesterError::InvalidRequest
+        );
+        let receipt = flow
+            .submit_upload(&request, &plain, LIFETIME)
+            .await
+            .unwrap();
+        assert_eq!(receipt.upload.is_some(), chunked);
+        assert_eq!(
+            flow.transport.uploads.lock().unwrap().len(),
+            usize::from(chunked)
+        );
+        let opened = open_for_delivery(&vault, &flow, &receipt);
+        let sealed_len = flow.transport.rows().last().unwrap().sealed_request.len();
+        assert!(sealed_len <= crate::core::relay::MAX_SEALED_REQUEST_BYTES);
+        let chunks = receipt
+            .upload
+            .map(|id| flow.transport.uploads.lock().unwrap()[&id].clone())
+            .unwrap_or_default();
+        let source = opened.upload().unwrap();
+        assert_eq!(source.chunks().map(|(id, _)| id), receipt.upload);
+        assert_eq!(*source.body(&meta, &chunks).unwrap(), plain);
+    }
+}
+
+#[tokio::test]
+async fn lost_create_reply_reuses_the_signed_one_use_request() {
+    use crate::core::relay::{ApiTarget, UploadMeta};
     let keys = RequesterKeys::generate().unwrap();
     let flow = flow(
         FakeCloud::new(Some(owner(
@@ -599,20 +683,49 @@ async fn ssh_lost_create_reply_reuses_the_signed_request() {
         ))),
         signer(RequesterKeys::generate().unwrap()),
     );
-    let request = RelayRequest {
-        action: crate::core::relay::SshAction::Upload.wire().into(),
-        target: "upload-fixture".into(),
-        ..relay_request()
+    let body = b"synthetic-artifact";
+    let upload = ApiTarget {
+        url: "https://api.example.test/v1/artifacts".into(),
+        json: None,
+        upload: Some(UploadMeta::for_body("application/zip", body)),
+        select: None,
     };
-    *flow.transport.lose_next_create_reply.lock().unwrap() = true;
-    let receipt = flow.submit(&request, LIFETIME).await.unwrap();
-    assert!(receipt.server_id().is_some());
-    assert_eq!(flow.transport.rows().len(), 1);
-    assert_eq!(flow.transport.create_attempts.load(Ordering::Relaxed), 2);
-    assert_eq!(
-        flow.cancel(&receipt).await.unwrap().outcome(),
-        RequesterOutcome::Cancelled
-    );
+    let cases = [
+        (
+            crate::core::relay::SshAction::Upload.wire(),
+            "upload-fixture".to_owned(),
+            false,
+        ),
+        (
+            "api.post",
+            r#"{"url":"https://api.example.test/v1"}"#.to_owned(),
+            false,
+        ),
+        ("api.post", upload.canonical().unwrap(), true),
+    ];
+    for (sent, (action, target, upload)) in cases.into_iter().enumerate() {
+        let request = RelayRequest {
+            action: action.into(),
+            target,
+            ..relay_request()
+        };
+        *flow.transport.lose_next_create_reply.lock().unwrap() = true;
+        let receipt = if upload {
+            flow.submit_upload(&request, body, LIFETIME).await.unwrap()
+        } else {
+            flow.submit(&request, LIFETIME).await.unwrap()
+        };
+        assert!(receipt.server_id().is_some(), "{action}");
+        assert_eq!(flow.transport.rows().len(), sent + 1);
+        assert_eq!(
+            flow.transport.create_attempts.load(Ordering::Relaxed),
+            2 * (sent + 1)
+        );
+        assert_eq!(
+            flow.cancel(&receipt).await.unwrap().outcome(),
+            RequesterOutcome::Cancelled
+        );
+    }
 }
 
 #[tokio::test]
@@ -960,7 +1073,7 @@ async fn import_requires_a_pinned_enrollment_and_signed_save_receipt() {
     vault.unlock(MASTER).unwrap();
     let device = vault.relay_device_ensure().unwrap();
     ensure(ORIGIN, ACCOUNT).unwrap();
-    assert!(RequesterFlow::load_for_import().is_err());
+    assert!(RequesterFlow::load_enrolled().is_err());
     let cloud = FakeCloud::new(Some(owner(
         key(&device.signing_public_key),
         key(&device.encryption_public_key),

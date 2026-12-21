@@ -57,6 +57,23 @@ For `wispkey exec`, the last recorded step shows how far a failed call got. Even
 
 Records are best effort in an existing local directory. Help, parse errors before dispatch and protocol notifications do not start calls. A missing terminal event can indicate an interrupted process, a running service or an unavailable audit sink. Check the destination before retrying. The file grows with use. No analytics are uploaded.
 
+### Dot requester
+
+Use a separate project invitation and a fresh Dot profile for each machine. Use a CLI build with both `cloud relay dot-offer` and `cloud relay import` on PATH.
+
+Run these commands from `plugins/wispkey/skills/wispkey` with Python 3.10 or later. Transfer the private invite through a trusted provisioning channel. Compare the code on the Mac and approve a regular requester. Never reuse another agent's invitation.
+
+```sh
+python scripts/dot.py enroll INVITE_PATH
+python scripts/dot.py status
+python scripts/dot.py list
+python scripts/dot.py --offer check-build http head CREDENTIAL HTTPS_URL
+```
+
+The last command waits for one hosted request. The operator sets the action and arguments. Only the action name, ticket and state go through the hosted MCP tools. The existing encrypted relay carries the actual request to the owner. The ticket ends as `completed`, `denied` when owner policy or the owner refused the request, or `unconfirmed` for any other failure or unknown result. Reconcile an `unconfirmed` action before you repeat it. If the operator closes the command, check status before offering it again. Revoke the enrollment with the original invite on the Mac.
+
+To submit selected keys, run `python scripts/dot.py import ENV_FILE KEY` or put `--offer save-keys` before `import` for a hosted request. Create the `dots` partition on the owner first if required. Review the project and choose `dots` or `default` in the owner tray. Imported keys do not grant HTTP access. For SSH and SFTP run `python scripts/dot.py serve` in the Dot profile first.
+
 ### Review named SSH operations locally
 
 The owner records SSH relay steps in the existing vault audit log. Group events by `target_path` (operation ID and request UUID) and read them in time order. To list steps without printing other audit data, run
@@ -186,7 +203,26 @@ Sign-in renewal uses a token encrypted with the owner's vault key. Older sign-in
 
 Cloud displays the hostname sent at the first owner claim. For a headless device, choose an invite filename that is safe to display. For example, `--output private/build-linux.invite` sends only `build-linux`. WispKey omits unavailable or invalid names, including names over 64 UTF-8 bytes. Device keys identify registrations even when names match.
 
-An account can have one main device and four paired devices. Renewing a live grant uses its existing slot. If Cloud refuses to queue a pairing at the limit, remove a paired device in Cloud. Retry with the unused invite before it expires, or use a new invite with `--renew` to keep the same device key. If someone declines a pairing in the workspace, use a new invite to try again. A cancelled renewal leaves the previous grant in place.
+An account can have one main device and four paired devices. Free Cloud allows one paired device. Renewing a live grant uses its existing slot. If Cloud refuses to queue a pairing at the limit, remove a paired device in Cloud. Retry with the unused invite before it expires, or use a new invite with `--renew` to keep the same device key. If someone declines a pairing in the workspace, use a new invite to try again. A cancelled renewal leaves the previous grant in place.
+
+For one owner-approved API call, use the paired requester's running relay proxy. Send a JSON object on stdin. Use public request data only. The owner sees the method, URL, JSON body and response selector. The owner vault adds the credential after approval.
+
+```sh
+wispkey cloud relay api <<'JSON'
+{"project":"default","credential":"service-api","method":"PATCH","target":{"url":"https://api.example/items/42","json":{"enabled":true},"select":"/result/enabled"}}
+JSON
+```
+
+The proxy accepts GET, POST, PUT, PATCH and DELETE. Omit the JSON body for GET. Each call requires its own decision, even during a daily grant. The proxy never follows redirects. Omit `select` for status only. A selector names one JSON field using slash-separated keys or array indices. Only booleans, integers and canonical UUIDs can return. A missing or blocked field or a response over 64 KiB produces `selection_unavailable` on a successful HTTP call. Check the request ID and destination before retrying a write.
+
+For one owner-approved binary or multipart upload, such as a deployment artifact, name the file and its content type. The owner sees the method, URL, content type, size and SHA-256, never the body. A body that fits in the 8 KiB sealed request travels inline. A larger one, up to 32 MiB, travels as encrypted chunks that Cloud stores only until the request ends.
+
+```sh
+wispkey cloud relay upload --project default --credential deploy-api --method put \
+  --url https://deploy.example/v1/artifacts/42 --content-type application/zip --file build.zip --select /id
+```
+
+For multipart, build the body yourself and pass its full content type, such as `multipart/form-data; boundary=BOUNDARY`. WispKey adds only the credential header. It sends no other headers.
 
 For a headless requester, use `wispkey cloud relay invite --project PROJECT --output INVITE` on the signed-in, unlocked owner. Deliver the private invite file through your trusted provisioning channel to the requester. The requester runs `wispkey cloud relay enroll --invite-file INVITE --label DEVICE`. Compare the code printed by the requester with the code in the owner tray, then approve there. The requester keeps its own private key and can start the relay proxy without a browser. An invite lasts ten minutes and admits one pairing. An approved device grant lasts seven days. Use `wispkey cloud relay revoke-enrollment --invite-file INVITE` on the owner to revoke it. The requester can clear its saved enrollment with `wispkey cloud relay logout`.
 

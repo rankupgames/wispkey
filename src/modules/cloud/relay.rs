@@ -17,6 +17,7 @@ const OWNER_PROOF: &str = "wispkey-owner-v1";
 const REQUESTER_PROOF: &str = "wispkey-requester-v1";
 const OWNER_CLAIM_PATH: &str = "/api/v1/owner/claim";
 const REQUEST_CREATE_PATH: &str = "/api/v1/relay/requests";
+const UPLOAD_CREATE_PATH: &str = "/api/v1/relay/uploads";
 const MAX_TRANSFER_BODY_BYTES: usize = 1024;
 const TRANSFER_PROOF_WINDOW_MS: u64 = 60_000;
 const OWNER_HEADER: &str = "X-WispKey-Owner";
@@ -321,6 +322,17 @@ struct CreateBody<'a> {
     owner_generation: u64,
     expires_at: u64,
     sealed_request: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upload_id: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadBody {
+    id: String,
+    requester_public_key: String,
+    chunk_count: usize,
+    total_bytes: usize,
 }
 
 /// One proof header pair. Transfer sends two proofs that share one timestamp.
@@ -783,6 +795,93 @@ impl RelayClient {
         Ok(request)
     }
 
+    /// Store sealed upload chunks for one later request. An exact replay of the
+    /// upload or any chunk succeeds, so an unconfirmed write can be retried.
+    pub(crate) async fn upload(
+        &self,
+        id: uuid::Uuid,
+        chunks: &[Vec<u8>],
+        signer: &dyn RelaySigner,
+    ) -> Result<(), RelayError> {
+        use crate::core::relay::{MAX_SEALED_CHUNK_BYTES, MAX_UPLOAD_CHUNKS};
+        if chunks.is_empty()
+            || chunks.len() > MAX_UPLOAD_CHUNKS
+            || chunks
+                .iter()
+                .any(|chunk| chunk.is_empty() || chunk.len() > MAX_SEALED_CHUNK_BYTES)
+        {
+            return Err(RelayError::InvalidInput("upload_size"));
+        }
+        let id = id.hyphenated().to_string();
+        let body = json_bytes(&UploadBody {
+            id: id.clone(),
+            requester_public_key: URL_SAFE_NO_PAD.encode(signer.public_key()),
+            chunk_count: chunks.len(),
+            total_bytes: chunks.iter().map(Vec::len).sum(),
+        })?;
+        let proofs = [requester_proof("upload", signer)];
+        let (_, data) = self
+            .send(
+                reqwest::Method::POST,
+                UPLOAD_CREATE_PATH,
+                Some(body),
+                &proofs,
+                true,
+            )
+            .await?;
+        if data["id"] != id.as_str() {
+            return Err(RelayError::Unconfirmed);
+        }
+        for (index, chunk) in chunks.iter().enumerate() {
+            let path = format!("{UPLOAD_CREATE_PATH}/{id}/chunks/{index}");
+            let proofs = [requester_proof("upload-chunk", signer)];
+            let request = self.signed(reqwest::Method::PUT, &path, chunk, &proofs, now_ms())?;
+            let request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(chunk.clone());
+            let (_, data) = self.finish(request, &path, true).await?;
+            if data["index"] != index {
+                return Err(RelayError::Unconfirmed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Read one sealed chunk of a delivered request. Only the owner can open it.
+    pub(crate) async fn upload_chunk(
+        &self,
+        id: uuid::Uuid,
+        index: u32,
+        signer: &dyn RelaySigner,
+    ) -> Result<Vec<u8>, RelayError> {
+        use crate::core::relay::MAX_SEALED_CHUNK_BYTES;
+        let path = format!("/api/v1/relay/requests/{}/upload/{index}", id.hyphenated());
+        let proofs = [owner_proof("upload-read", "Signature", signer)];
+        let response = self
+            .signed(reqwest::Method::GET, &path, &[], &proofs, now_ms())?
+            .send()
+            .await
+            .map_err(|_| RelayError::Network("request_failed"))?;
+        if response.status().as_u16() != 200
+            || response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .is_none_or(|value| value != "application/octet-stream")
+        {
+            return Err(RelayError::Rejected {
+                status: response.status().as_u16(),
+                code: "upload_unavailable".into(),
+            });
+        }
+        let bytes = CloudClient::response_bytes(response, MAX_SEALED_CHUNK_BYTES)
+            .await
+            .map_err(|_| RelayError::Network("response_interrupted"))?;
+        if bytes.is_empty() {
+            return Err(RelayError::InvalidResponse("upload_chunk"));
+        }
+        Ok(bytes)
+    }
+
     /// Queue a sealed request. The client request ID makes the call idempotent.
     pub(crate) async fn create(
         &self,
@@ -790,6 +889,27 @@ impl RelayClient {
         owner_generation: u64,
         expires_at_ms: u64,
         sealed_request: &[u8],
+        signer: &dyn RelaySigner,
+    ) -> Result<Write<RelayRequest>, RelayError> {
+        self.create_with_upload(
+            client_request_id,
+            owner_generation,
+            expires_at_ms,
+            sealed_request,
+            None,
+            signer,
+        )
+        .await
+    }
+
+    /// As [`Self::create`]. A complete upload is bound to the request in one write.
+    pub(crate) async fn create_with_upload(
+        &self,
+        client_request_id: &str,
+        owner_generation: u64,
+        expires_at_ms: u64,
+        sealed_request: &[u8],
+        upload: Option<uuid::Uuid>,
         signer: &dyn RelaySigner,
     ) -> Result<Write<RelayRequest>, RelayError> {
         positive(owner_generation)?;
@@ -803,6 +923,7 @@ impl RelayClient {
             owner_generation,
             expires_at: expires_at_ms,
             sealed_request: envelope_to_wire(sealed_request, SEALED_REQUEST_MAX_BYTES)?,
+            upload_id: upload.map(|id| id.hyphenated().to_string()),
         })?;
         let proofs = [requester_proof("create", signer)];
         let (status, data) = self
@@ -867,6 +988,26 @@ impl RelayClient {
         Ok(request)
     }
 
+    pub(crate) async fn dot(
+        &self,
+        signer: &dyn RelaySigner,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, RelayError> {
+        if !matches!(self.auth, RelayAuthSource::Enrollment { .. }) {
+            return Err(RelayError::InvalidInput("enrollment_required"));
+        }
+        let (_, data) = self
+            .send(
+                reqwest::Method::POST,
+                "/api/v1/relay/dot",
+                Some(json_bytes(&body)?),
+                &[requester_proof("dot", signer)],
+                true,
+            )
+            .await?;
+        Ok(data)
+    }
+
     async fn send(
         &self,
         method: reqwest::Method,
@@ -890,6 +1031,24 @@ impl RelayClient {
         timestamp: u64,
     ) -> Result<(u16, serde_json::Value), RelayError> {
         let raw = body.as_deref().unwrap_or_default();
+        let mut request = self.signed(method, path, raw, proofs, timestamp)?;
+        if let Some(body) = body {
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body);
+        }
+        self.finish(request, path, mutation).await
+    }
+
+    /// Authentication and proof headers over the exact body bytes.
+    fn signed(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        raw: &[u8],
+        proofs: &[Proof<'_>],
+        timestamp: u64,
+    ) -> Result<reqwest::RequestBuilder, RelayError> {
         let timestamp = timestamp.to_string();
         let request = self
             .http
@@ -930,11 +1089,16 @@ impl RelayClient {
                 URL_SAFE_NO_PAD.encode(signature),
             );
         }
-        if let Some(body) = body {
-            request = request
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body);
-        }
+        Ok(request)
+    }
+
+    /// Send once and map the Cloud envelope.
+    async fn finish(
+        &self,
+        request: reqwest::RequestBuilder,
+        path: &str,
+        mutation: bool,
+    ) -> Result<(u16, serde_json::Value), RelayError> {
         let response = request.send().await.map_err(|error| {
             if !mutation || error.is_connect() || error.is_builder() {
                 RelayError::Network(if error.is_timeout() {

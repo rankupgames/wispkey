@@ -34,14 +34,23 @@ use crate::cloud::{self, RequesterError, RequesterOutcome};
 use crate::core::relay::{RelayRequest, SshAction};
 
 pub const RELAY_MODE: &str = "relay";
+const RELAY_API_PATH: &str = "/api/relay/api";
+const RELAY_UPLOAD_PATH: &str = "/api/relay/upload";
+/// Base64url API input for an upload; the request body is the raw upload.
+const UPLOAD_INPUT_HEADER: &str = "x-wispkey-relay-upload";
 pub const RELAY_HTTP_PATH: &str = "/api/relay/http";
 pub const RELAY_OPERATION_PATH: &str = "/api/relay/operation";
 
 /// Stays below the Cloud five-minute admission limit, as in the relay CLI and MCP.
 const RELAY_LIFETIME: Duration = Duration::from_secs(270);
 const RELAY_POLL: Duration = Duration::from_secs(2);
-/// Outer bound on one relay call, so a stalled transport cannot hold a permit.
+/// Bounds the submission and wait, so a stalled transport cannot hold a permit.
 const RELAY_DEADLINE: Duration = Duration::from_secs(300);
+/// Bounds the loopback body read that comes before the submission.
+const RELAY_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Outlives both proxy bounds, so the caller always receives the request ID.
+const PROXY_CLIENT_TIMEOUT: Duration =
+    Duration::from_secs(RELAY_BODY_TIMEOUT.as_secs() + RELAY_DEADLINE.as_secs() + 10);
 const MAX_RELAY_BODY_BYTES: usize = 2048;
 const MAX_CONCURRENT_RELAY_REQUESTS: usize = 4;
 const LOGIN_HINT: &str =
@@ -88,6 +97,97 @@ pub(crate) async fn request_operation(
     {
         return Err("argument_invalid");
     }
+    let (status, body) =
+        proxy_send(RELAY_OPERATION_PATH, |builder| builder.json(input), record).await?;
+    operation_response(status, &body, record)
+}
+
+pub(crate) async fn request_api(input: &[u8]) -> Result<Value, &'static str> {
+    let request = parse_api_input(input)?;
+    let input: Value = serde_json::from_slice(input).map_err(|_| "arguments_invalid")?;
+    send_api(RELAY_API_PATH, &request, |builder| builder.json(&input)).await
+}
+
+/// Sends a reviewed upload. `input` is the API input whose target names the
+/// body's type, size and SHA-256; the proxy checks the body against it.
+pub(crate) async fn request_upload(input: &[u8], body: Vec<u8>) -> Result<Value, &'static str> {
+    use base64::Engine;
+    let request = parse_upload_input(input)?;
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(input);
+    send_api(RELAY_UPLOAD_PATH, &request, |builder| {
+        builder
+            .header(UPLOAD_INPUT_HEADER, header)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(body)
+    })
+    .await
+}
+
+async fn send_api(
+    path: &str,
+    request: &RelayRequest,
+    body: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+) -> Result<Value, &'static str> {
+    let selected = request
+        .api_target()
+        .map_err(|_| "request_invalid")?
+        .select
+        .is_some();
+    let (status, reply) =
+        proxy_send(path, body, |event| crate::audit::tools::step(event, None)).await?;
+    if !status.is_success() {
+        return operation_response(status, &reply, |_| {});
+    }
+    api_response(&reply, selected)
+}
+
+fn parse_upload_input(input: &[u8]) -> Result<RelayRequest, &'static str> {
+    let request = parse_api_input(input)?;
+    match request.api_target() {
+        Ok(target) if target.upload.is_some() => Ok(request),
+        _ => Err("upload_invalid"),
+    }
+}
+
+fn api_response(bytes: &[u8], selected: bool) -> Result<Value, &'static str> {
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        request_id: String,
+        outcome: RequesterOutcome,
+        http_status: Option<u16>,
+        selected: Option<Value>,
+    }
+    let invalid = "relay_proxy_response_invalid";
+    let reply: Reply = serde_json::from_slice(bytes).map_err(|_| invalid)?;
+    if !uuid::Uuid::parse_str(&reply.request_id)
+        .is_ok_and(|id| !id.is_nil() && id.to_string() == reply.request_id)
+        || (reply.outcome == RequesterOutcome::Released) != reply.http_status.is_some()
+        || reply.http_status.is_some_and(|s| !(100..=599).contains(&s))
+        || reply.selected.as_ref().is_some_and(|v| {
+            !selected
+                || !reply.http_status.is_some_and(|s| (200..300).contains(&s))
+                || !super::relay::public_scalar(v)
+        })
+    {
+        return Err(invalid);
+    }
+    crate::audit::tools::remote(reply.outcome, reply.http_status);
+    let mut result = json!(reply);
+    if selected
+        && reply.selected.is_none()
+        && reply.http_status.is_some_and(|s| (200..300).contains(&s))
+    {
+        result["error"] = json!("selection_unavailable");
+    }
+    Ok(result)
+}
+
+async fn proxy_send(
+    path: &str,
+    body: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    record: fn(&'static str),
+) -> Result<(StatusCode, Vec<u8>), &'static str> {
     let metadata = lifecycle::read_private_metadata().ok_or("relay_proxy_unavailable")?;
     if metadata.mode != RELAY_MODE || metadata.port == 0 || metadata.management_token.is_empty() {
         return Err("relay_proxy_required");
@@ -96,23 +196,21 @@ pub(crate) async fn request_operation(
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(RELAY_DEADLINE)
+        .timeout(PROXY_CLIENT_TIMEOUT)
         .build()
         .map_err(|_| "relay_proxy_unavailable")?;
     record("ToolProxyRequested");
-    let mut response = client
-        .post(format!(
-            "http://127.0.0.1:{}{RELAY_OPERATION_PATH}",
-            metadata.port
-        ))
-        .header(
-            lifecycle::MANAGEMENT_TOKEN_HEADER,
-            metadata.management_token,
-        )
-        .json(input)
-        .send()
-        .await
-        .map_err(|_| "relay_proxy_unconfirmed")?;
+    let mut response = body(
+        client
+            .post(format!("http://127.0.0.1:{}{path}", metadata.port))
+            .header(
+                lifecycle::MANAGEMENT_TOKEN_HEADER,
+                metadata.management_token,
+            ),
+    )
+    .send()
+    .await
+    .map_err(|_| "relay_proxy_unconfirmed")?;
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -124,7 +222,7 @@ pub(crate) async fn request_operation(
         }
         body.extend_from_slice(&chunk);
     }
-    operation_response(response.status(), &body, record)
+    Ok((response.status(), body))
 }
 
 fn operation_response(
@@ -254,6 +352,8 @@ async fn serve_relay_listener(listener: TcpListener, runtime: RelayRuntime) {
         tokio::task::spawn(async move {
             let service = service_fn(move |req: Request<Incoming>| {
                 let route = match req.uri().path() {
+                    RELAY_API_PATH => "relay-api",
+                    RELAY_UPLOAD_PATH => "relay-upload",
                     RELAY_HTTP_PATH => "relay-http",
                     RELAY_OPERATION_PATH => "relay-operation",
                     _ => "relay-management",
@@ -309,6 +409,10 @@ async fn handle_relay_request(
             let _ = runtime.shutdown_tx.send("management API shutdown".into());
             json_response(StatusCode::OK, &json!({ "stopping": true }))
         }
+        (&Method::POST, RELAY_API_PATH) => {
+            relay_request(req.into_body(), &runtime, parse_api_input).await
+        }
+        (&Method::POST, RELAY_UPLOAD_PATH) => relay_upload(req, &runtime).await,
         (&Method::POST, RELAY_HTTP_PATH) => {
             relay_request(req.into_body(), &runtime, parse_relay_input).await
         }
@@ -328,24 +432,80 @@ async fn relay_request(
     let Ok(_permit) = runtime.permits.clone().try_acquire_owned() else {
         return relay_error(StatusCode::TOO_MANY_REQUESTS, "relay_busy", None);
     };
-    match tokio::time::timeout(RELAY_DEADLINE, relay_within_deadline(body, parse)).await {
-        Ok(response) => response,
-        Err(_) => relay_error(StatusCode::GATEWAY_TIMEOUT, "relay_deadline_passed", None),
-    }
-}
-
-async fn relay_within_deadline(
-    body: Incoming,
-    parse: fn(&[u8]) -> Result<RelayRequest, &'static str>,
-) -> Response<Full<Bytes>> {
-    let Ok(collected) = Limited::new(body, MAX_RELAY_BODY_BYTES).collect().await else {
-        return relay_error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", None);
+    let body = match read_body(body, MAX_RELAY_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(response) => return *response,
     };
-    let request = match parse(&collected.to_bytes()) {
+    let request = match parse(&body) {
         Ok(request) => request,
         Err(code) => return relay_error(StatusCode::BAD_REQUEST, code, None),
     };
-    send_once(&request).await
+    send_once(&request, None).await
+}
+
+/// Reads the whole loopback body before any relay submission.
+async fn read_body(body: Incoming, limit: usize) -> Result<Bytes, Box<Response<Full<Bytes>>>> {
+    let (status, code) =
+        match tokio::time::timeout(RELAY_BODY_TIMEOUT, Limited::new(body, limit).collect()).await {
+            Ok(Ok(collected)) => return Ok(collected.to_bytes()),
+            Ok(Err(_)) => (StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"),
+            Err(_) => (StatusCode::GATEWAY_TIMEOUT, "relay_deadline_passed"),
+        };
+    Err(Box::new(relay_error(status, code, None)))
+}
+
+async fn relay_upload(req: Request<Incoming>, runtime: &RelayRuntime) -> Response<Full<Bytes>> {
+    use base64::Engine;
+    let request = match req
+        .headers()
+        .get(UPLOAD_INPUT_HEADER)
+        .and_then(|value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(value.as_bytes())
+                .ok()
+        })
+        .ok_or("arguments_invalid")
+        .and_then(|input| parse_upload_input(&input))
+    {
+        Ok(request) => request,
+        Err(code) => return relay_error(StatusCode::BAD_REQUEST, code, None),
+    };
+    let Ok(_permit) = runtime.permits.clone().try_acquire_owned() else {
+        return relay_error(StatusCode::TOO_MANY_REQUESTS, "relay_busy", None);
+    };
+    let limit = crate::core::relay::MAX_UPLOAD_BYTES as usize;
+    match read_body(req.into_body(), limit).await {
+        Ok(body) => send_once(&request, Some(&body)).await,
+        Err(response) => *response,
+    }
+}
+
+fn parse_api_input(body: &[u8]) -> Result<RelayRequest, &'static str> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        project: String,
+        credential: String,
+        method: String,
+        target: crate::core::relay::ApiTarget,
+    }
+    let input: Input = serde_json::from_slice(body).map_err(|_| "arguments_invalid")?;
+    if !matches!(
+        input.method.as_str(),
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
+    ) {
+        return Err("method_unsupported");
+    }
+    let request = RelayRequest {
+        project: input.project,
+        credential: input.credential,
+        action: format!("api.{}", input.method.to_ascii_lowercase()),
+        target: input.target.canonical().map_err(|_| "arguments_invalid")?,
+    };
+    request
+        .validate_http_input()
+        .map_err(|_| "request_invalid")?;
+    Ok(request)
 }
 
 fn parse_operation_input(body: &[u8]) -> Result<RelayRequest, &'static str> {
@@ -382,8 +542,9 @@ fn parse_relay_input(body: &[u8]) -> Result<RelayRequest, &'static str> {
     Ok(request)
 }
 
-/// The requester flow owns idempotent SSH reconciliation. Never start a second request.
-async fn send_once(request: &RelayRequest) -> Response<Full<Bytes>> {
+/// The requester flow owns idempotent reconciliation. Never start a second request.
+/// Once Cloud confirms the request, every reply carries its ID, also at the deadline.
+async fn send_once(request: &RelayRequest, upload: Option<&[u8]>) -> Response<Full<Bytes>> {
     let flow = match cloud::RequesterFlow::load() {
         Ok(flow) => flow,
         Err(error) => {
@@ -395,19 +556,35 @@ async fn send_once(request: &RelayRequest) -> Response<Full<Bytes>> {
         }
     };
     crate::audit::tools::step("ToolRelaySubmitting", None);
-    let receipt = match flow.submit(request, RELAY_LIFETIME).await {
-        Ok(receipt) => receipt,
-        Err(error) => return requester_failure(&error, None),
+    let deadline = tokio::time::Instant::now() + RELAY_DEADLINE;
+    let submit = async {
+        match upload {
+            Some(body) => flow.submit_upload(request, body, RELAY_LIFETIME).await,
+            None => flow.submit(request, RELAY_LIFETIME).await,
+        }
+    };
+    let receipt = match tokio::time::timeout_at(deadline, submit).await {
+        Ok(Ok(receipt)) => receipt,
+        Ok(Err(error)) => return requester_failure(&error, None),
+        Err(_) => return requester_failure(&RequesterError::Unconfirmed, None),
     };
     let Some(request_id) = receipt.server_id() else {
         return requester_failure(&RequesterError::Unconfirmed, None);
     };
     crate::audit::tools::step("ToolRelayWaiting", None);
-    let reply = flow.wait(&receipt, RELAY_POLL).await;
+    let reply = tokio::time::timeout_at(deadline, flow.wait(&receipt, RELAY_POLL))
+        .await
+        .unwrap_or(Err(RequesterError::DeadlinePassed));
     if let Ok(callback) = &reply {
         crate::audit::tools::remote(callback.outcome(), callback.http_status());
     }
     match reply {
+        Ok(callback) if request.is_api() => json_response(
+            StatusCode::OK,
+            &json!({
+                "request_id":request_id.to_string(),"outcome":callback.outcome(),"http_status":callback.http_status(),"selected":callback.selected
+            }),
+        ),
         Ok(callback) if request.is_ssh_operation() => json_response(
             StatusCode::OK,
             &json!({ "request_id": request_id.to_string(), "outcome": callback.outcome() }),
@@ -480,6 +657,77 @@ fn relay_error_body(code: &str, request_id: Option<uuid::Uuid>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_output_rejects_unapproved_data() {
+        let mut reply = json!({"request_id":uuid::Uuid::new_v4().to_string(),"outcome":"released","http_status":200,"selected":true});
+        let verify = |v: &Value, selected| api_response(v.to_string().as_bytes(), selected);
+        assert!(verify(&reply, false).is_err());
+        for blocked in [json!("synthetic-private"), json!({"foo":1}), json!([1])] {
+            reply["selected"] = blocked;
+            assert!(verify(&reply, true).is_err());
+        }
+        reply["selected"] = Value::Null;
+        reply["extra"] = json!("unapproved");
+        assert!(verify(&reply, true).is_err());
+    }
+
+    #[test]
+    fn uploads_need_reviewed_body_facts_and_a_body_method() {
+        let meta = json!({"type":"application/zip","size":3,"sha256":"a".repeat(64)});
+        let mut input = json!({"project":"default","credential":"test","method":"PUT",
+            "target":{"url":"https://api.example/artifacts","upload":meta}});
+        let parse = |v: &Value| parse_upload_input(v.to_string().as_bytes());
+        assert!(parse(&input).is_ok());
+        for method in ["GET", "DELETE"] {
+            input["method"] = json!(method);
+            assert!(parse(&input).is_err());
+        }
+        input["method"] = json!("POST");
+        input["target"]["json"] = json!({"a":1});
+        assert!(parse(&input).is_err());
+        input["target"] = json!({"url":"https://api.example/artifacts"});
+        assert_eq!(parse(&input).unwrap_err(), "upload_invalid");
+        input["target"] = json!({"url":"https://api.example/","upload":{"type":"a/b\r\nx: y","size":3,"sha256":"a".repeat(64)}});
+        assert!(parse(&input).is_err());
+    }
+
+    #[test]
+    fn api_is_separate_from_status_reads() {
+        let mut input = json!({"project":"default","credential":"test","method":"POST","target":{"url":"https://api.example/items","json":{"active":true},"select":"/ok"}});
+        let parse = |v: &Value| parse_api_input(v.to_string().as_bytes());
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            input["method"] = json!(method);
+            assert!(parse(&input).is_ok());
+        }
+        for method in ["GET", "CONNECT", "HEAD", "TRACE"] {
+            input["method"] = json!(method);
+            assert!(parse(&input).is_err());
+        }
+        input["method"] = json!("POST");
+        for target in [
+            json!({"url":"http://api.example/"}),
+            json!({"url":"https://api.example/","headers":{"Authorization":"test"}}),
+            json!({"url":"https://api.example/","select":""}),
+        ] {
+            input["target"] = target;
+            assert!(parse(&input).is_err());
+        }
+        input["target"] =
+            json!({"url":"https://api.example/","json":{"name":"Jos\u{e9} \u{1f511}"}});
+        let request = parse(&input).unwrap();
+        assert!(request.target.contains(r"Jos\u00e9 \ud83d\udd11"));
+        assert_eq!(
+            request.api_target().unwrap().json.unwrap(),
+            input["target"]["json"]
+        );
+        input["target"]["json"] = Value::Null;
+        let null_body = parse(&input).unwrap().api_target().unwrap().json;
+        assert_eq!(null_body, Some(Value::Null));
+        input["method"] = json!("GET");
+        assert!(parse(&input).is_err());
+        assert!(parse_relay_input(br#"{"project":"default","credential":"test","method":"POST","url":"https://api.example/items"}"#).is_err());
+    }
 
     #[test]
     fn ssh_outcomes_expose_only_a_valid_request_id_and_terminal_state() {

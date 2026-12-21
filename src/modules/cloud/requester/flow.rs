@@ -5,8 +5,8 @@
 //! generation, requester key, client request ID and deadline. Every later
 //! call uses only that binding: the flow never looks up a new owner for an
 //! existing receipt, so an owner transfer ends it as `cancelled` or
-//! `outcome_unknown`. SSH reconciles one ambiguous create using the same sealed bytes. After an
-//! unconfirmed create the receipt has no server ID and keeps only the sealed
+//! `outcome_unknown`. A one-use SSH or API request reconciles one ambiguous create using the
+//! same sealed bytes. After any other unconfirmed create the receipt has no server ID and keeps only the sealed
 //! ciphertext, so the caller can make one exact idempotent replay with
 //! [`RequesterFlow::reconcile`] before the deadline.
 
@@ -40,8 +40,15 @@ pub(crate) trait RequesterTransport {
         owner_generation: u64,
         expires_at_ms: u64,
         sealed_request: &[u8],
+        upload: Option<uuid::Uuid>,
         signer: &dyn RelaySigner,
     ) -> Result<Write<CloudRequest>, RelayError>;
+    async fn upload(
+        &self,
+        id: uuid::Uuid,
+        chunks: &[Vec<u8>],
+        signer: &dyn RelaySigner,
+    ) -> Result<(), RelayError>;
     async fn status(
         &self,
         id: uuid::Uuid,
@@ -66,17 +73,28 @@ impl RequesterTransport for RelayClient {
         owner_generation: u64,
         expires_at_ms: u64,
         sealed_request: &[u8],
+        upload: Option<uuid::Uuid>,
         signer: &dyn RelaySigner,
     ) -> Result<Write<CloudRequest>, RelayError> {
-        RelayClient::create(
+        RelayClient::create_with_upload(
             self,
             client_request_id,
             owner_generation,
             expires_at_ms,
             sealed_request,
+            upload,
             signer,
         )
         .await
+    }
+
+    async fn upload(
+        &self,
+        id: uuid::Uuid,
+        chunks: &[Vec<u8>],
+        signer: &dyn RelaySigner,
+    ) -> Result<(), RelayError> {
+        RelayClient::upload(self, id, chunks, signer).await
     }
 
     async fn status(
@@ -115,7 +133,7 @@ pub(crate) enum RequesterError {
     #[error("Cloud Relay owner sign-in expired. Sign in again from the owner tray")]
     OwnerSessionExpired,
     #[error(
-        "This account already has 5 devices. Remove a paired device in WispKey Cloud before adding another."
+        "This account has reached its device limit. Remove a paired device in WispKey Cloud before adding another."
     )]
     MachineLimitReached,
     #[error("relay sign-in changed during the request")]
@@ -239,6 +257,9 @@ pub(crate) struct RequesterReceipt {
     server_id: Option<uuid::Uuid>,
     unconfirmed_create: Option<Vec<u8>>,
     pairing: Option<RequesterPairIntent>,
+    /// Cloud upload bound to this request at creation.
+    upload: Option<uuid::Uuid>,
+    selected: bool,
     expected_body: Option<&'static [u8]>,
     references: Option<(String, Option<String>)>,
 }
@@ -286,7 +307,7 @@ impl RequesterReceipt {
 }
 
 /// Terminal request outcome from the Cloud, checked against the signed result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RequesterOutcome {
     Released,
@@ -297,11 +318,12 @@ pub(crate) enum RequesterOutcome {
     OutcomeUnknown,
 }
 
-/// Verified terminal callback. An HTTP delivery exposes only its status.
+/// Verified terminal callback. Only reviewed API calls can also return a scalar.
 #[derive(Debug)]
 pub(crate) struct RequesterCallback {
     outcome: RequesterOutcome,
     http_status: Option<u16>,
+    pub(crate) selected: Option<serde_json::Value>,
     pub(crate) references: Option<crate::core::relay::References>,
 }
 
@@ -330,6 +352,19 @@ pub(crate) struct RequesterFlow<T> {
 }
 
 impl RequesterFlow<RelayClient> {
+    pub(crate) async fn dot(&self, body: serde_json::Value) -> Result<String, RequesterError> {
+        self.check_routing()?;
+        let id = body["id"].clone();
+        let data = self.transport.dot(&self.signer, body).await?;
+        if data["id"] != id {
+            return Err(RequesterError::ResultMismatch);
+        }
+        data["state"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(RequesterError::ResultMismatch)
+    }
+
     pub(crate) fn load_for_pairing() -> CloudResult<(Self, impl Drop)> {
         let guard = super::enrollment::begin_interactive_pairing()?;
         Ok((Self::load()?, guard))
@@ -352,9 +387,9 @@ impl RequesterFlow<RelayClient> {
     }
 
     // An interactive lookup cannot pin the owner's encryption key for an import.
-    pub(crate) fn load_for_import() -> CloudResult<(Self, String)> {
+    pub(crate) fn load_enrolled() -> CloudResult<(Self, String)> {
         let (invite, signer) = super::enrollment::load_enrollment()?.ok_or_else(|| {
-            crate::cloud::CloudError::ApiError("import requires a saved device enrollment".into())
+            crate::cloud::CloudError::ApiError("a saved device enrollment is required".into())
         })?;
         Ok((Self::for_enrollment(&invite, signer), invite.project))
     }
@@ -437,8 +472,8 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         self.submit_sealed(receipt, &sealed).await
     }
 
-    /// SSH reconciles an ambiguous create once. Other callers retain their
-    /// original receipt and decide whether to reconcile explicitly.
+    /// One-use requests reconcile an ambiguous create once. Other callers retain
+    /// their original receipt and decide whether to reconcile explicitly.
     pub(crate) async fn submit(
         &self,
         request: &RelayRequest,
@@ -456,6 +491,12 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         } else {
             request
         };
+        receipt.selected = request.is_api()
+            && request
+                .api_target()
+                .map_err(|_| RequesterError::InvalidRequest)?
+                .select
+                .is_some();
         receipt.expected_body = request
             .is_ssh_operation()
             .then_some(crate::operations::relay::SUCCESS_BODY);
@@ -468,11 +509,75 @@ impl<T: RequesterTransport> RequesterFlow<T> {
                 request,
             )
             .map_err(|_| RequesterError::InvalidRequest)?;
-        let mut receipt = self.submit_sealed(receipt, &sealed).await?;
-        if request.is_ssh_operation() && receipt.server_id.is_none() {
-            self.reconcile(&mut receipt).await?;
+        if request.requires_once() {
+            self.submit_once(receipt, &sealed).await
+        } else {
+            self.submit_sealed(receipt, &sealed).await
         }
+    }
+
+    /// The owner can still approve a create whose reply was lost, so its ID must be known.
+    async fn submit_once(
+        &self,
+        receipt: RequesterReceipt,
+        sealed: &str,
+    ) -> Result<RequesterReceipt, RequesterError> {
+        let mut receipt = self.submit_sealed(receipt, sealed).await?;
+        self.reconcile(&mut receipt).await?;
         Ok(receipt)
+    }
+
+    /// Submits a reviewed API upload. A body that fits the 8 KiB sealed request
+    /// travels inline with no chunk IO. A larger one is sealed in chunks under
+    /// a fresh key and stored in Cloud first; the request then binds it.
+    pub(crate) async fn submit_upload(
+        &self,
+        request: &RelayRequest,
+        body: &[u8],
+        lifetime: Duration,
+    ) -> Result<RequesterReceipt, RequesterError> {
+        use crate::core::relay::{MAX_INLINE_ATTEMPT_BYTES, UploadSource, seal_chunks};
+        self.check_routing()?;
+        request
+            .validate_delivery_input()
+            .map_err(|_| RequesterError::InvalidRequest)?;
+        let target = request
+            .api_target()
+            .map_err(|_| RequesterError::InvalidRequest)?;
+        if !target.upload.is_some_and(|meta| meta.matches(body)) {
+            return Err(RequesterError::InvalidRequest);
+        }
+        let (mut receipt, owner) = self.ready_owner(lifetime).await?;
+        receipt.selected = target.select.is_some();
+        let owner_key = URL_SAFE_NO_PAD.encode(owner.encryption_public_key);
+        let context = receipt.context();
+        let seal = |source| {
+            self.signer
+                .keys
+                .seal_upload_request(&owner_key, &context, request, source)
+        };
+        let inline = (body.len() <= MAX_INLINE_ATTEMPT_BYTES)
+            .then(|| seal(UploadSource::inline(body)).ok())
+            .flatten();
+        let sealed = match inline {
+            Some(sealed) => sealed,
+            None => {
+                let (source, chunks) =
+                    seal_chunks(body).map_err(|_| RequesterError::InvalidRequest)?;
+                let (id, _) = source.chunks().ok_or(RequesterError::InvalidRequest)?;
+                let sealed = seal(source).map_err(|_| RequesterError::InvalidRequest)?;
+                // Each write is an exact replay, so one unconfirmed attempt is retried once.
+                match self.transport.upload(id, &chunks, &self.signer).await {
+                    Err(RelayError::Unconfirmed) => {
+                        self.transport.upload(id, &chunks, &self.signer).await?
+                    }
+                    other => other?,
+                }
+                receipt.upload = Some(id);
+                sealed
+            }
+        };
+        self.submit_once(receipt, &sealed).await
     }
 
     /// Sends an explicit pairing intent to the current owner for one project.
@@ -578,6 +683,8 @@ impl<T: RequesterTransport> RequesterFlow<T> {
             server_id: None,
             unconfirmed_create: None,
             pairing: None,
+            upload: None,
+            selected: false,
             expected_body: None,
             references: None,
         };
@@ -698,6 +805,7 @@ impl<T: RequesterTransport> RequesterFlow<T> {
                 receipt.owner.generation,
                 receipt.expires_at_ms,
                 sealed,
+                receipt.upload,
                 &self.signer,
             )
             .await?;
@@ -752,6 +860,7 @@ impl<T: RequesterTransport> RequesterFlow<T> {
             RequestState::Expired => (RequesterOutcome::Expired, None),
             RequestState::OutcomeUnknown => (RequesterOutcome::OutcomeUnknown, None),
         };
+        let mut selected = None;
         let mut references = None;
         let http_status = match (sealed_outcome, request.sealed_result, &receipt.pairing) {
             (None, None, _) => None,
@@ -796,12 +905,12 @@ impl<T: RequesterTransport> RequesterFlow<T> {
                     }
                     None
                 } else if expected == RelayOutcome::Allowed {
-                    Some(
-                        opened
-                            .body()
-                            .and_then(RelayHttpReport::delivered_status)
-                            .ok_or(RequesterError::ResultMismatch)?,
-                    )
+                    let (status, value) = opened
+                        .body()
+                        .and_then(|body| RelayHttpReport::delivered(body, receipt.selected))
+                        .ok_or(RequesterError::ResultMismatch)?;
+                    selected = value;
+                    Some(status)
                 } else {
                     None
                 }
@@ -811,6 +920,7 @@ impl<T: RequesterTransport> RequesterFlow<T> {
         Ok(RequesterPoll::Terminal(RequesterCallback {
             outcome,
             http_status,
+            selected,
             references,
         }))
     }

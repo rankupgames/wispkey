@@ -299,9 +299,16 @@ async fn named_operation_requires_one_decision_for_the_pinned_target() {
     std::fs::write(&path, original_catalog).unwrap();
     decide_approval(&json!({"id": id, "decision": "allow"})).unwrap();
     let staged = stage().unwrap().releases.pop_front().unwrap();
-    let completion = execute_release(&staged, epoch, &ledger, &mut PolicyEngine::load(), None)
-        .await
-        .expect("one approved SSH completion");
+    let completion = execute_release(
+        &staged,
+        epoch,
+        &ledger,
+        &mut PolicyEngine::load(),
+        None,
+        None,
+    )
+    .await
+    .expect("one approved SSH completion");
     assert_eq!(completion.outcome, Outcome::Released);
     let sealed = URL_SAFE_NO_PAD.encode(completion.sealed.as_deref().expect("signed completion"));
     let result = fixture
@@ -473,9 +480,16 @@ async fn critical_vault_identity_needs_confirmation_and_stays_critical() {
     assert!(load(&staged, Utc::now()).is_err());
     let operation = staged.operation.as_mut().unwrap();
     operation.approve_once(Utc::now(), true);
-    let completion = execute_release(&staged, epoch, &ledger, &mut PolicyEngine::load(), None)
-        .await
-        .expect("one approved SSH completion");
+    let completion = execute_release(
+        &staged,
+        epoch,
+        &ledger,
+        &mut PolicyEngine::load(),
+        None,
+        None,
+    )
+    .await
+    .expect("one approved SSH completion");
     assert_eq!(completion.outcome, Outcome::Released);
     assert!(server.saw_secret.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(
@@ -550,9 +564,16 @@ async fn critical_credential_operation_needs_the_passphrase_for_one_request() {
     }))
     .unwrap();
     let staged = stage().unwrap().releases.pop_front().unwrap();
-    let completion = execute_release(&staged, epoch, &ledger, &mut PolicyEngine::load(), None)
-        .await
-        .expect("one approved SSH completion");
+    let completion = execute_release(
+        &staged,
+        epoch,
+        &ledger,
+        &mut PolicyEngine::load(),
+        None,
+        None,
+    )
+    .await
+    .expect("one approved SSH completion");
     assert_eq!(completion.outcome, Outcome::Released);
     assert!(server.saw_secret.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(
@@ -623,6 +644,7 @@ fn queued_release_checks_the_latest_policy() {
                 &ledger,
                 &mut policy,
                 Some(&http),
+                None,
             ))
             .expect("policy must deny before sending");
         assert_eq!(outcome.outcome, Outcome::Failed);
@@ -638,6 +660,60 @@ fn queued_release_checks_the_latest_policy() {
             .evaluate("rate-key", None, "api.example.test", "/v1", "GET")
             .is_some()
     );
+}
+
+#[test]
+fn a_release_without_time_to_reply_fails_before_sending() {
+    if !isolated("a_release_without_time_to_reply_fails_before_sending") {
+        return;
+    }
+    let fixture = fixture();
+    fixture
+        .vault
+        .add_classified_credential(
+            AddCredentialRequest::new("http-key", CredentialType::BearerToken, "synthetic-bearer")
+                .hosts(Some("api.example.test"))
+                .project(Some("default")),
+            Some(AccessRing::Routine),
+        )
+        .unwrap();
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let mut request = cloud_request("near-expiry-request");
+    request.expires_at = now_ms() as i64 + 4000;
+    let sealed = fixture
+        .keys
+        .seal_request(
+            &fixture.device.encryption_public_key,
+            &context(&fixture.keys, &request),
+            &RelayRequest {
+                project: "default".into(),
+                credential: "http-key".into(),
+                action: "http.get".into(),
+                target: "https://api.example.test/v1".into(),
+            },
+        )
+        .unwrap();
+    let Staging::Release(staged) = fixture.stage(&delivered_with(&fixture.keys, request, &sealed))
+    else {
+        panic!("expected queued release");
+    };
+    let epoch = bound_stage(&fixture).epoch;
+    let http = relay_http_client_builder()
+        .resolve("api.example.test", "127.0.0.1:9".parse().unwrap())
+        .build()
+        .unwrap();
+    let completion = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(execute_release(
+            &staged,
+            epoch,
+            &ledger,
+            &mut PolicyEngine::load(),
+            Some(&http),
+            None,
+        ))
+        .expect("nothing was sent, so the outcome is known");
+    assert_eq!(completion.outcome, Outcome::Failed);
 }
 
 #[test]
@@ -685,6 +761,150 @@ fn delivered_requests_prompt_or_queue_by_tier() {
     let mut other = fixture.delivered("othergen-000001", "restricted-key");
     other.request.owner_generation = 2;
     assert!(matches!(fixture.stage(&other), Staging::Ignore));
+}
+
+#[test]
+fn relay_api_uses_the_owner_queue_and_never_the_daily_grant() {
+    if !isolated("relay_api_uses_the_owner_queue_and_never_the_daily_grant") {
+        return;
+    }
+    let fixture = fixture();
+    fixture
+        .vault
+        .relay_set_critical_passphrase(None, CRITICAL)
+        .unwrap();
+    let daily = fixture.delivered("daily-request-00001", "critical-key");
+    let mut stage = bound_stage(&fixture);
+    apply_staging(&mut stage, daily.request.id, fixture.stage(&daily));
+    let mut ids = Vec::new();
+    for credential in ["routine-key", "critical-key"] {
+        let request = cloud_request(&format!("api-request-{credential}"));
+        let call = RelayRequest {
+            project: "default".into(),
+            credential: credential.into(),
+            action: "api.patch".into(),
+            target:
+                r#"{"url":"https://api.example.test/v1","json":{"enable":true},"select":"/ok"}"#
+                    .into(),
+        };
+        let sealed = fixture
+            .keys
+            .seal_request(
+                &fixture.device.encryption_public_key,
+                &context(&fixture.keys, &request),
+                &call,
+            )
+            .unwrap();
+        let delivered = delivered_with(&fixture.keys, request, &sealed);
+        ids.push(delivered.request.id.to_string());
+        apply_staging(&mut stage, delivered.request.id, fixture.stage(&delivered));
+    }
+    drop(stage);
+    decide_approval(
+        &json!({"id":daily.request.id.to_string(),"decision":"allow_24h","approval_passphrase":CRITICAL}),
+    )
+    .unwrap();
+    let listed = list_approvals().unwrap();
+    let pending = listed["approvals"].as_array().unwrap();
+    assert_eq!(pending.len(), 2);
+    for (id, tier) in ids.iter().zip(["operation", "critical_operation"]) {
+        let row = pending.iter().find(|r| r["id"] == *id).unwrap();
+        assert_eq!(row["tier"], tier);
+        assert_eq!(row["action"], "api.patch");
+        assert!(row["destination"].as_str().unwrap().contains("/ok"));
+        assert!(
+            decide_approval(
+                &json!({"id":id,"decision":"allow_24h","approval_passphrase":CRITICAL})
+            )
+            .is_err()
+        );
+    }
+    decide_approval(&json!({"id":ids[0],"decision":"allow"})).unwrap();
+    assert!(decide_approval(&json!({"id":ids[1],"decision":"allow"})).is_err());
+    decide_approval(&json!({"id":ids[1],"decision":"deny"})).unwrap();
+    assert_eq!(list_approvals().unwrap()["approvals"], json!([]));
+}
+
+#[test]
+fn chunked_upload_shows_review_facts_and_opens_only_intact_chunks() {
+    if !isolated("chunked_upload_shows_review_facts_and_opens_only_intact_chunks") {
+        return;
+    }
+    use crate::cloud::relay::tests::{Reply, Server};
+    use crate::core::relay::{ApiTarget, UploadMeta, seal_chunks};
+    let fixture = fixture();
+    let plain = b"synthetic-artifact".repeat(1000);
+    let meta = UploadMeta::for_body("application/zip", &plain);
+    let (source, chunks) = seal_chunks(&plain).unwrap();
+    let upload_id = source.chunks().unwrap().0.to_string();
+    let request = cloud_request("upload-request-00001");
+    let call = RelayRequest {
+        project: "default".into(),
+        credential: "routine-key".into(),
+        action: "api.put".into(),
+        target: serde_json::to_string(&ApiTarget {
+            url: "https://api.example.test/artifacts".into(),
+            json: None,
+            upload: Some(meta.clone()),
+            select: None,
+        })
+        .unwrap(),
+    };
+    let sealed = fixture
+        .keys
+        .seal_upload_request(
+            &fixture.device.encryption_public_key,
+            &context(&fixture.keys, &request),
+            &call,
+            source,
+        )
+        .unwrap();
+    let delivered = delivered_with(&fixture.keys, request, &sealed);
+    let id = delivered.request.id;
+    let mut stage_guard = bound_stage(&fixture);
+    apply_staging(&mut stage_guard, id, fixture.stage(&delivered));
+    let epoch = stage_guard.epoch;
+    drop(stage_guard);
+
+    let listed = list_approvals().unwrap();
+    let row = &listed["approvals"][0];
+    assert_eq!(row["action"], "api.put");
+    assert_eq!(row["tier"], "operation");
+    let shown: Value = serde_json::from_str(row["destination"].as_str().unwrap()).unwrap();
+    assert_eq!(shown["url"], "https://api.example.test/artifacts");
+    assert_eq!(
+        shown["upload"],
+        json!({"type": "application/zip", "size": plain.len(), "sha256": meta.sha256})
+    );
+    assert!(!listed.to_string().contains(&upload_id));
+
+    decide_approval(&json!({"id": id.to_string(), "decision": "allow"})).unwrap();
+    let staged = stage().unwrap().releases.pop_front().unwrap();
+    let signer = VaultOwnerSigner::load().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut altered = chunks[0].clone();
+    altered[0] ^= 1;
+    for (served, intact) in [(altered, false), (chunks[0].clone(), true)] {
+        let server = Server::new(move |_| Reply::Bytes(served.clone()));
+        let cloud = Some((&server.client, &signer));
+        let body = runtime.block_on(upload_body(&staged, cloud));
+        assert_eq!(body.is_ok(), intact);
+        if let Ok(body) = body {
+            assert_eq!(*body.unwrap(), plain);
+            continue;
+        }
+        let failed = runtime
+            .block_on(execute_release(
+                &staged,
+                epoch,
+                &RelayDeliveryLedger::new(Utc::now()),
+                &mut PolicyEngine::load(),
+                Some(&relay_http_client_builder().build().unwrap()),
+                cloud,
+            ))
+            .unwrap();
+        assert_eq!(failed.outcome, Outcome::Failed);
+    }
 }
 
 #[test]

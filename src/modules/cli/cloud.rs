@@ -231,6 +231,38 @@ pub async fn handle_cloud_relay_login(requester: bool) {
     print_relay_status(&status, identity.as_ref());
 }
 
+/// One local offer, one claim. Never resubmit an uncertain claim.
+pub async fn handle_dot_offer(action: &str) {
+    let (flow, _) = exit_on_cloud_error(cloud::RequesterFlow::load_enrolled());
+    let id = uuid::Uuid::new_v4().to_string();
+    let offer = serde_json::json!({"op":"offer","id":id,"action":action});
+    if exit_on_requester_error(flow.dot(offer).await) != "available" {
+        exit_on_requester_error::<()>(Err(cloud::RequesterError::ResultMismatch));
+    }
+    let deadline = tokio::time::Instant::now() + RELAY_CLI_LIFETIME;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(RELAY_CLI_POLL).await;
+        let claim = serde_json::json!({"op":"claim","id":id});
+        match exit_on_requester_error(flow.dot(claim).await).as_str() {
+            "available" => continue,
+            "claimed" => {
+                print_json(serde_json::json!({"id":id}));
+                return;
+            }
+            _ => break,
+        }
+    }
+    exit_on_requester_error::<()>(Err(cloud::RequesterError::Unconfirmed));
+}
+
+pub async fn handle_dot_finish(id: uuid::Uuid, state: &str) {
+    let (flow, _) = exit_on_cloud_error(cloud::RequesterFlow::load_enrolled());
+    let finish = serde_json::json!({"op":"finish","id":id.to_string(),"state":state});
+    if exit_on_requester_error(flow.dot(finish).await) != state {
+        exit_on_requester_error::<()>(Err(cloud::RequesterError::ResultMismatch));
+    }
+}
+
 /// Shows relay sign-in metadata and public requester keys. Never creates keys.
 pub fn handle_cloud_relay_status() {
     let status = exit_on_cloud_error(cloud::relay_status());
@@ -290,12 +322,12 @@ pub async fn handle_cloud_relay_pair(project: &str, label: &str) {
         .comparison_code()
         .expect("pairing receipt includes its code");
     eprintln!("Compare device code {code} in the owner tray before approving.");
-    let result = exit_on_requester_error(flow.wait(&receipt, RELAY_CLI_POLL).await);
+    let result = exit_on_wait_error(request_id, flow.wait(&receipt, RELAY_CLI_POLL).await);
     print_requester_outcome(request_id, &result, true);
 }
 
 pub async fn handle_cloud_relay_import(path: &std::path::Path, keys: &[String]) {
-    let (flow, project) = exit_on_cloud_error(cloud::RequesterFlow::load_for_import());
+    let (flow, project) = exit_on_cloud_error(cloud::RequesterFlow::load_enrolled());
     let batch = crate::local_import::read_relay_import(path, keys).unwrap_or_else(|error| {
         eprintln!("Error: {error}");
         crate::cli::exit(1);
@@ -305,10 +337,8 @@ pub async fn handle_cloud_relay_import(path: &std::path::Path, keys: &[String]) 
             .await,
     );
     let id = confirmed_relay_request_id(&receipt);
-    if !json_output() {
-        eprintln!("Review import {id} in the owner tray.");
-    }
-    let result = exit_on_requester_error(flow.wait(&receipt, RELAY_CLI_POLL).await);
+    eprintln!("Review import {id} in the owner tray.");
+    let result = exit_on_wait_error(id, flow.wait(&receipt, RELAY_CLI_POLL).await);
     if result.outcome() != cloud::RequesterOutcome::Released {
         print_requester_outcome(id, &result, false);
     } else if json_output() {
@@ -316,6 +346,77 @@ pub async fn handle_cloud_relay_import(path: &std::path::Path, keys: &[String]) 
     } else {
         println!("Import saved by owner.");
     }
+}
+
+/// Reviewed fields of one relay upload; the body comes from `file` or stdin (`-`).
+pub struct RelayUploadArgs {
+    pub project: String,
+    pub credential: String,
+    pub method: String,
+    pub url: String,
+    pub content_type: String,
+    pub file: std::path::PathBuf,
+    pub select: Option<String>,
+}
+
+/// Sends one owner-approved HTTPS upload of at most 32 MiB through the relay proxy.
+pub async fn handle_cloud_relay_upload(args: RelayUploadArgs) {
+    use std::io::Read;
+    let limit = crate::core::relay::MAX_UPLOAD_BYTES;
+    let mut body = Vec::new();
+    let read = if args.file.as_os_str() == "-" {
+        std::io::stdin().take(limit + 1).read_to_end(&mut body)
+    } else {
+        std::fs::File::open(&args.file).and_then(|file| file.take(limit + 1).read_to_end(&mut body))
+    };
+    if read.is_err() || body.is_empty() || body.len() as u64 > limit {
+        eprintln!("Upload must be 1 byte to 32 MiB and readable");
+        crate::cli::exit(1);
+    }
+    let input = serde_json::json!({
+        "project": args.project,
+        "credential": args.credential,
+        "method": args.method.to_ascii_uppercase(),
+        "target": crate::core::relay::ApiTarget {
+            url: args.url,
+            json: None,
+            upload: Some(crate::core::relay::UploadMeta::for_body(&args.content_type, &body)),
+            select: args.select,
+        },
+    });
+    let input = serde_json::to_vec(&input).expect("upload input serializes");
+    print_relay_api_result(crate::proxy::request_upload(&input, body).await);
+}
+
+/// Sends one owner-approved HTTPS API call read from stdin through the relay proxy.
+pub async fn handle_cloud_relay_api() {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    if std::io::stdin().take(2049).read_to_end(&mut bytes).is_err() || bytes.len() > 2048 {
+        eprintln!("Invalid input or request exceeds 2048 bytes");
+        crate::cli::exit(1);
+    }
+    print_relay_api_result(crate::proxy::request_api(&bytes).await);
+}
+
+/// Prints the proxy reply. Only a released 2xx call with its reviewed value succeeds.
+fn print_relay_api_result(result: Result<serde_json::Value, &'static str>) {
+    let result = result.unwrap_or_else(|error| {
+        eprintln!("{error}");
+        crate::cli::exit(1);
+    });
+    println!("{result}");
+    if !relay_api_succeeded(&result) {
+        crate::cli::exit(1);
+    }
+}
+
+fn relay_api_succeeded(result: &serde_json::Value) -> bool {
+    result.get("error").is_none()
+        && result["outcome"] == "released"
+        && result["http_status"]
+            .as_u64()
+            .is_some_and(|status| (200..300).contains(&status))
 }
 
 /// Sends one approved HTTPS read using the remote owner vault.
@@ -342,7 +443,7 @@ pub async fn handle_cloud_relay_request(project: &str, credential: &str, method:
         .await,
     );
     let request_id = confirmed_relay_request_id(&receipt);
-    let result = exit_on_requester_error(flow.wait(&receipt, RELAY_CLI_POLL).await);
+    let result = exit_on_wait_error(request_id, flow.wait(&receipt, RELAY_CLI_POLL).await);
     print_requester_outcome(request_id, &result, false);
 }
 
@@ -361,6 +462,14 @@ fn exit_on_requester_error<T>(result: Result<T, cloud::RequesterError>) -> T {
     })
 }
 
+/// The owner can still decide a confirmed request, so its ID stays visible.
+fn exit_on_wait_error<T>(id: uuid::Uuid, result: Result<T, cloud::RequesterError>) -> T {
+    if result.is_err() {
+        eprintln!("Request {id}");
+    }
+    exit_on_requester_error(result)
+}
+
 fn print_requester_outcome(id: uuid::Uuid, callback: &cloud::RequesterCallback, pairing: bool) {
     let outcome = callback.outcome();
     let released = outcome == cloud::RequesterOutcome::Released;
@@ -374,6 +483,7 @@ fn print_requester_outcome(id: uuid::Uuid, callback: &cloud::RequesterCallback, 
             serde_json::json!({"request_id": id.to_string(), "outcome": label, "http_status": callback.http_status()}),
         );
     } else {
+        println!("Request {id}");
         println!("Relay outcome: {}", label.as_str().expect("outcome label"));
         if let Some(status) = callback.http_status() {
             println!("HTTP status: {status}");
@@ -572,6 +682,27 @@ pub async fn handle_cloud_watch(partition: &str, passphrase_file: &str, seconds:
         Err(error) => {
             print_cloud_error(&error);
             crate::cli::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relay_api_succeeded;
+    use serde_json::json;
+
+    #[test]
+    fn relay_api_exit_status_needs_a_released_2xx_with_its_selection() {
+        assert!(relay_api_succeeded(
+            &json!({"outcome":"released","http_status":204})
+        ));
+        for failed in [
+            json!({"outcome":"released","http_status":500}),
+            json!({"outcome":"released","http_status":200,"error":"selection_unavailable"}),
+            json!({"outcome":"denied","http_status":null}),
+            json!({"error":"relay_unconfirmed"}),
+        ] {
+            assert!(!relay_api_succeeded(&failed), "{failed}");
         }
     }
 }

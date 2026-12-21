@@ -7,7 +7,7 @@ export const needsPassphrase = (tier) => tier === "critical" || tier === "critic
 const reasons = new Map([
   ["expired", "Expired"],
   ["unknown_credential", "Unknown credential"],
-  ["machine_limit_reached", "This account already has 5 devices. Remove a paired device in WispKey Cloud before adding another."],
+  ["machine_limit_reached", "This account has reached its device limit. Remove a paired device in WispKey Cloud before adding another."],
   ["request_not_completable", "This pairing request is closed."],
 ]);
 const signInNotice = "Waiting for Cloud sign-in.";
