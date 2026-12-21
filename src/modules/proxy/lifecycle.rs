@@ -120,6 +120,17 @@ impl ProxyStatus {
         }
     }
 
+    pub(crate) fn client_address(&self) -> Option<String> {
+        if crate::IS_DEV {
+            return self
+                .metadata
+                .as_ref()
+                .filter(|_| self.running)
+                .map(|m| m.address.clone());
+        }
+        Some(self.address_or_default())
+    }
+
     pub fn address_or_default(&self) -> String {
         self.metadata
             .as_ref()
