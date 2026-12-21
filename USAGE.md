@@ -80,21 +80,25 @@ To submit selected keys, run `python scripts/dot.py import ENV_FILE KEY` or put 
 
 Use `wispkey_relay_operation_request` with `action` set to `http` and an owner-defined operation ID. The owner catalog fixes the loopback IP address, port, method and path in an `http-loopback` operation. The requester cannot specify a URL. The owner reviews each request. The proxy skips environment proxies and refuses redirects. Only the outcome and request ID return to the requester.
 
-### Review named SSH operations locally
+Use only a trusted service that controls the configured port. Another process that takes the port could receive the credential. Bind the credential to the exact loopback IP. The service can receive bearer, basic or custom-header authentication. GET, HEAD and POST send no body or query. Only a 2xx response counts as success.
 
-The owner records SSH relay steps in the existing vault audit log. Group events by `target_path` (operation ID and request UUID) and read them in time order. To list steps without printing other audit data, run
+Upgrade requesters before exposing loopback operations in their inventory. Older requesters cannot parse those entries.
+
+### Review named SSH and HTTP operations locally
+
+The owner records SSH and loopback HTTP relay steps in the existing vault audit log. Group events by `target_path` (operation ID and request UUID) and read them in time order. To list steps without printing other audit data, run
 
 ```sh
-wispkey audit export --encoding jsonl | jq -c 'select(.event_type | startswith("RelaySsh")) | {timestamp,target_path,event_type,deny_reason}'
+wispkey audit export --encoding jsonl | jq -c 'select(.event_type | startswith("RelaySsh") or startswith("RelayHttp")) | {timestamp,target_path,event_type,deny_reason}'
 ```
 
-`RelaySshSucceeded` confirms execution. `RelaySshReplyConfirmed` means Cloud acknowledged the result, which can also be a failure. It does not prove the requester read the reply. Check the last step and the fixed reason on `RelaySshFailed` when troubleshooting. If a reply is missing or the outcome is unknown, verify the destination before retrying. Local diagnostic writes are best effort. They include no credential values, command arguments, remote paths or output.
+HTTP steps use the `RelayHttp` prefix. For SSH, `RelaySshSucceeded` confirms execution. `RelaySshReplyConfirmed` means Cloud acknowledged the result, which can also be a failure. It does not prove the requester read the reply. Check the last step and the fixed reason on `RelaySshFailed` when troubleshooting. If a reply is missing or the outcome is unknown, verify the destination before retrying. Local diagnostic writes are best effort. They include no credential values, command arguments, remote paths or output.
 
 To count distinct requests per step and failure code, add a date range to limit the local export as needed.
 
 ```sh
 wispkey audit export --encoding jsonl | jq -n '
-  [inputs | select(.event_type | startswith("RelaySsh"))]
+  [inputs | select(.event_type | startswith("RelaySsh") or startswith("RelayHttp"))]
   | group_by([(.target_path | split("/")[0]), .event_type, .deny_reason])[]
   | {operation: (.[0].target_path | split("/")[0]), step: .[0].event_type,
      reason: .[0].deny_reason, requests: (unique_by(.target_path) | length)}'
