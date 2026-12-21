@@ -1,87 +1,25 @@
 mod common;
+#[path = "common/vault.rs"]
+mod vault;
 
-use std::env;
 use std::io::Write;
-use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::Stdio;
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use x509_parser::pem::parse_x509_pem;
 use x509_parser::prelude::parse_x509_certificate;
 
-const PASSWORD: &str = "synthetic-wispkey-vault-password";
-const SECRET: &str = "synthetic-api-value";
+use vault::{PASSWORD, SECRET, VaultFixture};
+#[cfg(unix)]
+use vault::{default_signals, wait_for_exit, wait_for_pid};
+
 const ORIGIN: &str = "https://account.example.test";
 const IDENTITY: &str = "fixture-owner@example.test";
 
-struct VaultFixture {
-    directory: TempDir,
-}
-
 impl VaultFixture {
-    fn new() -> Self {
-        Self {
-            directory: tempfile::tempdir().expect("isolated vault"),
-        }
-    }
-
-    fn process(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_wispkey"));
-        self.isolate(&mut command);
-        command
-    }
-
-    /// Points a command and its descendants at this fixture only. Removes every
-    /// inherited or preset WispKey variable first.
-    fn isolate(&self, command: &mut Command) {
-        let preset: Vec<_> = command.get_envs().map(|(key, _)| key.to_owned()).collect();
-        for key in env::vars_os().map(|(key, _)| key).chain(preset) {
-            if key
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("WISPKEY_")
-            {
-                command.env_remove(key);
-            }
-        }
-        command
-            .current_dir(self.directory.path())
-            .env("WISPKEY_VAULT_PATH", self.directory.path().join("vault"))
-            .env("WISPKEY_PROTECTOR", "file");
-    }
-
-    fn command(&self, args: &[&str], input: &[u8]) -> Output {
-        let mut command = self.process();
-        if matches!(args.first(), Some(&"init" | &"unlock")) {
-            command.env("WISPKEY_PASSWORD", PASSWORD);
-        }
-        let mut child = command
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start WispKey from the test build");
-        child
-            .stdin
-            .take()
-            .expect("child stdin")
-            .write_all(input)
-            .expect("write fixture input");
-        child.wait_with_output().expect("WispKey result")
-    }
-
-    fn cli(&self, args: &[&str], input: &[u8]) -> Output {
-        let output = self.command(args, input);
-        assert!(
-            output.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output
-    }
-
     fn tool_events(&self, path: &str) -> Vec<Value> {
         let events = self.cli(&["audit", "export", "--encoding", "json"], b"");
         let rows: Vec<Value> = serde_json::from_slice(&events.stdout).unwrap();
@@ -290,39 +228,6 @@ fn cli_scopes_credentials_and_injects_the_current_value() {
 }
 
 #[cfg(unix)]
-#[track_caller]
-fn wait_for_pid(path: &std::path::Path) -> i32 {
-    let started = std::time::Instant::now();
-    loop {
-        if let Some(pid) = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| text.trim().parse::<i32>().ok())
-        {
-            return pid;
-        }
-        assert!(started.elapsed().as_secs() < 20, "child start");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-}
-
-#[cfg(unix)]
-#[track_caller]
-fn wait_for_exit(wrapper: &mut std::process::Child, child: i32) -> std::process::ExitStatus {
-    let stopped = std::time::Instant::now();
-    loop {
-        if let Some(status) = wrapper.try_wait().expect("exec state") {
-            return status;
-        }
-        if stopped.elapsed().as_secs() > 20 {
-            let _ = wrapper.kill();
-            let _ = unsafe { libc::kill(child, libc::SIGKILL) };
-            panic!("exec did not stop");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-}
-
-#[cfg(unix)]
 #[test]
 fn exec_records_one_outcome_when_the_session_stops() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -438,7 +343,7 @@ fn exec_records_one_outcome_when_the_session_stops() {
 
 #[cfg(unix)]
 #[test]
-fn exec_keeps_shell_nohup_and_terminal_signal_semantics() {
+fn exec_keeps_nohup_and_terminal_signal_semantics() {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::time::Duration;
@@ -475,52 +380,6 @@ fn exec_keeps_shell_nohup_and_terminal_signal_semantics() {
         command
     };
     let running = "echo $$ > child.pid; exec sleep 30";
-    let sentinel_root = tempfile::tempdir().expect("sentinel");
-    let sentinel = sentinel_root.path().join("vault");
-
-    // A script interrupted with its group stops after the interrupted command.
-    // A child that handles the interrupt and succeeds lets the script go on.
-    for (child, continues) in [
-        (running, false),
-        (
-            "trap 'exit 0' INT; echo $$ > child.pid; sleep 30 & wait",
-            true,
-        ),
-    ] {
-        let _ = std::fs::remove_file(&child_pid);
-        let _ = std::fs::remove_file(directory.join("after"));
-        let exec = exec(child);
-        let mut script = Command::new("bash");
-        // An inherited vault path must not reach the script's WispKey.
-        script.env("WISPKEY_VAULT_PATH", &sentinel);
-        vault.isolate(&mut script);
-        script
-            .args(["-c", r#""$@"; echo > after"#, "script"])
-            .arg(exec.get_program())
-            .args(exec.get_args())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0);
-        default_signals(&mut script);
-        let mut script = script.spawn().expect("start script");
-        let pid = wait_for_pid(&child_pid);
-        assert_eq!(
-            unsafe { libc::kill(-(script.id() as i32), libc::SIGINT) },
-            0
-        );
-        let status = wait_for_exit(&mut script, pid);
-        assert_eq!(directory.join("after").exists(), continues, "{child}");
-        if !continues {
-            assert_eq!(status.signal(), Some(libc::SIGINT));
-        }
-    }
-
-    assert!(
-        !sentinel.exists(),
-        "the script used an inherited vault path"
-    );
-
     // `nohup` ignores a hangup for the wrapper and the child.
     let _ = std::fs::remove_file(&child_pid);
     let mut nohup = exec("echo $$ > child.pid; sleep 2");
@@ -624,33 +483,7 @@ fn exec_keeps_shell_nohup_and_terminal_signal_semantics() {
         .filter(|row| row["event_type"] == "CredentialExec")
         .map(|row| row["response_status"].clone())
         .collect();
-    assert_eq!(outcomes, [130, 0, 0, 143, 129, 131].map(|code| json!(code)));
-}
-
-/// Gives `command` the default action for the signals these tests send, unblocked.
-/// A test runner can start the tests with some ignored or blocked, and the
-/// wrapper rightly keeps that for its child.
-#[cfg(unix)]
-fn default_signals(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-
-    const SENT: [libc::c_int; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP];
-    unsafe {
-        command.pre_exec(|| {
-            let mut sent = std::mem::zeroed();
-            libc::sigemptyset(&mut sent);
-            for signal in SENT {
-                libc::sigaddset(&mut sent, signal);
-                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            if libc::sigprocmask(libc::SIG_UNBLOCK, &sent, std::ptr::null_mut()) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    assert_eq!(outcomes, [0, 143, 129, 131].map(|code| json!(code)));
 }
 
 /// Starts `command` as the session leader of a new terminal, in its

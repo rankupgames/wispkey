@@ -29,7 +29,8 @@ packages live in `extensions`. Repository checks and release tools are in `ci`.
 
 Run `python3 ci/verify.py --all` for the CLI, browser UI, and automation suites.
 Use `--help` to list optional native and destination suites. Fixtures use synthetic
-data. Run `cargo test --locked --test tools` for the CLI and MCP fixture vaults.
+data. Run `cargo test --locked --test tools` for the CLI and MCP fixture vaults,
+and `cargo test --locked --test exec_shell` for `exec` inside a Bash script.
 Installed browser, native approval, and real destination checks need
 separate acceptance. [Feature coverage and acceptance procedures](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/testing.md)
 
