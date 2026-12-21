@@ -1222,6 +1222,31 @@ fn relay_api_tools_use_only_the_relay_proxy_and_keep_terminal_replies() {
         let result = body(vault.tool(true, name, arguments.clone(), true));
         assert_eq!(result["error"], "relay_proxy_unavailable");
     }
+    // Only body numbers are forwarded. Unrelated metadata must not block a call.
+    for (number, error) in [
+        ("", "relay_proxy_unavailable"),
+        ("18446744073709551615", "relay_proxy_unavailable"),
+        ("18446744073709551617", "arguments_invalid"),
+        ("0.10000000000000000001", "arguments_invalid"),
+    ] {
+        let mut arguments = api.clone();
+        if number.is_empty() {
+            arguments["method"] = json!("GET");
+            arguments.as_object_mut().unwrap().remove("json");
+        } else {
+            arguments["json"] = json!({"nested":["NUMBER"]});
+        }
+        let line = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"wispkey_relay_api_request","arguments":arguments,"_meta":{"id":"META"}}})
+        .to_string()
+        .replace("\"META\"", "18446744073709551617")
+        .replace("\"NUMBER\"", number);
+        let reply = vault.cli(&["mcp", "serve", "--relay"], format!("{line}\n").as_bytes());
+        let reply: Value = serde_json::from_slice(&reply.stdout).unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(body(text.to_owned())["error"], error, "{number}");
+    }
     let offline = json!({"requester":"not_signed_in","project":null,"owner":"not_checked","relay_proxy":"not_running"});
     let status = body(vault.tool(true, "wispkey_relay_status", json!({}), false));
     assert_eq!(status, offline);

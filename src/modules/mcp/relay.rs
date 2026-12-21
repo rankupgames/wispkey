@@ -27,7 +27,7 @@ pub(super) const RELAY_TOOL: &str = "wispkey_relay_http_request";
 const REFERENCES_TOOL: &str = "wispkey_relay_list";
 const OPERATION_TOOL: &str = "wispkey_relay_operation_request";
 const STATUS_TOOL: &str = "wispkey_relay_status";
-const API_TOOL: &str = "wispkey_relay_api_request";
+pub(super) const API_TOOL: &str = "wispkey_relay_api_request";
 const UPLOAD_TOOL: &str = "wispkey_relay_upload_request";
 
 pub(super) const INSTRUCTIONS: &str = concat!(
@@ -308,6 +308,28 @@ fn scoped_project(
     Ok(project)
 }
 
+/// Inspect only the outbound body. MCP metadata is never sent upstream.
+pub(super) fn exact_api_body(line: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Call<'a> {
+        #[serde(borrow)]
+        params: Params<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Params<'a> {
+        #[serde(borrow)]
+        arguments: Arguments<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Arguments<'a> {
+        #[serde(borrow)]
+        json: &'a serde_json::value::RawValue,
+    }
+    serde_json::from_str::<Call<'_>>(line).is_ok_and(|call| {
+        crate::core::relay::numbers_are_exact(call.params.arguments.json.get().as_bytes())
+    })
+}
+
 fn parse_api_arguments(arguments: &Value, enrolled: Option<&str>) -> Result<Vec<u8>, &'static str> {
     let fields = argument_fields(
         arguments,
@@ -480,7 +502,7 @@ fn outcome_result(
     tool_text(body, outcome != RequesterOutcome::Released)
 }
 
-fn relay_error(code: &str, request_id: Option<uuid::Uuid>) -> Value {
+pub(super) fn relay_error(code: &str, request_id: Option<uuid::Uuid>) -> Value {
     tool_text(error_body(code, request_id), true)
 }
 

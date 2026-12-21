@@ -401,7 +401,7 @@ impl RequesterKeys {
         ))
     }
 
-    /// Signs a Cloud requester proof (`create`, `read` or `cancel`).
+    /// Signs a Cloud requester proof for one action allowed by `requester_proof_message`.
     pub fn sign_proof(
         &self,
         action: &str,

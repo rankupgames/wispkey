@@ -86,7 +86,7 @@ async fn serve(mode: Mode) -> ServeResult {
     tracing::info!("MCP server started (stdio transport)");
 
     // The server's own inventory is the allowlist. Never log a caller-supplied tool name.
-    let inventory = handle_jsonrpc(&json!({"method":"tools/list","id":0}), mode, Utc::now())
+    let inventory = handle_jsonrpc(&json!({"method":"tools/list","id":0}), "", mode, Utc::now())
         .await
         .unwrap();
     let names: Vec<_> = inventory["result"]["tools"]
@@ -119,7 +119,7 @@ async fn serve(mode: Mode) -> ServeResult {
         };
 
         let respond = async {
-            if let Some(response) = handle_jsonrpc(&request, mode, arrived).await {
+            if let Some(response) = handle_jsonrpc(&request, &line, mode, arrived).await {
                 let failed =
                     response["result"]["isError"] == true || response.get("error").is_some();
                 audit::tools::step(
@@ -165,7 +165,13 @@ async fn serve(mode: Mode) -> ServeResult {
     Ok(())
 }
 
-async fn handle_jsonrpc(request: &Value, mode: Mode, arrived: DateTime<Utc>) -> Option<Value> {
+/// `line` is the raw text of `request`, which still holds numbers that parsing rounds.
+async fn handle_jsonrpc(
+    request: &Value,
+    line: &str,
+    mode: Mode,
+    arrived: DateTime<Utc>,
+) -> Option<Value> {
     let method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
     if method.starts_with("notifications/")
@@ -360,6 +366,13 @@ async fn handle_jsonrpc(request: &Value, mode: Mode, arrived: DateTime<Utc>) -> 
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
 
             let result = match tool_name {
+                relay::API_TOOL
+                    if mode == Mode::Relay
+                        && arguments.get("json").is_some()
+                        && !relay::exact_api_body(line) =>
+                {
+                    relay::relay_error("arguments_invalid", None)
+                }
                 _ if mode == Mode::Relay => relay::call_tool(tool_name, &arguments).await,
                 "wispkey_list" => handle_tool_list(&arguments),
                 "wispkey_get_token" => handle_tool_get_token(&arguments, arrived),
