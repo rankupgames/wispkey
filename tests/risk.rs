@@ -464,6 +464,11 @@ fn history_ignores_mode_changes_and_content_inherited_from_either_parent() {
     fixture.git(&["config", "core.filemode", "false"]);
     fixture.git(&["update-index", "--chmod=+x", "first"]);
     fixture.git(&["commit", "-qm", "mode only"]);
+    // With only the mode change in range, the original introduction is unavailable.
+    let limited = fixture.scan(&["--history", "--max-commits", "1"], 2);
+    assert_eq!(reasons(&limited), ["commit_limit"]);
+    assert_eq!(findings(&limited).len(), 2);
+    assert!(findings(&limited).iter().any(|f| f["path"] == "first"));
     fixture.git(&["checkout", "-q", "side"]);
     fixture.write("second", canary());
     let second = fixture.commit("second parent");
@@ -473,5 +478,34 @@ fn history_ignores_mode_changes_and_content_inherited_from_either_parent() {
     assert_eq!(findings(&report).len(), 2);
     for source in [first, second] {
         assert!(findings(&report).iter().any(|f| f["commit"] == source));
+    }
+}
+
+#[test]
+fn bounded_history_compares_merges_only_to_selected_parents() {
+    let fixture = Fixture::repository();
+    fixture.write("base", "clean");
+    fixture.commit("base");
+    fixture.git(&["branch", "side"]);
+    fixture.write("left", canary());
+    fixture.commit("left");
+    fixture.git(&["checkout", "-q", "side"]);
+    fixture.write("right", canary());
+    fixture.commit("right");
+    fixture.git(&["checkout", "-q", "main"]);
+    fixture.git(&["merge", "-q", "--no-ff", "-m", "inherit", "side"]);
+    let merge = fixture.git(&["rev-parse", "HEAD"]);
+    for limit in ["1", "2"] {
+        let report = fixture.scan(&["--history", "--max-commits", limit], 2);
+        assert_eq!(reasons(&report), ["commit_limit"]);
+        let items = findings(&report);
+        assert_eq!(items.len(), 3); // Two leaks and the commit limit.
+        for path in ["left", "right"] {
+            assert_eq!(items.iter().filter(|f| f["path"] == path).count(), 1);
+        }
+        assert_eq!(
+            items.iter().filter(|f| f["commit"] == merge).count(),
+            if limit == "1" { 2 } else { 1 }
+        );
     }
 }

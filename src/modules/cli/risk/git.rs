@@ -37,7 +37,7 @@ struct Change {
 pub(super) fn scan_staged(scanner: &mut Scanner) {
     let mut command = git(&["diff", "--cached", "--no-ext-diff", "--no-textconv"]);
     command.args(RAW);
-    scan_changes(scanner, command, &[]);
+    scan_changes(scanner, command, &[], &[]);
 }
 
 pub(super) fn scan_history(scanner: &mut Scanner, max_commits: u32) {
@@ -51,25 +51,67 @@ pub(super) fn scan_history(scanner: &mut Scanner, max_commits: u32) {
         _ => return scanner.incomplete("git_unavailable"),
     }
     let count = format!("--max-count={}", u64::from(max_commits) + 1);
-    let listed = git(&["rev-list", "--all", "--date-order", "--reverse", &count]).output();
+    let listed = git(&[
+        "rev-list",
+        "--parents",
+        "--all",
+        "--date-order",
+        "--reverse",
+        &count,
+    ])
+    .output();
     let Some(listed) = listed.ok().filter(|output| output.status.success()) else {
         return scanner.incomplete("git_read_failed");
     };
     let Ok(listed) = String::from_utf8(listed.stdout) else {
         return scanner.incomplete("git_read_failed");
     };
-    let mut commits: Vec<&str> = listed.lines().collect();
-    if commits.len() > max_commits as usize {
-        commits.remove(0);
+    let mut rows: Vec<_> = listed.lines().collect();
+    let limited = rows.len() > max_commits as usize;
+    if limited {
+        rows.remove(0);
         scanner.incomplete("commit_limit");
     }
-    if commits.is_empty() {
+    if rows.is_empty() {
         return;
     }
-    // Combined diffs list only paths changed relative to every parent.
+    let commits: Vec<_> = rows
+        .iter()
+        .map(|row| row.split(' ').next().unwrap())
+        .collect();
     let mut command = git(&["diff-tree", "--stdin", "-r", "--root", "-c"]);
     command.args(RAW);
-    scan_changes(scanner, command, &commits);
+    if !limited {
+        return scan_changes(scanner, command, &commits, &lines(&commits));
+    }
+    let selected: std::collections::HashSet<_> = commits.iter().copied().collect();
+    // Compare only with parents whose content is in this scan. Git accepts
+    // explicit parents on stdin. With none, it would use the real parents,
+    // so mark those commits as roots for this child process only.
+    let mut input = String::new();
+    let mut roots = String::new();
+    for (row, commit) in rows.iter().zip(&commits) {
+        input.push_str(commit);
+        let mut has_parent = false;
+        for parent in row.split(' ').skip(1).filter(|p| selected.contains(p)) {
+            input.push(' ');
+            input.push_str(parent);
+            has_parent = true;
+        }
+        input.push('\n');
+        if !has_parent {
+            roots.push_str(commit);
+            roots.push('\n');
+        }
+    }
+    let Ok(mut boundary) = tempfile::NamedTempFile::new() else {
+        return scanner.incomplete("git_read_failed");
+    };
+    if boundary.write_all(roots.as_bytes()).is_err() {
+        return scanner.incomplete("git_read_failed");
+    }
+    command.env("GIT_SHALLOW_FILE", boundary.path());
+    scan_changes(scanner, command, &commits, input.as_bytes());
 }
 
 /// Runs Git as a local reader: no hooks, helpers, replacement objects, index writes or fetches.
@@ -126,10 +168,9 @@ fn stream<T>(
     })
 }
 
-fn scan_changes(scanner: &mut Scanner, command: Command, commits: &[&str]) {
-    let Some((changes, truncated)) = stream(command, &lines(commits), |output| {
-        list_changes(output, commits)
-    }) else {
+fn scan_changes(scanner: &mut Scanner, command: Command, commits: &[&str], input: &[u8]) {
+    let Some((changes, truncated)) = stream(command, input, |output| list_changes(output, commits))
+    else {
         return scanner.incomplete("git_read_failed");
     };
     if truncated {
