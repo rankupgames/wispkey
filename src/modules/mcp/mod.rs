@@ -49,6 +49,37 @@ pub async fn run_relay_mcp_server() -> ServeResult {
     result
 }
 
+// Timestamp queued calls before an unlock. Stop on overflow instead of
+// reading an old backlog under a newer session after the queue drains.
+fn read_requests(
+    input: impl BufRead,
+    sender: std::sync::mpsc::SyncSender<(DateTime<Utc>, String)>,
+) -> io::Result<()> {
+    use std::sync::mpsc::TrySendError;
+    for line in input.lines() {
+        match sender.try_send((Utc::now(), line?)) {
+            Ok(()) => {}
+            Err(TrySendError::Disconnected(_)) => break,
+            Err(TrySendError::Full(_)) => {
+                return Err(io::Error::other(
+                    "MCP input queue full. Reconnect and retry.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn overloaded_reader_stops_before_retimestamping_the_backlog() {
+    let (sender, lines) = std::sync::mpsc::sync_channel(1);
+    let mut input = &b"first\nsecond\nthird\n"[..];
+    assert!(read_requests(&mut input, sender).is_err());
+    assert_eq!(lines.recv().unwrap().1, "first");
+    assert!(lines.recv().is_err());
+    assert_eq!(input, b"third\n");
+}
+
 async fn serve(mode: Mode) -> ServeResult {
     let mut stdout = io::stdout();
 
@@ -65,19 +96,10 @@ async fn serve(mode: Mode) -> ServeResult {
         .filter_map(|tool| tool["name"].as_str())
         .collect();
 
-    // Reads ahead, so a request that queues behind an unlock wait keeps the time
-    // it arrived. A tool must not act for a request from before the unlock.
-    let (sender, lines) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in io::stdin().lock().lines() {
-            if sender.send((Utc::now(), line)).is_err() {
-                break;
-            }
-        }
-    });
+    let (sender, lines) = std::sync::mpsc::sync_channel(64);
+    let reader = std::thread::spawn(move || read_requests(io::stdin().lock(), sender));
 
     for (arrived, line) in lines {
-        let line = line?;
         if line.trim().is_empty() {
             continue;
         }
@@ -137,6 +159,9 @@ async fn serve(mode: Mode) -> ServeResult {
         }
     }
 
+    reader
+        .join()
+        .map_err(|_| io::Error::other("MCP input reader failed"))??;
     Ok(())
 }
 

@@ -194,6 +194,8 @@ The default build provides manual sync. `experimental-sync` enables a bounded fo
 
 ## Paired remote requests
 
+The MCP server queues up to 64 input lines while a tool runs. If the queue fills, the server finishes accepted requests, reports an error and closes the connection. Reconnect and check the results before retrying any changes.
+
 Use `wispkey mcp serve` on the vault owner device for local vault and proxy tools. Use `wispkey mcp serve --relay` on a paired Cloud requester, including Windows and WSL. `Session: locked` describes the requester's local vault only.
 
 1. Call `wispkey_relay_status` for the requester, project, owner and relay proxy state, or run `wispkey cloud relay status` with the `WISPKEY_VAULT_PATH` configured for the relay MCP server. Check requester identity and saved enrollment. Headless enrollment can work with relay sign-in inactive.
