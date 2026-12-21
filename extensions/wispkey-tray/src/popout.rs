@@ -15,12 +15,13 @@ use tray_icon::Icon;
 use tray_icon::menu::Menu;
 use wry::{DragDropEvent, WebViewBuilder};
 
-use crate::UserEvent;
 use crate::owner_client::OwnerClient;
+use crate::{APP_NAME, UserEvent};
 
 const UI_HTML: &str = include_str!("../ui-dist/index.html");
 const WIDTH: f64 = 460.0;
 const HEIGHT: f64 = 370.0;
+const DEV_ICON_COLOR: [u8; 3] = [0xe0, 0x8a, 0x00];
 
 pub(super) struct Popout {
     // Drop the webview before its native parent.
@@ -119,7 +120,7 @@ impl Popout {
         self.returning_from_native_dialog = true;
         let picker = rfd::FileDialog::new()
             .set_parent(&self.window)
-            .set_title("Import into WispKey");
+            .set_title(format!("Import into {APP_NAME}"));
         if directory {
             picker.pick_folder().map(|path| vec![path])
         } else {
@@ -207,7 +208,7 @@ pub(super) fn prepare_popout(
     proxy: &EventLoopProxy<UserEvent>,
 ) -> Option<Popout> {
     let window = WindowBuilder::new()
-        .with_title("WispKey")
+        .with_title(APP_NAME)
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top(true)
@@ -231,8 +232,9 @@ pub(super) fn prepare_popout(
     let drop_proxy = proxy.clone();
     let html = UI_HTML.replace("\"WISPKEY_INITIAL_VIEW\"", "\"intake\"");
     let version_script = format!(
-        "window.__WISPKEY_DESKTOP_VERSION = {};",
-        json!(env!("CARGO_PKG_VERSION"))
+        "window.__WISPKEY_DESKTOP_VERSION = {}; window.__WISPKEY_DEV = {};",
+        json!(wispkey::BUILD_VERSION),
+        wispkey::IS_DEV
     );
     let builder = WebViewBuilder::new().with_initialization_script(&version_script);
     #[cfg(target_os = "macos")]
@@ -387,6 +389,11 @@ pub(super) fn tray_icon_image() -> Icon {
     let frame = image
         .next_frame(&mut rgba)
         .expect("bundled tray PNG pixels");
+    if wispkey::IS_DEV {
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel[..3].copy_from_slice(&DEV_ICON_COLOR);
+        }
+    }
     Icon::from_rgba(rgba, frame.width, frame.height).expect("bundled tray icon must be RGBA8")
 }
 

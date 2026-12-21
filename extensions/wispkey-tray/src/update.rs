@@ -23,7 +23,7 @@ const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const MAX_BUNDLE_BYTES: u64 = 128 * 1024 * 1024;
 const INSTALL_ARG: &str = "--apply-desktop-update";
-pub(super) const RESULT_ENV: &str = "WISPKEY_DESKTOP_UPDATE_RESULT";
+const RESULT_ENV: &str = "WISPKEY_DESKTOP_UPDATE_RESULT";
 
 const CLI: &str = if cfg!(windows) {
     "wispkey.exe"
@@ -36,6 +36,15 @@ const TRAY: &str = if cfg!(windows) {
     "wispkey-tray"
 };
 const FILES: [&str; 5] = [CLI, TRAY, "VERSION", "README.md", "LICENSE"];
+
+/// Reports how an update restarted this tray. Development builds never update,
+/// so they ignore a value inherited from an installed tray.
+pub(super) fn restart_result() -> Option<String> {
+    if wispkey::IS_DEV {
+        return None;
+    }
+    std::env::var(RESULT_ENV).ok()
+}
 
 #[derive(Clone)]
 struct Release {
@@ -81,11 +90,11 @@ impl Default for Updater {
             state: Arc::new(Mutex::new(State {
                 phase: Phase::Idle,
                 checked: None,
-                note: match std::env::var(RESULT_ENV).as_deref() {
-                    Ok("installed") => {
+                note: match restart_result().as_deref() {
+                    Some("installed") => {
                         Some("Update installed. Reconnect WispKey in any open T3 sessions.")
                     }
-                    Ok("failed") => {
+                    Some("failed") => {
                         Some("Installation failed. The previous release was restarted.")
                     }
                     _ => None,
@@ -130,7 +139,7 @@ impl Updater {
             _ => None,
         };
         json!({"ok":true,"result":{"phase":phase,"version":version,"error":error,"notice":notice,"progress":progress,
-            "installFailed":std::env::var(RESULT_ENV).as_deref() == Ok("failed") && notice.is_some()}})
+            "installFailed":restart_result().as_deref() == Some("failed") && notice.is_some()}})
     }
 
     pub(super) fn download(&self) -> Value {
@@ -420,7 +429,11 @@ fn exact_bundle(path: &Path) -> bool {
         })
 }
 
+/// Every check, download and install requires a managed release directory.
 fn managed_install() -> Option<PathBuf> {
+    if wispkey::IS_DEV {
+        return None;
+    }
     let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
     let install = executable.parent()?;
     if !executable.ends_with(TRAY) || manifest(install)?.0 != CURRENT || !exact_bundle(install) {
@@ -545,6 +558,10 @@ pub(super) fn run_helper() -> Option<i32> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(INSTALL_ARG.as_ref()) {
         return None;
+    }
+    if wispkey::IS_DEV {
+        eprintln!("WispKey Dev cannot install desktop updates");
+        return Some(1);
     }
     let result = match (args.next(), args.next(), args.next(), args.next()) {
         (Some(path), Some(version), Some(commit), None) => {

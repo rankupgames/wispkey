@@ -32,6 +32,13 @@ use owner_client::{OwnerClient, RelayAttention, wait_for_owner_endpoint};
 use popout::macos_application_menu;
 use popout::{Anchor, Popout, dismiss, open_popout, prepare_popout, tray_anchor, tray_icon_image};
 
+/// Shown wherever the desktop names itself, so both builds can run side by side.
+const APP_NAME: &str = if wispkey::IS_DEV {
+    "WispKey Dev"
+} else {
+    "WispKey"
+};
+
 enum UserEvent {
     Menu(MenuId),
     Tray(TrayIconEvent),
@@ -115,7 +122,7 @@ fn main() {
     }
     let owner = OwnerClient::start(proxy.clone());
     let menu = Menu::new();
-    let open = MenuItem::new("Open WispKey", true, None);
+    let open = MenuItem::new(format!("Open {APP_NAME}"), true, None);
     let lock = MenuItem::new("Lock vault", true, None);
     let quit = MenuItem::new("Quit", true, None);
     for item in [&open, &lock, &quit] {
@@ -132,14 +139,17 @@ fn main() {
     TrayIconEvent::set_event_handler(Some(move |event| {
         let _ = tray_proxy.send_event(UserEvent::Tray(event));
     }));
-    let tray = TrayIconBuilder::new()
+    let mut tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
-        .with_tooltip("WispKey")
+        .with_tooltip(APP_NAME)
         .with_icon(tray_icon_image())
-        .with_icon_as_template(true)
-        .build()
-        .expect("tray icon");
+        // A template icon would lose the development color.
+        .with_icon_as_template(!wispkey::IS_DEV);
+    if wispkey::IS_DEV {
+        tray = tray.with_title("Dev");
+    }
+    let tray = tray.build().expect("tray icon");
     let mut popout: Option<Popout> = None;
     let mut prepared = None;
     let mut prepare_on_idle = true;
@@ -155,13 +165,13 @@ fn main() {
                 keepalive = Some(
                     WindowBuilder::new()
                         .with_visible(false)
-                        .with_title("WispKey")
+                        .with_title(APP_NAME)
                         .build(target)
                         .expect("keepalive window"),
                 );
                 if matches!(
-                    std::env::var(update::RESULT_ENV).as_deref(),
-                    Ok("installed" | "failed")
+                    update::restart_result().as_deref(),
+                    Some("installed" | "failed")
                 ) {
                     let _ = proxy.send_event(UserEvent::Menu(open_id.clone()));
                 }
@@ -216,7 +226,8 @@ fn main() {
                     && !owner.lock(window.id())
                 {
                     lock.set_text("Lock failed: desktop busy; retry");
-                    let _ = tray.set_tooltip(Some("WispKey: lock failed; desktop busy"));
+                    let _ =
+                        tray.set_tooltip(Some(format!("{APP_NAME}: lock failed; desktop busy")));
                 }
             }
             Event::UserEvent(UserEvent::Menu(id)) if id == quit_id => {
@@ -247,18 +258,19 @@ fn main() {
                 } else {
                     "Lock failed; retry"
                 });
-                let _ = tray.set_tooltip(Some(if succeeded {
-                    "WispKey: locked"
+                let text = if succeeded {
+                    "locked"
                 } else {
-                    "WispKey: lock failed; check the vault and retry"
-                }));
+                    "lock failed; check the vault and retry"
+                };
+                let _ = tray.set_tooltip(Some(format!("{APP_NAME}: {text}")));
             }
             Event::UserEvent(UserEvent::RelayAttention(attention)) => {
                 open.set_text(match attention {
-                    RelayAttention::None => "Open WispKey",
-                    RelayAttention::Approvals(_) => "Review WispKey approvals",
-                    RelayAttention::UnlockForPairing => "Unlock WispKey for pairing",
-                    RelayAttention::SessionExpired => "Sign in to WispKey Cloud Relay",
+                    RelayAttention::None => format!("Open {APP_NAME}"),
+                    RelayAttention::Approvals(_) => format!("Review {APP_NAME} approvals"),
+                    RelayAttention::UnlockForPairing => format!("Unlock {APP_NAME} for pairing"),
+                    RelayAttention::SessionExpired => "Sign in to WispKey Cloud Relay".to_owned(),
                 });
                 if attention != RelayAttention::None {
                     if let Some(dialog) = popout.as_ref() {
@@ -284,11 +296,11 @@ fn main() {
             }) => {
                 if response["result"]["session_active"].is_boolean() {
                     let text = if response["result"]["session_active"] == true {
-                        "WispKey — unlocked"
+                        "unlocked"
                     } else {
-                        "WispKey — locked"
+                        "locked"
                     };
-                    let _ = tray.set_tooltip(Some(text));
+                    let _ = tray.set_tooltip(Some(format!("{APP_NAME} — {text}")));
                 }
                 bridge.respond(
                     popout.as_mut().filter(|dialog| dialog.id() == window_id),
