@@ -911,6 +911,33 @@ fn chunked_upload_shows_review_facts_and_opens_only_intact_chunks() {
             .unwrap();
         assert_eq!(failed.outcome, Outcome::Failed);
     }
+
+    // Deny the destination while the owner waits for the intact encrypted body.
+    let mut policy = PolicyEngine::load();
+    let server = Server::new(move |_| {
+        std::fs::write(
+            crate::policy::policies_path(),
+            "[[policy]]\nname = 'deny'\ncredential = 'routine-key'\ndeny = true\n",
+        )
+        .unwrap();
+        Reply::Bytes(chunks[0].clone())
+    });
+    let failed = runtime
+        .block_on(execute_release(
+            &staged,
+            epoch,
+            &RelayDeliveryLedger::new(Utc::now()),
+            &mut policy,
+            Some(&relay_http_client_builder().build().unwrap()),
+            Some((&server.client, &signer)),
+        ))
+        .unwrap();
+    assert_eq!(failed.outcome, Outcome::Failed);
+    assert!(
+        policy
+            .evaluate("routine-key", None, "api.example.test", "/artifacts", "PUT")
+            .is_some()
+    );
 }
 
 #[test]

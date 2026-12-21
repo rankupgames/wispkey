@@ -1366,8 +1366,8 @@ async fn execute_release(
         )
         .ok()
     };
-    policy.reload();
     if let Some(operation) = &staged.operation {
+        policy.reload();
         return match operation
             .execute(
                 &staged.opened,
@@ -1389,6 +1389,8 @@ async fn execute_release(
     let Ok(body) = upload_body(staged, cloud).await else {
         return Some(staged.failed());
     };
+    // Chunk downloads can outlive a policy change. Reload before authorizing release.
+    policy.reload();
     // Cloud refuses a reply after the deadline, so a send that cannot be reported never starts.
     let send_limit = std::time::Duration::from_millis(
         staged
