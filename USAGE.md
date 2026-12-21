@@ -62,7 +62,9 @@ python scripts/dot.py list
 python scripts/dot.py --offer check-build http head CREDENTIAL HTTPS_URL
 ```
 
-The last command waits for one hosted request. The operator sets the action and arguments. Only the action name, ticket and state go through the hosted MCP tools. The existing encrypted relay carries the actual request to the owner. The ticket ends as `completed`, `denied` when owner policy or the owner refused the request, or `unconfirmed` for any other failure or unknown result. Reconcile an `unconfirmed` action before you repeat it. If the operator closes the command, check status before offering it again. Revoke the enrollment with the original invite on the Mac.
+The last command waits for one hosted request. The operator sets the action and arguments. Hosted MCP shows the action name, ticket, state, machine name and expiry. The existing encrypted relay carries the actual request to the owner. The ticket ends as `completed`, `denied` when owner policy or the owner refused the request, or `unconfirmed` for any other failure or unknown result. Reconcile an `unconfirmed` action before you repeat it. If the operator closes the command, check status before offering it again. Revoke the enrollment with the original invite on the Mac.
+
+Omit `--client-id` to target the default Dot client. For another client, use `python scripts/dot.py --offer check-build --client-id CLIENT_ID http head CREDENTIAL HTTPS_URL`. The device signs the exact OAuth client ID. Cloud must already allow that ID. If the offer fails, check its state before trying again and keep the same client.
 
 To submit selected keys, run `python scripts/dot.py import ENV_FILE KEY` or put `--offer save-keys` before `import` for a hosted request. Create the `dots` partition on the owner first if required. Review the project and choose `dots` or `default` in the owner tray. Imported keys do not grant HTTP access. For SSH and SFTP run `python scripts/dot.py serve` in the Dot profile first.
 

@@ -25,4 +25,6 @@ Run `python scripts/dot.py list` first. Use only the returned references for the
 
 For an explicitly requested hosted handoff, the machine operator can prefix one fixed operation with `--offer ACTION`, for example `python scripts/dot.py --offer check-build http head CREDENTIAL HTTPS_URL`. Use a short lowercase action name with hyphens and no sensitive data. Keep the command running until hosted Dot requests it and the owner reviews it. Never offer an operation automatically.
 
+The offer goes to the default Dot OAuth client. To offer to another hosted client such as Devin, add `--client-id CLIENT_ID` after `--offer ACTION`. Get the exact ID from the user. Cloud must already allow it. A product name is not an ID. If Cloud rejects the ID, stop and do not offer to the default client instead.
+
 Report the request ID, outcome and available HTTP status. On denial stop. On lost confirmation or unknown outcome, reconcile with the owner or destination before another submission. Never repeat a pending request.

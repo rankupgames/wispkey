@@ -590,6 +590,25 @@ fn relay_tools_require_a_paired_requester_and_never_use_a_local_vault() {
             "{state}: {error}"
         );
     }
+    for (client, parsed) in [
+        (&["--client-id", "second-client"][..], true),
+        (&[], true),
+        (&["--client-id", ""], false),
+        (&["--client-id"], false),
+    ] {
+        let mut arguments = vec!["cloud", "relay", "dot-offer", "check"];
+        arguments.extend(client);
+        let result = vault.command(&arguments, b"");
+        let error = String::from_utf8_lossy(&result.stderr).into_owned();
+        assert!(!result.status.success());
+        // A parsed offer stops at the enrollment check. It never falls back to the default client.
+        assert_eq!(
+            !error.contains("value is required"),
+            parsed,
+            "{client:?}: {error}"
+        );
+        assert!(!error.contains("unexpected argument"), "{error}");
+    }
     let no_proxy = body(vault.tool(
         true,
         "wispkey_relay_operation_request",

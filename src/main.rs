@@ -1276,8 +1276,13 @@ enum CloudRelayCommands {
     },
     /// Show relay sign-in metadata
     Status,
-    /// Offer one local action to the configured Dot OAuth client
-    DotOffer { action: String },
+    /// Offer one local action to a hosted OAuth client
+    DotOffer {
+        action: String,
+        /// Exact OAuth client ID that Cloud allows. Omit it for the default Dot client
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        client_id: Option<String>,
+    },
     /// Report the outcome of a claimed Dot action
     DotFinish {
         id: uuid::Uuid,
@@ -2357,7 +2362,9 @@ async fn dispatch_cloud(command: CloudCommands) {
                 cli::handle_cloud_relay_login(requester).await
             }
             CloudRelayCommands::Status => cli::handle_cloud_relay_status(),
-            CloudRelayCommands::DotOffer { action } => cli::handle_dot_offer(&action).await,
+            CloudRelayCommands::DotOffer { action, client_id } => {
+                cli::handle_dot_offer(&action, client_id.as_deref()).await
+            }
             CloudRelayCommands::DotFinish { id, state } => cli::handle_dot_finish(id, &state).await,
             CloudRelayCommands::Invite { project, output } => {
                 Box::pin(cli::handle_cloud_relay_invite(&project, &output)).await

@@ -1005,6 +1005,10 @@ impl RelayClient {
                 true,
             )
             .await?;
+        // Cloud echoes a named client. A missing or different one is not this offer.
+        if data["client_id"] != body["client_id"] {
+            return Err(RelayError::InvalidResponse("client_id"));
+        }
         Ok(data)
     }
 

@@ -232,10 +232,13 @@ pub async fn handle_cloud_relay_login(requester: bool) {
 }
 
 /// One local offer, one claim. Never resubmit an uncertain claim.
-pub async fn handle_dot_offer(action: &str) {
+pub async fn handle_dot_offer(action: &str, client_id: Option<&str>) {
     let (flow, _) = exit_on_cloud_error(cloud::RequesterFlow::load_enrolled());
     let id = uuid::Uuid::new_v4().to_string();
-    let offer = serde_json::json!({"op":"offer","id":id,"action":action});
+    let mut offer = serde_json::json!({"op":"offer","id":id,"action":action});
+    if let Some(client_id) = client_id {
+        offer["client_id"] = client_id.into();
+    }
     if exit_on_requester_error(flow.dot(offer).await) != "available" {
         exit_on_requester_error::<()>(Err(cloud::RequesterError::ResultMismatch));
     }
