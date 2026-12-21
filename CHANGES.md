@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Source builds use a separate WispKey Dev vault, proxy port and tray identity. They cannot change the installed tray’s login settings.
+
 - Every remote credential use needs a fresh owner decision. This removes
   automatic routine reads and the 24-hour approval option.
 - Owners can register named loopback HTTP operations. Upgrade paired

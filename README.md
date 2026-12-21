@@ -6,7 +6,7 @@ Use your CI platform's own credentials for builds and deployments. They must be 
 
 ## Get started
 
-Build the CLI with Rust 1.94 or newer. See [installation and verification](INSTALL.md) for platform artifacts and verification steps.
+Source builds require Rust 1.94 or newer. Even with `--release`, they run as WispKey Dev and use `~/.wispkey-dev`. To use your owner vault, [install a published release](INSTALL.md).
 
 ```sh
 git clone https://github.com/rankupgames/wispkey.git
