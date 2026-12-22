@@ -1,6 +1,9 @@
 # Changes
 
-## Unreleased
+## 0.8.16
+
+- WispKey opens vaults that use schema 19 and upgrades schema 18 on first open.
+  Update the CLI and tray together. Version 0.8.15 cannot open the upgraded vault.
 
 - Source builds use a separate WispKey Dev vault, proxy port and tray identity. They cannot change the installed tray’s login settings.
 
