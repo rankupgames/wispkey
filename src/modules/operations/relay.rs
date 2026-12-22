@@ -374,6 +374,7 @@ impl ApprovedTarget {
             failed("missing_approval");
             return ssh::SshOutcome::FailedChild;
         };
+        let started = Instant::now();
         let now = Utc::now();
         let request_expiry = i64::try_from(opened.context().expires_at_ms)
             .ok()
@@ -382,7 +383,7 @@ impl ApprovedTarget {
         let remaining = (self.expires_at.min(request_expiry).min(approved_until) - now)
             .to_std()
             .unwrap_or_default();
-        let deadline = Instant::now() + self.runtime.min(remaining);
+        let deadline = started + self.runtime.min(remaining);
         let (cancel, cancelled) = watch::channel(false);
         let recheck = || -> Result<Vault, &'static str> {
             session_current().map_err(|_| "session_unavailable")?;
@@ -409,7 +410,7 @@ impl ApprovedTarget {
                         opened,
                         ledger,
                         policy,
-                        limit.min(self.runtime),
+                        deadline.min(started + limit),
                         recheck,
                     )
                     .await;
@@ -514,10 +515,10 @@ impl ApprovedTarget {
         opened: &OpenedRelayRequest,
         ledger: &RelayDeliveryLedger,
         policy: &PolicyEngine,
-        limit: Duration,
+        deadline: Instant,
         recheck: impl Fn() -> Result<Vault, &'static str>,
     ) -> ssh::SshOutcome {
-        if limit.is_zero() {
+        if Instant::now() >= deadline {
             failed("deadline_too_close");
             return ssh::SshOutcome::FailedChild;
         }
@@ -549,7 +550,18 @@ impl ApprovedTarget {
             }
         };
         step("RelaySshCredentialsPrepared");
-        match send_relay_http(prepared, &client, limit).await {
+        let limit = deadline.saturating_duration_since(Instant::now());
+        if limit.is_zero() {
+            failed("deadline_too_close");
+            return ssh::SshOutcome::FailedChild;
+        }
+        let report = send_relay_http(prepared, &client, limit).await;
+        // A late reply cannot confirm success. The service may already have acted.
+        if Instant::now() >= deadline {
+            failed("upstream timeout");
+            return ssh::SshOutcome::OutcomeUnknown;
+        }
+        match report {
             RelayHttpReport::Delivered { status } if (200..300).contains(&status) => {
                 ssh::SshOutcome::Succeeded
             }

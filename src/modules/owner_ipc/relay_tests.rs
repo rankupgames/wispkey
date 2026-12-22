@@ -2110,6 +2110,10 @@ struct LocalService {
 impl LocalService {
     /// An empty reply closes the connection without an answer.
     fn start(reply: String) -> Self {
+        Self::delayed(reply, std::time::Duration::ZERO)
+    }
+
+    fn delayed(reply: String, delay: std::time::Duration) -> Self {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2128,6 +2132,7 @@ impl LocalService {
                 log.lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(&head).to_ascii_lowercase());
+                std::thread::sleep(delay);
                 let _ = stream.write_all(reply.as_bytes());
             }
         });
@@ -2344,6 +2349,36 @@ fn loopback_operation_sends_one_reviewed_request_per_approval() {
             entry.event_type.starts_with("RelayHttp") && entry.credential_name.is_none()
         }));
     }
+}
+
+#[test]
+fn loopback_late_success_is_unknown_after_approval_expires() {
+    if !isolated("loopback_late_success_is_unknown_after_approval_expires") {
+        return;
+    }
+    let fixture = fixture();
+    add_local(
+        &fixture,
+        "local-key",
+        Some("127.0.0.1"),
+        AccessRing::Routine,
+    );
+    let service = LocalService::delayed(
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into(),
+        std::time::Duration::from_secs(3),
+    );
+    write_local_catalog(&fixture, "local-key", service.port);
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let mut staged = approved(&fixture, stage_local(&fixture, "local-late", "local-key"));
+    // Two seconds remain on the 60-second approval, within a 10-second runtime.
+    staged
+        .operation
+        .as_mut()
+        .unwrap()
+        .approve_once(Utc::now() - chrono::Duration::seconds(58), false);
+    let result = run_release(&staged, &ledger);
+    assert_eq!(service.seen().len(), 1);
+    assert!(result.is_none(), "a late response cannot confirm delivery");
 }
 
 #[test]
