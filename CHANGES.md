@@ -1,8 +1,14 @@
 # Changes
 
-## Unreleased
+## 0.8.16
 
-- Source builds use a separate WispKey Dev vault, proxy port and tray identity. They cannot change the installed tray’s login settings.
+- WispKey opens vaults that use schema 19 and upgrades schema 18 on first open.
+  Update the CLI and tray together. Version 0.8.15 cannot open the upgraded vault.
+
+- To open your existing vault, install the `wispkey-with-tray` bundle from
+  the `desktop-v0.8.16` release. Source builds and desktop artifacts from
+  `main` use a separate WispKey Dev vault, proxy port and tray identity.
+  They cannot change the installed tray’s login settings.
 
 - Every remote credential use needs a fresh owner decision. This removes
   automatic routine reads and the 24-hour approval option.
