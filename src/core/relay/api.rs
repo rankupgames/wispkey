@@ -81,8 +81,9 @@ fn decimal(number: &str) -> Option<(bool, String, i64)> {
 }
 
 /// RFC 6901 syntax for a pointer below the root. `~` only starts `~0` or `~1`.
-fn valid_pointer(path: &str) -> bool {
-    path.starts_with('/')
+pub(crate) fn valid_pointer(path: &str) -> bool {
+    path.len() <= 128
+        && path.starts_with('/')
         && path
             .split('~')
             .skip(1)
@@ -130,7 +131,7 @@ impl RelayRequest {
             || target
                 .select
                 .as_ref()
-                .is_some_and(|path| path.len() > 128 || !valid_pointer(path))
+                .is_some_and(|path| !valid_pointer(path))
         {
             return Err(invalid());
         }
