@@ -244,6 +244,31 @@ fn api_arguments_stay_in_the_enrolled_project_and_keep_a_null_body() {
 }
 
 #[test]
+fn api_selectors_preserve_json_keys_and_reject_malformed_escapes() {
+    let mut input = api_args();
+    for path in ["/build.id", "/artifact~1id", "/trailing ", "/café\n", "/~0"] {
+        input["select"] = json!(path);
+        let bytes = parse_api_arguments(&input, Some("default")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["target"]["select"],
+            path
+        );
+    }
+    for path in [
+        "no-root",
+        "/bad~2",
+        "/bad~",
+        &format!("/{}", "a".repeat(128)),
+    ] {
+        input["select"] = json!(path);
+        assert_eq!(
+            parse_api_arguments(&input, Some("default")).unwrap_err(),
+            "argument_invalid"
+        );
+    }
+}
+
+#[test]
 fn api_arguments_reject_extra_fields_bad_targets_and_large_requests() {
     for (key, value, error) in [
         ("headers", json!({"x":"y"}), "argument_unsupported"),

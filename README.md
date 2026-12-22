@@ -6,13 +6,11 @@ Use your CI platform's own credentials for builds and deployments. They must be 
 
 ## Get started
 
-Source builds require Rust 1.94 or newer. Even with `--release`, they run as WispKey Dev and use `~/.wispkey-dev`. To use your owner vault, [install a published release](INSTALL.md).
+[Install a published release](INSTALL.md) for your owner vault. Run the following command only on first setup.
+
+Source builds, including `cargo build --release`, run as WispKey Dev. Use synthetic credentials only. Dev uses `~/.wispkey-dev` and assigns a proxy port at startup. Check `wispkey proxy status` for its address. The examples below use the installed release.
 
 ```sh
-git clone https://github.com/rankupgames/wispkey.git
-cd wispkey
-RUSTC_WRAPPER= cargo build --locked --release
-export PATH="$PWD/target/release:$PATH"
 wispkey init
 ```
 

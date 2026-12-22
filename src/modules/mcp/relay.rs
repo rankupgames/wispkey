@@ -396,8 +396,14 @@ fn api_input(
         return Err("url_invalid");
     }
     let select = fields
-        .contains_key("select")
-        .then(|| text_field(fields, "select", 128))
+        .get("select")
+        .map(|value| {
+            let path = value.as_str().ok_or("argument_missing")?;
+            if !crate::core::relay::valid_pointer(path) {
+                return Err("argument_invalid");
+            }
+            Ok(path.to_owned())
+        })
         .transpose()?;
     let input = json!({
         "project": scoped_project(fields, enrolled)?,
