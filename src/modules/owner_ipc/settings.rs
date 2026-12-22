@@ -287,8 +287,8 @@ pub(super) fn get_settings_response(check_owner: bool) -> Result<Value, Value> {
     let (start_at_login, supported) = (prefs.start_at_login, cfg!(target_os = "linux"));
     Ok(json!({
         "platform":std::env::consts::OS,
-        "start_at_login":start_at_login,
-        "start_at_login_supported":supported,
+        "start_at_login":!crate::IS_DEV && start_at_login,
+        "start_at_login_supported":!crate::IS_DEV && supported,
         "cloud_sync":sync_status(),
         "relay":routing(&prefs, check_owner).unwrap_or_else(|_| json!({"role":"unavailable"})),
     }))
@@ -313,6 +313,12 @@ pub(super) fn set_settings_response(params: &Value) -> Result<Value, Value> {
             .ok_or_else(|| error_body("unpaired", "Pair this device first"))?;
         prefs.paused_requester = (!enabled).then_some(key);
     } else if let Some(enabled) = params.get("start_at_login").and_then(Value::as_bool) {
+        if crate::IS_DEV {
+            return Err(error_body(
+                "unsupported",
+                "Development builds cannot change login items",
+            ));
+        }
         #[cfg(target_os = "macos")]
         {
             // The registration is the setting, so it cannot disagree with a copy.
@@ -482,7 +488,7 @@ mod tests {
                 .is_none()
         );
         assert!(DesktopPreferences::read().unwrap().start_at_login);
-        if cfg!(target_os = "macos") {
+        if crate::IS_DEV || cfg!(target_os = "macos") {
             // This synthetic vault must not reach the owner's login items.
             assert_eq!(read()["start_at_login"], false);
             assert_eq!(read()["start_at_login_supported"], false);

@@ -975,6 +975,9 @@ fn owner_tools_use_the_same_vault_as_the_cli() {
     );
 
     let status = body(vault.tool(false, "wispkey_proxy_status", json!({}), false));
+    if wispkey::IS_DEV {
+        assert!(status.get("proxy_address").is_none());
+    }
     assert_eq!(status["vault"], "initialized");
     assert_eq!(status["session"], "active");
 

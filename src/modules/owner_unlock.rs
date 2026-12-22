@@ -228,12 +228,14 @@ mod prompt {
     pub(super) fn for_present_owner() -> Option<Prompt> {
         use crate::core::Vault;
         let dir = Vault::vault_dir();
-        if !owner_present(
-            &dir,
-            &Vault::default_vault_dir(),
-            |name| std::env::var_os(name),
-            graphic_session,
-        ) {
+        if crate::IS_DEV
+            || !owner_present(
+                &dir,
+                &Vault::default_vault_dir(),
+                |name| std::env::var_os(name),
+                graphic_session,
+            )
+        {
             return None;
         }
         Prompt::new(

@@ -441,6 +441,7 @@
     <button type="button" class="logo icon-button" aria-label={unlocked ? "Intake" : "Vault"} title={unlocked ? "Intake" : "Vault"} aria-current={view === "intake" || view === "unlock" ? "page" : undefined} onclick={() => navigate(unlocked ? "intake" : "unlock")}>
       {#if unlocked}<img src={brandIcon} alt="" width="24" />{:else}<img src={brandLogo} alt="" width="85" />{/if}
     </button>
+    {#if window.__WISPKEY_DEV}<strong class="dev-build">Dev</strong>{/if}
     <span class="spacer"></span>
     {#if update.version}
       <button class="icon-button update-button" aria-label={`WispKey update ${update.version}`} title={`WispKey update ${update.version}`} disabled={busy} onclick={showUpdate}><Icon name="download" /></button>

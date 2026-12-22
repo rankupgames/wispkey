@@ -84,7 +84,7 @@ rust)
     cmp "$cargo_target/release/wispkey" "$cargo_target/extracted/wispkey"
     grep -Fx "version: $version" "$cargo_target/extracted/VERSION"
     grep -Fx "commit: $revision" "$cargo_target/extracted/VERSION"
-    test "$("$cargo_target/extracted/wispkey" --version)" = "wispkey $version"
+    test "$("$cargo_target/extracted/wispkey" --version)" = "wispkey ${version}-dev"
     ;;
 tray)
     need_rust

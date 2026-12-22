@@ -62,7 +62,7 @@ impl LoginItem {
     /// change it.
     pub(super) fn for_default_vault() -> Option<Self> {
         let home = dirs::home_dir().filter(|home| home.is_absolute())?;
-        if Vault::vault_dir() != Vault::default_vault_dir() {
+        if crate::IS_DEV || Vault::vault_dir() != Vault::default_vault_dir() {
             return None;
         }
         let path = std::env::var_os("PATH").unwrap_or_default();

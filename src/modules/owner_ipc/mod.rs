@@ -41,12 +41,16 @@ const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 pub const UNLOCK_ENV: &str = "WISPKEY_DESKTOP_UNLOCK";
 /// The `UNLOCK_ENV` value of a login start, which prompts only for a locked vault.
 pub const LOGIN_UNLOCK: &str = "login";
-const DESKTOP_BUILD: &str = match option_env!("WISPKEY_DESKTOP_BUILD_ID") {
-    Some(id) => id,
-    None => match option_env!("GITHUB_SHA") {
+const DESKTOP_BUILD: &str = if crate::IS_DEV {
+    crate::BUILD_VERSION
+} else {
+    match option_env!("WISPKEY_DESKTOP_BUILD_ID") {
         Some(id) => id,
-        None => env!("CARGO_PKG_VERSION"),
-    },
+        None => match option_env!("GITHUB_SHA") {
+            Some(id) => id,
+            None => crate::BUILD_VERSION,
+        },
+    }
 };
 const SECRET_FIELD_NAMES: &[&str] = &[
     "value",

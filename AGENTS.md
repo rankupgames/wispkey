@@ -3,12 +3,18 @@
 > Local-first credential firewall for AI agents with wisp token proxy.
 > Agents get opaque `wk_*` tokens; the proxy swaps them for real secrets at the network boundary.
 
+## Development isolation
+
+Use source builds only for tests in this repository, with a disposable synthetic vault.
+Never use a local build for owner credentials, including when a release reports an
+unsupported schema. Keep the installed tray and owner vault untouched. See
+[Development identity](CONTRIBUTING.md#development-identity).
+
 ## Quick Start (New User)
 
 ```bash
-# 1. Build (or use pre-built binary)
-cargo build --release
-export PATH="$PWD/target/release:$PATH"
+# 1. Check the installed release (no -dev suffix)
+wispkey --version
 
 # 2. Initialize vault (prompts for master password)
 wispkey init

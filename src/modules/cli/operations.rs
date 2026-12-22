@@ -270,9 +270,14 @@ pub async fn handle_operation_execute(grant: &str, identity_file: &Path, proxy: 
     let mut identity: RequesterCredentials = serde_json::from_str(&identity_raw)
         .unwrap_or_else(|_| fail("invalid instance identity file"));
     let secret = zeroize::Zeroizing::new(std::mem::take(&mut identity.instance_secret));
-    let address = proxy
-        .map(str::to_owned)
-        .unwrap_or_else(crate::proxy::lifecycle::proxy_address_or_default);
+    let address = match proxy {
+        Some(address) => address.to_owned(),
+        None if crate::IS_DEV => crate::proxy::lifecycle::read_status()
+            .await
+            .client_address()
+            .unwrap_or_else(|| fail("no running WispKey Dev proxy")),
+        None => crate::proxy::lifecycle::proxy_address_or_default(),
+    };
     let mut base = url::Url::parse(&address).unwrap_or_else(|_| fail("invalid proxy address"));
     let local = base
         .host_str()

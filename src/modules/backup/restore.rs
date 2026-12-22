@@ -150,6 +150,7 @@ pub fn restore_backup(
     schema_compatibility(&payload.source_schema_version)?;
 
     let target = options.target_dir;
+    Vault::check_dev_directory(target)?;
     let _lifecycle_lease = crate::core::restore_lifecycle_lease(target, options.dry_run)?;
     let existing = dest_has_vault(target);
     let replace = options.replace || !existing;

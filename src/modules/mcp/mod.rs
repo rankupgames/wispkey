@@ -200,7 +200,7 @@ async fn handle_jsonrpc(
                     },
                     "serverInfo": {
                         "name": "wispkey",
-                        "version": env!("CARGO_PKG_VERSION")
+                        "version": crate::BUILD_VERSION
                     },
                     "instructions": instructions
                 }
@@ -603,15 +603,17 @@ async fn handle_tool_proxy_status() -> Value {
     let session_active = Vault::open_with_session().is_ok();
     let sideload_count = crate::env_sideload::list_available().len();
 
-    let status_json = json!({
+    let mut status_json = json!({
         "vault": if vault_exists { "initialized" } else { "not_initialized" },
         "session": if session_active { "active" } else { "locked" },
         "proxy": proxy_status.public_json(),
-        "proxy_address": proxy_status.address_or_default(),
         "env_sideloads": sideload_count,
         "https": "supported via X-Target-Url header",
     });
 
+    if let Some(address) = proxy_status.client_address() {
+        status_json["proxy_address"] = json!(address);
+    }
     json!({
         "content": [{
             "type": "text",

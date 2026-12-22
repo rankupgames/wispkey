@@ -18,7 +18,7 @@ use wispkey::{cli, cloud};
 #[derive(Parser)]
 #[command(name = "wispkey")]
 #[command(about = "Credential firewall for AI agents with wisp token proxy")]
-#[command(version)]
+#[command(version = wispkey::BUILD_VERSION)]
 struct Cli {
     /// Output format for machine consumers such as WispKey Desktop
     #[arg(long = "format", global = true, value_enum, default_value_t = OutputFormat::Text)]
@@ -101,7 +101,7 @@ struct RingArgs {
 #[derive(Args)]
 struct ServeArgs {
     /// Port to listen on (ignored when --random-port is set)
-    #[arg(long, default_value = "7700")]
+    #[arg(long, default_value_t = if wispkey::IS_DEV { 0 } else { 7700 })]
     port: u16,
 
     /// Let the OS pick a random available port (written to proxy.json for discovery)

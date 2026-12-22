@@ -20,6 +20,7 @@ fn isolated_agent() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("HOME", dir.path())
+        .env("TMPDIR", dir.path())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("WISPKEY_VAULT_PATH", dir.path().join("vault"))
         .env("WISPKEY_PROTECTOR", "file")

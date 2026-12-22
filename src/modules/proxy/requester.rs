@@ -406,7 +406,7 @@ async fn handle_relay_request(
             StatusCode::OK,
             &json!({
                 "name": "wispkey",
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": crate::BUILD_VERSION,
                 "pid": std::process::id(),
                 "mode": RELAY_MODE,
             }),
