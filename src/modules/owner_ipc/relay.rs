@@ -14,14 +14,15 @@ use crate::cloud::{CloudClient, CloudError, refresh_owner_relay_session};
 use crate::core::access_ring::AccessRing;
 use crate::core::relay::{
     CriticalConfirmation, OpenedRelayPairIntent, OpenedRelayRequest, OpenedRelayTransferIntent,
-    RelayApprovalDay, RelayContext, RelayDeliveryLedger, RelayOutcome, RelayPairOutcome,
-    RelayRequestStatus, RelayResolution, RelayTouchIdApproval,
+    RelayContext, RelayDeliveryLedger, RelayOutcome, RelayPairOutcome, RelayRequestStatus,
+    RelayResolution, RelayTouchIdApproval,
 };
 use crate::core::{Vault, VaultError};
 use crate::operations::{relay as operation_relay, ssh::SshOutcome};
 use crate::policy::PolicyEngine;
 use crate::proxy::relay::{
-    RelayHttpReport, prepare_relay_http, relay_http_client_builder, send_relay_http,
+    REPLY_RESERVE_MS, RelayHttpReport, prepare_relay_http, relay_http_client_builder,
+    send_relay_http,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -188,7 +189,6 @@ struct Stage {
     attention_id: Option<uuid::Uuid>,
     pairing_wake: Option<PairingWake>,
     approvals: BTreeMap<String, Staged>,
-    approval_day: Option<Arc<RelayApprovalDay>>,
     pairings: BTreeMap<String, StagedPairing>,
     unavailable: BTreeMap<String, Unavailable>,
     completions: VecDeque<Completion>,
@@ -336,13 +336,6 @@ pub(super) fn expire_relay() {
 }
 
 fn expire_staged(stage: &mut Stage, now_ms: u64) {
-    if stage
-        .approval_day
-        .as_ref()
-        .is_some_and(|day| day.expired(Utc::now()))
-    {
-        stage.approval_day = None;
-    }
     // Cloud expires the request; an expired intent is never approvable.
     stage
         .pairings
@@ -393,13 +386,6 @@ pub(super) fn status() -> Result<Value, Value> {
         return Err(error_body("relay_sign_in_failed", message));
     }
     let owner_signed_in = stage.owner_authenticated(&session);
-    let approval_day_expires_at = if owner_signed_in {
-        active_approval_day(&vault, &stage, Utc::now())
-            .map_err(relay_error)?
-            .map(|(_, expires_at)| expires_at.to_rfc3339())
-    } else {
-        None
-    };
     let transfer = match &stage.transfer {
         Some((id, staged)) if owner_signed_in => json!({
             "id": id,
@@ -422,7 +408,6 @@ pub(super) fn status() -> Result<Value, Value> {
         "approval_passphrase_set": approval_passphrase_set,
         "owner_signed_in": owner_signed_in,
         "relay_session_expired": expired,
-        "approval_day_expires_at": approval_day_expires_at,
         "transfer": transfer,
     }))
 }
@@ -461,7 +446,9 @@ pub(super) fn list_approvals() -> Result<Value, Value> {
                 "tier": match &staged.operation {
                     Some(operation) if operation.needs_passphrase() => "critical_operation",
                     Some(_) => "operation",
-                    None => staged.ring.as_str(),
+                    None if staged.ring != AccessRing::Critical => "operation",
+                    None if request.is_api() => "critical_operation",
+                    None => "critical",
                 },
                 "credential": request.credential,
                 "agent": staged.agent,
@@ -656,15 +643,8 @@ fn decide_approval_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Val
             }
         }
     }
-    let mut day = None;
     let mut critical_confirmed = false;
-    if decision == "allow_24h" && staged.ring == AccessRing::Critical {
-        day = Some(
-            vault
-                .relay_resolve_for_day(&staged.opened, require_confirmation()?, now)
-                .map_err(relay_error)?,
-        );
-    } else if decision == "allow" && staged.ring == AccessRing::Critical {
+    if decision == "allow" && staged.ring == AccessRing::Critical {
         vault
             .relay_resolve_critical(&staged.opened, require_confirmation()?, now)
             .map_err(relay_error)?;
@@ -672,6 +652,7 @@ fn decide_approval_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Val
     } else {
         let resolution = match (decision.as_str(), &staged.operation) {
             ("deny", _) => RelayResolution::Deny,
+            ("allow", None) => RelayResolution::AllowOnce,
             ("allow", Some(operation)) => {
                 // Only a secondary credential or the SSH key can require it here.
                 if operation.needs_passphrase() {
@@ -680,7 +661,7 @@ fn decide_approval_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Val
                         .map_err(relay_error)?;
                     critical_confirmed = true;
                 }
-                RelayResolution::AllowOperation
+                RelayResolution::AllowOnce
             }
             _ => return Err(error_body("invalid_input", "decision is not supported")),
         };
@@ -709,10 +690,6 @@ fn decide_approval_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Val
         }
         push_release(&mut stage, staged);
     }
-    if let Some(day) = day {
-        stage.approval_day = Some(Arc::new(day));
-        release_daily_pending(&vault, &mut stage, Utc::now());
-    }
     Ok(json!({ "accepted": true }))
 }
 
@@ -732,7 +709,7 @@ fn touch_id_approval(
         };
         let critical = match (decision, &staged.operation) {
             ("allow", Some(operation)) => operation.needs_passphrase(),
-            ("allow" | "allow_24h", None) => staged.ring == AccessRing::Critical,
+            ("allow", None) => staged.ring == AccessRing::Critical,
             _ => false,
         };
         if !critical || stage.releases_fenced() || stage.releases.len() >= MAX_STAGED {
@@ -741,7 +718,7 @@ fn touch_id_approval(
         let request = vault
             .relay_touch_id_request(&staged.opened)
             .map_err(relay_error)?;
-        (request, scan_reason(staged, decision))
+        (request, scan_reason(staged))
     };
     request
         .scan(|| scan(vault, &reason))
@@ -750,15 +727,10 @@ fn touch_id_approval(
 }
 
 /// Names the exact request in the system prompt.
-fn scan_reason(staged: &Staged, decision: &str) -> String {
+fn scan_reason(staged: &Staged) -> String {
     let request = staged.opened.request();
-    let scope = if decision == "allow_24h" {
-        "Allow paired agents for 24 hours, starting with"
-    } else {
-        "Approve"
-    };
     format!(
-        "{scope} {} for {}",
+        "Approve {} for {}",
         prompt_text(&request.credential),
         prompt_text(&staged.destination())
     )
@@ -779,62 +751,6 @@ fn prompt_text(value: &str) -> String {
         text.push('…');
     }
     text
-}
-
-fn active_approval_day<'a>(
-    vault: &Vault,
-    stage: &'a Stage,
-    now: DateTime<Utc>,
-) -> crate::core::Result<Option<(&'a RelayApprovalDay, DateTime<Utc>)>> {
-    let (Some(owner), Some(day)) = (stage.owner.as_ref(), stage.approval_day.as_deref()) else {
-        return Ok(None);
-    };
-    let Ok((issued_at, timeout)) = Vault::session_metadata() else {
-        return Ok(None);
-    };
-    let deadline = day.effective_deadline(Vault::session_deadline(issued_at, timeout)?);
-    if now >= deadline
-        || !day.active_for(vault, &owner.account, owner.generation, issued_at, now)?
-    {
-        return Ok(None);
-    }
-    Ok(Some((day, deadline)))
-}
-
-fn release_daily_pending(vault: &Vault, stage: &mut Stage, now: DateTime<Utc>) {
-    if stage.releases_fenced() {
-        return;
-    }
-    let Ok(Some((day, _))) = active_approval_day(vault, stage, now) else {
-        return;
-    };
-    let decisions: Vec<_> = stage
-        .approvals
-        .iter()
-        .filter_map(|(id, staged)| {
-            if staged.operation.is_some() || staged.opened.is_import() {
-                return None;
-            }
-            let result = vault
-                .relay_authorize_with_day(&staged.opened, now, Some(day))
-                .ok()?;
-            (result.outcome != RelayOutcome::NeedsApproval).then(|| (id.clone(), result.outcome))
-        })
-        .take(MAX_STAGED.saturating_sub(stage.releases.len()))
-        .collect();
-    for (id, outcome) in decisions {
-        let staged = stage
-            .approvals
-            .remove(&id)
-            .expect("approval under stage lock");
-        if outcome == RelayOutcome::Allowed {
-            push_release(stage, staged);
-        } else {
-            let completion =
-                denied_completion(vault, &staged, now).unwrap_or_else(|_| staged.failed());
-            push_completion(stage, completion);
-        }
-    }
 }
 
 /// Pairs or denies the exact staged intent and queues the owner-signed result.
@@ -1384,7 +1300,15 @@ async fn drain(
                     audit("RelaySshOwnerChanged");
                     continue;
                 }
-                execute_release(staged, epoch, ledger, policy, http).await
+                execute_release(
+                    staged,
+                    epoch,
+                    ledger,
+                    policy,
+                    http,
+                    Some((&client, &signer)),
+                )
+                .await
             }
             None => completion,
         };
@@ -1425,6 +1349,7 @@ async fn execute_release(
     ledger: &RelayDeliveryLedger,
     policy: &mut PolicyEngine,
     http: Option<&reqwest::Client>,
+    cloud: Option<(&RelayClient, &VaultOwnerSigner)>,
 ) -> Option<Completion> {
     let (issued_at, _) = Vault::session_metadata().ok()?;
     let session_current = || ensure_current_session(epoch, issued_at);
@@ -1442,8 +1367,15 @@ async fn execute_release(
         .ok()
     };
     if let Some(operation) = &staged.operation {
+        policy.reload();
         return match operation
-            .execute(&staged.opened, &staged.request_id, ledger, session_current)
+            .execute(
+                &staged.opened,
+                &staged.request_id,
+                ledger,
+                policy,
+                session_current,
+            )
             .await
         {
             SshOutcome::Succeeded => released(operation_relay::SUCCESS_BODY),
@@ -1454,29 +1386,68 @@ async fn execute_release(
     let Some(http) = http else {
         return Some(staged.failed());
     };
+    let Ok(body) = upload_body(staged, cloud).await else {
+        return Some(staged.failed());
+    };
+    // Chunk downloads can outlive a policy change. Reload before authorizing release.
     policy.reload();
-    let day = stage().ok()?.approval_day.clone();
+    // Cloud refuses a reply after the deadline, so a send that cannot be reported never starts.
+    let send_limit = std::time::Duration::from_millis(
+        staged
+            .opened
+            .context()
+            .expires_at_ms
+            .saturating_sub(now_ms() + REPLY_RESERVE_MS),
+    );
+    if send_limit.is_zero() {
+        return Some(staged.failed());
+    }
     let prepared = Vault::open_with_session().ok().and_then(|vault| {
-        prepare_relay_http(
-            &vault,
-            ledger,
-            policy,
-            &staged.opened,
-            Utc::now(),
-            day.as_deref(),
-        )
-        .ok()
+        prepare_relay_http(&vault, ledger, policy, &staged.opened, Utc::now(), body).ok()
     });
     let Some(prepared) = prepared else {
         return Some(staged.failed());
     };
     session_current().ok()?;
-    let report = send_relay_http(prepared, http).await;
+    let report = send_relay_http(prepared, http, send_limit).await;
     match report {
         RelayHttpReport::Refused { .. } => Some(staged.failed()),
         RelayHttpReport::Failed { .. } => None,
-        RelayHttpReport::Delivered { .. } => released(&report.to_body()),
+        RelayHttpReport::Delivered { .. } | RelayHttpReport::Selected { .. } => {
+            released(&report.to_body())
+        }
     }
+}
+
+/// Opens the reviewed upload body. Sealed chunks come only from the Cloud copy
+/// bound to this delivered request and must match the signed size and digest.
+async fn upload_body(
+    staged: &Staged,
+    cloud: Option<(&RelayClient, &VaultOwnerSigner)>,
+) -> Result<Option<Zeroizing<Vec<u8>>>, ()> {
+    let Some(source) = staged.opened.upload() else {
+        return Ok(None);
+    };
+    let meta = staged
+        .opened
+        .request()
+        .api_target()
+        .ok()
+        .and_then(|target| target.upload)
+        .ok_or(())?;
+    let mut chunks = Vec::new();
+    if let Some((_, count)) = source.chunks() {
+        let (client, signer) = cloud.ok_or(())?;
+        for index in 0..count {
+            chunks.push(
+                client
+                    .upload_chunk(staged.request_id, index, signer)
+                    .await
+                    .map_err(|_| ())?,
+            );
+        }
+    }
+    source.body(&meta, &chunks).map(Some).map_err(|_| ())
 }
 
 /// Clears `release_in_flight` when a popped release finishes or is dropped.
@@ -1577,16 +1548,8 @@ async fn poll_inbox() {
         return;
     }
     let now = Utc::now();
-    release_daily_pending(&vault, &mut stage, now);
     for delivered in inbox.requests {
-        let staging = stage_delivered(
-            &vault,
-            &binding,
-            inbox.generation,
-            &delivered,
-            now,
-            stage.approval_day.as_deref(),
-        );
+        let staging = stage_delivered(&vault, &binding, inbox.generation, &delivered, now);
         apply_staging(&mut stage, delivered.request.id, staging);
     }
 }
@@ -1642,7 +1605,6 @@ enum Staging {
     Approval(Box<Staged>),
     Pairing(Box<StagedPairing>),
     Transfer(Box<StagedTransfer>),
-    Release(Box<Staged>),
     Unavailable(Unavailable, Completion),
     Complete(Completion),
     /// The request does not belong to this owner binding; let it expire.
@@ -1696,7 +1658,6 @@ fn apply_staging(stage: &mut Stage, request_id: uuid::Uuid, staging: Staging) {
                 created_pairing: None,
             },
         ),
-        Staging::Release(staged) => push_release(stage, *staged),
         Staging::Unavailable(entry, completion) => {
             if stage.unavailable.len() < MAX_STAGED {
                 stage.unavailable.insert(id, entry);
@@ -1723,14 +1684,13 @@ impl Staged {
 }
 
 /// Opens and classifies one delivered request against the verified owner
-/// binding. Routine and valid-window releases queue for worker execution.
+/// binding. Every credential use waits for an owner decision.
 fn stage_delivered(
     vault: &Vault,
     binding: &OwnerBinding,
     generation: u64,
     delivered: &DeliveredRequest,
     now: DateTime<Utc>,
-    day: Option<&RelayApprovalDay>,
 ) -> Staging {
     let request = &delivered.request;
     let failure = |outcome| Completion {
@@ -1867,7 +1827,7 @@ fn stage_delivered(
             return Staging::Complete(failure(Outcome::Failed));
         }
     }
-    let operation = if opened.request().is_ssh_operation() {
+    let operation = if opened.request().is_named_operation() {
         match operation_relay::ApprovedTarget::load(vault, &view) {
             Ok(target) => Some(target),
             Err(_) => return Staging::Complete(failure(Outcome::Failed)),
@@ -1891,10 +1851,7 @@ fn stage_delivered(
         import_session: None,
         opened,
     };
-    match vault.relay_authorize_with_day(&staged.opened, now, day) {
-        Ok(decision) if decision.outcome == RelayOutcome::Allowed => {
-            Staging::Release(Box::new(staged))
-        }
+    match vault.relay_authorize(&staged.opened, now) {
         Ok(decision) if decision.outcome == RelayOutcome::NeedsApproval => {
             Staging::Approval(Box::new(staged))
         }

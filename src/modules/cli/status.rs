@@ -25,6 +25,9 @@ fn relay_summary() -> String {
 }
 
 pub async fn handle_status() {
+    if crate::IS_DEV && !json_output() {
+        println!("WispKey Dev {}", crate::BUILD_VERSION);
+    }
     if !Vault::exists() {
         if json_output() {
             print_json(serde_json::json!({

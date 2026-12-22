@@ -43,7 +43,11 @@ pub async fn handle_tray(ipc_only: bool) {
 fn spawn_tray_ui() {
     let candidates = tray_binary_candidates();
     for path in candidates {
-        match Command::new(&path).spawn() {
+        let mut command = Command::new(&path);
+        if crate::IS_DEV {
+            command.env("WISPKEY_VAULT_PATH", crate::core::Vault::vault_dir());
+        }
+        match command.spawn() {
             Ok(_) => return,
             Err(error) => {
                 tracing::debug!(path = %path, error = %error, "failed to spawn tray UI");
@@ -68,6 +72,8 @@ fn tray_binary_candidates() -> Vec<String> {
                 .into_owned(),
         );
     }
-    candidates.push("wispkey-tray".to_string());
+    if !crate::IS_DEV {
+        candidates.push("wispkey-tray".to_string());
+    }
     candidates
 }

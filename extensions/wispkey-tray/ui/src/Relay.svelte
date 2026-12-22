@@ -45,9 +45,6 @@
     <div class="actions"><button disabled={busy} onclick={() => navigate("settings")}>Cancel</button><button class="primary" disabled={busy} onclick={relay.confirmTransfer}>Transfer</button></div>
   </div>
 {:else if relay.stage === "approvals"}
-  {#if relay.approvalDayExpiresAt}
-    <p role="status">Daily approval ends at {new Date(relay.approvalDayExpiresAt).toLocaleString()}.</p>
-  {/if}
   {#each relay.approvals as item (item.id)}
     <section class="relay-card" aria-label={item.headless ? "Approve headless device" : titles[item.tier]}>
       <h1>{item.headless ? "Approve headless device" : titles[item.tier]}</h1>
@@ -70,14 +67,9 @@
             {@render passphrase(`critical-${item.id}`, "Approval passphrase", "current-password", relay.secrets.critical.get(item.id) ?? "", (value) => relay.secrets.critical.set(item.id, value), touchIdReady)}
           {/if}
         {/if}
-        <div class="actions" class:critical={item.tier === "critical"}>
+        <div class="actions">
           <button disabled={busy} onclick={() => relay.decide(item, "deny")}>Deny</button>
-          {#if item.tier === "critical"}
-            <button disabled={busy} onclick={() => relay.decide(item, "allow")}>Allow once</button>
-            <button class="primary" disabled={busy} onclick={() => relay.decide(item, "allow_24h")}>Allow paired agents for 24 hours</button>
-          {:else}
-            <button class="primary" disabled={busy} onclick={() => relay.decide(item, "allow")}>Approve</button>
-          {/if}
+          <button class="primary" disabled={busy} onclick={() => relay.decide(item, "allow")}>Approve</button>
         </div>
       {/if}
     </section>
@@ -114,5 +106,6 @@
   .method { display: flex; align-items: center; gap: 12px; min-height: 28px; font-size: 13px; line-height: 18px; }
   .method .field-label { width: 88px; flex-shrink: 0; }
   .method .text-button { margin-left: auto; }
-  .actions.critical button { padding-inline: 8px; }
+  /* Firefox can round a fractional button edge past the row, so keep one pixel inside it. */
+  section.relay-card .actions { padding-inline-end: 1px; }
 </style>

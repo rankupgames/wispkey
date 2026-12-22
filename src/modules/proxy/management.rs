@@ -41,7 +41,7 @@ pub(super) async fn handle_management_api(
             StatusCode::OK,
             &serde_json::json!({
                 "name": "wispkey",
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": crate::BUILD_VERSION,
                 "pid": std::process::id(),
             }),
         );

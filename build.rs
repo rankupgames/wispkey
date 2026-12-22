@@ -1,4 +1,27 @@
 fn main() {
+    // Optimization is independent of distribution. A local --release build
+    // must never inherit the installed application's identity.
+    println!("cargo:rerun-if-env-changed=WISPKEY_RELEASE_VERSION");
+    println!("cargo:rustc-check-cfg=cfg(wispkey_distribution)");
+    let packaged = std::path::Path::new(".cargo_vcs_info.json").is_file()
+        && std::path::Path::new("Cargo.toml.orig").is_file();
+    let release = std::env::var_os("WISPKEY_RELEASE_VERSION").filter(|v| !v.is_empty());
+    println!("cargo:rerun-if-env-changed=GITHUB_WORKFLOW_REF");
+    if let Some(version) = &release {
+        let workflow = std::env::var("GITHUB_WORKFLOW_REF").unwrap_or_default();
+        assert!(
+            workflow.starts_with("rankupgames/wispkey/.github/workflows/release.yml@"),
+            "only the release workflow can select the installed identity"
+        );
+        assert_eq!(
+            version,
+            env!("CARGO_PKG_VERSION"),
+            "release version mismatch"
+        );
+    }
+    if packaged || release.is_some() {
+        println!("cargo:rustc-cfg=wispkey_distribution");
+    }
     println!("cargo:rerun-if-changed=src/extensions/browser_host/macos.m");
     println!("cargo:rerun-if-changed=src/extensions/tray/macos_ring_prompt.m");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {

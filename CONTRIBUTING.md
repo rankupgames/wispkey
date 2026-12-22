@@ -11,6 +11,21 @@ cargo build
 cargo test
 ```
 
+### Development identity
+
+Use local binaries only for WispKey tests. Both debug and optimized source
+builds report a `-dev` version. WispKey Dev uses `~/.wispkey-dev` for the
+vault, session, IPC, relay pairing and proxy discovery. Its proxy chooses
+a free port. For unattended tests set `WISPKEY_VAULT_PATH` to a new private
+directory under the system temporary directory. Use synthetic credentials.
+Never copy an owner vault into a test directory.
+
+Use the installed CLI and tray for owner operations. If the installed release
+cannot read a newer schema, use a compatible published release. Do not launch
+a source build as a repair tool or change the database version by hand.
+The release workflow sets `WISPKEY_RELEASE_VERSION` only while building
+distribution binaries. Cargo registry packages also use the release identity.
+
 ### Prerequisites
 
 - Current stable **Rust** via [rustup](https://rustup.rs)
@@ -29,7 +44,8 @@ packages live in `extensions`. Repository checks and release tools are in `ci`.
 
 Run `python3 ci/verify.py --all` for the CLI, browser UI, and automation suites.
 Use `--help` to list optional native and destination suites. Fixtures use synthetic
-data. Run `cargo test --locked --test tools` for the CLI and MCP fixture vaults.
+data. Run `cargo test --locked --test tools` for the CLI and MCP fixture vaults,
+and `cargo test --locked --test exec_shell` for `exec` inside a Bash script.
 Installed browser, native approval, and real destination checks need
 separate acceptance. [Feature coverage and acceptance procedures](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/testing.md)
 

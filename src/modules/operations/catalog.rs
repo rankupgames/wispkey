@@ -43,6 +43,7 @@ pub enum OperationKind {
     SshHelper(SshTarget),
     Sftp(SshTarget, super::transfer::Manifest),
     SshCredentialSet(SshCredentialSet),
+    HttpLoopback(super::loopback_http::HttpTarget),
     KubernetesSecret(super::environment::KubernetesTarget),
     PostgresPassword(super::postgres::PostgresTarget),
 }
@@ -109,6 +110,7 @@ struct RawOperation {
     ssh: Option<RawSshTarget>,
     credential_set: Option<RawCredentialSet>,
     transfer: Option<super::transfer::Manifest>,
+    http: Option<super::loopback_http::HttpTarget>,
     kubernetes: Option<super::environment::KubernetesTarget>,
     postgres: Option<super::postgres::PostgresTarget>,
 }
@@ -162,7 +164,11 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
             && !(parsed.version == 2
                 && matches!(
                     operation.kind.as_str(),
-                    "kubernetes-secret" | "postgres-password" | "ssh-credential-set" | "sftp"
+                    "kubernetes-secret"
+                        | "postgres-password"
+                        | "ssh-credential-set"
+                        | "sftp"
+                        | "http-loopback"
                 ))
         {
             return Err("unsupported operation kind");
@@ -173,14 +179,16 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
         if !canonical_uuid(&operation.credential_id) {
             return Err("invalid credential id");
         }
-        let instance_principal = !matches!(operation.kind.as_str(), "ssh-credential-set" | "sftp")
-            && operation
-                .requester_principal
-                .strip_prefix("instance:")
-                .is_some_and(canonical_uuid);
+        let instance_principal = !matches!(
+            operation.kind.as_str(),
+            "ssh-credential-set" | "sftp" | "http-loopback"
+        ) && operation
+            .requester_principal
+            .strip_prefix("instance:")
+            .is_some_and(canonical_uuid);
         let relay_principal = matches!(
             operation.kind.as_str(),
-            "ssh-helper" | "ssh-credential-set" | "sftp"
+            "ssh-helper" | "ssh-credential-set" | "sftp" | "http-loopback"
         ) && operation
             .requester_principal
             .strip_prefix("relay:")
@@ -212,6 +220,9 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
         if operation.transfer.is_some() != (operation.kind == "sftp") {
             return Err("invalid transfer configuration");
         }
+        if operation.http.is_some() != (operation.kind == "http-loopback") {
+            return Err("invalid HTTP configuration");
+        }
         let kind = match (
             operation.kind.as_str(),
             operation.ssh,
@@ -229,6 +240,11 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
                 let manifest = operation.transfer.ok_or("missing transfer")?;
                 manifest.validate()?;
                 OperationKind::Sftp(target, manifest)
+            }
+            ("http-loopback", None, None, None, None) => {
+                let target = operation.http.ok_or("missing HTTP target")?;
+                target.url()?;
+                OperationKind::HttpLoopback(target)
             }
             ("ssh-helper", Some(ssh), None, None, None) => {
                 OperationKind::SshHelper(parse_ssh_target(ssh, &[&operation.credential_id])?)
@@ -905,6 +921,115 @@ identity_file = "/home/runner/.ssh/restricted_key"
         ] {
             assert!(parse_catalog(&bad).is_err(), "accepted:\n{bad}");
         }
+    }
+
+    const RELAY_REQUESTER: &str = "relay:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    fn valid_loopback_http() -> String {
+        format!(
+            r#"version = 2
+[[operation]]
+id = "local-health"
+kind = "http-loopback"
+project_id = "default"
+credential_id = "{PRIMARY}"
+requester_principal = "{RELAY_REQUESTER}"
+environment_id = "dev-one"
+target_id = "local-service"
+expires_at = "2099-01-01T00:00:00Z"
+max_grant_seconds = 60
+max_runtime_seconds = 10
+connect_timeout_seconds = 2
+max_concurrency = 1
+[operation.http]
+address = "127.0.0.1"
+port = 8080
+method = "GET"
+path = "/v1/health"
+"#
+        )
+    }
+
+    #[test]
+    fn accepts_one_fixed_loopback_http_request() {
+        let valid = valid_loopback_http();
+        for (raw, url) in [
+            (valid.clone(), "http://127.0.0.1:8080/v1/health"),
+            (
+                replace(&valid, "127.0.0.1", "::1"),
+                "http://[::1]:8080/v1/health",
+            ),
+        ] {
+            let catalog = parse_catalog(&raw).unwrap();
+            let OperationKind::HttpLoopback(target) = &catalog.operations[0].kind else {
+                panic!("expected a loopback HTTP operation");
+            };
+            assert_eq!(target.url().unwrap().as_str(), url);
+        }
+    }
+
+    #[test]
+    fn denies_any_other_http_destination() {
+        let valid = valid_loopback_http();
+        for address in [
+            "localhost",
+            "service.localhost",
+            "0.0.0.0",
+            "::",
+            "192.0.2.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "::ffff:127.0.0.1",
+            "127.1",
+            "2130706433",
+            "127.0.0.1:9000",
+            "user@127.0.0.1",
+            "",
+        ] {
+            let bad = replace(&valid, "\"127.0.0.1\"", &format!("\"{address}\""));
+            assert!(parse_catalog(&bad).is_err(), "accepted address {address}");
+        }
+        for path in [
+            "",
+            "v1/health",
+            "/v1?token=synthetic",
+            "/v1#fragment",
+            "/v1/../admin",
+            "/v1/%2e%2e/admin",
+            "/v1/./health",
+            "/v1\\\\admin",
+            "/v1 health",
+            "/v1\\r\\nx: y",
+            "@192.0.2.1/",
+        ] {
+            let bad = replace(&valid, "/v1/health", path);
+            assert!(parse_catalog(&bad).is_err(), "accepted path {path}");
+        }
+        let long = format!("/{}", "a".repeat(255));
+        assert!(parse_catalog(&replace(&valid, "/v1/health", &long)).is_err());
+        for (from, to) in [
+            ("port = 8080", "port = 0"),
+            ("\"GET\"", "\"DELETE\""),
+            ("\"GET\"", "\"get\""),
+            ("method = \"GET\"\n", ""),
+            ("version = 2", "version = 1"),
+            (
+                RELAY_REQUESTER,
+                "instance:5af05c13-1c0a-4394-a7a3-7f457ff74a40",
+            ),
+            (RELAY_REQUESTER, "unix-uid:1000"),
+            ("[operation.http]", "[operation.http]\nurl = \"http://x\""),
+            ("[operation.http]", "[operation.http]\nredirects = 1"),
+            ("http-loopback", "ssh-helper"),
+        ] {
+            let bad = replace(&valid, from, to);
+            assert!(parse_catalog(&bad).is_err(), "accepted:\n{bad}");
+        }
+        let missing = &valid[..valid.find("[operation.http]").unwrap()];
+        assert!(parse_catalog(missing).is_err());
+        let http = &valid[valid.find("[operation.http]").unwrap()..];
+        let on_ssh = format!("{}{http}", self::valid());
+        assert!(parse_catalog(&on_ssh).is_err());
     }
 
     #[test]

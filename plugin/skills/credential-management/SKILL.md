@@ -95,7 +95,7 @@ printf '%s' "$DB_BASIC_AUTH" | wispkey add "db-prod" --type basic_auth --value-f
 
 ## Session Management
 
-Use the owner tray for vault unlock and approvals. On a paired machine, use `wispkey mcp serve --relay` with its saved enrollment. Never ask for the owner's password in chat or copy it to the requester.
+Use the owner tray for vault unlock and approvals. On a paired machine, use `wispkey mcp serve --relay` with its saved enrollment. Check `wispkey_relay_status` and `wispkey_relay_list` first. Use `wispkey_relay_api_request` for one owner-approved HTTPS API call and `wispkey_relay_upload_request` for one inline upload of at most 64 KiB. Never put secret values in their arguments. Never ask for the owner's password in chat or copy it to the requester.
 
 For CI and deployed services, use the platform's own credential bindings. Keep WispKey available for authorized operator tasks such as troubleshooting. Never configure a job to unlock a personal vault or wait for tray approval.
 

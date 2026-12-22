@@ -562,7 +562,7 @@ mod tests {
         let mut refused = load_pending().unwrap().unwrap();
         let limit = Err(RequesterError::MachineLimitReached);
         let error = record_submission(&mut refused, limit).err().unwrap();
-        assert!(error.to_string().contains("5 devices"));
+        assert!(error.to_string().contains("device limit"));
         let (same, attempt) = attempt_for(invite.clone(), false).unwrap();
         assert!(attempt.is_none());
         assert_eq!(same.signer().unwrap().public_key(), key);

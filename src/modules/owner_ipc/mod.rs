@@ -19,6 +19,8 @@ use crate::secure_files;
 
 mod dispatch;
 mod imports;
+#[cfg(target_os = "macos")]
+mod login_item;
 mod protocol;
 mod relay;
 mod settings;
@@ -35,12 +37,20 @@ const OWNER_SOCK_NAME: &str = "owner.sock";
 const OWNER_META_NAME: &str = "owner.json";
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-const DESKTOP_BUILD: &str = match option_env!("WISPKEY_DESKTOP_BUILD_ID") {
-    Some(id) => id,
-    None => match option_env!("GITHUB_SHA") {
+/// Set by the local CLI on `wispkey tray` to show the vault unlock at once.
+pub const UNLOCK_ENV: &str = "WISPKEY_DESKTOP_UNLOCK";
+/// The `UNLOCK_ENV` value of a login start, which prompts only for a locked vault.
+pub const LOGIN_UNLOCK: &str = "login";
+const DESKTOP_BUILD: &str = if crate::IS_DEV {
+    crate::BUILD_VERSION
+} else {
+    match option_env!("WISPKEY_DESKTOP_BUILD_ID") {
         Some(id) => id,
-        None => env!("CARGO_PKG_VERSION"),
-    },
+        None => match option_env!("GITHUB_SHA") {
+            Some(id) => id,
+            None => crate::BUILD_VERSION,
+        },
+    }
 };
 const SECRET_FIELD_NAMES: &[&str] = &[
     "value",
@@ -119,6 +129,8 @@ pub fn redact_json(value: &Value) -> Value {
 
 /// Serves owner IPC until shutdown or a fatal listener error.
 pub async fn serve() -> Result<(), OwnerIpcError> {
+    #[cfg(target_os = "macos")]
+    settings::refresh_login_item();
     serve_at(&socket_path()).await
 }
 
@@ -427,10 +439,8 @@ mod unix {
         serde_json::from_slice::<Header>(line).is_ok_and(|header| match header.method.as_str() {
             "enroll_touch_id" => true,
             "relay_decide_approval" => {
-                matches!(
-                    header.params.decision.as_deref(),
-                    Some("allow" | "allow_24h")
-                ) && header.params.approval_passphrase.is_none()
+                header.params.decision.as_deref() == Some("allow")
+                    && header.params.approval_passphrase.is_none()
                     && enrolled()
             }
             _ => false,
@@ -729,7 +739,7 @@ fn only_setup_and_approvals_without_a_passphrase_leave_the_ipc_loop() {
         r#"{"method":"relay_decide_approval","params":{"decision":"deny"}}"#,
         true
     ));
-    assert!(scans(
+    assert!(!scans(
         r#"{"method":"relay_decide_approval","params":{"decision":"allow_24h"}}"#,
         true
     ));
