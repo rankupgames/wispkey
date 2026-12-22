@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod migrate;
 pub(crate) mod operations;
 pub mod owner_ipc;
+pub(crate) mod owner_unlock;
 pub mod partition;
 pub mod pki;
 pub mod policy;

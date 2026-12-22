@@ -1,0 +1,23 @@
+{
+  "name": "wispkey",
+  "author": { "name": "RankUp Games LLC" },
+  "version": "0.2.1",
+  "description": "Check WispKey Cloud status and request owner-approved operations from a paired Dot machine.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "WispKey Cloud",
+    "websiteURL": "https://wispkey.com",
+    "logo": "./assets/wispkey-app-icon.svg",
+    "composerIcon": "./assets/wispkey-app-icon.svg",
+    "developerName": "RankUp Games LLC",
+    "shortDescription": "Use WispKey from Dot",
+    "longDescription": "Check the connected Cloud account and sync status. On a paired machine, request HTTPS checks, named operations and encrypted credential imports through the owner tray.",
+    "category": "Developer Tools",
+    "capabilities": ["Read", "Write"],
+    "defaultPrompt": [
+      "Check my WispKey connection.",
+      "Show what this Dot machine can request."
+    ]
+  }
+}

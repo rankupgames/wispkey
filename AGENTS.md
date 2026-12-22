@@ -3,12 +3,18 @@
 > Local-first credential firewall for AI agents with wisp token proxy.
 > Agents get opaque `wk_*` tokens; the proxy swaps them for real secrets at the network boundary.
 
+## Development isolation
+
+Use source builds only for tests in this repository, with a disposable synthetic vault.
+Never use a local build for owner credentials, including when a release reports an
+unsupported schema. Keep the installed tray and owner vault untouched. See
+[Development identity](CONTRIBUTING.md#development-identity).
+
 ## Quick Start (New User)
 
 ```bash
-# 1. Build (or use pre-built binary)
-cargo build --release
-export PATH="$PWD/target/release:$PATH"
+# 1. Check the installed release (no -dev suffix)
+wispkey --version
 
 # 2. Initialize vault (prompts for master password)
 wispkey init
@@ -37,7 +43,7 @@ export HTTP_PROXY=http://localhost:7700
 
 Credentials are isolated by project. Each project contains partitions, which contain credentials.
 By default all commands scope to the active project.
-Credential names are unique within a project, not vault-wide. The same name can exist in different projects. CLI name lookups such as `get`, `remove`, and `rotate` resolve in the active project; API lookups can use an explicit `?project=` scope. Existing vaults migrate to schema v18 automatically. Device-local SSH signing keys have a dedicated encrypted table and are excluded from generic credentials, sync, and backups. Encrypted signup profiles have explicit project/partition scope; see [usage guide](USAGE.md#desktop-and-browser-handoff). Browser fill requests are short-lived metadata, omitted from encrypted backups.
+Credential names are unique within a project, not vault-wide. The same name can exist in different projects. CLI name lookups such as `get`, `remove`, and `rotate` resolve in the active project; API lookups can use an explicit `?project=` scope. Existing vaults migrate to schema v19 automatically. Enroll with `--session-only` for per-run proxy grants. See [worker instances](USAGE.md#worker-instances-and-scoped-operations). Device-local SSH signing keys have a dedicated encrypted table and are excluded from generic credentials, sync, and backups. Encrypted signup profiles have explicit project/partition scope; see [usage guide](USAGE.md#desktop-and-browser-handoff). Browser fill requests are short-lived metadata, omitted from encrypted backups.
 
 ```bash
 # Create a project
@@ -113,7 +119,7 @@ Bootstrap redemption is atomic and race-safe; TTL and max-use limits are enforce
 
 ## Access Rings
 
-Each credential has an owner ring: `routine`, `restricted` or `critical`. Unclassified credentials use the restricted ring. Routine and restricted credentials follow the same release rules while the vault is unlocked. Critical credentials require an approved Cloud relay request to an allowed HTTPS destination or a named SSH operation. Each such operation needs the owner to confirm with Touch ID or the approval passphrase. A critical SSH key can authenticate an approved named operation; it never leaves the owner process. Browser fill, one-use operations, owner recovery, and encrypted transfer have their own approval and access rules. See [access rings](USAGE.md#policy-and-lifecycle).
+Each credential has an owner ring: `routine`, `restricted` or `critical`. Unclassified credentials use the restricted ring. Routine and restricted credentials follow the same release rules while the vault is unlocked. Every remote credential use requires its own owner approval, including routine HTTPS reads. Critical credentials require an approved Cloud relay request to an allowed HTTPS destination or named operation. Each such operation needs the owner to confirm with Touch ID or the approval passphrase. A critical SSH key can authenticate an approved named operation; it never leaves the owner process. Browser fill, one-use operations, owner recovery, and encrypted transfer have their own approval and access rules. See [access rings](USAGE.md#policy-and-lifecycle).
 
 ## Secret Injection
 
@@ -158,7 +164,9 @@ wispkey inject -i .env.template -o .env.local
 | `wispkey env attach <path> --project P --key NAME... [--environment E]` | Attach selected secrets to a project/environment and tokenize them in-place |
 | `wispkey import <path> [--prefix P] [--partition P] [--project P]` | Legacy whole-file import that writes `.env.wispkey` |
 | `wispkey status` | Vault + session + proxy status |
+| `wispkey risk scan <files>\|--staged\|--history` / `risk vault` | Offline redacted checks of files, Git content and vault logins; see [usage guide](USAGE.md#offline-risk-checks) |
 | `wispkey doctor` | Secret-safe diagnostics (version, permissions, session, proxy, policy, audit, MCP, substitution) |
+| `wispkey operation http` | Request a named owner-loopback HTTP operation through the paired proxy |
 | `wispkey operation identity/check/helper-check/authorize/execute/status/cancel/reconcile/audit` | Owner-approved one-use SSH, Kubernetes Secret and PostgreSQL operations (see [usage guide](USAGE.md#worker-instances-and-scoped-operations)) |
 | `wispkey integrate <client> [--print] [--path FILE]` | Generate or write MCP client config (`cursor`, `codex`, `claude-code`, `generic-mcp`) |
 | `wispkey log [--last N] [--credential C] [--since DATE]` | Audit log |
@@ -174,6 +182,7 @@ wispkey inject -i .env.template -o .env.local
 | `wispkey cloud status/login/logout` | Public OAuth + S256 PKCE; see [usage guide](USAGE.md#cloud-sign-in-and-encrypted-sync) |
 | `wispkey cloud push/pull/sync` | Conditional encrypted partition sync using a separate bundle passphrase; see [usage guide](USAGE.md#cloud-sign-in-and-encrypted-sync) |
 | `wispkey cloud resolve/recover` | Explicit conflict choice with encrypted recovery copies, and atomic local recovery |
+| `wispkey cloud relay upload --project P --credential C --url URL --content-type T --file PATH|- [--method post|put|patch] [--select PTR]` | One owner-approved upload of at most 32 MiB; the owner reviews destination, method, type, size and SHA-256 |
 | `wispkey mcp serve [--relay]` | Start owner-local MCP over stdio. Use `--relay` on a paired Cloud requester. |
 
 ## Credential Types
@@ -272,7 +281,12 @@ On a paired Cloud requester, use `wispkey mcp serve --relay`. A local vault lock
 
 - **`wispkey_relay_list`** lists the paired project’s HTTPS credential names and named operations. Omit `project` for headless enrollment. Each delivery still requires live authorization.
 - **`wispkey_relay_http_request`** accepts `project`, `credential`, `method` (`GET` or `HEAD`), and a canonical HTTPS `url`. It returns a request ID, outcome, and HTTP status only.
-- **`wispkey_relay_operation_request`** accepts `project`, `credential`, and an owner-cataloged `operation`. Check for a running relay proxy with `wispkey proxy status`. Each request requires one owner approval and returns a request ID and outcome only.
+- **`wispkey_relay_operation_request`** accepts `project`, `credential`, and an owner-cataloged `operation`. Use `action: "http"` for a named loopback request. Check for a running relay proxy with `wispkey proxy status`. Each request requires one owner approval and returns a request ID and outcome only.
+- **`wispkey_relay_status`** takes no arguments. It returns the saved requester state, enrolled project, owner availability and relay proxy state.
+- **`wispkey_relay_api_request`** accepts `credential`, `method` (`GET`, `POST`, `PUT`, `PATCH` or `DELETE`), `url`, and optional `project`, `json` and `select`. It matches `wispkey cloud relay api`.
+- **`wispkey_relay_upload_request`** accepts `credential`, `method` (`POST`, `PUT` or `PATCH`), `url`, `content_type`, one of `body_text` or `body_base64`, and optional `project` and `select`. The body limit is 64 KiB. It accepts no file paths.
+
+API calls and uploads need a running relay proxy and one owner approval each. Omit `project` for headless enrollment. A different project returns `project_not_enrolled`. Never put secret values in the arguments. The tools return a request ID, outcome, HTTP status and an optional selected boolean, integer or UUID. If denied, stop.
 
 For native Jenkins console reads, use an approved owner-side route unless a scoped response-body capability is available. See [paired remote requests](USAGE.md#paired-remote-requests).
 

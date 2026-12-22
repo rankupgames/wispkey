@@ -23,6 +23,7 @@ env:
   RUSTC_WRAPPER: ''
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  BUILD_SUFFIX: ${{ github.ref != 'refs/heads/publish' && !startsWith(github.ref, 'refs/tags/v') && '-dev' || '' }}
 
 jobs:
   verify:
@@ -87,6 +88,12 @@ jobs:
 
       - name: Tests
         run: cargo test
+
+      - name: Verify distribution identity in a disposable home
+        if: ${{ github.repository == 'rankupgames/wispkey' }}
+        env:
+          WISPKEY_RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: cargo test --locked --test dev_isolation distribution_identity -- --ignored --exact
 
       - name: Install cargo-audit
         run: cargo install cargo-audit --version 0.22.2 --locked
@@ -177,6 +184,8 @@ jobs:
           shared-key: release-${{ matrix.target }}
 
       - name: Build
+        env:
+          WISPKEY_RELEASE_VERSION: ${{ (github.ref == 'refs/heads/publish' || startsWith(github.ref, 'refs/tags/v')) && needs.verify.outputs.version || '' }}
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package archive
@@ -262,7 +271,7 @@ jobs:
           grep -F "license: Apache-2.0" VERSION
           output="$("./${{ matrix.binary }}" --version)"
           echo "$output"
-          echo "$output" | grep -F "wispkey ${VERSION}"
+          test "$output" = "wispkey ${VERSION}${BUILD_SUFFIX}"
 
   # Desktop bundles from main, publish and manual dry runs live in Actions artifacts.
   desktop-tray:
@@ -284,6 +293,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       BINARY: wispkey${{ matrix.suffix }}
+      WISPKEY_RELEASE_VERSION: ${{ (github.ref == 'refs/heads/publish' || startsWith(github.ref, 'refs/tags/v')) && needs.verify.outputs.version || '' }}
       TRAY: wispkey-tray${{ matrix.suffix }}
       ARCHIVE: ${{ matrix.archive }}
       VERSION: ${{ needs.verify.outputs.version }}
@@ -393,7 +403,7 @@ jobs:
           grep -Fx "commit: ${GITHUB_SHA}" extracted/VERSION
           output="$(./extracted/${BINARY} --version)"
           echo "$output"
-          echo "$output" | grep -F "wispkey ${VERSION}"
+          test "$output" = "wispkey ${VERSION}${BUILD_SUFFIX}"
 
       - name: Attest the desktop bundle
         uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
@@ -515,7 +525,7 @@ jobs:
           tap_dir="$(brew --repository "$tap_name")"
           cp dist/wispkey.rb "$tap_dir/Formula/wispkey.rb"
           HOMEBREW_NO_AUTO_UPDATE=1 brew install --formula "$tap_name/wispkey"
-          wispkey --version | grep -F "wispkey ${VERSION}"
+          test "$(wispkey --version)" = "wispkey ${VERSION}${BUILD_SUFFIX}"
           HOMEBREW_NO_AUTO_UPDATE=1 brew test wispkey
           brew uninstall wispkey
           brew untap "$tap_name"
@@ -699,7 +709,7 @@ jobs:
           curl --fail --location --silent --show-error "$formula_url" --output "$tmp_dir/wispkey.rb"
           cp "$tmp_dir/wispkey.rb" "$tap_dir/Formula/wispkey.rb"
           HOMEBREW_NO_AUTO_UPDATE=1 brew install --formula "$tap_name/wispkey"
-          wispkey --version | grep -F "wispkey ${VERSION}"
+          test "$(wispkey --version)" = "wispkey ${VERSION}${BUILD_SUFFIX}"
           HOMEBREW_NO_AUTO_UPDATE=1 brew test wispkey
           brew uninstall wispkey
           brew untap "$tap_name"
@@ -758,4 +768,4 @@ jobs:
             --root "$install_root"
           output="$("$install_root/bin/wispkey" --version)"
           echo "$output"
-          echo "$output" | grep -F "wispkey ${VERSION}"
+          test "$output" = "wispkey ${VERSION}"

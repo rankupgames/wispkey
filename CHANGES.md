@@ -1,5 +1,31 @@
 # Changes
 
+## 0.8.16
+
+- WispKey opens vaults that use schema 19 and upgrades schema 18 on first open.
+  Update the CLI and tray together. Version 0.8.15 cannot open the upgraded vault.
+
+- To open your existing vault, install the `wispkey-with-tray` bundle from
+  the `desktop-v0.8.16` release. Source builds and desktop artifacts from
+  `main` use a separate WispKey Dev vault, proxy port and tray identity.
+  They cannot change the installed tray’s login settings.
+
+- Every remote credential use needs a fresh owner decision. This removes
+  automatic routine reads and the 24-hour approval option.
+- Owners can register named loopback HTTP operations. Upgrade paired
+  requesters before adding these operations to their catalog.
+
+- On macOS, **Settings → Startup → Start at login** starts the installed tray
+  when you sign in to the Mac. If the vault is locked, the tray shows the unlock
+  and starts Touch ID when it is on. The setting is off by default.
+
+- Use `cloud relay dot-offer --client-id` to offer an action to one allowed OAuth client.
+
+- The relay MCP server adds `wispkey_relay_status`, `wispkey_relay_api_request`
+  and `wispkey_relay_upload_request`. API calls and uploads use the running relay
+  proxy and need one owner approval each. MCP uploads take inline data up to
+  64 KiB and never read files.
+
 ## 0.8.8
 
 - Paired devices can discover project references through `wispkey_relay_list`.

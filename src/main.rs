@@ -18,7 +18,7 @@ use wispkey::{cli, cloud};
 #[derive(Parser)]
 #[command(name = "wispkey")]
 #[command(about = "Credential firewall for AI agents with wisp token proxy")]
-#[command(version)]
+#[command(version = wispkey::BUILD_VERSION)]
 struct Cli {
     /// Output format for machine consumers such as WispKey Desktop
     #[arg(long = "format", global = true, value_enum, default_value_t = OutputFormat::Text)]
@@ -101,7 +101,7 @@ struct RingArgs {
 #[derive(Args)]
 struct ServeArgs {
     /// Port to listen on (ignored when --random-port is set)
-    #[arg(long, default_value = "7700")]
+    #[arg(long, default_value_t = if wispkey::IS_DEV { 0 } else { 7700 })]
     port: u16,
 
     /// Let the OS pick a random available port (written to proxy.json for discovery)
@@ -356,6 +356,12 @@ enum Commands {
     /// Show vault and proxy status
     Status,
 
+    /// Check local files or the selected vault project without contacting providers
+    Risk {
+        #[command(subcommand)]
+        command: cli::RiskCommand,
+    },
+
     /// Run secret-safe diagnostics
     Doctor,
 
@@ -480,7 +486,7 @@ enum AuditOutputFormat {
 }
 
 #[derive(clap::Args)]
-struct NamedSshOperation {
+struct NamedOperation {
     operation: String,
     #[arg(long)]
     project: String,
@@ -490,7 +496,7 @@ struct NamedSshOperation {
 #[derive(clap::Args)]
 struct NamedTransfer {
     #[command(flatten)]
-    request: NamedSshOperation,
+    request: NamedOperation,
     #[arg(long)]
     overwrite: bool,
 }
@@ -504,7 +510,7 @@ enum SshCommands {
         command: cli::AgentCommand,
     },
     /// Request one fixed SSH helper operation through the paired relay proxy
-    Exec(NamedSshOperation),
+    Exec(NamedOperation),
     /// Send the owner's approved files to the pinned server
     Upload(NamedTransfer),
     /// Receive approved files into the owner's private directory
@@ -525,6 +531,8 @@ enum SshCommands {
 
 #[derive(Subcommand)]
 enum OperationCommands {
+    /// Request one fixed HTTP call to a service on the owner device through the paired relay proxy
+    Http(NamedOperation),
     /// Approve one instance-bound operation with fresh interactive owner confirmation
     Authorize {
         operation: String,
@@ -1147,9 +1155,17 @@ enum PolicyCommands {
 
 #[derive(Subcommand)]
 enum InstanceCommands {
+    /// Manage a runner's finite, owner-approved grants
+    Session {
+        #[command(subcommand)]
+        command: cli::SessionCommand,
+    },
     /// Enroll a new instance and print its one-time secret
     Enroll {
         name: String,
+        /// Require a per-run capability for every proxied request
+        #[arg(long)]
+        session_only: bool,
         #[arg(long, default_value = "")]
         description: String,
         #[arg(long)]
@@ -1276,6 +1292,19 @@ enum CloudRelayCommands {
     },
     /// Show relay sign-in metadata
     Status,
+    /// Offer one local action to a hosted OAuth client
+    DotOffer {
+        action: String,
+        /// Exact OAuth client ID that Cloud allows. Omit it for the default Dot client
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        client_id: Option<String>,
+    },
+    /// Report the outcome of a claimed Dot action
+    DotFinish {
+        id: uuid::Uuid,
+        #[arg(value_parser = ["completed", "denied", "unconfirmed"])]
+        state: String,
+    },
     /// Write a private one-use invitation from the owner device
     Invite {
         #[arg(long)]
@@ -1311,6 +1340,27 @@ enum CloudRelayCommands {
         env_file: std::path::PathBuf,
         #[arg(long = "key", required = true)]
         keys: Vec<String>,
+    },
+    /// Submit a one-use HTTPS API request from JSON on stdin through the relay proxy
+    Api,
+    /// Upload a file once through the relay proxy after owner review of its size and digest
+    Upload {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        credential: String,
+        #[arg(long, default_value = "post", value_parser = ["post", "put", "patch"])]
+        method: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        content_type: String,
+        /// File to upload, or `-` for stdin
+        #[arg(long)]
+        file: std::path::PathBuf,
+        /// JSON pointer to one public scalar in a 2xx response
+        #[arg(long)]
+        select: Option<String>,
     },
     /// Request an HTTPS read and return its status
     Request {
@@ -1638,11 +1688,11 @@ async fn dispatch(command: Commands) {
         Commands::Ssh {
             command: SshCommands::Exec(req),
         } => {
-            cli::handle_ssh_request(
+            cli::handle_operation_request(
                 req.operation,
                 req.project,
                 req.credential,
-                cli::SshAction::Exec,
+                cli::OperationAction::Exec,
             )
             .await
         }
@@ -1653,14 +1703,14 @@ async fn dispatch(command: Commands) {
                     overwrite,
                 }),
         } => {
-            cli::handle_ssh_request(
+            cli::handle_operation_request(
                 req.operation,
                 req.project,
                 req.credential,
                 if overwrite {
-                    cli::SshAction::UploadOverwrite
+                    cli::OperationAction::UploadOverwrite
                 } else {
-                    cli::SshAction::Upload
+                    cli::OperationAction::Upload
                 },
             )
             .await
@@ -1672,14 +1722,14 @@ async fn dispatch(command: Commands) {
                     overwrite,
                 }),
         } => {
-            cli::handle_ssh_request(
+            cli::handle_operation_request(
                 req.operation,
                 req.project,
                 req.credential,
                 if overwrite {
-                    cli::SshAction::DownloadOverwrite
+                    cli::OperationAction::DownloadOverwrite
                 } else {
-                    cli::SshAction::Download
+                    cli::OperationAction::Download
                 },
             )
             .await
@@ -1699,6 +1749,15 @@ async fn dispatch(command: Commands) {
             grant.as_deref(),
         ),
         Commands::Operation { command } => match command {
+            OperationCommands::Http(req) => {
+                cli::handle_operation_request(
+                    req.operation,
+                    req.project,
+                    req.credential,
+                    cli::OperationAction::Http,
+                )
+                .await
+            }
             OperationCommands::Authorize { operation, seconds } => {
                 cli::handle_operation_authorize(&operation, seconds)
             }
@@ -1832,6 +1891,7 @@ async fn dispatch(command: Commands) {
         Commands::Status => {
             cli::handle_status().await;
         }
+        Commands::Risk { command } => cli::handle_risk(command),
         Commands::Doctor => {
             Box::pin(cli::handle_doctor()).await;
         }
@@ -2194,7 +2254,9 @@ async fn dispatch(command: Commands) {
             }
         },
         Commands::Instance { command } => match command {
+            InstanceCommands::Session { command } => cli::handle_session(command),
             InstanceCommands::Enroll {
+                session_only,
                 name,
                 description,
                 partition,
@@ -2203,6 +2265,7 @@ async fn dispatch(command: Commands) {
                 tag,
             } => {
                 cli::handle_instance_enroll(
+                    session_only,
                     &name,
                     &description,
                     &partition,
@@ -2328,6 +2391,10 @@ async fn dispatch_cloud(command: CloudCommands) {
                 cli::handle_cloud_relay_login(requester).await
             }
             CloudRelayCommands::Status => cli::handle_cloud_relay_status(),
+            CloudRelayCommands::DotOffer { action, client_id } => {
+                cli::handle_dot_offer(&action, client_id.as_deref()).await
+            }
+            CloudRelayCommands::DotFinish { id, state } => cli::handle_dot_finish(id, &state).await,
             CloudRelayCommands::Invite { project, output } => {
                 Box::pin(cli::handle_cloud_relay_invite(&project, &output)).await
             }
@@ -2344,6 +2411,27 @@ async fn dispatch_cloud(command: CloudCommands) {
             }
             CloudRelayCommands::Import { env_file, keys } => {
                 Box::pin(cli::handle_cloud_relay_import(&env_file, &keys)).await
+            }
+            CloudRelayCommands::Api => cli::handle_cloud_relay_api().await,
+            CloudRelayCommands::Upload {
+                project,
+                credential,
+                method,
+                url,
+                content_type,
+                file,
+                select,
+            } => {
+                cli::handle_cloud_relay_upload(cli::RelayUploadArgs {
+                    project,
+                    credential,
+                    method,
+                    url,
+                    content_type,
+                    file,
+                    select,
+                })
+                .await
             }
             CloudRelayCommands::Request {
                 project,

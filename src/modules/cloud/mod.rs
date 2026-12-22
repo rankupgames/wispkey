@@ -30,9 +30,10 @@ pub(crate) use oauth::refresh::{
 pub use oauth::relay::{RelayStatus, relay_status};
 pub(crate) use oauth::relay::{relay_diagnostics, relay_status_with_expiry};
 pub use oauth::{LogoutReport, OAuthSession};
+pub(crate) use relay::OwnerPresence;
 pub(crate) use requester::{
-    RequesterCallback, RequesterError, RequesterFlow, RequesterOutcome, RequesterReceipt,
-    RequesterSigner,
+    ENROLLMENT_REJECTED_HINT, RequesterCallback, RequesterError, RequesterFlow, RequesterOutcome,
+    RequesterReceipt, RequesterSigner,
 };
 pub use requester::{RequesterIdentity, ensure_relay_requester, relay_requester_identity};
 pub(crate) use requester::{
