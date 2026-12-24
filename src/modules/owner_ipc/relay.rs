@@ -1830,7 +1830,10 @@ fn stage_delivered(
     let operation = if opened.request().is_named_operation() {
         match operation_relay::ApprovedTarget::load(vault, &view) {
             Ok(target) => Some(target),
-            Err(_) => return Staging::Complete(failure(Outcome::Failed)),
+            Err(reason) => {
+                operation_relay::ApprovedTarget::audit_refusal(vault, request.id, &view, reason);
+                return Staging::Complete(failure(Outcome::Failed));
+            }
         }
     } else {
         None

@@ -295,9 +295,35 @@ For multipart, build the body yourself and pass its full content type, such as `
 
 The relay MCP server offers both requests as `wispkey_relay_api_request` and `wispkey_relay_upload_request`. They use the same relay proxy, owner approval and result rules. The API tool takes `url`, `json` and `select` as top-level arguments. The upload tool takes an inline `body_text` or `body_base64` of at most 64 KiB and never reads a file. For a larger file, run the CLI command. A saved enrollment limits both tools to its project. Tool arguments pass through the agent, so never put secret values in them.
 
-For a headless requester, use `wispkey cloud relay invite --project PROJECT --output INVITE` on the signed-in, unlocked owner. Deliver the private invite file through your trusted provisioning channel to the requester. The requester runs `wispkey cloud relay enroll --invite-file INVITE --label DEVICE`. Compare the code printed by the requester with the code in the owner tray, then approve there. The requester keeps its own private key and can start the relay proxy without a browser. An invite lasts ten minutes and admits one pairing. An approved device grant lasts seven days. Use `wispkey cloud relay revoke-enrollment --invite-file INVITE` on the owner to revoke it. The requester can clear its saved enrollment with `wispkey cloud relay logout`.
+A headless requester pairs with a private invite file. An invite lasts ten minutes and admits one pairing. An approved device grant lasts seven days. Use a separate vault profile, invite and approval for each requester, such as Windows and WSL on one computer.
 
-If enrollment is interrupted, repeat the same command with the same private invite, label and vault path. WispKey resumes the saved request. Only one pairing can run per profile. For an expired grant or an expired pending request, get a fresh invite for the same account, owner and project and run `wispkey cloud relay enroll --renew --invite-file INVITE --label DEVICE`. Compare the new code and approve it on the owner device. Renewal keeps the device key. A revoked key cannot renew. Use separate vault profiles for independent requesters such as Windows and WSL.
+1. On the signed-in, unlocked owner, run `wispkey cloud relay invite --project PROJECT --output INVITE`. The file name without its extension becomes the device name in Cloud. WispKey never overwrites an existing file.
+2. Prepare a private destination before copying the invite. On Windows, run the PowerShell example below as the requester without elevation. On Linux and WSL, create a new directory with `mkdir -m 700` in the Linux home directory. Avoid shared mounts such as `/mnt/c`.
+3. Copy the file into that directory as the requester through a private channel such as `scp`. On Linux and WSL, run `chmod 600 INVITE`. Use the file's full path for `INVITE`. Do not use chat, email, tickets, a repository or a shared folder.
+4. On the requester, run `wispkey cloud relay enroll --invite-file INVITE --label DEVICE`. To renew an ended or ending grant, add `--renew` and use the same vault path. Renewal keeps the device key.
+5. Compare the code printed by the requester with the code in the owner tray, then approve there. Approve each requester separately. Pairing does not approve later requests.
+6. Delete the requester's copy of the invite. Keep the owner's copy private until the grant ends. `wispkey cloud relay revoke-enrollment --invite-file INVITE` needs it on the owner.
+
+```powershell
+$folder = New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA ([guid]::NewGuid().ToString())) -ErrorAction Stop
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+icacls $folder.FullName /inheritance:r /grant:r "*${sid}:(OI)(CI)F"
+if ($LASTEXITCODE -ne 0) { throw "Could not secure the invite directory" }
+$folder.FullName
+```
+
+The requester keeps its own private key and can start the relay proxy without a browser. It can clear its saved enrollment with `wispkey cloud relay logout`. A revoked key cannot renew. Only one pairing can run per profile.
+
+If the handoff stops, use the row that matches the result:
+
+| Result | Action |
+|--------|--------|
+| `relay_enrollment_invite_unreadable` | The invite is not used. The file is missing, or its owner or permissions are wrong. On Windows, a file from an elevated terminal can belong to Administrators, and `icacls` access alone does not fix that. Copy it again as in step 3. |
+| `relay_enrollment_invite_invalid` | The invite is not used. The copy is damaged. Copy it again from the owner. |
+| The command was interrupted | Run the same command with the same invite, label and vault path. WispKey resumes the saved request. |
+| `relay_enrollment_pending` | An earlier attempt is still open. Resume it with its own invite, or wait five minutes and use a new invite with `--renew`. |
+| The invite or pairing expired | Get a new invite for the same account, owner and project. Enroll with `--renew`. If WispKey returns `relay_enrollment_missing`, enroll without it. |
+| The owner declined, or the pairing was cancelled | Ask the owner before you try again. Then use a new invite, with `--renew` only if this profile is already paired. A declined or cancelled renewal leaves the earlier grant in place. |
 
 If a request from a saved enrollment returns `relay_rejected` with a hint about the saved enrollment, Cloud did not accept this device's grant. Cloud does not say why. The grant may have ended, been revoked or been replaced. Unlocking the owner vault does not fix it. Ask the owner to check this device's access in WispKey Cloud. If it ended, renew it as above with the same vault path, so the requester keeps its device key and identity. Other `relay_rejected` results have no hint.
 
@@ -322,6 +348,16 @@ For a named SSH helper operation, run `wispkey serve --relay` on the requester. 
 On the paired requester, run `wispkey ssh exec <operation-id> --project <project> --credential <credential-name>` for the same named operation as the MCP tool. The owner catalog and destination helper fix the program, arguments and credential bindings. The CLI never starts a local shell. Only `released` returns exit code zero. If Cloud loses the creation reply, the requester sends the identical sealed SSH request once more with the same request ID and deadline. A failed status read gets one more read. If the outcome remains uncertain, check with the owner or destination before retrying.
 
 Run `wispkey ssh check <operation-id>` to check a vault-backed SSH profile in the owner's private `operations.toml`. Use `--config <path>` to check another private catalog. In that catalog, the profile must be a version 2 `ssh-helper`, `ssh-credential-set` or `sftp` entry with `identity_credential_id`. This checks file permissions and catalog metadata only. It does not read the key, authenticate the requester, contact the host or grant access. Use `wispkey operation check` for file-backed identities.
+
+Run this check on the owner before the first named transfer and after each catalog change. Send the transfer only after it passes. Each result has one meaning:
+
+| Result | Meaning |
+|--------|---------|
+| `operation catalog is missing` | The owner vault directory has no `operations.toml`. Create it on the owner. |
+| Another catalog or SSH configuration error | Check the file format, owner and permissions on the owner device. On Windows, inherited permissions can give other accounts access. |
+| `relay_rejected` with a saved enrollment hint, on the requester | Cloud did not accept this device's grant. The catalog is not the cause. Renew the grant as above. |
+
+If a named request reaches the owner without a usable catalog, it returns `failed` and never asks for approval. The requester does not see the reason. The owner finds it in `deny_reason` of the `RelaySshFailed` or `RelayHttpFailed` audit event. Fix the catalog, run the check, then send one new request.
 
 For an instance-bound SSH helper, run `wispkey ssh check <operation-id> --grant <grant-id>` on the owner. This reads grant metadata without consuming the grant or opening a session. It rejects expired, used, canceled and mismatched grants. A successful check does not authorize execution. Paired relay operations check their own signed approval at use.
 
