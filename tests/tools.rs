@@ -953,6 +953,83 @@ fn exec_stage_events_separate_preflight_launch_and_child_failures() {
 }
 
 #[test]
+fn backup_recovers_on_a_new_machine_with_only_the_archive_and_both_passwords() {
+    const PASSPHRASE: &str = "synthetic-backup-passphrase";
+    let run = |vault: &VaultFixture, args: &[&str], secret: (&str, &str)| {
+        let output = vault
+            .process()
+            .args(args)
+            .env(secret.0, secret.1)
+            .stdin(Stdio::null())
+            .output()
+            .expect("WispKey result");
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(
+                ![PASSWORD, SECRET, PASSPHRASE]
+                    .iter()
+                    .any(|v| text.contains(v))
+            );
+        }
+        output.status.success()
+    };
+    let backup = |vault: &VaultFixture, args: &[&str], passphrase: &str| {
+        let args = [&["backup"], args].concat();
+        run(vault, &args, ("WISPKEY_BUNDLE_PASSPHRASE", passphrase))
+    };
+
+    let original = VaultFixture::new();
+    original.cli(&["init"], b"");
+    original.cli(
+        &[
+            "add",
+            "fixture-api",
+            "--type",
+            "api_key",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let create = ["create", "--output", "vault.wkbackup"];
+    assert!(backup(&original, &create, PASSPHRASE));
+    let archive = std::fs::read(original.directory.path().join("vault.wkbackup")).unwrap();
+    drop(original);
+
+    let machine = VaultFixture::new();
+    let directory = machine.directory.path();
+    let restored = directory.join("vault").join("vault.db");
+    let mut altered = archive.clone();
+    altered[archive.len() / 2] ^= 1;
+    std::fs::write(directory.join("vault.wkbackup"), &archive).unwrap();
+    std::fs::write(directory.join("altered.wkbackup"), altered).unwrap();
+    for (action, file, passphrase) in [
+        ("restore", "vault.wkbackup", PASSWORD),
+        ("verify", "altered.wkbackup", PASSPHRASE),
+        ("restore", "altered.wkbackup", PASSPHRASE),
+    ] {
+        assert!(
+            !backup(&machine, &[action, file], passphrase),
+            "{action} {file}"
+        );
+        assert!(!restored.exists(), "{action} {file}");
+    }
+    assert!(backup(&machine, &["verify", "vault.wkbackup"], PASSPHRASE));
+    let preview = ["restore", "vault.wkbackup", "--dry-run"];
+    assert!(backup(&machine, &preview, PASSPHRASE));
+    assert!(!restored.exists());
+    assert!(backup(&machine, &["restore", "vault.wkbackup"], PASSPHRASE));
+
+    let inject = ["inject", "-i", "-", "--stdout"];
+    let template = b"{{ cred:fixture-api }}";
+    let wrong_password = ("WISPKEY_PASSWORD", PASSPHRASE);
+    assert!(!run(&machine, &["unlock"], wrong_password));
+    assert!(!machine.command(&inject, template).status.success());
+    machine.cli(&["unlock"], b"");
+    assert!(machine.cli(&inject, template).stdout == SECRET.as_bytes());
+}
+
+#[test]
 fn owner_tools_use_the_same_vault_as_the_cli() {
     let vault = VaultFixture::new();
     vault.cli(&["init"], b"");

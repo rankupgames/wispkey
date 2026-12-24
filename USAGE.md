@@ -49,7 +49,22 @@ Use `wispkey unlock` for a bounded local session. On a trusted headless host, `w
 
 Use `wispkey replace-value` with the explicit project and partition to replace one credential without changing its identity. Use the tray's master password change to re-encrypt the vault. Verify that you can recover the vault before starting. [Replace a value](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/replace-value.md) · [Change the master password](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/master-password-change.md)
 
-`wispkey backup create` uses a separate backup passphrase. Use `backup verify` and `backup restore --dry-run` before a restore. Keep the master password that was active when you created the backup. Restore to an empty target first. Re-enroll restored instances and recreate relay pairings. [Backup and restore](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/vault-backup.md)
+### Offline recovery
+
+Run `wispkey backup create --output vault.wkbackup`, then `wispkey backup verify vault.wkbackup`. Keep the encrypted archive and a verified WispKey installer on offline media. Store the backup passphrase and the master password from the backup date separately from each other and from the archive. Both are required. Keep passwords and keys out of printed instructions, PDFs and agent prompts.
+
+On a replacement machine, install WispKey. With an empty default vault directory, run each command only if the previous one succeeded.
+
+```bash
+wispkey backup verify vault.wkbackup
+wispkey backup restore vault.wkbackup --dry-run
+wispkey backup restore vault.wkbackup
+wispkey unlock
+```
+
+Use the backup passphrase for verification and restore. Use the original master password for unlock. Re-enroll restored instances and recreate relay pairings.
+
+**Old archives cannot be revoked.** Changing the master password does not protect an earlier archive. Create and verify a replacement before retiring old copies. If someone else could open an archive, rotate the affected credentials at their providers and revoke exposed sessions. [Backup and restore](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/vault-backup.md)
 
 ## Policy and lifecycle
 
