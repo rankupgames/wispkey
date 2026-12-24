@@ -41,6 +41,8 @@ pub async fn handle_tray(ipc_only: bool) {
 }
 
 fn spawn_tray_ui() {
+    #[cfg(target_os = "macos")]
+    owner_ipc::prepare_desktop();
     let candidates = tray_binary_candidates();
     for path in candidates {
         let mut command = Command::new(&path);
