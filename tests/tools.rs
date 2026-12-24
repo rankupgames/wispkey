@@ -1807,3 +1807,96 @@ fn local_tool_audit_tracks_results_without_caller_text() {
     }
     assert!(!String::from_utf8(events.stdout).unwrap().contains(SECRET));
 }
+
+#[test]
+fn local_usage_counts_only_opted_in_feature_groups() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let fixture = VaultFixture::new();
+    fixture.cli(&["init"], b"");
+    let run = |args: &[&str], environment: &[(&str, &str)]| {
+        let mut command = fixture.process();
+        command.env_remove("DO_NOT_TRACK");
+        command.envs(environment.iter().copied());
+        command.args(args).stdin(Stdio::null()).output().unwrap()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let (sender, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = Vec::new();
+            // The codes are not line feeds, so the byte after the headers ends the request.
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") || request.ends_with(b"\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            sender.send(request).unwrap();
+            // A slow test host can pass the client's time limit first.
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+        }
+    });
+
+    let opted_in = ("WISPKEY_LOCAL_USAGE_PORT", port.as_str());
+    let features: [(&[&str], u8); 4] = [
+        (&["doctor"], 1),
+        (&["env", "list", "."], 2),
+        (&["integrate", "cursor", "--print"], 3),
+        (&["project", "list"], 4),
+    ];
+    for (args, code) in features {
+        run(args, &[opted_in]);
+        let mut expected = format!(
+            "POST /api/v1/usage HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Content-Type: application/octet-stream\r\nContent-Length: 1\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        expected.push(code);
+        let request = received.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(request, Ok(expected), "{args:?}");
+    }
+
+    run(&["list"], &[opted_in]);
+    run(
+        &[
+            "env",
+            "attach",
+            "missing.env",
+            "--project",
+            "fixture",
+            "--key",
+            "TEST",
+        ],
+        &[opted_in],
+    );
+    run(&["project", "import", "missing.wkbundle"], &[opted_in]);
+    run(
+        &[
+            "project",
+            "export",
+            "missing",
+            "--output",
+            "unused.wkbundle",
+        ],
+        &[opted_in],
+    );
+    run(&["project", "list"], &[]);
+    run(&["project", "list"], &[opted_in, ("DO_NOT_TRACK", "1")]);
+    assert!(received.try_recv().is_err());
+
+    let disabled = run(&["project", "list"], &[]);
+    assert!(disabled.status.success());
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port().to_string();
+    drop(closed);
+    for value in ["", "0", "65536", "private-host.test", &closed_port] {
+        let failed = run(&["project", "list"], &[("WISPKEY_LOCAL_USAGE_PORT", value)]);
+        assert_eq!(failed.status, disabled.status, "{value}");
+        assert_eq!(failed.stdout, disabled.stdout, "{value}");
+        assert!(!String::from_utf8_lossy(&failed.stderr).contains("private-host"));
+    }
+}

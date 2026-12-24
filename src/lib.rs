@@ -26,7 +26,7 @@ pub use core::{random, secure_files};
 pub use extensions::browser_host;
 pub use modules::{
     audit, backup, bundle, cli, cloud, doctor, env_sideload, integrate, local_import, mcp, migrate,
-    owner_ipc, partition, pki, policy, proxy, sharing,
+    owner_ipc, partition, pki, policy, proxy, sharing, usage,
 };
 pub(crate) use modules::{operations, owner_unlock, webhooks};
 pub use operations::helper::run as run_operation_helper;

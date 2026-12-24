@@ -26,6 +26,14 @@ a source build as a repair tool or change the database version by hand.
 The release workflow sets `WISPKEY_RELEASE_VERSION` only while building
 distribution binaries. Cargo registry packages also use the release identity.
 
+Source builds can send feature counts to a local WispKey Cloud development
+service. This is off by default. In a `wispkey-cloud` checkout with the
+`dev:usage` script, run `npm run dev:usage` and set `WISPKEY_LOCAL_USAGE_PORT`
+to its port. Each invocation of `doctor`, `env list`, `integrate` or
+`project list/current/create/delete/use` sends one fixed byte to `127.0.0.1`,
+even if the command fails. Opening the tray from its icon or menu also counts.
+Set `DO_NOT_TRACK=1` to stop it. Distribution builds send nothing.
+
 ### Prerequisites
 
 - Current stable **Rust** via [rustup](https://rustup.rs)
