@@ -26,8 +26,8 @@ env:
   BUILD_SUFFIX: ${{ github.ref != 'refs/heads/publish' && !startsWith(github.ref, 'refs/tags/v') && '-dev' || '' }}
 
 jobs:
-  verify:
-    name: Verify
+  release-checks:
+    name: Release checks
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -87,7 +87,10 @@ jobs:
         run: cargo clippy -- -D warnings -W clippy::suspicious -W clippy::style -W clippy::perf -W clippy::complexity
 
       - name: Tests
-        run: cargo test
+        run: |
+          cargo test --bins --test '*'
+          cargo test --doc
+          cargo build --examples
 
       - name: Verify distribution identity in a disposable home
         if: ${{ github.repository == 'rankupgames/wispkey' }}
@@ -139,6 +142,48 @@ jobs:
           name: sbom
           path: wispkey.cyclonedx.json
           if-no-files-found: error
+
+  cli-tests:
+    name: CLI library unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        with:
+          toolchain: stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: release-cli-tests
+
+      - name: Test CLI library
+        run: cargo test --lib
+
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    needs: [release-checks, cli-tests]
+    if: ${{ always() }}
+    outputs:
+      version: ${{ needs.release-checks.outputs.version }}
+      desktop-matrix: ${{ needs.release-checks.outputs.desktop-matrix }}
+    steps:
+      - name: Require both release test jobs to pass
+        shell: bash
+        run: |
+          test "${{ needs.release-checks.result }}" = success
+          test "${{ needs.cli-tests.result }}" = success
 
   build:
     name: Build ${{ matrix.target }}
