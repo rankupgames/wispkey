@@ -49,7 +49,22 @@ Use `wispkey unlock` for a bounded local session. On a trusted headless host, `w
 
 Use `wispkey replace-value` with the explicit project and partition to replace one credential without changing its identity. Use the tray's master password change to re-encrypt the vault. Verify that you can recover the vault before starting. [Replace a value](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/replace-value.md) · [Change the master password](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/master-password-change.md)
 
-`wispkey backup create` uses a separate backup passphrase. Use `backup verify` and `backup restore --dry-run` before a restore. Keep the master password that was active when you created the backup. Restore to an empty target first. Re-enroll restored instances and recreate relay pairings. [Backup and restore](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/vault-backup.md)
+### Offline recovery
+
+Run `wispkey backup create --output vault.wkbackup`, then `wispkey backup verify vault.wkbackup`. Keep the encrypted archive and a verified WispKey installer on offline media. Store the backup passphrase and the master password from the backup date separately from each other and from the archive. Both are required. Keep passwords and keys out of printed instructions, PDFs and agent prompts.
+
+On a replacement machine, install WispKey. With an empty default vault directory, run each command only if the previous one succeeded.
+
+```bash
+wispkey backup verify vault.wkbackup
+wispkey backup restore vault.wkbackup --dry-run
+wispkey backup restore vault.wkbackup
+wispkey unlock
+```
+
+Use the backup passphrase for verification and restore. Use the original master password for unlock. Re-enroll restored instances and recreate relay pairings.
+
+**Old archives cannot be revoked.** Changing the master password does not protect an earlier archive. Create and verify a replacement before retiring old copies. If someone else could open an archive, rotate the affected credentials at their providers and revoke exposed sessions. [Backup and restore](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/vault-backup.md)
 
 ## Policy and lifecycle
 
@@ -231,7 +246,9 @@ Start owner IPC with `wispkey tray`. Use the native tray for credential entry, l
 
 On a Mac with Touch ID, select **Enable Touch ID** on the locked tray, enter the vault master password there and scan your finger. Next time, select **Unlock with Touch ID**. Cancelling leaves the vault locked. When a local credential command or MCP tool finds your default vault locked, WispKey opens the tray and starts Touch ID if you already enabled it. If Touch ID is off or you cancel it, enter the master password there. The command waits up to 45 seconds. If you unlock during that time, a CLI command continues. An MCP tool that changes or issues something does nothing and asks the agent to send the request again, because the agent can have cancelled it. After an unlock that did not finish, commands do not open the tray again for five minutes. Status, listing, CI, SSH and relay requests never open it. Use the master password if Touch ID is unavailable. To enroll again after a fingerprint change, unlock with the password, turn **Settings → Vault → Touch ID** off and set it up again. When Touch ID is on, critical relay approvals use it too. Select **Use approval passphrase** on a request to type the passphrase instead. Use **Settings → Cloud Sync** to check your account, sign in or sign out. Signing in opens your browser. **View account** opens your Cloud account page there. Sync runs when you start it. Your Cloud Relay session is separate.
 
-On macOS, **Settings → Startup → Start at login** is off by default. When it is on, the installed tray starts once at each Mac login. If the vault is locked, the tray shows the unlock and starts Touch ID if you enabled it. Other tray starts do not ask for an unlock. The setting needs an installed desktop release and the default vault. It takes effect at the next login and does not start or stop a tray now. It uses the `PATH` link to the release when there is one, so an upgrade does not leave an old version path. Without a link, start the new release once to move the setting to it. If WispKey is off in **System Settings → General → Login Items & Extensions**, macOS does not start it. Turn it on there.
+On macOS, the first `wispkey tray` start from an installed desktop release with the default vault adds `~/Applications/WispKey.app` and enables **Settings → Startup → Start at login**. Turn this off to start manually. The setting takes effect at the next login. If macOS blocks startup, check **System Settings → General → Login Items & Extensions**.
+
+Press **Command–Space**, type **WispKey**, then press **Return**. The launcher starts the owner and tray if needed, or shows the existing panel under the menu bar icon. If the vault is locked, Spotlight and login show the unlock screen and start Touch ID if enabled. After a manual upgrade, run the new release once to refresh the launcher.
 
 On a paired requester, turn off **Settings → Relay → Send requests to main device** to pause new requests. Existing requests can still be reviewed. Turn it back on to resume with the same pairing. This switch is disabled on the main device. Open **Owner approvals** there to review requests.
 
@@ -256,9 +273,9 @@ The MCP server queues up to 64 input lines while a tool runs. If the queue fills
 Use `wispkey mcp serve` on the vault owner device for local vault and proxy tools. Use `wispkey mcp serve --relay` on a paired Cloud requester, including Windows and WSL. `Session: locked` describes the requester's local vault only.
 
 1. Call `wispkey_relay_status` for the requester, project, owner and relay proxy state, or run `wispkey cloud relay status` with the `WISPKEY_VAULT_PATH` configured for the relay MCP server. Check requester identity and saved enrollment. Headless enrollment can work with relay sign-in inactive.
-2. Call `wispkey_relay_list` for the paired project. Omit `project` for a saved enrollment. Check the credential and allowed HTTPS method and destination, or the named operation and its bindings. Local status and the MCP tool list cannot prove that the owner allows a specific request.
+2. Call `wispkey_relay_list` for the paired project. Omit `project` for a saved enrollment. For HTTPS, check the credential, method and destination. For a named operation, find the exact operation and credential together in `operations`. If the pair is absent, stop. The owner can check the project, requester and expiry in the operation catalog. An HTTPS credential alone cannot run an SSH command.
 3. For an API call, upload or named operation, run `wispkey proxy status` on the requester. Check that the proxy is running in `relay` mode.
-4. Submit the supported request. When policy requires approval, ask the owner to approve that request in the tray.
+4. Submit the supported request. When policy requires approval, ask the owner to approve that request in the tray. If the owner denies it, stop. Do not retry through direct SSH or another worker.
 
 The enrolled relay MCP server refreshes references at startup and every three minutes after each result. Each lookup checks the owner immediately. Only a signed, encrypted reply is cached. A cache hit requires the owner to confirm the current inventory. New values take effect on the next use without a sync command. The catalog lists HTTPS credential names and requester-bound operations. It grants no access. Both devices need 0.8.8 for discovery.
 
@@ -295,9 +312,35 @@ For multipart, build the body yourself and pass its full content type, such as `
 
 The relay MCP server offers both requests as `wispkey_relay_api_request` and `wispkey_relay_upload_request`. They use the same relay proxy, owner approval and result rules. The API tool takes `url`, `json` and `select` as top-level arguments. The upload tool takes an inline `body_text` or `body_base64` of at most 64 KiB and never reads a file. For a larger file, run the CLI command. A saved enrollment limits both tools to its project. Tool arguments pass through the agent, so never put secret values in them.
 
-For a headless requester, use `wispkey cloud relay invite --project PROJECT --output INVITE` on the signed-in, unlocked owner. Deliver the private invite file through your trusted provisioning channel to the requester. The requester runs `wispkey cloud relay enroll --invite-file INVITE --label DEVICE`. Compare the code printed by the requester with the code in the owner tray, then approve there. The requester keeps its own private key and can start the relay proxy without a browser. An invite lasts ten minutes and admits one pairing. An approved device grant lasts seven days. Use `wispkey cloud relay revoke-enrollment --invite-file INVITE` on the owner to revoke it. The requester can clear its saved enrollment with `wispkey cloud relay logout`.
+A headless requester pairs with a private invite file. An invite lasts ten minutes and admits one pairing. An approved device grant lasts seven days. Use a separate vault profile, invite and approval for each requester, such as Windows and WSL on one computer.
 
-If enrollment is interrupted, repeat the same command with the same private invite, label and vault path. WispKey resumes the saved request. Only one pairing can run per profile. For an expired grant or an expired pending request, get a fresh invite for the same account, owner and project and run `wispkey cloud relay enroll --renew --invite-file INVITE --label DEVICE`. Compare the new code and approve it on the owner device. Renewal keeps the device key. A revoked key cannot renew. Use separate vault profiles for independent requesters such as Windows and WSL.
+1. On the signed-in, unlocked owner, run `wispkey cloud relay invite --project PROJECT --output INVITE`. The file name without its extension becomes the device name in Cloud. WispKey never overwrites an existing file.
+2. Prepare a private destination before copying the invite. On Windows, run the PowerShell example below as the requester without elevation. On Linux and WSL, create a new directory with `mkdir -m 700` in the Linux home directory. Avoid shared mounts such as `/mnt/c`.
+3. Copy the file into that directory as the requester through a private channel such as `scp`. On Linux and WSL, run `chmod 600 INVITE`. Use the file's full path for `INVITE`. Do not use chat, email, tickets, a repository or a shared folder.
+4. On the requester, run `wispkey cloud relay enroll --invite-file INVITE --label DEVICE`. To renew an ended or ending grant, add `--renew` and use the same vault path. Renewal keeps the device key.
+5. Compare the code printed by the requester with the code in the owner tray, then approve there. Approve each requester separately. Pairing does not approve later requests.
+6. Delete the requester's copy of the invite. Keep the owner's copy private until the grant ends. `wispkey cloud relay revoke-enrollment --invite-file INVITE` needs it on the owner.
+
+```powershell
+$folder = New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA ([guid]::NewGuid().ToString())) -ErrorAction Stop
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+icacls $folder.FullName /inheritance:r /grant:r "*${sid}:(OI)(CI)F"
+if ($LASTEXITCODE -ne 0) { throw "Could not secure the invite directory" }
+$folder.FullName
+```
+
+The requester keeps its own private key and can start the relay proxy without a browser. It can clear its saved enrollment with `wispkey cloud relay logout`. A revoked key cannot renew. Only one pairing can run per profile.
+
+If the handoff stops, use the row that matches the result:
+
+| Result | Action |
+|--------|--------|
+| `relay_enrollment_invite_unreadable` | The invite is not used. The file is missing, or its owner or permissions are wrong. On Windows, a file from an elevated terminal can belong to Administrators, and `icacls` access alone does not fix that. Copy it again as in step 3. |
+| `relay_enrollment_invite_invalid` | The invite is not used. The copy is damaged. Copy it again from the owner. |
+| The command was interrupted | Run the same command with the same invite, label and vault path. WispKey resumes the saved request. |
+| `relay_enrollment_pending` | An earlier attempt is still open. Resume it with its own invite, or wait five minutes and use a new invite with `--renew`. |
+| The invite or pairing expired | Get a new invite for the same account, owner and project. Enroll with `--renew`. If WispKey returns `relay_enrollment_missing`, enroll without it. |
+| The owner declined, or the pairing was cancelled | Ask the owner before you try again. Then use a new invite, with `--renew` only if this profile is already paired. A declined or cancelled renewal leaves the earlier grant in place. |
 
 If a request from a saved enrollment returns `relay_rejected` with a hint about the saved enrollment, Cloud did not accept this device's grant. Cloud does not say why. The grant may have ended, been revoked or been replaced. Unlocking the owner vault does not fix it. Ask the owner to check this device's access in WispKey Cloud. If it ended, renew it as above with the same vault path, so the requester keeps its device key and identity. Other `relay_rejected` results have no hint.
 
@@ -322,6 +365,16 @@ For a named SSH helper operation, run `wispkey serve --relay` on the requester. 
 On the paired requester, run `wispkey ssh exec <operation-id> --project <project> --credential <credential-name>` for the same named operation as the MCP tool. The owner catalog and destination helper fix the program, arguments and credential bindings. The CLI never starts a local shell. Only `released` returns exit code zero. If Cloud loses the creation reply, the requester sends the identical sealed SSH request once more with the same request ID and deadline. A failed status read gets one more read. If the outcome remains uncertain, check with the owner or destination before retrying.
 
 Run `wispkey ssh check <operation-id>` to check a vault-backed SSH profile in the owner's private `operations.toml`. Use `--config <path>` to check another private catalog. In that catalog, the profile must be a version 2 `ssh-helper`, `ssh-credential-set` or `sftp` entry with `identity_credential_id`. This checks file permissions and catalog metadata only. It does not read the key, authenticate the requester, contact the host or grant access. Use `wispkey operation check` for file-backed identities.
+
+Run this check on the owner before the first named transfer and after each catalog change. Send the transfer only after it passes. Each result has one meaning:
+
+| Result | Meaning |
+|--------|---------|
+| `operation catalog is missing` | The owner vault directory has no `operations.toml`. Create it on the owner. |
+| Another catalog or SSH configuration error | Check the file format, owner and permissions on the owner device. On Windows, inherited permissions can give other accounts access. |
+| `relay_rejected` with a saved enrollment hint, on the requester | Cloud did not accept this device's grant. The catalog is not the cause. Renew the grant as above. |
+
+If a named request reaches the owner without a usable catalog, it returns `failed` and never asks for approval. The requester does not see the reason. The owner finds it in `deny_reason` of the `RelaySshFailed` or `RelayHttpFailed` audit event. Fix the catalog, run the check, then send one new request.
 
 For an instance-bound SSH helper, run `wispkey ssh check <operation-id> --grant <grant-id>` on the owner. This reads grant metadata without consuming the grant or opening a session. It rejects expired, used, canceled and mismatched grants. A successful check does not authorize execution. Paired relay operations check their own signed approval at use.
 
