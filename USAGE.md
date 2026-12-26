@@ -264,6 +264,14 @@ Older sessions need a new login to enable renewal. If the provider rejects the r
 
 `wispkey cloud login` uses an interactive system browser and a compatible Clerk OAuth deployment. Run `wispkey cloud status --remote` to check server acknowledgment. Push, pull, and sync encrypt the partition on the client with a separate bundle passphrase. On conflict, review both devices before choosing a winner with `cloud resolve`. Use `cloud recover` for a saved encrypted recovery copy. [Cloud sign-in](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-login.md) · [Sync and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-sync.md)
 
+To pair two vaults, sign in to the same Cloud account and select the same project name on both clients.
+
+1. Run `wispkey cloud push <partition>` on the source.
+2. Run `wispkey cloud pull <partition>` on the second client with the same bundle passphrase.
+3. After you reopen and unlock the vault, run `wispkey list --partition <partition>` to verify the credentials.
+
+`cloud status --remote` checks partitions known to this vault. A fresh client can show zero tracked partitions until the first named pull. Use `cloud sync` to synchronize tracked partitions in the active project and retry pending uploads. A failed first pull leaves an error in status without enabling uploads.
+
 The default build provides manual sync. `experimental-sync` enables a bounded foreground watch with an explicit owner invocation. [Foreground watch](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/foreground-sync-watch.md)
 
 ## Paired remote requests

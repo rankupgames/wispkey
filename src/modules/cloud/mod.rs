@@ -224,6 +224,7 @@ impl CloudClient {
         for state in self
             .partition_states(vault)?
             .into_iter()
+            .filter(PartitionState::is_tracked)
             .filter(|state| state.project == crate::core::resolve_active_project())
         {
             results.push(

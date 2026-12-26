@@ -1252,13 +1252,14 @@ async fn relay_grant_persists_separately_from_sync_and_logout_clears_it() {
     );
 }
 
-fn run_refresh_fixture(test: &str) -> bool {
-    const CHILD: &str = "WISPKEY_REFRESH_TEST_CHILD";
+fn run_in_isolated_vault(test: &str) -> bool {
+    const CHILD: &str = "WISPKEY_CLOUD_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let directory = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture"])
             .env(CHILD, "1")
+            .env_remove("WISPKEY_PROJECT")
             .env("WISPKEY_VAULT_PATH", directory.path())
             .env("WISPKEY_PROTECTOR", "file")
             .output()
@@ -1281,8 +1282,65 @@ fn run_refresh_fixture(test: &str) -> bool {
 }
 
 #[tokio::test]
+async fn failed_pull_does_not_enroll_a_local_partition_after_reopen() {
+    if run_in_isolated_vault(
+        "modules::cloud::oauth::tests::failed_pull_does_not_enroll_a_local_partition_after_reopen",
+    ) {
+        return;
+    }
+    const MASTER: &str = "synthetic-owner-password";
+    const BUNDLE: &str = "synthetic-transfer-passphrase";
+    Vault::init(MASTER).unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    let fixture = Fixture::new("ok");
+    let mut client = fixture.client();
+    save_config(&client.config).unwrap();
+    let login = client
+        .login_inner(fixture.browser(SYNC.scope))
+        .await
+        .unwrap();
+    client.persist_login(login).unwrap();
+
+    // This provider has no partition routes. A named pull sees a 404.
+    assert!(matches!(
+        client.pull_partition(&vault, "local-only", BUNDLE).await,
+        Err(CloudError::ApiError(code)) if code == "remote_partition_missing"
+    ));
+    drop((client, vault));
+    let mut client = fixture.client();
+    client.config = load_config().unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    vault.create_partition("local-only", "", None).unwrap();
+    let before = fixture.requests.lock().unwrap().len();
+    assert!(client.sync_all(&vault, BUNDLE).await.unwrap().is_empty());
+    assert_eq!(fixture.requests.lock().unwrap().len(), before);
+    let status = client.sync_status(&vault, false).await.unwrap();
+    assert_eq!(status["tracked_partitions"], 0);
+    assert_eq!(status["partitions"][0]["last_error"], "sync_failed");
+
+    // An explicit push without a receipt must retry the same encrypted body.
+    assert!(
+        client
+            .push_partition(&vault, "local-only", BUNDLE)
+            .await
+            .is_err()
+    );
+    assert!(client.sync_all(&vault, BUNDLE).await.is_err());
+    let requests = fixture.requests.lock().unwrap();
+    let uploads: Vec<_> = requests
+        .iter()
+        .filter(|request| request.starts_with("PUT /api/v1/partitions/"))
+        .map(|request| request.split_once("\r\n\r\n").unwrap().1)
+        .collect();
+    assert_eq!(uploads.len(), 2);
+    assert!(!uploads[0].is_empty() && uploads[0] == uploads[1]);
+}
+
+#[tokio::test]
 async fn sync_renewal_is_sealed_and_bound() {
-    if run_refresh_fixture("modules::cloud::oauth::tests::sync_renewal_is_sealed_and_bound") {
+    if run_in_isolated_vault("modules::cloud::oauth::tests::sync_renewal_is_sealed_and_bound") {
         return;
     }
     const MASTER: &str = "synthetic-owner-password";
@@ -1358,7 +1416,7 @@ async fn sync_renewal_is_sealed_and_bound() {
 
 #[tokio::test]
 async fn relay_refresh_rotates_sealed_token_and_fails_closed() {
-    if run_refresh_fixture(
+    if run_in_isolated_vault(
         "modules::cloud::oauth::tests::relay_refresh_rotates_sealed_token_and_fails_closed",
     ) {
         return;
