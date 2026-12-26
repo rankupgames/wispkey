@@ -44,6 +44,11 @@ class VerifyTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertNotIn("PASSED", output)
 
+    def test_automation_discovers_ci_and_plugin_tests(self):
+        steps = verify.suites()["automation"]
+        self.assertEqual([command[command.index("-s") + 1] for _, command in steps],
+                         ["ci/tests", "tests"])
+
     def test_dry_run_does_not_execute_or_claim_success(self):
         def forbidden(*args, **kwargs):
             self.fail("dry run attempted execution or lookup")

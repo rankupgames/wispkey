@@ -940,22 +940,7 @@ async fn valid_provider_denial_ends_attempt_and_closes_listener() {
 
 #[tokio::test]
 async fn persistence_logout_and_concurrent_changes_use_isolated_storage() {
-    const CHILD: &str = "WISPKEY_OAUTH_PERSISTENCE_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let directory = tempfile::tempdir().unwrap();
-        let output=std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact","modules::cloud::oauth::tests::persistence_logout_and_concurrent_changes_use_isolated_storage","--nocapture"])
-            .env(CHILD,"1").env("WISPKEY_VAULT_PATH",directory.path()).output().unwrap();
-        assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        for canary in [REFRESH_CANARY, ID_TOKEN_CANARY] {
-            assert!(!String::from_utf8_lossy(&output.stdout).contains(canary));
-            assert!(!String::from_utf8_lossy(&output.stderr).contains(canary));
-        }
+    if run_in_isolated_vault("persistence_logout_and_concurrent_changes_use_isolated_storage") {
         return;
     }
     for mode in ["ok", "revoke_fail", "unused_tokens"] {
@@ -1135,27 +1120,7 @@ async fn relay_and_sync_grants_reject_each_others_bindings() {
 
 #[tokio::test]
 async fn relay_grant_persists_separately_from_sync_and_logout_clears_it() {
-    const CHILD: &str = "WISPKEY_RELAY_PERSISTENCE_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let directory = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "modules::cloud::oauth::tests::relay_grant_persists_separately_from_sync_and_logout_clears_it",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("WISPKEY_VAULT_PATH", directory.path())
-            .env("WISPKEY_PROTECTOR", "file")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(!String::from_utf8_lossy(&output.stdout).contains(OPAQUE));
+    if run_in_isolated_vault("relay_grant_persists_separately_from_sync_and_logout_clears_it") {
         return;
     }
     let fixture = Fixture::new("relay");
@@ -1252,37 +1217,109 @@ async fn relay_grant_persists_separately_from_sync_and_logout_clears_it() {
     );
 }
 
-fn run_refresh_fixture(test: &str) -> bool {
-    const CHILD: &str = "WISPKEY_REFRESH_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let directory = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture"])
-            .env(CHILD, "1")
-            .env("WISPKEY_VAULT_PATH", directory.path())
-            .env("WISPKEY_PROTECTOR", "file")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        for stream in [&output.stdout, &output.stderr] {
-            let text = String::from_utf8_lossy(stream);
-            for canary in [REFRESH_SEED, ROTATED_REFRESH, ROTATED_ACCESS, OPAQUE] {
-                assert!(!text.contains(canary));
-            }
-        }
-        return true;
+/// The parent runs just this test in a disposable vault and checks both output streams.
+fn run_in_isolated_vault(test: &str) -> bool {
+    const CHILD: &str = "WISPKEY_CLOUD_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        return false;
     }
-    false
+    let directory = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("modules::cloud::oauth::tests::{test}"),
+            "--nocapture",
+        ])
+        .env(CHILD, test)
+        .env_remove("WISPKEY_PROJECT")
+        .env("WISPKEY_VAULT_PATH", directory.path())
+        .env("WISPKEY_PROTECTOR", "file")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for canary in [
+        OPAQUE,
+        REFRESH_CANARY,
+        ID_TOKEN_CANARY,
+        REFRESH_SEED,
+        ROTATED_REFRESH,
+        ROTATED_ACCESS,
+    ] {
+        assert!(!stdout.contains(canary) && !stderr.contains(canary));
+    }
+    assert!(
+        output.status.success() && stdout.contains("1 passed;"),
+        "{test} failed: {stderr}"
+    );
+    true
+}
+
+#[tokio::test]
+async fn failed_pull_does_not_enroll_a_local_partition_after_reopen() {
+    if run_in_isolated_vault("failed_pull_does_not_enroll_a_local_partition_after_reopen") {
+        return;
+    }
+    const MASTER: &str = "synthetic-owner-password";
+    const BUNDLE: &str = "synthetic-transfer-passphrase";
+    Vault::init(MASTER).unwrap();
+    let mut vault = Vault::open().unwrap();
+    vault.unlock(MASTER).unwrap();
+    let fixture = Fixture::new("ok");
+    let mut client = fixture.client();
+    save_config(&client.config).unwrap();
+    let login = client
+        .login_inner(fixture.browser(SYNC.scope))
+        .await
+        .unwrap();
+    client.persist_login(login).unwrap();
+
+    // This provider has no partition routes. A named pull sees a 404.
+    assert!(matches!(
+        client.pull_partition(&vault, "local-only", BUNDLE).await,
+        Err(CloudError::ApiError(code)) if code == "remote_partition_missing"
+    ));
+    drop((client, vault));
+    let mut client = fixture.client();
+    client.config = load_config().unwrap();
+    let vault = Vault::open_with_session().unwrap();
+    vault.create_partition("local-only", "", None).unwrap();
+    let before = fixture.requests.lock().unwrap().len();
+    assert!(client.sync_all(&vault, BUNDLE).await.unwrap().is_empty());
+    assert_eq!(fixture.requests.lock().unwrap().len(), before);
+    let status = client.sync_status(&vault, false).await.unwrap();
+    assert_eq!(status["tracked_partitions"], 0);
+    assert_eq!(status["partitions"][0]["last_error"], "sync_failed");
+
+    // An explicit push without a receipt must retry the same encrypted body.
+    assert!(matches!(
+        client.push_partition(&vault, "local-only", BUNDLE).await,
+        Err(CloudError::ApiError(code)) if code == "remote_request_failed"
+    ));
+    drop(vault);
+    let vault = Vault::open_with_session().unwrap();
+    let status = client.sync_status(&vault, false).await.unwrap();
+    assert_eq!(status["tracked_partitions"], 1);
+    let row = &status["partitions"][0];
+    assert_eq!(row["upload_pending"], true);
+    assert_eq!(row.get("acknowledged_revision"), Some(&Value::Null));
+    assert!(matches!(
+        client.sync_all(&vault, BUNDLE).await,
+        Err(CloudError::ApiError(code)) if code == "remote_request_failed"
+    ));
+    let requests = fixture.requests.lock().unwrap();
+    let uploads: Vec<_> = requests
+        .iter()
+        .filter(|request| request.starts_with("PUT /api/v1/partitions/"))
+        .map(|request| request.split_once("\r\n\r\n").unwrap().1)
+        .collect();
+    assert_eq!(uploads.len(), 2);
+    assert!(!uploads[0].is_empty() && uploads[0] == uploads[1]);
 }
 
 #[tokio::test]
 async fn sync_renewal_is_sealed_and_bound() {
-    if run_refresh_fixture("modules::cloud::oauth::tests::sync_renewal_is_sealed_and_bound") {
+    if run_in_isolated_vault("sync_renewal_is_sealed_and_bound") {
         return;
     }
     const MASTER: &str = "synthetic-owner-password";
@@ -1358,9 +1395,7 @@ async fn sync_renewal_is_sealed_and_bound() {
 
 #[tokio::test]
 async fn relay_refresh_rotates_sealed_token_and_fails_closed() {
-    if run_refresh_fixture(
-        "modules::cloud::oauth::tests::relay_refresh_rotates_sealed_token_and_fails_closed",
-    ) {
+    if run_in_isolated_vault("relay_refresh_rotates_sealed_token_and_fails_closed") {
         return;
     }
     const MASTER: &str = "synthetic-owner-password";

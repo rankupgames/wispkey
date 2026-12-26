@@ -117,7 +117,7 @@ Records are best effort in an existing local directory. Help, parse errors befor
 
 Use a separate project invitation and a fresh Dot profile for each machine. Use a CLI build with both `cloud relay dot-offer` and `cloud relay import` on PATH.
 
-Run these commands from `plugins/wispkey/skills/wispkey` with Python 3.10 or later. Transfer the private invite through a trusted provisioning channel. Compare the code on the Mac and approve a regular requester. Never reuse another agent's invitation.
+Run these commands from [`Plugin/skills/codex/wispkey`](Plugin/skills/codex/wispkey) with Python 3.10 or later. Transfer the private invite through a trusted provisioning channel. Compare the code on the Mac and approve a regular requester. Never reuse another agent's invitation.
 
 ```sh
 python scripts/dot.py enroll INVITE_PATH
@@ -258,11 +258,20 @@ The [browser handoff preview](extensions/browser-extension/browser-handoff.md) b
 
 ## Cloud sign-in and encrypted sync
 
-Sign in once with the vault unlocked to enable automatic renewal. If the provider issues a refresh token, WispKey encrypts it under the vault key and binds it to the sync account and deployment. Cloud Relay uses a separate grant. While unlocked, the owner checks once a minute and renews within five minutes of expiry. Remote status, transfers and downloads also check before use. Local status does not contact the provider.
+Unlock both vaults. On each client, run `wispkey cloud login` and use the system browser to sign in to the same account on the same Clerk-compatible Cloud deployment. Cloud Relay uses a separate sign-in.
 
-Older sessions need a new login to enable renewal. If the provider rejects the refresh or the exchange outcome is unknown, WispKey does not replay it. Sign in again when the access token expires. Logging out removes local renewal data.
+1. Select the same project on both clients. Check it with `wispkey project current`. A terminal's `WISPKEY_PROJECT` overrides the saved selection.
+2. On the source, run `wispkey cloud push <partition>`. Use a bundle passphrase of at least 12 characters, separate from the vault password.
+3. On the second client, run `wispkey cloud pull <partition>` with the same bundle passphrase. The clients encrypt and decrypt the partition locally.
+4. After you reopen and unlock the vault, run `wispkey list --partition <partition>`. Run `wispkey cloud status --remote` and check that the acknowledged and remote revisions match.
 
-`wispkey cloud login` uses an interactive system browser and a compatible Clerk OAuth deployment. Run `wispkey cloud status --remote` to check server acknowledgment. Push, pull, and sync encrypt the partition on the client with a separate bundle passphrase. On conflict, review both devices before choosing a winner with `cloud resolve`. Use `cloud recover` for a saved encrypted recovery copy. [Cloud sign-in](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-login.md) · [Sync and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-sync.md)
+After an edit or deletion, run `wispkey cloud sync` on the client you changed, then on the other client. Each run covers all tracked partitions in the project active when sync starts. If both copies changed, inspect the conflict on both devices before using `cloud resolve`. Use `cloud recover` to restore a saved encrypted recovery copy locally.
+
+**Zero tracked partitions** is normal on a new client. Remote status compares Cloud revisions with records in this vault. It does not import partitions. A failed first pull can leave an error in status without enabling uploads. Check the account, project and partition name, then repeat the named pull. If an upload is pending, `cloud sync` retries the original encrypted request even after a restart.
+
+If the provider issues a refresh token while the vault is unlocked, WispKey encrypts it under the vault key and binds it to the sync account and deployment. While unlocked, the owner checks once a minute and renews within five minutes of expiry. Remote status, transfers and downloads also check before use. Local status does not contact the provider.
+
+Older sessions need a new login to enable renewal. If the provider rejects the refresh or the exchange outcome is unknown, WispKey does not replay it. Sign in again when the access token expires. Logging out removes local renewal data. [Cloud sign-in](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-login.md) · [Sync and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-sync.md)
 
 The default build provides manual sync. `experimental-sync` enables a bounded foreground watch with an explicit owner invocation. [Foreground watch](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/foreground-sync-watch.md)
 

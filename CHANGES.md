@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+- A failed first `cloud pull` still shows an error in status. It no longer
+  causes `cloud sync` to upload a local partition with the same name. Pending
+  uploads still retry with the original encrypted data after you reopen the vault.
+
 ## 0.9.0
 
 - On macOS, the installed desktop starts at login by default after you first

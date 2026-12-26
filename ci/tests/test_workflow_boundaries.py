@@ -43,6 +43,7 @@ def boundary(text):
             actions.append([match[1], blocks(step, "with")])
     return {
         "events": blocks(text, "on"),
+        "runners": blocks(text, "runs-on"),
         "permissions": blocks(text, "permissions"),
         "environment": blocks(text, "env"),
         "job_gates": re.findall(r"(?m)^    (?:if|needs): .+$", text),
@@ -64,29 +65,27 @@ class WorkflowBoundaryTests(unittest.TestCase):
             text = path.read_text()
             with self.subTest(workflow=path.name):
                 for action in re.findall(r"(?m)^\s*(?:- )?uses: (\S+)", text):
-                    if action == "./.github/workflows/jenkins-submit.yml":
-                        self.assertEqual(path.name, "jenkins.yml")
-                    else:
-                        self.assertRegex(action, r"^[\w./-]+@[0-9a-f]{40}$")
+                    self.assertRegex(action, r"^[\w./-]+@[0-9a-f]{40}$")
                 self.assertNotRegex(text, r"(?m)^\s*(pull_request_target|workflow_run):")
                 self.assertNotIn("allow-unsafe-pr-checkout:", text)
 
     def test_node_setup_does_not_add_implicit_package_caches(self):
-        text = (ROOT / ".github/workflows/ci.yml").read_text()
-        steps = [step for step in re.split(r"(?m)^      - ", text)[1:]
-                 if "uses: actions/setup-node@" in step]
-        self.assertEqual(len(steps), 2)
-        for step in steps:
-            self.assertRegex(step, r"(?m)^          package-manager-cache: false$")
-            self.assertNotRegex(step, r"(?m)^          cache:")
+        for name in ("ci", "instabox"):
+            text = (ROOT / f".github/workflows/{name}.yml").read_text()
+            steps = [step for step in re.split(r"(?m)^      - ", text)[1:]
+                     if "uses: actions/setup-node@" in step]
+            self.assertEqual(len(steps), 1)
+            self.assertRegex(steps[0], r"(?m)^          package-manager-cache: false$")
+            self.assertNotRegex(steps[0], r"(?m)^          cache:")
 
     def test_contract_detects_privilege_and_artifact_drift(self):
-        text = (ROOT / ".github/workflows/ci.yml").read_text()
+        text = (ROOT / ".github/workflows/instabox.yml").read_text()
         for before, after in [
             ("contents: read", "contents: write"),
             ("  workflow_dispatch:", "  pull_request_target:"),
             ("path: extensions/browser-extension/dist/", "path: ."),
-            ("shared-key: native-tray", "shared-key: release-verify"),
+            ("runs-on: instabox-large", "runs-on: ubuntu-latest"),
+            ("persist-credentials: false", "persist-credentials: true"),
         ]:
             with self.subTest(change=after):
                 self.assertIn(before, text)

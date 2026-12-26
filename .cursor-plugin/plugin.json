@@ -10,7 +10,7 @@
   "homepage": "https://github.com/rankupgames/wispkey",
   "repository": "https://github.com/rankupgames/wispkey",
   "license": "Apache-2.0",
-  "logo": "plugin/assets/logo.svg",
+  "logo": "Plugin/assets/logo.svg",
   "keywords": [
     "secrets",
     "credentials",
@@ -29,9 +29,9 @@
     "credential-vault",
     "ai-safety"
   ],
-  "rules": "plugin/rules/",
-  "skills": "plugin/skills/",
-  "agents": "plugin/agents/",
-  "commands": "plugin/commands/",
-  "hooks": "plugin/hooks/hooks.json"
+  "rules": "Plugin/rules/",
+  "skills": "Plugin/skills/cursor/",
+  "agents": "Plugin/agents/",
+  "commands": "Plugin/commands/",
+  "hooks": "Plugin/hooks/hooks.json"
 }
