@@ -110,7 +110,7 @@ class VersionTests(unittest.TestCase):
 
 
 class CandidateTests(ReleaseFixture):
-    def test_jenkins_waits_for_packaging_before_updating_candidate(self):
+    def test_promotion_waits_for_packaging_before_updating_candidate(self):
         repository = "owner/wispkey"
         source_repository = f"https://github.com/{repository}.git"
         github = FakeApi()

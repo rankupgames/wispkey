@@ -11,7 +11,7 @@ Cloud is optional.
 
 ## Sync two vaults
 
-Follow [Cloud sign-in and encrypted sync](../../../USAGE.md#cloud-sign-in-and-encrypted-sync).
+Follow [Cloud sign-in and encrypted sync](../../../../USAGE.md#cloud-sign-in-and-encrypted-sync).
 The backend must support conditional revisions and encrypted downloads. Apply the
 reviewed migration before deploying the Worker. CLI support alone does not prove
 a deployment is ready.
@@ -42,7 +42,7 @@ Organization administration and recipient sharing remain separate workflows.
 Partition, project, and single-credential bundles are encrypted and
 passphrase-protected for sharing selected credentials. Use `wispkey backup` for
 complete local disaster recovery, including policies, audits, instances and
-sidecars; see [vault backup](../../../USAGE.md#vault-and-recovery).
+sidecars; see [vault backup](../../../../USAGE.md#vault-and-recovery).
 
 The bundle passphrase is separate from `WISPKEY_PASSWORD`. For trusted automation,
 use `WISPKEY_BUNDLE_PASSPHRASE` or `--bundle-passphrase-file`. Transfer the bundle

@@ -117,7 +117,7 @@ Records are best effort in an existing local directory. Help, parse errors befor
 
 Use a separate project invitation and a fresh Dot profile for each machine. Use a CLI build with both `cloud relay dot-offer` and `cloud relay import` on PATH.
 
-Run these commands from `plugins/wispkey/skills/wispkey` with Python 3.10 or later. Transfer the private invite through a trusted provisioning channel. Compare the code on the Mac and approve a regular requester. Never reuse another agent's invitation.
+Run these commands from [`Plugin/skills/codex/wispkey`](Plugin/skills/codex/wispkey) with Python 3.10 or later. Transfer the private invite through a trusted provisioning channel. Compare the code on the Mac and approve a regular requester. Never reuse another agent's invitation.
 
 ```sh
 python scripts/dot.py enroll INVITE_PATH
