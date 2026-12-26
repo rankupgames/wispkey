@@ -1,5 +1,21 @@
 # Changes
 
+## 0.9.0
+
+- On macOS, the installed desktop starts at login by default after you first
+  run `wispkey tray` with the default vault. Search for **WispKey** in Spotlight
+  to start the tray or show its existing panel under the menu bar icon. Turn off
+  **Settings → Startup → Start at login** to keep startup manual.
+- `wispkey ssh check` distinguishes a missing `operations.toml` from a catalog
+  it cannot read or parse. You can renew a paired requester without a named
+  transfer operation. Use a separate private invite and `--renew` for each
+  Windows or WSL profile to keep its device key.
+- The offline recovery guide explains how to restore an encrypted backup on
+  another machine. Keep the backup passphrase and the original master password
+  separately. Replacing a backup does not revoke old copies.
+- Development builds can send opt-in CLI and tray counts to a local collector.
+  Installed releases send no usage counts.
+
 ## 0.8.16
 
 - WispKey opens vaults that use schema 19 and upgrades schema 18 on first open.

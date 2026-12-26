@@ -487,9 +487,11 @@ enum AuditOutputFormat {
 
 #[derive(clap::Args)]
 struct NamedOperation {
+    /// Owner-defined ID from wispkey_relay_list, never a host or command
     operation: String,
     #[arg(long)]
     project: String,
+    /// Credential listed with this operation for this requester
     #[arg(long)]
     credential: String,
 }
@@ -1548,8 +1550,30 @@ async fn main() {
     };
     cli::set_json_output(matches!(parsed.output_format, OutputFormat::Json));
 
+    count_usage(&parsed.command);
     dispatch(parsed.command).await;
     cli::finish_command(0);
+}
+
+// Counts the command group only, before handlers that can exit the process.
+fn count_usage(command: &Commands) {
+    use wispkey::usage::{Feature, count};
+    match command {
+        Commands::Doctor => count(Feature::CliDiagnostics),
+        Commands::Env {
+            command: EnvCommands::List { .. },
+        } => count(Feature::CliEnvironment),
+        Commands::Integrate { .. } => count(Feature::CliIntegration),
+        Commands::Project {
+            command:
+                ProjectCommands::List
+                | ProjectCommands::Current
+                | ProjectCommands::Create { .. }
+                | ProjectCommands::Delete { .. }
+                | ProjectCommands::Use { .. },
+        } => count(Feature::CliProject),
+        _ => {}
+    }
 }
 
 async fn dispatch(command: Commands) {

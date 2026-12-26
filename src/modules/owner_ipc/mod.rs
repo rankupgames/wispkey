@@ -19,8 +19,10 @@ use crate::secure_files;
 
 mod dispatch;
 mod imports;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 mod login_item;
+#[cfg(target_os = "macos")]
+pub(crate) use settings::prepare_desktop;
 mod protocol;
 mod relay;
 mod settings;

@@ -953,6 +953,83 @@ fn exec_stage_events_separate_preflight_launch_and_child_failures() {
 }
 
 #[test]
+fn backup_recovers_on_a_new_machine_with_only_the_archive_and_both_passwords() {
+    const PASSPHRASE: &str = "synthetic-backup-passphrase";
+    let run = |vault: &VaultFixture, args: &[&str], secret: (&str, &str)| {
+        let output = vault
+            .process()
+            .args(args)
+            .env(secret.0, secret.1)
+            .stdin(Stdio::null())
+            .output()
+            .expect("WispKey result");
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(
+                ![PASSWORD, SECRET, PASSPHRASE]
+                    .iter()
+                    .any(|v| text.contains(v))
+            );
+        }
+        output.status.success()
+    };
+    let backup = |vault: &VaultFixture, args: &[&str], passphrase: &str| {
+        let args = [&["backup"], args].concat();
+        run(vault, &args, ("WISPKEY_BUNDLE_PASSPHRASE", passphrase))
+    };
+
+    let original = VaultFixture::new();
+    original.cli(&["init"], b"");
+    original.cli(
+        &[
+            "add",
+            "fixture-api",
+            "--type",
+            "api_key",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let create = ["create", "--output", "vault.wkbackup"];
+    assert!(backup(&original, &create, PASSPHRASE));
+    let archive = std::fs::read(original.directory.path().join("vault.wkbackup")).unwrap();
+    drop(original);
+
+    let machine = VaultFixture::new();
+    let directory = machine.directory.path();
+    let restored = directory.join("vault").join("vault.db");
+    let mut altered = archive.clone();
+    altered[archive.len() / 2] ^= 1;
+    std::fs::write(directory.join("vault.wkbackup"), &archive).unwrap();
+    std::fs::write(directory.join("altered.wkbackup"), altered).unwrap();
+    for (action, file, passphrase) in [
+        ("restore", "vault.wkbackup", PASSWORD),
+        ("verify", "altered.wkbackup", PASSPHRASE),
+        ("restore", "altered.wkbackup", PASSPHRASE),
+    ] {
+        assert!(
+            !backup(&machine, &[action, file], passphrase),
+            "{action} {file}"
+        );
+        assert!(!restored.exists(), "{action} {file}");
+    }
+    assert!(backup(&machine, &["verify", "vault.wkbackup"], PASSPHRASE));
+    let preview = ["restore", "vault.wkbackup", "--dry-run"];
+    assert!(backup(&machine, &preview, PASSPHRASE));
+    assert!(!restored.exists());
+    assert!(backup(&machine, &["restore", "vault.wkbackup"], PASSPHRASE));
+
+    let inject = ["inject", "-i", "-", "--stdout"];
+    let template = b"{{ cred:fixture-api }}";
+    let wrong_password = ("WISPKEY_PASSWORD", PASSPHRASE);
+    assert!(!run(&machine, &["unlock"], wrong_password));
+    assert!(!machine.command(&inject, template).status.success());
+    machine.cli(&["unlock"], b"");
+    assert!(machine.cli(&inject, template).stdout == SECRET.as_bytes());
+}
+
+#[test]
 fn owner_tools_use_the_same_vault_as_the_cli() {
     let vault = VaultFixture::new();
     vault.cli(&["init"], b"");
@@ -1496,6 +1573,26 @@ fn relay_tools_require_a_paired_requester_and_never_use_a_local_vault() {
         true,
     ));
     assert_eq!(no_proxy["error"], "relay_proxy_unavailable");
+    let hint = no_proxy["hint"].as_str().unwrap();
+    assert!(hint.contains("wispkey proxy status"));
+    let cli = vault.command(
+        &[
+            "ssh",
+            "exec",
+            "read-fixture",
+            "--project",
+            "default",
+            "--credential",
+            "fixture-api",
+        ],
+        b"",
+    );
+    assert!(!cli.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&cli.stdout).trim(),
+        "relay_proxy_unavailable"
+    );
+    assert!(String::from_utf8_lossy(&cli.stderr).contains(hint));
     let invalid_operation = body(vault.tool(
         true,
         "wispkey_relay_operation_request",
@@ -1806,4 +1903,97 @@ fn local_tool_audit_tracks_results_without_caller_text() {
         );
     }
     assert!(!String::from_utf8(events.stdout).unwrap().contains(SECRET));
+}
+
+#[test]
+fn local_usage_counts_only_opted_in_feature_groups() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let fixture = VaultFixture::new();
+    fixture.cli(&["init"], b"");
+    let run = |args: &[&str], environment: &[(&str, &str)]| {
+        let mut command = fixture.process();
+        command.env_remove("DO_NOT_TRACK");
+        command.envs(environment.iter().copied());
+        command.args(args).stdin(Stdio::null()).output().unwrap()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let (sender, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = Vec::new();
+            // The codes are not line feeds, so the byte after the headers ends the request.
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") || request.ends_with(b"\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            sender.send(request).unwrap();
+            // A slow test host can pass the client's time limit first.
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+        }
+    });
+
+    let opted_in = ("WISPKEY_LOCAL_USAGE_PORT", port.as_str());
+    let features: [(&[&str], u8); 4] = [
+        (&["doctor"], 1),
+        (&["env", "list", "."], 2),
+        (&["integrate", "cursor", "--print"], 3),
+        (&["project", "list"], 4),
+    ];
+    for (args, code) in features {
+        run(args, &[opted_in]);
+        let mut expected = format!(
+            "POST /api/v1/usage HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Content-Type: application/octet-stream\r\nContent-Length: 1\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        expected.push(code);
+        let request = received.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(request, Ok(expected), "{args:?}");
+    }
+
+    run(&["list"], &[opted_in]);
+    run(
+        &[
+            "env",
+            "attach",
+            "missing.env",
+            "--project",
+            "fixture",
+            "--key",
+            "TEST",
+        ],
+        &[opted_in],
+    );
+    run(&["project", "import", "missing.wkbundle"], &[opted_in]);
+    run(
+        &[
+            "project",
+            "export",
+            "missing",
+            "--output",
+            "unused.wkbundle",
+        ],
+        &[opted_in],
+    );
+    run(&["project", "list"], &[]);
+    run(&["project", "list"], &[opted_in, ("DO_NOT_TRACK", "1")]);
+    assert!(received.try_recv().is_err());
+
+    let disabled = run(&["project", "list"], &[]);
+    assert!(disabled.status.success());
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port().to_string();
+    drop(closed);
+    for value in ["", "0", "65536", "private-host.test", &closed_port] {
+        let failed = run(&["project", "list"], &[("WISPKEY_LOCAL_USAGE_PORT", value)]);
+        assert_eq!(failed.status, disabled.status, "{value}");
+        assert_eq!(failed.stdout, disabled.stdout, "{value}");
+        assert!(!String::from_utf8_lossy(&failed.stderr).contains("private-host"));
+    }
 }
