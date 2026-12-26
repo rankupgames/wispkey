@@ -343,11 +343,18 @@ async fn named_operation_requires_one_decision_for_the_pinned_target() {
     assert_eq!(result.outcome(), RelayOutcome::Allowed);
     assert_eq!(result.body(), Some(operation_relay::SUCCESS_BODY));
     let path = format!("fixture-start/{id}");
-    let events: Vec<_> =
+    let mut events: Vec<_> =
         crate::audit::query_combined_log_range(Some(fixture.vault.db()), None, None, None)
             .into_iter()
             .filter(|entry| entry.target_path.as_deref() == Some(&path))
             .collect();
+    // The first stage ran before the catalog existed.
+    let refusal = events.remove(0);
+    assert_eq!(refusal.event_type, "RelaySshFailed");
+    assert_eq!(
+        refusal.deny_reason.as_deref(),
+        Some("operation catalog is missing")
+    );
     assert_eq!(
         events
             .iter()
@@ -2560,6 +2567,74 @@ fn loopback_operation_refuses_everything_the_owner_did_not_catalog() {
     .unwrap();
     failed_unsealed(run_release(&staged, &ledger), "policy");
     assert!(service.seen().is_empty());
+}
+
+#[test]
+fn named_transfer_reports_a_missing_catalog_apart_from_an_invalid_one() {
+    if !isolated("named_transfer_reports_a_missing_catalog_apart_from_an_invalid_one") {
+        return;
+    }
+    let fixture = fixture();
+    let path = crate::operations::runtime::catalog_path();
+    for (index, (contents, check, reason)) in [
+        (
+            None,
+            "operation catalog is missing",
+            "operation catalog is missing",
+        ),
+        (
+            Some(""),
+            "operation catalog is unavailable or unsafe",
+            "operation catalog is unavailable or unsafe",
+        ),
+        (
+            Some("version = "),
+            "invalid SSH configuration",
+            "invalid catalog",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(contents) = contents {
+            let _ = std::fs::remove_file(&path);
+            crate::secure_files::write_private(&path, contents.as_bytes()).unwrap();
+        }
+        let preflight = crate::operations::check_ssh(&path, "fixture-upload", None, None);
+        assert_eq!(preflight.err(), Some(check));
+        failed_without_result(stage_named(
+            &fixture,
+            &fixture.keys,
+            &format!("catalog-state-{index}"),
+            "restricted-key",
+            crate::core::relay::OperationAction::Upload.wire(),
+            "fixture-upload",
+        ));
+        let events: Vec<_> =
+            crate::audit::query_combined_log_range(Some(fixture.vault.db()), None, None, None)
+                .into_iter()
+                .filter(|entry| {
+                    entry
+                        .target_path
+                        .as_deref()
+                        .is_some_and(|target| target.starts_with("fixture-upload/"))
+                })
+                .collect();
+        // One refusal per request, and the owner was never prompted.
+        assert_eq!(events.len(), index + 1);
+        assert!(
+            events
+                .iter()
+                .all(|entry| entry.event_type == "RelaySshFailed")
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|entry| entry.deny_reason.as_deref() == Some(reason))
+                .count(),
+            1
+        );
+    }
 }
 
 #[test]

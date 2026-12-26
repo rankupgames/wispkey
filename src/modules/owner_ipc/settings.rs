@@ -354,6 +354,20 @@ pub(super) fn set_settings_response(params: &Value) -> Result<Value, Value> {
     get_settings_response(false)
 }
 
+/// Only a GUI start installs the Spotlight launcher and sets the initial login default.
+#[cfg(target_os = "macos")]
+pub(crate) fn prepare_desktop() {
+    let Some(item) = LoginItem::for_default_vault() else {
+        return;
+    };
+    let result = cloud::ConfigLock::acquire()
+        .map_err(|error| error.to_string())
+        .and_then(|_guard| item.install_desktop().map_err(|error| error.to_string()));
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not register WispKey for Spotlight and login");
+    }
+}
+
 /// Keeps an existing login item on the installed release that is running.
 #[cfg(target_os = "macos")]
 pub(super) fn refresh_login_item() {

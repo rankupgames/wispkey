@@ -134,7 +134,7 @@ impl crate::core::relay::RelaySshTarget for ApprovedTarget {
 
 impl ApprovedTarget {
     pub(crate) fn load(vault: &Vault, view: &RelayApprovalView) -> Result<Self, &'static str> {
-        let raw = identity::read_private_catalog(&runtime::catalog_path())?;
+        let raw = identity::read_operation_catalog(&runtime::catalog_path())?;
         let catalog = catalog::parse_catalog(&raw)?;
         if catalog.version != 2 {
             return Err("relay operation requires a version 2 catalog");
@@ -331,6 +331,25 @@ impl ApprovedTarget {
 
     pub(crate) fn audit(&self, vault: &Vault, id: uuid::Uuid, event: &'static str) {
         relay_audit::record(vault, id, &self.operation_id, self.is_http(), event, None);
+    }
+
+    /// Records why the owner never saw this request. The caller has already
+    /// validated the operation name, so no other requester text enters the log.
+    pub(crate) fn audit_refusal(
+        vault: &Vault,
+        id: uuid::Uuid,
+        view: &RelayApprovalView,
+        reason: &'static str,
+    ) {
+        let http = view.action == crate::core::relay::HTTP_OPERATION_ACTION;
+        relay_audit::record(
+            vault,
+            id,
+            &view.target,
+            http,
+            "RelaySshFailed",
+            Some(reason),
+        );
     }
 
     fn is_http(&self) -> bool {

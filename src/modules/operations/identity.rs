@@ -11,6 +11,7 @@ use std::path::Path;
 
 const MAX_CATALOG_BYTES: u64 = 64 * 1024;
 const INVALID_CATALOG: &str = "operation catalog is unavailable or unsafe";
+pub(super) const MISSING_CATALOG: &str = "operation catalog is missing";
 
 #[cfg(unix)]
 pub(crate) fn current_principal() -> Result<String, &'static str> {
@@ -29,6 +30,15 @@ pub(crate) fn current_principal() -> Result<String, &'static str> {
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn current_principal() -> Result<String, &'static str> {
     Err("local OS principal is unavailable")
+}
+
+/// Reads the owner's operation catalog and reports an absent file separately.
+/// A link, wrong owner or unreadable file stays unsafe, never missing.
+pub(super) fn read_operation_catalog(path: &Path) -> Result<String, &'static str> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(MISSING_CATALOG),
+        _ => read_private_catalog(path),
+    }
 }
 
 /// Reads the exact handle whose type, size, owner, and protection were checked.
@@ -243,9 +253,10 @@ mod tests {
         assert_eq!(read_private_catalog(&path), Err(INVALID_CATALOG));
 
         fs::write(&path, []).unwrap();
-        assert_eq!(read_private_catalog(&path), Err(INVALID_CATALOG));
+        assert_eq!(read_operation_catalog(&path), Err(INVALID_CATALOG));
         fs::remove_file(&path).unwrap();
         assert_eq!(read_private_catalog(&path), Err(INVALID_CATALOG));
+        assert_eq!(read_operation_catalog(&path), Err(MISSING_CATALOG));
     }
 
     #[cfg(unix)]

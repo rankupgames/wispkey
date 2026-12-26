@@ -69,6 +69,13 @@ enum UserEvent {
     },
 }
 
+// Unlock and approval requests also open the popout. They are not counted.
+fn count_open(popout: &Option<Popout>) {
+    if popout.is_some() {
+        wispkey::usage::count(wispkey::usage::Feature::TrayOpen);
+    }
+}
+
 fn main() {
     if let Some(code) = update::run_helper() {
         std::process::exit(code);
@@ -206,12 +213,14 @@ fn main() {
                     dismiss(&mut popout, &owner);
                 } else {
                     popout = open_popout(target, &proxy, anchor, &mut prepared);
+                    count_open(&popout);
                 }
             }
             Event::UserEvent(UserEvent::Menu(id)) if id == open_id => {
                 if popout.is_none() {
                     anchor = tray_anchor(tray.rect()).or(anchor);
                     popout = open_popout(target, &proxy, anchor, &mut prepared);
+                    count_open(&popout);
                 }
                 if let Some(dialog) = &popout {
                     dialog.focus();

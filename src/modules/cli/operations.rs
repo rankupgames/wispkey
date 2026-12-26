@@ -56,14 +56,12 @@ pub async fn handle_operation_request(
             .or_else(|| result["error"].as_str())
             .unwrap_or("relay_proxy_response_invalid");
         println!("{status}");
-        if matches!(
-            status,
-            "outcome_unknown"
-                | "relay_proxy_unconfirmed"
-                | "relay_unconfirmed"
-                | "relay_proxy_response_invalid"
-        ) {
-            eprintln!("Check the request with the owner or destination before retrying.");
+        // The proxy client retains only the fixed enrollment hint on rejection.
+        if let Some(hint) = result["hint"]
+            .as_str()
+            .or_else(|| crate::proxy::relay_hint(status))
+        {
+            eprintln!("{hint}");
         }
     }
     if !released {

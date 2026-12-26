@@ -152,7 +152,14 @@ fn requester_errors_map_to_fixed_codes() {
         )),
         "relay_requester_unavailable"
     );
-    for code in ["relay_unconfirmed", "relay_proxy_unconfirmed"] {
+    for code in [
+        "relay_unconfirmed",
+        "relay_proxy_unconfirmed",
+        "relay_transport_failed",
+        "relay_proxy_operation_unavailable",
+        "relay_deadline_passed",
+        "relay_result_mismatch",
+    ] {
         let unconfirmed = relay_error(code, None);
         assert_eq!(unconfirmed["isError"], true);
         assert!(
@@ -182,6 +189,14 @@ fn named_operations_preserve_legacy_requests_and_explicit_transfer_consent() {
     let mut input = json!({"project":"default","credential":"identity","operation":"fixture"});
     let legacy = parse_operation_arguments(&input).unwrap();
     assert_eq!(serde_json::to_value(legacy).unwrap(), input);
+    for field in ["host", "command", "args"] {
+        let mut direct = input.clone();
+        direct[field] = json!("unlisted");
+        assert_eq!(
+            parse_operation_arguments(&direct).err(),
+            Some("argument_unsupported")
+        );
+    }
     for (action, wire) in [
         ("http", "operation.http-loopback"),
         ("upload", "operation.sftp-upload"),

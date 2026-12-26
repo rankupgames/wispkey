@@ -17,4 +17,5 @@ pub mod pki;
 pub mod policy;
 pub mod proxy;
 pub mod sharing;
+pub mod usage;
 pub(crate) mod webhooks;
