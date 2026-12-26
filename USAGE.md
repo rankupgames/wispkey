@@ -273,9 +273,9 @@ The MCP server queues up to 64 input lines while a tool runs. If the queue fills
 Use `wispkey mcp serve` on the vault owner device for local vault and proxy tools. Use `wispkey mcp serve --relay` on a paired Cloud requester, including Windows and WSL. `Session: locked` describes the requester's local vault only.
 
 1. Call `wispkey_relay_status` for the requester, project, owner and relay proxy state, or run `wispkey cloud relay status` with the `WISPKEY_VAULT_PATH` configured for the relay MCP server. Check requester identity and saved enrollment. Headless enrollment can work with relay sign-in inactive.
-2. Call `wispkey_relay_list` for the paired project. Omit `project` for a saved enrollment. Check the credential and allowed HTTPS method and destination, or the named operation and its bindings. Local status and the MCP tool list cannot prove that the owner allows a specific request.
+2. Call `wispkey_relay_list` for the paired project. Omit `project` for a saved enrollment. For HTTPS, check the credential, method and destination. For a named operation, find the exact operation and credential together in `operations`. If the pair is absent, stop. The owner can check the project, requester and expiry in the operation catalog. An HTTPS credential alone cannot run an SSH command.
 3. For an API call, upload or named operation, run `wispkey proxy status` on the requester. Check that the proxy is running in `relay` mode.
-4. Submit the supported request. When policy requires approval, ask the owner to approve that request in the tray.
+4. Submit the supported request. When policy requires approval, ask the owner to approve that request in the tray. If the owner denies it, stop. Do not retry through direct SSH or another worker.
 
 The enrolled relay MCP server refreshes references at startup and every three minutes after each result. Each lookup checks the owner immediately. Only a signed, encrypted reply is cached. A cache hit requires the owner to confirm the current inventory. New values take effect on the next use without a sync command. The catalog lists HTTPS credential names and requester-bound operations. It grants no access. Both devices need 0.8.8 for discovery.
 

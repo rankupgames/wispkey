@@ -487,9 +487,11 @@ enum AuditOutputFormat {
 
 #[derive(clap::Args)]
 struct NamedOperation {
+    /// Owner-defined ID from wispkey_relay_list, never a host or command
     operation: String,
     #[arg(long)]
     project: String,
+    /// Credential listed with this operation for this requester
     #[arg(long)]
     credential: String,
 }

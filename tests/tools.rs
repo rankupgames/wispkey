@@ -1573,6 +1573,26 @@ fn relay_tools_require_a_paired_requester_and_never_use_a_local_vault() {
         true,
     ));
     assert_eq!(no_proxy["error"], "relay_proxy_unavailable");
+    let hint = no_proxy["hint"].as_str().unwrap();
+    assert!(hint.contains("wispkey proxy status"));
+    let cli = vault.command(
+        &[
+            "ssh",
+            "exec",
+            "read-fixture",
+            "--project",
+            "default",
+            "--credential",
+            "fixture-api",
+        ],
+        b"",
+    );
+    assert!(!cli.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&cli.stdout).trim(),
+        "relay_proxy_unavailable"
+    );
+    assert!(String::from_utf8_lossy(&cli.stderr).contains(hint));
     let invalid_operation = body(vault.tool(
         true,
         "wispkey_relay_operation_request",
