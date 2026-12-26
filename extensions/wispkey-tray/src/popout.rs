@@ -390,7 +390,8 @@ pub(super) fn tray_icon_image() -> Icon {
         .next_frame(&mut rgba)
         .expect("bundled tray PNG pixels");
     if wispkey::IS_DEV {
-        for pixel in rgba.chunks_exact_mut(4) {
+        let (pixels, _) = rgba.as_chunks_mut::<4>();
+        for pixel in pixels {
             pixel[..3].copy_from_slice(&DEV_ICON_COLOR);
         }
     }
