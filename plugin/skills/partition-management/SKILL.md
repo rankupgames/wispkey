@@ -110,4 +110,4 @@ Prepare a standard partition (for example `new-hire-dev`) with non-production ke
 
 - `wispkey add` with `--partition` when creating credentials inside a partition
 - `wispkey list --partition "<name>"` to list credentials in one partition
-- `wispkey cloud push`, `pull`, and `sync` transfer account-owned partitions through a compatible backend; see [sync setup and limits](../../../USAGE.md#cloud-sign-in-and-encrypted-sync). Use encrypted project, partition, or credential bundles for selected sharing.
+- To [sync your own vaults](../../../USAGE.md#cloud-sign-in-and-encrypted-sync), push the partition by name and pull it in the same project on the other client. Use `wispkey cloud sync` for later changes. Use encrypted bundles for selected sharing.

@@ -9,28 +9,33 @@ WispKey is a local-first credential firewall for AI agents. Local vault, proxy,
 MCP, injection, and backup/sharing workflows work offline without an account.
 Cloud is optional.
 
-## Current State
+## Sync two vaults
 
-The CLI implements `cloud login`, `status`, `push`, `pull`, `sync`, `resolve`, and
-`recover`. Account-owned partition transfers require a compatible backend with
-conditional revisions and encrypted payload download. The reviewed backend
-migration must precede the Worker deployment; older unconditional backends are
-incompatible. Follow [encrypted sync and recovery](../../../USAGE.md#cloud-sign-in-and-encrypted-sync)
-and [Cloud sign-in](../../../USAGE.md#cloud-sign-in-and-encrypted-sync), including their preview and
-operator-verification limits. Do not infer production readiness from CLI support.
+Follow [Cloud sign-in and encrypted sync](../../../USAGE.md#cloud-sign-in-and-encrypted-sync).
+The backend must support conditional revisions and encrypted downloads. Apply the
+reviewed migration before deploying the Worker. CLI support alone does not prove
+a deployment is ready.
 
-Sync encrypts the payload locally with a separate bundle passphrase; Cloud must
-not receive that passphrase, plaintext credentials, or the user's master key.
-Concurrent edits produce conflicts. Explicit `cloud resolve` preserves encrypted
-recovery copies; never silently overwrite a changed remote revision. Authentication
-expiry requires sign-in again; the CLI does not request refresh tokens.
+1. Unlock both vaults. Use `wispkey cloud login` for the same account and deployment.
+   Verify the active project on each client with `wispkey project current`.
+2. Run `wispkey cloud push <partition>` on the source, then
+   `wispkey cloud pull <partition>` on the other client. Use the same separate
+   bundle passphrase. Keep it, the master key and credential values out of Cloud.
+3. After reopening, check `wispkey cloud status --remote` and the local partition.
+   For later changes, run `wispkey cloud sync` on the changed client, then its peer.
 
-Default builds do not include automatic/background synchronization or device
-enrollment. Experimental builds offer a bounded owner-run
-[foreground watch](../../../USAGE.md#cloud-sign-in-and-encrypted-sync) after manual pairing.
-Account sign-in, sync, or restored metadata does not grant credential execution.
-Organization/account scope remains external to the local vault; full Cloud
-organization administration and recipient-sharing flows are not implemented here.
+A fresh vault can report zero tracked partitions. A failed first pull can leave
+an error in status without enabling uploads. Check the scope and retry by name.
+Manual sync covers the active project's tracked partitions, including pending
+uploads. On conflict, inspect both copies before using `cloud resolve`. Use
+`cloud recover` for local recovery from an encrypted copy.
+
+An unlocked vault can use a provider-issued refresh token to renew sign-in.
+If renewal fails or its outcome is uncertain, sign in again after expiry.
+Sync and Cloud Relay use separate grants. Neither sync nor restored metadata
+grants credential execution or enrolls a device. The default build uses manual
+sync. Experimental builds support a bounded foreground watch after manual pairing.
+Organization administration and recipient sharing remain separate workflows.
 
 ## Offline backup and sharing
 

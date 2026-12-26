@@ -30,9 +30,8 @@ pub struct PartitionState {
 }
 
 impl PartitionState {
+    /// A pending first upload needs a retry. An error alone never enables sync.
     pub(super) fn is_tracked(&self) -> bool {
-        // A failed first transfer records an error without enrolling the partition.
-        // An uncertain first upload still needs its original mutation retried.
         self.revision.is_some() || self.pending.is_some()
     }
 }
@@ -928,10 +927,11 @@ impl CloudClient {
         } else {
             Vec::new()
         };
-        let states = self.partition_states(vault)?;
-        let tracked = states.iter().filter(|state| state.is_tracked()).count();
+        let mut tracked = 0;
         let mut partitions = Vec::new();
-        for state in states {
+        // Keep diagnostics for failed first transfers visible even when sync skips them.
+        for state in self.partition_states(vault)? {
+            tracked += usize::from(state.is_tracked());
             let local_changed = if vault.is_unlocked() {
                 let local = vault.cloud_snapshot(&state.project, &state.partition)?;
                 let hash = local
