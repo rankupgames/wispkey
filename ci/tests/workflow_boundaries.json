@@ -6,6 +6,8 @@
     "permissions": [
       "permissions:\n  contents: read",
       "permissions:\n  contents: read",
+      "permissions:\n  contents: read",
+      "permissions: {}",
       "permissions:\n  contents: read\n  id-token: write\n  attestations: write",
       "permissions:\n  actions: read\n  contents: write",
       "permissions:\n  contents: read\n  id-token: write\n  attestations: write",
@@ -32,6 +34,8 @@
       "env:\n  VERSION: ${{ needs.verify.outputs.version }}"
     ],
     "job_gates": [
+      "    needs: [release-checks, cli-tests]",
+      "    if: ${{ always() }}",
       "    needs: verify",
       "    if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}",
       "    needs: [verify, build]",
@@ -67,6 +71,18 @@
         "actions/upload-artifact",
         [
           "with:\n  name: sbom\n  path: wispkey.cyclonedx.json\n  if-no-files-found: error"
+        ]
+      ],
+      [
+        "actions/checkout",
+        [
+          "with:\n  persist-credentials: false"
+        ]
+      ],
+      [
+        "Swatinem/rust-cache",
+        [
+          "with:\n  shared-key: release-cli-tests"
         ]
       ],
       [
