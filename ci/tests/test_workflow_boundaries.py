@@ -78,6 +78,25 @@ class WorkflowBoundaryTests(unittest.TestCase):
             self.assertRegex(steps[0], r"(?m)^          package-manager-cache: false$")
             self.assertNotRegex(steps[0], r"(?m)^          cache:")
 
+    def test_desktop_inventory_requires_the_accepted_release_before_signing_and_publishing(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        signer, = blocks(workflow, "attest-desktop")
+        publisher, = blocks(workflow, "publish-desktop")
+        for job in (signer, publisher):
+            self.assertLess(job.index("release_candidate.py verify"), job.index("desktop_release_assets.py stage"))
+            self.assertIn('--sbom-sha256 "${{ needs.verify.outputs.desktop-sbom-sha256 }}"', job)
+        signing = [step for step in signer.split("    - name: ") if "uses: actions/attest-" in step]
+        self.assertEqual(len(signing), 2)
+        for step in signing:
+            self.assertIn("if: ${{ steps.plan.outputs.publish == 'true' }}", step)
+        self.assertIn("subject-path: dist/wispkey-desktop.cyclonedx.json", signing[0])
+        self.assertIn("subject-path: dist/wispkey-with-tray-*", signing[1])
+        self.assertIn("sbom-path: dist/wispkey-desktop.cyclonedx.json", signing[1])
+        verification = publisher.index("gh attestation verify dist/wispkey-desktop.cyclonedx.json")
+        self.assertLess(publisher.index("needs.attest-desktop.outputs.checksums"), verification)
+        self.assertIn('--source-digest "$GITHUB_SHA" --source-ref refs/heads/publish', publisher)
+        self.assertLess(verification, publisher.index("uses: softprops/action-gh-release@"))
+
     def test_contract_detects_privilege_and_artifact_drift(self):
         text = (ROOT / ".github/workflows/instabox.yml").read_text()
         for before, after in [

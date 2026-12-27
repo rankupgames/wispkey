@@ -9,6 +9,8 @@
   start command still works without this flag.
 - Open **Settings → Vault → Agent runs** to review pending requests, inspect
   active runs or revoke one run. Other runs keep their own grants.
+- Verify the Rust dependencies of the CLI and tray with the signed desktop
+  inventory, `wispkey-desktop.cyclonedx.json`.
 - `wispkey cloud watch` syncs up to ten previously synced partitions in the
   foreground. It stops when you lock the vault, the session expires or the
   account or project changes.

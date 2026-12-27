@@ -118,9 +118,9 @@ Get-FileHash .\wispkey-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 
 ## Verify Sigstore signatures and provenance
 
-Desktop releases use a GitHub build attestation for each archive. The standard
-CLI releases also sign the checksum file with Sigstore and attest the CycloneDX
-SBOM. The attestations identify this repository, the git commit, and
+Desktop and standalone CLI releases use a GitHub build attestation for each
+archive. Standalone CLI releases also sign the checksum file with Cosign.
+The attestations identify this repository, the Git commit and
 `.github/workflows/release.yml`.
 
 ### GitHub CLI (attestations)
@@ -132,7 +132,7 @@ gh attestation verify wispkey-x86_64-unknown-linux-gnu.tar.gz \
 
 Repeat for the archive you installed. A successful check proves the file was built by the WispKey release workflow from the tagged commit.
 
-### Cosign (checksum signature)
+### Cosign (standalone CLI checksum signature)
 
 ```bash
 cosign verify-blob \
@@ -146,7 +146,28 @@ Then re-run the checksum verification above so the signed digest list matches th
 
 ## SBOM
 
-Each release includes `wispkey.cyclonedx.json`, a CycloneDX 1.5 bill of materials generated from the tagged crate graph. GitHub stores a Sigstore SBOM attestation for the same artifacts:
+The CycloneDX 1.5 software bill of materials lists Rust dependencies across
+all targets, including build dependencies. Desktop releases use the tray
+crate as the root so the inventory covers both the CLI library and native
+tray libraries. This inventory excludes npm packages and operating system
+libraries.
+
+For a desktop release that includes `wispkey-desktop.cyclonedx.json`, download
+it with the archive and check both against `SHA256SUMS.txt`. Set `tag` to the
+desktop release you downloaded. Verify the signed inventory against the commit
+that the tag points to.
+
+```bash
+commit="$(gh api "repos/rankupgames/wispkey/commits/${tag:?Set the desktop release tag}" --jq .sha)" || exit 1
+gh attestation verify wispkey-desktop.cyclonedx.json \
+  --repo rankupgames/wispkey \
+  --signer-workflow rankupgames/wispkey/.github/workflows/release.yml \
+  --source-ref refs/heads/publish --source-digest "${commit:?Missing release commit}" \
+  --deny-self-hosted-runners
+```
+
+Standalone CLI releases use the CLI crate as the root. Verify their inventory
+with the following command.
 
 ```bash
 gh attestation verify wispkey.cyclonedx.json --repo rankupgames/wispkey
