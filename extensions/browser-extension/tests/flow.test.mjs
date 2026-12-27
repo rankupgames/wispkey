@@ -29,6 +29,71 @@ test("HTTPS origin checks reject userinfo, insecure URLs and sibling origins", (
   }
 });
 
+function nativeReply(message, response) {
+  const native = port();
+  const client = flow().nativeClient({ runtime: { connectNative: () => native } });
+  const reply = client.request(message);
+  assert.deepEqual(native.sent, [message]);
+  native.onMessage.emit(response);
+  client.close();
+  return reply;
+}
+
+test("native pending replies expose only typed requests for this origin", async () => {
+  const origin = "https://example.test";
+  const message = { method: "pending", origin };
+  const request = {
+    request_id: "req", origin, name: "demo", project: "fixture",
+    requester: "agent", reason: "sign in", expires_at: 2_000_000_000,
+  };
+  const pending = { approval_available: false, requests: [request] };
+  const list = (...requests) => ({ ok: true, result: { ...pending, requests } });
+  for (const reply of [
+    null, { ok: "true", result: pending }, { ok: false, error: { detail: "unexpected" } },
+    { ok: true, error: "conflict", result: pending }, { ok: true, result: null },
+    { ok: true, result: { ...pending, approval_available: "false" } },
+    list(null), list(request, request), list({ ...request, origin: "https://other.test" }),
+    list({ ...request, expires_at: "later" }), list({ ...request, expires_at: 0 }),
+    list({ ...request, expires_at: Number.MAX_SAFE_INTEGER + 1 }),
+    list({ ...request, reason: null }), list({ ...request, request_id: "" }),
+    list({ ...request, status: "denied" }),
+  ]) await assert.rejects(nativeReply(message, reply), /invalid native response/);
+  const result = await nativeReply(message, { ok: true, result: {
+    ...pending, extra: "private", requests: [{ ...request, status: "pending", extra: "private" }],
+  } });
+  assert.deepEqual(structuredClone(result), pending);
+  await assert.rejects(nativeReply(message, { ok: false, error: "vault locked" }), /vault locked/);
+});
+
+test("native fill replies must identify the request and contain a usable login", async () => {
+  const message = { method: "fill", request_id: "req", origin: "https://example.test" };
+  const login = { username: "user", password: "synthetic" };
+  const result = { request_id: message.request_id, origin: message.origin, login };
+  for (const change of [
+    { origin: "https://other.test" }, { request_id: "different" }, { login: null },
+    { login: { ...login, password: {} } }, { login: { ...login, password: "" } },
+    { login: { ...login, username: "" } },
+  ]) {
+    await assert.rejects(nativeReply(message, { ok: true, result: { ...result, ...change } }), /invalid native response/);
+  }
+  const filled = await nativeReply(message, { ok: true, result: { ...result, login: { ...login, extra: "private" } } });
+  assert.deepEqual(structuredClone(filled), result);
+});
+
+test("native denial and completion acknowledgements must match the requested outcome", async () => {
+  for (const [action, expected] of [
+    [{ method: "deny" }, "denied"],
+    [{ method: "complete", completed: true }, "completed"],
+    [{ method: "complete", completed: false }, "failed"],
+  ]) {
+    for (const status of ["denied", "completed", "failed", undefined]) {
+      const reply = nativeReply({ ...action, request_id: "req" }, { ok: true, result: { status } });
+      if (status === expected) assert.equal((await reply).status, status);
+      else await assert.rejects(reply, /invalid native response/);
+    }
+  }
+});
+
 test("fill is document-bound and reports completion without returning the password", async () => {
   const f = flow();
   const content = port();

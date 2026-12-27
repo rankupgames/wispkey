@@ -126,15 +126,55 @@ globalThis.WispKeyFlow = (() => {
     });
   }
 
+  // Only forward the fields that the popup or document needs.
+  function nativeResult(message, reply) {
+    const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+    const text = (value) => typeof value === "string" && value.trim() !== "";
+    function invalid() { throw new Error("WispKey returned an invalid native response."); }
+    if (!record(reply) || typeof reply.ok !== "boolean") invalid();
+    if (!reply.ok) {
+      if (typeof reply.error !== "string" || "result" in reply) invalid();
+      throw new Error(reply.error || "WispKey refused this request.");
+    }
+    const { result } = reply;
+    if (!record(result) || "error" in reply) invalid();
+    if (message.method === "pending") {
+      const { approval_available, requests } = result;
+      if (typeof approval_available !== "boolean" || !Array.isArray(requests)) invalid();
+      const ids = new Set();
+      const pending = requests.map(item => {
+        if (!record(item)) invalid();
+        const { request_id, origin, name, project, requester, reason, expires_at } = item;
+        if (![request_id, name, project, requester, reason].every(text) || ids.has(request_id)
+          || origin !== message.origin || ("status" in item && item.status !== "pending")
+          || !Number.isSafeInteger(expires_at) || expires_at <= 0) invalid();
+        ids.add(request_id);
+        return { request_id, origin, name, project, requester, reason, expires_at };
+      });
+      return { approval_available, requests: pending };
+    }
+    if (message.method === "fill") {
+      const { request_id, origin, login } = result;
+      if (request_id !== message.request_id || origin !== message.origin || !record(login)
+        || !text(login.username) || typeof login.password !== "string" || !login.password) invalid();
+      return { request_id, origin, login: { username: login.username, password: login.password } };
+    }
+    let expected;
+    if (message.method === "deny") expected = "denied";
+    else if (message.method === "complete" && typeof message.completed === "boolean") {
+      expected = message.completed ? "completed" : "failed";
+    } else invalid();
+    if (result.status !== expected) invalid();
+    return { status: expected };
+  }
+
   function nativeClient(api) {
     const port = api.runtime.connectNative("com.wispkey.browser");
     // Consume Chromium's lastError without logging anything from native messages.
     port.onDisconnect.addListener(() => { void api.runtime.lastError; });
     return {
       async request(message) {
-        const result = await nextMessage(port, 120000, message);
-        if (!result.ok) throw new Error(result.error || "WispKey refused this request.");
-        return result.result;
+        return nativeResult(message, await nextMessage(port, 120000, message));
       },
       close() { port.disconnect(); },
     };
