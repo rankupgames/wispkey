@@ -43,7 +43,7 @@ pub(crate) struct CheckReport {
 
 pub(crate) fn check(path: &Path, operation: Option<&str>) -> Result<CheckReport, &'static str> {
     let principal = current_principal()?;
-    let raw = identity::read_private_catalog(path)?;
+    let raw = identity::read_operation_catalog(path)?;
     let catalog = catalog::parse_catalog(&raw)?;
     check_catalog(&catalog, &principal, operation, Utc::now())
 }
@@ -56,7 +56,7 @@ pub(crate) fn check_ssh(
     request: Option<&SshRequest>,
     grant: Option<&str>,
 ) -> Result<CheckReport, &'static str> {
-    let raw = identity::read_private_catalog(path)?;
+    let raw = identity::read_operation_catalog(path)?;
     #[derive(serde::Deserialize)]
     struct Version {
         version: u32,

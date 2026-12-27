@@ -45,7 +45,7 @@ use tokens::{
 
 pub use requester::{RELAY_HTTP_PATH, RELAY_MODE, RELAY_OPERATION_PATH, start_relay_proxy};
 pub(crate) use requester::{
-    RelayOperationInput, api_succeeded as relay_api_succeeded, request_api,
+    RelayOperationInput, api_succeeded as relay_api_succeeded, relay_hint, request_api,
     request_operation as request_relay_operation, request_upload,
 };
 pub(crate) use tokens::prove_synthetic_token_substitution;

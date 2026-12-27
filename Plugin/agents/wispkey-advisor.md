@@ -62,7 +62,7 @@ When the user describes sharing secrets with teammates, contractors, onboarding,
   ```
 - On the recipient side: `wispkey partition import team-handoff.wkbundle` after they have a vault.
 - Remind them that bundle passphrases are separate from `WISPKEY_PASSWORD`; use `WISPKEY_BUNDLE_PASSPHRASE` or `--bundle-passphrase-file`, and send the passphrase through a different channel than the bundle.
-- Optional **cloud sync** transfers account-owned partitions through a compatible backend; it is not team-sharing authorization. Keep using encrypted bundles for a defined teammate handoff. See [sync setup and limits](../../USAGE.md#cloud-sign-in-and-encrypted-sync).
+- For two vaults on the same Cloud account, [push and pull the partition by name](../../USAGE.md#cloud-sign-in-and-encrypted-sync) in the same project. Use an encrypted bundle for a teammate handoff.
 
 ## How to Recommend
 

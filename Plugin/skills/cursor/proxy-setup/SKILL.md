@@ -7,7 +7,7 @@ description: Set up the WispKey proxy for a project. Use when the user wants to 
 
 ## Prerequisites
 
-1. WispKey installed normally (`cargo install --path . --locked`, package manager, or binary in PATH)
+1. A published WispKey release on PATH
 2. Vault initialized with `wispkey init` for vault-backed credentials, or `WISPKEY_SIDELOAD_<SLUG>` set for sideload-only use
 3. At least one vault credential stored with `wispkey add ...`, or one sideload env var available to both MCP and proxy
 4. The credential's project selected with `wispkey project use <project>`, unless `serve --all-projects` is intentional
@@ -18,7 +18,9 @@ description: Set up the WispKey proxy for a project. Use when the user wants to 
 wispkey serve
 ```
 
-Default: `http://localhost:7700`. Custom port: `wispkey serve --port 8800`.
+The installed release defaults to `http://localhost:7700`. To set a custom port, run `wispkey serve --port 8800`.
+
+Source builds run as WispKey Dev. Use synthetic credentials and the address from `wispkey proxy status` in place of port 7700 throughout these examples.
 
 For multi-instance deployments, use one or more explicit listeners:
 ```bash

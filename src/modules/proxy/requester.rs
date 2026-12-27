@@ -123,6 +123,40 @@ pub(crate) async fn request_upload(input: &[u8], body: Vec<u8>) -> Result<Value,
     .await
 }
 
+/// Fixed guidance for the CLI and MCP. Never echo upstream error text.
+pub(crate) fn relay_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "relay_not_signed_in" | "relay_requester_unavailable" | "relay_binding_changed" => Some(
+            "check requester sign-in or saved enrollment with `wispkey cloud relay status` and confirm active project pairing with the owner",
+        ),
+        "relay_owner_unavailable" => {
+            Some("check whether the Cloud Relay owner tray is signed out or offline")
+        }
+        "relay_owner_locked" => Some("unlock the vault in the owner tray"),
+        "relay_owner_session_expired" => Some("sign in to Cloud Relay from the owner tray"),
+        "relay_proxy_unavailable" | "relay_proxy_required" => Some(
+            "check `wispkey proxy status` for a running relay proxy that supports this request",
+        ),
+        "relay_proxy_operation_unavailable" => Some(
+            "check the request with the owner or destination before retrying. Check `wispkey proxy status` for relay support",
+        ),
+        "relay_paused" => Some("the operator paused relay requests on this device"),
+        "selection_unavailable" => Some(
+            "the destination accepted the request but the selected field was missing or blocked; do not repeat a write",
+        ),
+        "relay_unconfirmed"
+        | "relay_transport_failed"
+        | "relay_proxy_unconfirmed"
+        | "relay_proxy_response_invalid"
+        | "relay_deadline_passed"
+        | "relay_result_mismatch"
+        | "outcome_unknown" => {
+            Some("check the request with the owner or destination before retrying")
+        }
+        _ => None,
+    }
+}
+
 /// Only a released 2xx call with its reviewed value succeeds.
 pub(crate) fn api_succeeded(result: &Value) -> bool {
     result.get("error").is_none()

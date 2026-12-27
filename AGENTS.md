@@ -180,7 +180,7 @@ wispkey inject -i .env.template -o .env.local
 | `wispkey instance enroll/list/show/scope/bootstrap/join/revoke/requests/approve/deny` | Manage instance identities, bootstrap self-enrollment, scopes, and access requests |
 | `wispkey instance rotate-secret <name> [--if-older-than AGE] [--grace AGE]` | Due-aware instance-secret rotation for protected automation |
 | `wispkey cloud status/login/logout` | Public OAuth + S256 PKCE; see [usage guide](USAGE.md#cloud-sign-in-and-encrypted-sync) |
-| `wispkey cloud push/pull/sync` | Conditional encrypted partition sync using a separate bundle passphrase; see [usage guide](USAGE.md#cloud-sign-in-and-encrypted-sync) |
+| `wispkey cloud push/pull/sync` | [Pair vaults](USAGE.md#cloud-sign-in-and-encrypted-sync) with a named push and pull using a separate bundle passphrase. Sync checks revisions and retries pending uploads in the active project. |
 | `wispkey cloud resolve/recover` | Explicit conflict choice with encrypted recovery copies, and atomic local recovery |
 | `wispkey cloud relay upload --project P --credential C --url URL --content-type T --file PATH|- [--method post|put|patch] [--select PTR]` | One owner-approved upload of at most 32 MiB; the owner reviews destination, method, type, size and SHA-256 |
 | `wispkey cloud relay reports on\|off\|status [--create-projects]` | Opt-in machine reports for the current account; see [usage guide](USAGE.md#paired-remote-requests) |
@@ -353,7 +353,7 @@ When the proxy is running (`wispkey serve`):
 
 ## Cursor Cloud specific instructions
 
-Workspace crate with an optional `wispkey-tray` GUI member. Default `cargo test` / `cargo clippy` build the CLI only (`default-members = ["."]`). SQLite is bundled via `rusqlite`. Standard dev commands live in `CONTRIBUTING.md` (`cargo build`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`) and the CI matrix in `.github/workflows/ci.yml`.
+Workspace crate with an optional `wispkey-tray` GUI member. Default `cargo test` / `cargo clippy` build the CLI only (`default-members = ["."]`). SQLite is bundled via `rusqlite`. Standard dev commands live in `CONTRIBUTING.md` (`cargo build`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`) with Linux checks in [InstaBox CI](.github/workflows/instabox.yml) and [native Windows and macOS checks](.github/workflows/ci.yml).
 
 - Toolchain: the base image's default Rust is too old to compile this crate (`edition = "2024"` needs Rust ≥ 1.85; the project targets 1.94+). The startup update script installs and defaults the `stable` toolchain (currently 1.98) with `clippy`/`rustfmt`, so just use `cargo`/`clippy`/`fmt` normally. If a session ever lands on old Rust, run `rustup default stable`.
 - `cargo test` compiles and boots real loopback TCP proxies; the full suite takes ~2-3 min. This is expected, not a hang.

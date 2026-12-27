@@ -32,7 +32,8 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: instabox-large
     timeout-minutes: 40
     container:
       image: rust@sha256:4673f78db88b71f09d5451bbc404734807918161241215ba0a50bbbe9b448117
@@ -70,7 +71,7 @@ jobs:
 
   validate:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: instabox-large
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

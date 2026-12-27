@@ -147,7 +147,8 @@ fn bound_profile(
 ) -> Result<(ValidatedProfile, String), &'static str> {
     let raw = super::identity::read_private_catalog(
         &crate::core::Vault::vault_dir().join("ssh-profiles.toml"),
-    )?;
+    )
+    .map_err(|_| "SSH profile file is unavailable or unsafe")?;
     let profile = validate(&raw, &entry.id, None)?;
     if profile.project_id != entry.project_id
         || profile.requester != entry.requester_principal

@@ -4,14 +4,33 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use crate::core::{Result, Vault, VaultError};
+#[cfg(target_os = "macos")]
+use crate::core::Vault;
+use crate::core::{Result, VaultError};
 use crate::secure_files;
 
 const FILE_NAME: &str = "com.rankupgames.wispkey.tray.plist";
 const MAX_BYTES: u64 = 16 * 1024;
+const INFO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>com.rankupgames.wispkey.launcher</string>
+    <key>CFBundleName</key><string>WispKey</string>
+    <key>CFBundleExecutable</key><string>WispKey</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSUIElement</key><true/>
+</dict></plist>
+"#;
+// Exit the launcher immediately so the next Spotlight selection runs it again.
+// The CLI starts IPC if necessary. The existing unlock path raises the only tray.
+const OPEN: &str = r#"#!/bin/sh
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export WISPKEY_DESKTOP_UNLOCK=1
+/usr/bin/nohup "${0%/*}/wispkey-cli" tray </dev/null >/dev/null 2>&1 &
+"#;
 /// Everything before the program path. A file that starts differently is not ours.
 const HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -53,6 +72,7 @@ const NOT_INSTALLED: VaultError =
     VaultError::AuthRejected("Start WispKey from an installed desktop release, then try again.");
 
 pub(super) struct LoginItem {
+    applications: PathBuf,
     file: PathBuf,
     launcher: Option<PathBuf>,
 }
@@ -60,6 +80,7 @@ pub(super) struct LoginItem {
 impl LoginItem {
     /// The login item starts the default vault only. Another vault must not
     /// change it.
+    #[cfg(target_os = "macos")]
     pub(super) fn for_default_vault() -> Option<Self> {
         let home = dirs::home_dir().filter(|home| home.is_absolute())?;
         if crate::IS_DEV || Vault::vault_dir() != Vault::default_vault_dir() {
@@ -71,11 +92,75 @@ impl LoginItem {
             .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from))
             .chain(std::env::split_paths(&path));
         Some(Self {
+            applications: home.join("Applications"),
             launcher: std::env::current_exe()
                 .ok()
                 .and_then(|current| stable_launcher(&current, bins)),
             file: home.join("Library/LaunchAgents").join(FILE_NAME),
         })
+    }
+
+    pub(super) fn install_desktop(&self) -> Result<()> {
+        let Some(launcher) = self.launcher.as_deref() else {
+            return Ok(());
+        };
+        let apps = &self.applications;
+        let bundle = apps.join("WispKey.app");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(apps)?;
+        let check_dir = |path: &Path| -> Result<()> {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.is_dir() || !owned(&meta) {
+                return Err(VaultError::AuthRejected("Unsafe application directory"));
+            }
+            Ok(())
+        };
+        check_dir(apps)?;
+        let contents = bundle.join("Contents");
+        let bin = contents.join("MacOS");
+        if fs::symlink_metadata(&bundle).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            let stage = tempfile::tempdir_in(apps)?;
+            let staged = stage.path().join("Contents");
+            let executables = staged.join("MacOS");
+            fs::create_dir_all(&executables)?;
+            fs::write(staged.join("Info.plist"), INFO)?;
+            let script = executables.join("WispKey");
+            fs::write(&script, OPEN)?;
+            fs::set_permissions(script, fs::Permissions::from_mode(0o755))?;
+            symlink(launcher, executables.join("wispkey-cli"))?;
+            fs::rename(stage.path(), &bundle)?;
+            // Later launches, including upgrades, respect Start at login being off.
+            return self.set(true);
+        }
+        for dir in [&bundle, &contents, &bin] {
+            check_dir(dir)?;
+        }
+        for (path, expected) in [
+            (contents.join("Info.plist"), INFO),
+            (bin.join("WispKey"), OPEN),
+        ] {
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_file()
+                || !owned(&meta)
+                || meta.len() != expected.len() as u64
+                || fs::read_to_string(path)? != expected
+            {
+                return Err(VaultError::AuthRejected(
+                    "Another app uses the WispKey name",
+                ));
+            }
+        }
+        let link = bin.join("wispkey-cli");
+        if fs::read_link(&link)? != launcher {
+            let stage = tempfile::tempdir_in(&bin)?;
+            let next = stage.path().join("next");
+            symlink(launcher, &next)?;
+            fs::rename(next, link)?;
+        }
+        Ok(())
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -233,7 +318,6 @@ fn starts_release(link: &Path, cli: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn release(root: &Path, version: &str) -> PathBuf {
         let dir = root.join("Application Support/A&B").join(version);
@@ -255,12 +339,44 @@ mod tests {
 
     fn item(root: &Path, launcher: Option<PathBuf>) -> LoginItem {
         LoginItem {
+            applications: root.join("Applications"),
             file: root.join("Library/LaunchAgents").join(FILE_NAME),
             launcher,
         }
     }
 
+    #[test]
+    fn spotlight_follows_upgrades_without_reenabling_login() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let cli = release(&root, "first").join("wispkey");
+        let first = item(&root, Some(cli.clone()));
+        first.install_desktop().unwrap();
+        assert!(first.enabled());
+        let bin = first.applications.join("WispKey.app/Contents/MacOS");
+        let script = bin.join("WispKey");
+        assert_eq!(fs::read_link(bin.join("wispkey-cli")).unwrap(), cli);
+        first.set(false).unwrap();
+        let next = release(&root, "second").join("wispkey");
+        let updated = item(&root, Some(next.clone()));
+        updated.install_desktop().unwrap();
+        assert!(!updated.enabled());
+        assert_eq!(fs::read_link(bin.join("wispkey-cli")).unwrap(), next);
+        assert_eq!(fs::read_to_string(&script).unwrap(), OPEN);
+        assert_ne!(fs::metadata(&script).unwrap().mode() & 0o100, 0);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            plist_value(&bin.join("../Info.plist"), "CFBundleExecutable"),
+            "WispKey"
+        );
+        fs::write(&script, "foreign").unwrap();
+        assert!(first.install_desktop().is_err());
+        assert_eq!(fs::read_to_string(script).unwrap(), "foreign");
+        assert_eq!(fs::read_link(bin.join("wispkey-cli")).unwrap(), next);
+    }
+
     /// Reads one value the way launchd does, without loading the job.
+    #[cfg(target_os = "macos")]
     fn plist_value(file: &Path, key: &str) -> String {
         let output = std::process::Command::new("/usr/bin/plutil")
             .args(["-extract", key, "raw", "-o", "-"])
@@ -271,6 +387,7 @@ mod tests {
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn turning_it_on_registers_one_interactive_login_start() {
         let temp = tempfile::tempdir().unwrap();
@@ -376,6 +493,7 @@ mod tests {
         assert_eq!(restarted.registered().unwrap(), Some(cli));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_registration_follows_upgrades_instead_of_a_version_path() {
         let temp = tempfile::tempdir().unwrap();

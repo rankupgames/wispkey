@@ -152,7 +152,14 @@ fn requester_errors_map_to_fixed_codes() {
         )),
         "relay_requester_unavailable"
     );
-    for code in ["relay_unconfirmed", "relay_proxy_unconfirmed"] {
+    for code in [
+        "relay_unconfirmed",
+        "relay_proxy_unconfirmed",
+        "relay_transport_failed",
+        "relay_proxy_operation_unavailable",
+        "relay_deadline_passed",
+        "relay_result_mismatch",
+    ] {
         let unconfirmed = relay_error(code, None);
         assert_eq!(unconfirmed["isError"], true);
         assert!(
@@ -182,6 +189,14 @@ fn named_operations_preserve_legacy_requests_and_explicit_transfer_consent() {
     let mut input = json!({"project":"default","credential":"identity","operation":"fixture"});
     let legacy = parse_operation_arguments(&input).unwrap();
     assert_eq!(serde_json::to_value(legacy).unwrap(), input);
+    for field in ["host", "command", "args"] {
+        let mut direct = input.clone();
+        direct[field] = json!("unlisted");
+        assert_eq!(
+            parse_operation_arguments(&direct).err(),
+            Some("argument_unsupported")
+        );
+    }
     for (action, wire) in [
         ("http", "operation.http-loopback"),
         ("upload", "operation.sftp-upload"),
@@ -241,6 +256,31 @@ fn api_arguments_stay_in_the_enrolled_project_and_keep_a_null_body() {
     input["project"] = json!("other");
     assert_eq!(parse(&input, Some("default")), Err("project_not_enrolled"));
     assert_eq!(parse(&input, None).unwrap()["project"], "other");
+}
+
+#[test]
+fn api_selectors_preserve_json_keys_and_reject_malformed_escapes() {
+    let mut input = api_args();
+    for path in ["/build.id", "/artifact~1id", "/trailing ", "/café\n", "/~0"] {
+        input["select"] = json!(path);
+        let bytes = parse_api_arguments(&input, Some("default")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["target"]["select"],
+            path
+        );
+    }
+    for path in [
+        "no-root",
+        "/bad~2",
+        "/bad~",
+        &format!("/{}", "a".repeat(128)),
+    ] {
+        input["select"] = json!(path);
+        assert_eq!(
+            parse_api_arguments(&input, Some("default")).unwrap_err(),
+            "argument_invalid"
+        );
+    }
 }
 
 #[test]

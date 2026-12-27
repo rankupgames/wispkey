@@ -32,20 +32,7 @@ def synthetic_commit(root):
 
 def setUpModule():
     global SHA
-    if (a.ROOT / ".git").exists():
-        SHA = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=a.ROOT, text=True).strip()
-        return
-
-    # Jenkins archives contain the verified sources but omit Git metadata.
-    fixture = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
-    extension_sources = set(a.EXTENSION_SOURCES.values())
-    fixture_files = set(a.STATIC.values()) | {"Cargo.lock", a.BROWSER_ROOT / "package.json"}
-    for name in fixture_files | extension_sources:
-        dest = fixture / name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes((a.ROOT / name).read_bytes())
-    SHA = synthetic_commit(fixture)
-    unittest.enterModuleContext(patch.object(a, "ROOT", fixture))
+    SHA = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=a.ROOT, text=True).strip()
 
 
 def macho(cpu=0x0100000C, kind=2, platform=1):

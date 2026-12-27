@@ -58,6 +58,13 @@ your platform and `SHA256SUMS.txt`. Verify the checksum and the archive's GitHub
 build attestation before extracting it. Keep `wispkey` and `wispkey-tray` together
 in the install directory. Start the desktop with that directory's `wispkey tray`.
 
+On macOS, start the installed release once with the default vault. WispKey
+adds `~/Applications/WispKey.app` and enables **Start at login**. Press
+**Command–Space**, type **WispKey**, then press **Return** to start the tray
+or show the existing panel. To start manually, turn off **Settings → Startup
+→ Start at login**. After a manual upgrade, run the new release once to
+refresh the Spotlight launcher.
+
 ### Update the desktop
 
 The tray shows a download icon beside the vault status when a newer stable

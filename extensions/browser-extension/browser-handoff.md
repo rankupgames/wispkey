@@ -13,6 +13,11 @@ fallback on macOS; absent, unenrolled or locked-out biometrics refuse fills.
 Linux still refuses fills because it has no OS approval backend.
 The extension is not yet published in browser stores or included in release archives.
 
+The source-built browser host and CLI use the WispKey Dev vault at
+`~/.wispkey-dev`, even in optimized builds. Use only synthetic logins in this
+preview. Unlocking the installed owner vault does not unlock the Dev host.
+Keep your normal MCP clients on the installed release.
+
 ## Set up the human profile
 
 Create a separate profile that your agent/browser automation cannot control.
@@ -31,9 +36,7 @@ npm --prefix extensions/browser-extension run build
 $env:PATH = (Resolve-Path ./target/release).Path + [IO.Path]::PathSeparator + $env:PATH
 ```
 
-Restart MCP clients with the updated CLI on their `PATH`; an already-running
-server keeps its old tools. Keep the MCP command as `wispkey`, as in the normal
-setup. The `PATH` change above applies only to this terminal and its child processes.
+Start a dedicated test MCP client from this terminal using `wispkey mcp serve`. The `PATH` change above applies only to this terminal and its child processes.
 
 Chrome/Edge: enable developer mode at `chrome://extensions` or `edge://extensions`,
 choose **Load unpacked**, and select `extensions/browser-extension/dist/chromium`. Copy its
