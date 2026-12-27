@@ -1292,6 +1292,14 @@ enum CloudRelayCommands {
     },
     /// Show relay sign-in metadata
     Status,
+    /// Send this device's version, health and activity to Cloud, and receive approved updates
+    Reports {
+        #[arg(value_parser = ["on", "off", "status"])]
+        state: String,
+        /// Also create the projects that you assign to this device in Cloud
+        #[arg(long)]
+        create_projects: bool,
+    },
     /// Offer one local action to a hosted OAuth client
     DotOffer {
         action: String,
@@ -2391,6 +2399,10 @@ async fn dispatch_cloud(command: CloudCommands) {
                 cli::handle_cloud_relay_login(requester).await
             }
             CloudRelayCommands::Status => cli::handle_cloud_relay_status(),
+            CloudRelayCommands::Reports {
+                state,
+                create_projects,
+            } => cli::handle_cloud_relay_reports(&state, create_projects),
             CloudRelayCommands::DotOffer { action, client_id } => {
                 cli::handle_dot_offer(&action, client_id.as_deref()).await
             }

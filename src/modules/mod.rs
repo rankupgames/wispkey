@@ -16,5 +16,7 @@ pub mod partition;
 pub mod pki;
 pub mod policy;
 pub mod proxy;
+#[doc(hidden)]
+pub mod release;
 pub mod sharing;
 pub(crate) mod webhooks;

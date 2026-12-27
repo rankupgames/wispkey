@@ -109,6 +109,14 @@ pub(super) fn generate_encryption_secret() -> Zeroizing<[u8; 32]> {
     secret
 }
 
+pub(super) fn canonical_uuid_v4(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|uuid| {
+        uuid.get_version_num() == 4
+            && uuid.get_variant() == uuid::Variant::RFC4122
+            && uuid.to_string() == id
+    })
+}
+
 /// Cloud proof message: version, action, `METHOD path`, account, timestamp and
 /// the SHA-256 hex of the exact body, joined by `\n`.
 pub(super) fn proof_message(
@@ -154,17 +162,11 @@ pub(super) fn requester_proof_message(
     let (verb, enrollment_id) = action
         .split_once(':')
         .map_or((action, None), |(verb, id)| (verb, Some(id)));
-    let enrollment_valid = enrollment_id.is_none_or(|id| {
-        uuid::Uuid::parse_str(id).is_ok_and(|uuid| {
-            uuid.get_version_num() == 4
-                && uuid.get_variant() == uuid::Variant::RFC4122
-                && uuid.to_string() == id
-        })
-    });
-    // Cloud accepts `dot` only from an enrolled device.
+    let enrollment_valid = enrollment_id.is_none_or(canonical_uuid_v4);
+    // Cloud accepts `dot` and `report` only from an enrolled device.
     let verb_valid = match verb {
         "create" | "read" | "cancel" | "upload" | "upload-chunk" => true,
-        "dot" => enrollment_id.is_some(),
+        "dot" | "report" => enrollment_id.is_some(),
         _ => false,
     };
     if !verb_valid || !enrollment_valid {
@@ -276,6 +278,17 @@ impl Vault {
         if !message.starts_with(b"wispkey-owner-v1\n") {
             return Err(rejected("relay proof context invalid"));
         }
+        self.relay_sign_pinned(expected_key, message, None)
+    }
+
+    /// Signs while the session, the active device and the confirmed approval
+    /// passphrase stay current. Callers restrict the message domain.
+    pub(super) fn relay_sign_pinned(
+        &self,
+        expected_key: &[u8; 32],
+        message: &[u8],
+        confirmed_passphrase: Option<&str>,
+    ) -> Result<[u8; 64]> {
         let transaction = rusqlite::Transaction::new_unchecked(
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
@@ -284,6 +297,9 @@ impl Vault {
         let secret = self.relay_device_secret()?;
         if signing_public_key(&secret.signing_seed)? != *expected_key {
             return Err(rejected("relay device changed"));
+        }
+        if let Some(verified) = confirmed_passphrase {
+            self.relay_critical_passphrase_unchanged(verified)?;
         }
         let signature = secret.sign(message)?;
         session.validate(self)?;

@@ -37,6 +37,9 @@ pub(crate) use references::{BoundOperation, References, reference_revision};
 #[cfg(test)]
 mod tests;
 mod transfer;
+mod update;
+pub(crate) use update::{RelayUpdate, UpdateMachine};
+pub use update::{lowercase_hex, stable_version};
 mod upload;
 pub(crate) use upload::{
     MAX_INLINE_ATTEMPT_BYTES, MAX_SEALED_CHUNK_BYTES, MAX_UPLOAD_BYTES, MAX_UPLOAD_CHUNKS,

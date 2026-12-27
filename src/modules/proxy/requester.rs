@@ -339,6 +339,8 @@ pub async fn start_relay_proxy(port: u16) -> StartResult {
         metadata: metadata.clone(),
     };
     tokio::task::spawn(serve_relay_listener(listener, runtime));
+    cloud::machine::record_requester_event("proxy_started", "done");
+    tokio::task::spawn(cloud::machine::run_requester_reports());
 
     let reason = tokio::select! {
         _ = tokio::signal::ctrl_c() => "ctrl-c signal".to_string(),
@@ -593,6 +595,15 @@ async fn send_once(request: &RelayRequest, upload: Option<&[u8]>) -> Response<Fu
         .unwrap_or(Err(RequesterError::DeadlinePassed));
     if let Ok(callback) = &reply {
         crate::audit::tools::remote(callback.outcome(), callback.http_status());
+        match callback.outcome() {
+            RequesterOutcome::Released => {
+                cloud::machine::record_requester_event("credential_used", "allowed");
+            }
+            RequesterOutcome::Denied => {
+                cloud::machine::record_requester_event("credential_used", "denied");
+            }
+            _ => {}
+        }
     }
     match reply {
         Ok(callback) if request.is_api() => json_response(

@@ -20,6 +20,13 @@
   proxy and need one owner approval each. MCP uploads take inline data up to
   64 KiB and never read files.
 
+- Machine reports are off by default. `wispkey cloud relay reports on` sends the
+  version, platform, fixed checks and basic activity of this device to Cloud.
+  Add `--create-projects` on the owner to create assigned Cloud projects locally.
+- The owner can authorize one exact update for one machine. The machine checks
+  the owner signature, publisher attestation and digest. It does not install the
+  update yet.
+
 ## 0.8.8
 
 - Paired devices can discover project references through `wispkey_relay_list`.

@@ -15,7 +15,7 @@ use crate::core::access_ring::AccessRing;
 use crate::core::relay::{
     CriticalConfirmation, OpenedRelayPairIntent, OpenedRelayRequest, OpenedRelayTransferIntent,
     RelayContext, RelayDeliveryLedger, RelayOutcome, RelayPairOutcome, RelayRequestStatus,
-    RelayResolution, RelayTouchIdApproval,
+    RelayResolution, RelayTouchIdApproval, RelayUpdate,
 };
 use crate::core::{Vault, VaultError};
 use crate::operations::{relay as operation_relay, ssh::SshOutcome};
@@ -36,6 +36,9 @@ use zeroize::Zeroizing;
 #[path = "relay_replacement.rs"]
 mod replacement;
 use replacement::ReplacementTransfer;
+#[path = "relay_updates.rs"]
+mod updates;
+pub(super) use updates::{decide_update, list_updates, run_reports};
 
 const MAX_STAGED: usize = 32;
 const MAX_COMPLETIONS: usize = 32;
@@ -191,6 +194,8 @@ struct Stage {
     approvals: BTreeMap<String, Staged>,
     pairings: BTreeMap<String, StagedPairing>,
     unavailable: BTreeMap<String, Unavailable>,
+    /// Machine updates that wait for the owner, keyed by update id.
+    updates: BTreeMap<String, updates::StagedUpdate>,
     completions: VecDeque<Completion>,
     releases: VecDeque<Staged>,
     /// At most one transfer intent, keyed by Cloud request id.
@@ -233,6 +238,11 @@ enum Job {
         epoch: u64,
         replacement: Arc<ReplacementTransfer>,
         sealed: String,
+    },
+    UpdateDecision {
+        epoch: u64,
+        update: RelayUpdate,
+        authorization: Option<[u8; 64]>,
     },
     Drain,
 }
@@ -323,6 +333,7 @@ pub(super) fn expire_relay() {
             || !stage.approvals.is_empty()
             || !stage.pairings.is_empty()
             || !stage.unavailable.is_empty()
+            || !stage.updates.is_empty()
             || stage.transfer.is_some()
             || stage.replacement.is_some()
             || stage.replacement_running
@@ -517,12 +528,15 @@ type TouchIdScan = fn(&Vault, &str) -> crate::core::Result<()>;
 /// A critical approval without a passphrase uses Touch ID when the owner has
 /// enabled it. The scan runs here, so a client cannot supply its result.
 pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
+    decide_approval_with(params, touch_id_scan())
+}
+
+fn touch_id_scan() -> Option<TouchIdScan> {
     #[cfg(target_os = "macos")]
-    let scan =
-        crate::core::touch_id::enrolled().then_some(crate::core::touch_id::approve as TouchIdScan);
+    return crate::core::touch_id::enrolled()
+        .then_some(crate::core::touch_id::approve as TouchIdScan);
     #[cfg(not(target_os = "macos"))]
-    let scan = None;
-    decide_approval_with(params, scan)
+    None
 }
 
 fn decide_approval_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Value, Value> {
@@ -910,6 +924,7 @@ fn fence_releases(stage: &mut Stage) {
     stage.transfer_fence = stage.owner.clone();
     stage.approvals.clear();
     stage.pairings.clear();
+    stage.updates.clear();
     stage.releases.clear();
 }
 
@@ -1036,6 +1051,9 @@ pub(super) async fn run_worker() {
                 }
                 Some(Job::Transfer { epoch, replacement, sealed }) => {
                     finish_replacement(epoch, replacement.submit(epoch, &sealed).await);
+                }
+                Some(Job::UpdateDecision { epoch, update, authorization }) => {
+                    updates::send_decision(epoch, &update, authorization).await;
                 }
                 Some(Job::Drain) => drain(&ledger, &mut policy, http.as_ref()).await,
                 None => std::future::pending().await,
