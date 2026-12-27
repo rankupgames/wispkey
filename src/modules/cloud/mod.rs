@@ -17,12 +17,14 @@ use crate::core::{Vault, VaultError};
 use crate::secure_files;
 #[cfg(feature = "experimental-sync")]
 pub mod coordinator;
+pub(crate) mod machine;
 mod oauth;
 pub(crate) mod relay;
 mod requester;
 mod sync;
 #[cfg(feature = "experimental-sync")]
 pub mod watch;
+pub use machine::{MachineReportSetting, machine_report_setting, set_machine_reports};
 pub(crate) use oauth::ConfigLock;
 pub(crate) use oauth::refresh::{
     refresh_owner_relay_session, renew_sync_if_due, reseal_owner_relay_refresh, reseal_sync_refresh,

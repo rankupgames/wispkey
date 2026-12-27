@@ -162,6 +162,7 @@ pub async fn serve_at(path: &Path) -> Result<(), OwnerIpcError> {
         () = sync_renewal => unreachable!("sync renewal runs until the server stops"),
         result = serve_platform(path) => result,
         () = expiry => unreachable!("import expiry runs until the server stops"),
+        () = relay::run_reports() => unreachable!("machine reports run until the server stops"),
         () = relay::run_worker() => unreachable!("the relay worker runs until the server stops"),
     };
     cleanup_endpoint(path);

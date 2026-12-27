@@ -809,10 +809,18 @@ impl Vault {
         &self,
         opened: &OpenedRelayRequest,
     ) -> Result<RelayTouchIdRequest> {
+        self.relay_touch_id_for(&opened.context().client_request_id, request_digest(opened))
+    }
+
+    pub(super) fn relay_touch_id_for(
+        &self,
+        id: &str,
+        digest: String,
+    ) -> Result<RelayTouchIdRequest> {
         let _ = self.ensure_unlocked()?;
         Ok(RelayTouchIdRequest {
-            client_request_id: opened.context().client_request_id.clone(),
-            digest: request_digest(opened),
+            client_request_id: id.to_owned(),
+            digest,
             passphrase_hash: self
                 .relay_critical_hash()?
                 .ok_or(rejected("relay critical passphrase not enrolled"))?,
@@ -825,14 +833,25 @@ impl Vault {
         opened: &OpenedRelayRequest,
         confirmation: CriticalConfirmation<'_>,
     ) -> Result<String> {
+        self.relay_verify_confirmation_for(
+            &opened.context().client_request_id,
+            &request_digest(opened),
+            confirmation,
+        )
+    }
+
+    pub(super) fn relay_verify_confirmation_for(
+        &self,
+        id: &str,
+        digest: &str,
+        confirmation: CriticalConfirmation<'_>,
+    ) -> Result<String> {
         match confirmation {
             CriticalConfirmation::Passphrase(passphrase) => {
                 self.relay_verify_critical_passphrase(passphrase)
             }
             CriticalConfirmation::TouchId(RelayTouchIdApproval(approved)) => {
-                if approved.client_request_id != opened.context().client_request_id
-                    || approved.digest != request_digest(opened)
-                {
+                if approved.client_request_id != id || approved.digest != digest {
                     return Err(rejected("Touch ID approved a different request"));
                 }
                 self.relay_critical_passphrase_unchanged(&approved.passphrase_hash)?;

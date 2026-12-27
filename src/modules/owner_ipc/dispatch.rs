@@ -75,6 +75,8 @@ pub(super) fn handle_request(mut request: Value) -> Value {
         "relay_set_approval_passphrase" => relay::set_approval_passphrase(params),
         "relay_owner_sign_in" => relay::owner_sign_in(),
         "relay_decide_approval" => relay::decide_approval(params),
+        "relay_list_updates" => relay::list_updates(),
+        "relay_decide_update" => relay::decide_update(params),
         "relay_remove_unavailable" => relay::remove_unavailable(params),
         "relay_prepare_transfer" => relay::prepare_transfer(params),
         "relay_confirm_transfer" => relay::confirm_transfer(params),

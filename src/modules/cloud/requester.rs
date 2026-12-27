@@ -238,9 +238,10 @@ mod flow;
 
 pub(crate) use enrollment::{EnrollmentInvite, EnrollmentOwner};
 pub(crate) use enrollment::{
-    clear_enrollment, create_enrollment_invite, enroll_requester, enrollment_summary,
-    pending_device_code, revoke_enrollment,
+    clear_enrollment, create_enrollment_invite, enroll_requester, enrolled_account,
+    enrollment_summary, pending_device_code, revoke_enrollment,
 };
+pub(crate) use flow::report_enrolled_machine;
 
 pub(crate) use flow::{
     ENROLLMENT_REJECTED_HINT, RequesterCallback, RequesterError, RequesterFlow, RequesterOutcome,

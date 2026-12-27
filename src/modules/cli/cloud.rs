@@ -285,6 +285,25 @@ pub fn handle_cloud_relay_status() {
     print_relay_status(&status, identity.as_ref());
 }
 
+/// Changes or shows the local opt-in. This sends nothing.
+pub fn handle_cloud_relay_reports(state: &str, create_projects: bool) {
+    if create_projects && state != "on" {
+        eprintln!("Use --create-projects only with `reports on`.");
+        crate::cli::exit(2);
+    }
+    if state != "status" {
+        exit_on_cloud_error(cloud::set_machine_reports(state == "on", create_projects));
+    }
+    let setting = exit_on_cloud_error(cloud::machine_report_setting());
+    if json_output() {
+        print_json(serde_json::to_value(setting).expect("report setting serializes"));
+        return;
+    }
+    let shown = |enabled| if enabled { "on" } else { "off" };
+    println!("Machine reports: {}", shown(setting.machine_reports));
+    println!("Create Cloud projects: {}", shown(setting.create_projects));
+}
+
 pub async fn handle_cloud_relay_invite(project: &str, output: &std::path::Path) {
     let expires_at = exit_on_cloud_error(cloud::create_enrollment_invite(project, output).await);
     if json_output() {

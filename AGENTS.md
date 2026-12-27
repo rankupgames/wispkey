@@ -183,6 +183,7 @@ wispkey inject -i .env.template -o .env.local
 | `wispkey cloud push/pull/sync` | [Pair vaults](USAGE.md#cloud-sign-in-and-encrypted-sync) with a named push and pull using a separate bundle passphrase. Sync checks revisions and retries pending uploads in the active project. |
 | `wispkey cloud resolve/recover` | Explicit conflict choice with encrypted recovery copies, and atomic local recovery |
 | `wispkey cloud relay upload --project P --credential C --url URL --content-type T --file PATH|- [--method post|put|patch] [--select PTR]` | One owner-approved upload of at most 32 MiB; the owner reviews destination, method, type, size and SHA-256 |
+| `wispkey cloud relay reports on\|off\|status [--create-projects]` | Opt-in machine reports for the current account; see [usage guide](USAGE.md#paired-remote-requests) |
 | `wispkey mcp serve [--relay]` | Start owner-local MCP over stdio. Use `--relay` on a paired Cloud requester. |
 
 ## Credential Types
