@@ -52,10 +52,19 @@ pub(super) fn validate_session_key(vault: &Vault, record: &SessionRecord) -> Res
 impl Vault {
     /// Acquire only after the database reservation to preserve lock order.
     pub(crate) fn pin_current_session(&self) -> Result<SessionPin> {
+        self.pin_session(validate_session_key)
+    }
+
+    /// A transfer cannot resume under a replacement unlock, even with the same key.
+    pub(crate) fn pin_loaded_session(&self) -> Result<SessionPin> {
+        self.pin_session(Self::validate_loaded_session)
+    }
+
+    fn pin_session(&self, check: fn(&Self, &SessionRecord) -> Result<()>) -> Result<SessionPin> {
         let store = session_store();
         let guard = store.lock()?;
         let record = store.load_locked()?;
-        validate_session_key(self, &record)?;
+        check(self, &record)?;
         Ok(SessionPin {
             store,
             _guard: guard,

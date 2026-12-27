@@ -448,6 +448,190 @@ fn bidirectional_sync_acknowledges_only_identical_divergent_snapshots() {
     verify_secret(second.path(), "local-change", "synthetic-local-change");
 }
 
+fn journal(path: &Path) -> Value {
+    let db = rusqlite::Connection::open(path.join("vault.db")).unwrap();
+    let raw: String = db
+        .query_row(
+            "SELECT value FROM vault_meta WHERE key LIKE 'cloud_sync_v1:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[test]
+fn mismatched_sync_journal_cannot_redirect_a_transfer() {
+    let server = Server::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    init_vault(path);
+    server.configure(path);
+    add(path, "base-key", SECRET, "personal");
+    transfer(path, "push");
+    let original = journal(path);
+    let db = rusqlite::Connection::open(path.join("vault.db")).unwrap();
+    server.state.lock().unwrap().requests.clear();
+    for field in ["project", "partition", "remote_id"] {
+        let mut changed = original.clone();
+        changed[field] = json!("other");
+        assert_eq!(
+            db.execute(
+                "UPDATE vault_meta SET value=?1 WHERE key GLOB 'cloud_sync_v1:*'",
+                [changed.to_string()],
+            )
+            .unwrap(),
+            1
+        );
+        for args in [&["cloud", "sync"][..], &["cloud", "push", "personal"]] {
+            let result = run_wispkey_bundle(path, args);
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("invalid_sync_state"));
+        }
+        assert!(journal(path) == changed);
+    }
+    assert!(server.state.lock().unwrap().requests.is_empty());
+    verify_secret(path, "base-key", SECRET);
+}
+
+#[test]
+fn ciphertext_download_checks_sign_in_before_publishing_without_a_vault() {
+    let server = Server::new();
+    let source = tempfile::tempdir().unwrap();
+    init_vault(source.path());
+    server.configure(source.path());
+    add(source.path(), "base-key", SECRET, "personal");
+    transfer(source.path(), "push");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let output = path.join("encrypted.wkcs");
+    let args = [
+        "cloud",
+        "pull",
+        "personal",
+        "--project",
+        "default",
+        "--download-to",
+        output.to_str().unwrap(),
+    ];
+    server.configure(path);
+    let target = path.to_owned();
+    server.state.lock().unwrap().before_download = Some(Box::new(move || {
+        assert!(run_wispkey(&target, &["cloud", "logout"]).status.success());
+    }));
+    let result = run_wispkey(path, &args);
+    assert!(server.state.lock().unwrap().before_download.is_none());
+    assert!(!result.status.success());
+    assert!(!output.exists());
+    server.configure(path);
+    assert!(run_wispkey(path, &args).status.success());
+    assert!(std::fs::read(output).unwrap().starts_with(b"WKCS"));
+    assert!(!path.join("vault.db").exists());
+}
+
+#[test]
+fn expired_cloud_session_stops_manual_transfers_before_contact() {
+    let server = Server::new();
+    let dir = tempfile::tempdir().unwrap();
+    init_vault(dir.path());
+    server.state.lock().unwrap().issued_at -= 7200;
+    server.configure(dir.path());
+    add(dir.path(), "unsent", SECRET, "personal");
+    for args in [
+        &["cloud", "sync"][..],
+        &["cloud", "push", "personal"],
+        &["cloud", "pull", "personal"],
+    ] {
+        let result = run_wispkey_bundle(dir.path(), args);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("cloud_session_expired"));
+    }
+    assert!(server.state.lock().unwrap().requests.is_empty());
+    verify_secret(dir.path(), "unsent", SECRET);
+}
+
+#[test]
+fn manual_download_rechecks_authority_before_applying_or_acknowledging() {
+    let server = Server::new();
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    for dir in [&source, &destination] {
+        init_vault(dir.path());
+        server.configure(dir.path());
+    }
+    add(source.path(), "base-key", SECRET, "personal");
+    transfer(source.path(), "push");
+    let path = destination.path();
+    transfer(path, "pull");
+    let before = journal(path);
+    add(source.path(), "new-key", "synthetic-new", "personal");
+    transfer(source.path(), "push");
+    assert!(
+        run_wispkey(path, &["project", "create", "other"])
+            .status
+            .success()
+    );
+
+    for (change, command) in [
+        (&["lock"][..], &["cloud", "pull", "personal"][..]),
+        (&["unlock", "--timeout", "30"], &["cloud", "sync"]),
+        (&["project", "use", "other"], &["cloud", "pull", "personal"]),
+        (&["cloud", "logout"], &["cloud", "sync"]),
+    ] {
+        let target = path.to_owned();
+        server.state.lock().unwrap().before_download = Some(Box::new(move || {
+            assert!(run_wispkey(&target, change).status.success());
+        }));
+        let result = run_wispkey_bundle(path, command);
+        assert!(server.state.lock().unwrap().before_download.is_none());
+        assert!(
+            !result.status.success(),
+            "accepted download after {change:?}"
+        );
+        if change == ["lock"] {
+            assert!(!path.join("session").exists());
+            assert!(run_wispkey(path, &["unlock"]).status.success());
+        } else if change[0] == "project" {
+            assert!(
+                run_wispkey(path, &["project", "use", "default"])
+                    .status
+                    .success()
+            );
+        }
+        assert!(journal(path) == before, "journal changed after {change:?}");
+        let list = run_wispkey_json(path, &["--format", "json", "list"]);
+        assert_eq!(credential_names(&list), vec!["base-key"]);
+    }
+    server.configure(path);
+    transfer(path, "pull");
+    verify_secret(path, "new-key", "synthetic-new");
+}
+
+#[test]
+fn manual_upload_keeps_pending_mutation_when_the_session_changes_before_receipt() {
+    let server = Server::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    init_vault(path);
+    server.configure(path);
+    add(path, "base-key", SECRET, "personal");
+    let target = path.to_owned();
+    server.state.lock().unwrap().before_upload_ack = Some(Box::new(move || {
+        assert!(run_wispkey(&target, &["lock"]).status.success());
+    }));
+    let result = run_wispkey_bundle(path, &["cloud", "push", "personal"]);
+    assert!(!result.status.success());
+    assert!(!path.join("session").exists());
+    let state = journal(path);
+    assert!(state["revision"].is_null() && state["pending"].is_object());
+    assert!(run_wispkey(path, &["unlock"]).status.success());
+    transfer(path, "push");
+    assert!(journal(path)["pending"].is_null());
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.uploads.len(), 2);
+    assert!(state.uploads[0] == state.uploads[1]);
+}
+
 #[cfg(not(feature = "experimental-sync"))]
 #[test]
 fn foreground_watch_is_unavailable_without_experimental_feature() {
@@ -680,18 +864,6 @@ mod foreground_watch {
     fn watch(path: &Path) -> Output {
         let mut child = ChildGuard(watch_command(path, "5").spawn().unwrap());
         finish(&mut child)
-    }
-
-    fn journal(path: &Path) -> Value {
-        let db = rusqlite::Connection::open(path.join("vault.db")).unwrap();
-        let raw: String = db
-            .query_row(
-                "SELECT value FROM vault_meta WHERE key LIKE 'cloud_sync_v1:%'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        serde_json::from_str(&raw).unwrap()
     }
 
     #[test]

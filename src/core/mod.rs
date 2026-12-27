@@ -49,6 +49,7 @@ pub(crate) use schema::{
     ensure_no_incomplete_restore, restore_lifecycle_lease, shared_lifecycle_lease,
 };
 mod session;
+pub(crate) use session::SessionPin;
 mod session_store;
 mod signing_keys;
 pub mod signup;
