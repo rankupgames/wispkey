@@ -211,11 +211,19 @@ async fn desktop_reviews_are_local_single_use_and_fail_closed() {
 // socket. Only the owner decision is supplied by the fixture.
 #[cfg(unix)]
 async fn round_trip() {
-    use crate::owner_ipc::{read_request_line, socket_path, write_line};
+    use crate::owner_ipc::{read_request_line, socket_path, write_line, write_metadata};
     let listener = tokio::net::UnixListener::bind(socket_path()).unwrap();
+    let request = || request_approval(serde_json::from_value(selectors()).unwrap());
+    // A socket alone is not a discovered owner. No request may reach it.
+    tokio::select! {
+        result = request() => assert!(matches!(result, Err(VaultError::AuthRejected(_)))),
+        _ = listener.accept() => panic!("connected before owner discovery"),
+    }
+    write_metadata(&socket_path()).unwrap();
     let server = async {
         let mut id = Value::Null;
         for expected in [
+            "status",
             "agent_run_request",
             "agent_run_collect",
             "agent_run_collect",
@@ -238,9 +246,8 @@ async fn round_trip() {
         }
         id
     };
-    let client = request_approval(serde_json::from_value(selectors()).unwrap());
     let (issued, id) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(client, server)
+        tokio::join!(request(), server)
     })
     .await
     .unwrap();

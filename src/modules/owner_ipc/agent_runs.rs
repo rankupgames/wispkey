@@ -237,15 +237,15 @@ fn decide_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Value, Value
 /// the owner reviews the request so that decisions and locks can still run.
 pub(crate) async fn request_approval(request: RunRequest) -> core::Result<Value> {
     const INVALID: VaultError = VaultError::AuthRejected("invalid agent approval response");
+    const UNAVAILABLE: VaultError =
+        VaultError::AuthRejected("local owner unavailable; check the desktop and vault");
     async fn call(method: &str, params: Value) -> core::Result<Value> {
         let mut response = super::call(
             &super::socket_path(),
             json!({"method":method, "params":params}),
         )
         .await
-        .map_err(|_| {
-            VaultError::AuthRejected("local owner unavailable; check the desktop and vault")
-        })?;
+        .map_err(|_| UNAVAILABLE)?;
         if response["ok"] != true {
             return Err(VaultError::AuthRejected(
                 match response["error"]["code"].as_str() {
@@ -262,6 +262,10 @@ pub(crate) async fn request_approval(request: RunRequest) -> core::Result<Value>
         Ok(response["result"].take())
     }
     let review = async {
+        // Check the advertised owner and protocol before sending the run scope.
+        if !super::is_live().await {
+            return Err(UNAVAILABLE);
+        }
         let mut started = call("agent_run_request", json!(request)).await?;
         let receipt = match started["receipt"].take() {
             Value::String(s) if s.len() == 48 => Zeroizing::new(s),
