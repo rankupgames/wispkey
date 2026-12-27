@@ -1914,7 +1914,14 @@ fn local_usage_counts_only_opted_in_feature_groups() {
     fixture.cli(&["init"], b"");
     let run = |args: &[&str], environment: &[(&str, &str)]| {
         let mut command = fixture.process();
-        command.env_remove("DO_NOT_TRACK");
+        for key in [
+            "DO_NOT_TRACK",
+            "CI",
+            "SSH_CONNECTION",
+            "WISPKEY_LOCAL_USAGE_PORT",
+        ] {
+            command.env_remove(key);
+        }
         command.envs(environment.iter().copied());
         command.args(args).stdin(Stdio::null()).output().unwrap()
     };
@@ -1982,7 +1989,9 @@ fn local_usage_counts_only_opted_in_feature_groups() {
         &[opted_in],
     );
     run(&["project", "list"], &[]);
-    run(&["project", "list"], &[opted_in, ("DO_NOT_TRACK", "1")]);
+    for key in ["DO_NOT_TRACK", "CI", "SSH_CONNECTION"] {
+        run(&["project", "list"], &[opted_in, (key, "1")]);
+    }
     assert!(received.try_recv().is_err());
 
     let disabled = run(&["project", "list"], &[]);

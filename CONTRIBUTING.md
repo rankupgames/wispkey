@@ -32,7 +32,8 @@ service. This is off by default. In a `wispkey-cloud` checkout with the
 to its port. Each invocation of `doctor`, `env list`, `integrate` or
 `project list/current/create/delete/use` sends one fixed byte to `127.0.0.1`,
 even if the command fails. Opening the tray from its icon or menu also counts.
-Set `DO_NOT_TRACK=1` to stop it. Distribution builds send nothing.
+Use a port from 1024 to 65535. Set `DO_NOT_TRACK=1` to stop counting.
+Distribution builds and sessions with `CI` or `SSH_CONNECTION` set send nothing.
 
 ### Prerequisites
 
