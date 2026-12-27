@@ -2,6 +2,115 @@
 
 ## Unreleased
 
+- A failed first `cloud pull` still shows an error in status. It no longer
+  causes `cloud sync` to upload a local partition with the same name. Pending
+  uploads still retry with the original encrypted data after you reopen the vault.
+
+## 0.9.0
+
+- On macOS, the installed desktop starts at login by default after you first
+  run `wispkey tray` with the default vault. Search for **WispKey** in Spotlight
+  to start the tray or show its existing panel under the menu bar icon. Turn off
+  **Settings → Startup → Start at login** to keep startup manual.
+- `wispkey ssh check` distinguishes a missing `operations.toml` from a catalog
+  it cannot read or parse. You can renew a paired requester without a named
+  transfer operation. Use a separate private invite and `--renew` for each
+  Windows or WSL profile to keep its device key.
+- The offline recovery guide explains how to restore an encrypted backup on
+  another machine. Keep the backup passphrase and the original master password
+  separately. Replacing a backup does not revoke old copies.
+- Development builds can send opt-in CLI and tray counts to a local collector.
+  Installed releases send no usage counts.
+
+## 0.8.16
+
+- WispKey opens vaults that use schema 19 and upgrades schema 18 on first open.
+  Update the CLI and tray together. Version 0.8.15 cannot open the upgraded vault.
+
+- To open your existing vault, install the `wispkey-with-tray` bundle from
+  the `desktop-v0.8.16` release. Source builds and desktop artifacts from
+  `main` use a separate WispKey Dev vault, proxy port and tray identity.
+  They cannot change the installed tray’s login settings.
+
+- Every remote credential use needs a fresh owner decision. This removes
+  automatic routine reads and the 24-hour approval option.
+- Owners can register named loopback HTTP operations. Upgrade paired
+  requesters before adding these operations to their catalog.
+
+- On macOS, **Settings → Startup → Start at login** starts the installed tray
+  when you sign in to the Mac. If the vault is locked, the tray shows the unlock
+  and starts Touch ID when it is on. The setting is off by default.
+
+- Use `cloud relay dot-offer --client-id` to offer an action to one allowed OAuth client.
+
+- The relay MCP server adds `wispkey_relay_status`, `wispkey_relay_api_request`
+  and `wispkey_relay_upload_request`. API calls and uploads use the running relay
+  proxy and need one owner approval each. MCP uploads take inline data up to
+  64 KiB and never read files.
+
+## 0.8.8
+
+- Paired devices can discover project references through `wispkey_relay_list`.
+  The requester saves an encrypted reply and checks it with the owner on each
+  lookup. The owner applies current policy and credentials on every delivery.
+- Relay tools distinguish a locked owner from an offline owner or expired
+  Cloud sign-in. Local status shows the relay login and renewal state.
+- Rust features and desktop extensions have separate directories. Local and
+  CI checks use disposable vaults and synthetic credentials.
+
+## 0.8.4
+
+- The tray shows the installed version in Settings. When a newer desktop release
+  is available, the header update icon downloads and verifies the bundle before
+  you choose **Install and restart**.
+- Headless devices can enroll in one project through Cloud Relay. The owner
+  approves the device in the tray. The requester can enroll without a browser.
+- Paired requesters can submit named SSH helper operations through the loopback
+  proxy. The owner approves each operation once, and the fixed destination
+  process receives the credential on stdin.
+
+## 0.8.2
+
+- Restricted credentials now follow the routine release rules while the vault
+  is unlocked. `exec --approve` and the per-command tray approval are removed.
+- Critical credentials still require owner approval for each Cloud relay
+  request, or an active 24-hour relay approval. See [access rings](USAGE.md#policy-and-lifecycle).
+- The tray, icons and logo use the new white, near-black and blue palette.
+- Stopping the proxy handles a process that already exited without printing a
+  stale PID warning.
+
+## 0.8.1
+
+- Unlock the tray once to allow 24 hours of local command decisions. Each
+  restricted credential use still needs a separate approval.
+- The tray checks that the running owner service came from the same build.
+- Desktop release archives include the CLI and tray for macOS and Windows.
+
+## 0.8.0
+
+### Owner tray and Cloud relay
+
+- Pair a remote installation with one project in the owner tray. On the
+  requester, the CLI, MCP and loopback proxy can submit destination-bound HTTPS
+  GET and HEAD requests without unlocking a local vault. They return a verified
+  HTTP status. The relay requires the matching WispKey Cloud deployment.
+- Routine requests from paired devices need no further approval. Restricted
+  requests can be approved once or for up to 24 hours. Critical requests
+  require the approval passphrase each time.
+- Signed owner transfer requires both installations. A vault backup restores
+  credentials and omits relay ownership keys. See [recovery limits](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/vault-backup.md#recovery-limits).
+- The tray can change the vault master password while keeping the approval and
+  bundle passphrases. See [vault password changes](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/master-password-change.md).
+- Cloud sync can download the encrypted snapshot while the vault is locked.
+  Decrypting and applying the snapshot still requires an unlocked vault.
+
+### Policy reload
+
+- The owner relay reads current policy before each credential use and preserves
+  quota history across window changes. Rules with the same name have separate quotas.
+- Blank and whitespace-only policy files now deny credential use. Set
+  `policy = []` for an explicit empty policy set. See [policy testing](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/policy-testing.md).
+
 ### Local access rings
 
 - Added routine, restricted and critical classifications. Schema 17 treats existing
@@ -11,15 +120,15 @@
   together; older readers reject these restrictions. Overlapping names now reject
   a whole project or partition import instead of being skipped.
 - Upgrading changes nonempty partition hashes and can produce a sync conflict.
-  Inspect both devices before explicit resolution; see `docs/cloud-sync.md`.
+  Inspect both devices before explicit resolution; see [`docs/cloud-sync.md`](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/cloud-sync.md).
 - Owner-local recovery, encrypted export and Cloud push remain available for all
-  rings. Trusted-device enrollment and critical delegated release remain incomplete.
+  rings.
 
 ### Development environment inheritance across Git worktrees
 
 - Added explicit `env bind` repository/project/development-partition bindings, discovered through registered Git worktrees and local common-directory identity. Independent repositories cannot inherit by remote URL, copied marker or reused checkout path.
 - Runtime `run` resolves fresh vault values with partition/lifecycle checks. Nonsecret worktree and CLI overrides follow a bound allowlist; relative SQLite paths remain isolated unless shared storage is explicitly enabled.
-- Inside Git, implicit `run` now requires a binding; use `--manifest wispkey.toml` for the previous manual behavior. Production selection, plaintext export and database copying remain explicit separate workflows. See `docs/worktree-environments.md`.
+- Inside Git, implicit `run` now requires a binding; use `--manifest wispkey.toml` for the previous manual behavior. Production selection, plaintext export and database copying remain explicit separate workflows. See [`docs/worktree-environments.md`](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/worktree-environments.md).
 
 ### Protected legacy audit remediation (RUG-10)
 
@@ -33,27 +142,27 @@
 ### Windows protected fallback audit remediation
 
 - Added Windows support for offline `audit remediate-fallback`: verified private source/parent handles, pinned non-reparse local paths, bounded reading, and owner-only exclusive output creation. Existing ACLs and source contents remain unchanged.
-- Added synthetic Windows ACL, junction, hard-link, malformed-input and concurrent rename/creation tests. Unsupported namespaces and filesystems fail closed; see `docs/audit-remediation.md` for platform limits.
+- Added synthetic Windows ACL, junction, hard-link, malformed-input and concurrent rename/creation tests. Unsupported namespaces and filesystems fail closed; see [`docs/audit-remediation.md`](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/audit-remediation.md) for platform limits.
 
 ### macOS native browser approval preview
 
 - Added in-process biometric-only LocalAuthentication with a fresh context, zero device-unlock reuse, bounded cancellation and no password/button fallback. Missing, unenrolled or locked-out Touch ID fails closed.
 - Added an explicit per-user macOS native-host manifest installer for Chrome, Edge and Firefox; it defaults to a read-only plan and refuses broad IDs, insecure paths and overwrites.
 - Bound approval to unchanged request expiry as well as origin, credential revision and existing request metadata. Added cancellation, mutation, audit-redaction and installer regressions plus a reusable native-host suite.
-- Actual Touch ID and installed-browser acceptance remain user-assisted gates; see `docs/macos-browser-approval.md`. This does not implement signup profiles or Cloud relay.
+- Actual Touch ID and installed-browser acceptance remain user-assisted gates. See [`docs/macos-browser-approval.md`](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/macos-browser-approval.md).
 
 ### Opt-in auth registry and reusable bundles
 
 - Added schema-v14 metadata-only auth inventory with explicit provider expiry, separate local deadlines, exact HTTPS origins and terminal local revocation. Unknown expiry requires a bounded local deadline; legacy unregistered credentials retain their existing behavior.
 - Added `auth register/list/revoke` and explicit project/account/alternative bundle selection with pinned portable member references and all-or-nothing resolution.
 - Enforced registered policy at proxy, owner process, approved browser, MCP certificate and one-use operation release boundaries. Registered ciphertext fails closed in older readers; imports/sync/backup preserve restrictions atomically.
-- Added synthetic expiry, revision, scope, redaction and encrypted recovery coverage. OAuth refresh, browser-session reuse and cloud credential execution are not included; see `docs/auth-registry.md`.
+- Added synthetic expiry, revision, scope, redaction and encrypted recovery coverage. OAuth refresh, browser-session reuse and cloud credential execution are not included; see [`docs/auth-registry.md`](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/auth-registry.md).
 
 ### Conservative signup form mapping
 
 - Browser handoff recognizes explicitly declared username/email purposes, including supported section/contact prefixes, and form-associated controls outside the form element.
 - Unrelated profile/OTP fields and consent controls stay untouched. Ambiguous identity mappings and unsupported password purposes are refused; two explicit new-password fields still receive the same saved password.
-- Changed form targets, purposes, and submission destinations during approval require a fresh request. Added Node and browser-engine fixtures; reusable profile storage and Cloud relay remain separate work under #43.
+- Changed form targets, purposes, and submission destinations during approval require a fresh request. Added Node and browser-engine fixtures.
 
 ### Local diagnostics and owner IPC reliability
 
@@ -68,7 +177,7 @@
 - Inspect, verify, and `restore --dry-run` decrypt the archive without printing secret values. Restore validates integrity and schema compatibility before writing, stages files, and commits with rollback of `vault.db` on failure.
 - Restore to an empty `--target` path or `--replace` is a full replace. Merge into an existing vault never overwrites; conflicts require `--on-conflict skip` or `--replace`.
 - Restored instances are marked `needs_reenrollment` because bearer secrets are never stored. `instance rotate-secret` mints a new secret and returns the instance to `active`. Restored bootstrap tokens are revoked.
-- Documented recovery limits for lost passwords, lost device material, corrupt databases, and partial backups in `docs/vault-backup.md`.
+- Documented recovery limits for lost passwords, lost device material, corrupt databases, and partial backups in [`docs/vault-backup.md`](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/vault-backup.md).
 
 ### Doctor checks and MCP client setup
 
@@ -81,7 +190,7 @@
 - Version tags now build native Linux x64/ARM64, macOS x64/ARM64, and Windows x64 archives that include `LICENSE`, `README.md`, and a `VERSION` file.
 - Release assets are checksummed (`SHA256SUMS.txt`), signed with Sigstore, attested with GitHub build provenance, and accompanied by a CycloneDX SBOM.
 - Publication is fail-closed through the pre-publication gates and `CARGO_REGISTRY_TOKEN` preflight; external publication remains sequential, with partial-publication recovery documented.
-- Documented the Homebrew temporary-tap install flow and `cargo install wispkey --locked` paths, including checksum, signature, and registry-install verification, in `docs/install.md`.
+- Documented the Homebrew temporary-tap install flow and `cargo install wispkey --locked` paths, including checksum, signature, and registry-install verification, in [`docs/install.md`](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/install.md).
 
 ### Native .env discovery and attachment
 
@@ -99,7 +208,7 @@
 - `add_credential` now rejects empty names and values. Compound saves use `add_credentials_atomic` so a duplicate or invalid later row rolls back the whole batch.
 - Owner IPC responses and logs never include plaintext secret values or reusable wisp tokens; known secret fields are redacted before tracing.
 - Owner IPC uses a single-owner lifecycle lease, validates live discovery before the tray connects, and requires explicit destination confirmation for credential writes. Windows named pipes grant access only to the current user SID and retry transient pipe replacement gaps.
-- Default `cargo test` still skips the GUI crate. Documented the tray boundary in `docs/tray.md` and `docs/security-model.md`.
+- Default `cargo test` still skips the GUI crate. Documented the tray boundary in [`docs/tray.md`](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/tray.md) and [`docs/security-model.md`](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/security-model.md).
 
 ### PKI-aware certificate issuance
 
@@ -121,7 +230,7 @@
 - Added `wispkey unlock --remember` to store the derived vault key (never the master password) in macOS Keychain or Windows Credential Manager, with a machine-bound `session-protector` file fallback on Linux and when the OS store is unavailable.
 - Added `wispkey lock [--forget]`, `--password-file` unlock input, protector/session timeouts, and fail-closed errors for locked, expired, and forgotten sessions.
 - Unlock, lock, remember, forget, and session-expiry paths emit audit events without passwords or raw credential values.
-- Documented host-side Boring Computer smoke-test authorization and recovery in `docs/headless-unlock.md`.
+- Documented host-side Boring Computer smoke-test authorization and recovery in [`docs/headless-unlock.md`](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/headless-unlock.md).
 
 ### Audit capability redaction
 
@@ -183,7 +292,7 @@
 - Added repeatable proxy listeners with `wispkey serve --listen <spec>` for TCP, Unix domain sockets, and feature-gated Linux vsock. The default `wispkey serve` loopback TCP behavior remains unchanged.
 - Added per-request instance authentication with `x-wispkey-instance-id` and `x-wispkey-instance-secret`. UDS and vsock listeners require identity by default; TCP listeners do not unless `--require-identity` is set.
 - Added instance scope enforcement at token injection. Out-of-scope use returns HTTP 403 `out_of_scope`, queues an idempotent pending access request, and requires host approval before retry.
-- Added public multi-instance deployment documentation in `docs/multi-instance-deployment.md` and updated the security model for authenticated, scoped, untrusted instance clients.
+- Added public multi-instance deployment documentation in [`docs/multi-instance-deployment.md`](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/multi-instance-deployment.md) and updated the security model for authenticated, scoped, untrusted instance clients.
 
 ## 0.2.0 (2026-07-07)
 

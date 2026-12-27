@@ -10,7 +10,7 @@ use ring::hkdf;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
-use crate::secure_files;
+use crate::core::secure_files;
 
 use super::{Result, Vault, VaultError};
 
@@ -113,7 +113,30 @@ impl SessionFileStore {
         }
     }
 
+    /// Deletes the session file. The caller must hold [`Self::lock`].
+    pub(super) fn clear_locked(&self) -> Result<()> {
+        clear_invalid_session_file(&self.session_path)
+    }
+
     pub(super) fn lock(&self) -> Result<SessionGuard> {
+        let file = self.open_lock_file()?;
+        fs2::FileExt::lock_exclusive(&file)?;
+        Ok(SessionGuard(file))
+    }
+
+    /// Like [`Self::lock`], but returns `None` at once when the lock is held.
+    pub(super) fn try_lock(&self) -> Result<Option<SessionGuard>> {
+        let file = self.open_lock_file()?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(SessionGuard(file))),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn open_lock_file(&self) -> Result<fs::File> {
         let path = self.session_path.with_extension("lock");
         secure_files::create_private(&path, b"")?;
         let metadata = fs::symlink_metadata(&path)?;
@@ -124,9 +147,7 @@ impl SessionFileStore {
         if secure_files::private_metadata_inspection_supported() {
             secure_files::inspect_private_file(&path).map_err(|_| VaultError::SessionInvalid)?;
         }
-        let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
-        fs2::FileExt::lock_exclusive(&file)?;
-        Ok(SessionGuard(file))
+        Ok(fs::OpenOptions::new().read(true).write(true).open(path)?)
     }
 
     pub(super) fn load_locked(&self) -> Result<SessionRecord> {
@@ -376,12 +397,22 @@ fn is_timeout_expired_at(
     issued_at: DateTime<Utc>,
     timeout_minutes: i64,
 ) -> bool {
+    session_deadline(issued_at, timeout_minutes)
+        .map(|deadline| deadline.is_some_and(|expires_at| now >= expires_at))
+        .unwrap_or(true)
+}
+
+pub(super) fn session_deadline(
+    issued_at: DateTime<Utc>,
+    timeout_minutes: i64,
+) -> Result<Option<DateTime<Utc>>> {
     if timeout_minutes <= 0 {
-        return false;
+        return Ok(None);
     }
     chrono::Duration::try_minutes(timeout_minutes)
         .and_then(|duration| issued_at.checked_add_signed(duration))
-        .is_none_or(|expires_at| now >= expires_at)
+        .map(Some)
+        .ok_or(VaultError::InvalidSessionTimeout)
 }
 
 pub(super) fn validate_timeout_minutes(timeout_minutes: i64) -> Result<i64> {

@@ -14,22 +14,28 @@ use std::path::PathBuf;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::secure_files;
-
 pub mod access_ring;
+pub(crate) mod audit;
 pub mod auth;
 pub(crate) mod cloud_sync;
 mod crypto;
+pub(crate) mod desktop;
+pub(crate) use crypto::CloudRelaySealKey;
+pub mod agent_session;
 mod existing_login;
 mod instances;
-mod local_import;
+pub(crate) mod local_import;
 pub(crate) mod operation_grants;
 mod operation_session;
+mod password_rotation;
+pub mod random;
+pub mod relay;
+pub use password_rotation::MasterPasswordChange;
 mod protector;
 mod rows;
 pub use existing_login::{
@@ -38,15 +44,20 @@ pub use existing_login::{
 mod value_update;
 pub use value_update::{MAX_REPLACEMENT_VALUE_BYTES, PreparedValueUpdate};
 mod schema;
+pub mod secure_files;
 pub(crate) use schema::{
     ensure_no_incomplete_restore, restore_lifecycle_lease, shared_lifecycle_lease,
 };
 mod session;
 mod session_store;
+mod signing_keys;
 pub mod signup;
 mod templates;
 #[cfg(test)]
 mod tests;
+#[cfg(target_os = "macos")]
+pub(crate) mod touch_id;
+pub(crate) mod webhook;
 pub(crate) mod webhook_signing;
 
 pub use instances::{
@@ -68,7 +79,7 @@ pub const DEFAULT_PARTITION_NAME: &str = "personal";
 /// Default project name for new vaults and implicit project context (`default`).
 pub const DEFAULT_PROJECT_NAME: &str = "default";
 /// Current on-disk SQLite schema version written to `vault_meta`.
-pub const CURRENT_SCHEMA_VERSION: &str = "17";
+pub const CURRENT_SCHEMA_VERSION: &str = "19";
 
 pub mod browser;
 pub mod browser_receiver;
@@ -167,6 +178,12 @@ pub enum VaultError {
     InvalidBootstrapToken,
     #[error("bootstrap token '{0}' not found")]
     BootstrapTokenNotFound(String),
+    #[error("{0}")]
+    InvalidMasterPasswordChange(&'static str),
+    #[error(
+        "vault lifecycle is busy; stop the proxy, MCP and other vault processes before changing the master password"
+    )]
+    LifecycleBusy,
 }
 
 /// Convenient `Result` alias using [`VaultError`] as the error type.
@@ -383,6 +400,7 @@ pub struct Vault {
     db: Connection,
     master_key: Option<[u8; 32]>,
     session_timeout_override: Option<i64>,
+    loaded_session: std::cell::Cell<Option<(DateTime<Utc>, i64)>>,
     // Declared after db so the connection closes before restore can acquire
     // exclusive access. Unbacked internal fixtures do not need a file lease.
     _lifecycle_lease: Option<fs::File>,
@@ -559,12 +577,12 @@ impl Vault {
                 "website login username must not be empty".into(),
             ));
         }
-        let mut policy = crate::random::PasswordPolicy::default_strong();
+        let mut policy = crate::core::random::PasswordPolicy::default_strong();
         if let Some(length) = request.length {
             policy.length = length;
         }
         policy.symbols = request.symbols;
-        let password = crate::random::generate_password(&policy)?;
+        let password = crate::core::random::generate_password(&policy)?;
         let payload = WebsiteLoginPayload {
             username: request.username.to_string(),
             password,
@@ -987,8 +1005,7 @@ impl Vault {
         self.decrypt_credential_for_use(project_name, name, true, false)
     }
 
-    /// Owner CLI plaintext egress (exec, run, inject). A cached unlock is not
-    /// step-up, so only routine credentials leave the vault this way.
+    /// Owner CLI plaintext egress (exec, run, inject) permits noncritical credentials.
     pub(crate) fn decrypt_credential_for_owner_egress(
         &self,
         project_name: &str,
@@ -1013,7 +1030,7 @@ impl Vault {
         let ensure_release = || -> Result<()> {
             self.ensure_auth_usable(&credential.id, delegated, None)?;
             if owner_egress {
-                self.ensure_access_ring(&credential.id, access_ring::RingRelease::Unattended)?;
+                self.ensure_noncritical_release(&credential.id)?;
             }
             Ok(())
         };
@@ -1230,6 +1247,15 @@ impl Vault {
         }
 
         let project = self.get_project(name)?;
+        if self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ssh_signing_keys WHERE project_id=?1)",
+            [&project.id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(VaultError::AuthRejected(
+                "project contains SSH signing keys",
+            ));
+        }
         if self
             .list_auth_inventory(name)?
             .iter()
@@ -1306,16 +1332,15 @@ impl Vault {
         Ok(count)
     }
 
-    fn resolve_project_id(&self, project_name: &str) -> Result<String> {
-        let id: String = self
-            .db
+    pub(crate) fn resolve_project_id(&self, project_name: &str) -> Result<String> {
+        self.db
             .query_row(
                 "SELECT id FROM projects WHERE name = ?1",
                 params![project_name],
                 |row| row.get(0),
             )
-            .map_err(|_| VaultError::ProjectNotFound(project_name.to_string()))?;
-        Ok(id)
+            .optional()?
+            .ok_or_else(|| VaultError::ProjectNotFound(project_name.to_string()))
     }
 
     /// Lists credentials whose partition belongs to the named project.
@@ -1373,7 +1398,7 @@ impl Vault {
         let slug = slug.trim_matches('_');
 
         loop {
-            let random_part = crate::random::alphanumeric(8, true)?;
+            let random_part = crate::core::random::alphanumeric(8, true)?;
             let token = format!("wk_{}_{}", slug, random_part);
 
             let exists: bool = self.db.query_row(

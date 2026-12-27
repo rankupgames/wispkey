@@ -12,13 +12,13 @@
 
 use std::io::Read;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use wispkey::{cli, cloud};
 
 #[derive(Parser)]
 #[command(name = "wispkey")]
 #[command(about = "Credential firewall for AI agents with wisp token proxy")]
-#[command(version)]
+#[command(version = wispkey::BUILD_VERSION)]
 struct Cli {
     /// Output format for machine consumers such as WispKey Desktop
     #[arg(long = "format", global = true, value_enum, default_value_t = OutputFormat::Text)]
@@ -101,7 +101,7 @@ struct RingArgs {
 #[derive(Args)]
 struct ServeArgs {
     /// Port to listen on (ignored when --random-port is set)
-    #[arg(long, default_value = "7700")]
+    #[arg(long, default_value_t = if wispkey::IS_DEV { 0 } else { 7700 })]
     port: u16,
 
     /// Let the OS pick a random available port (written to proxy.json for discovery)
@@ -127,6 +127,10 @@ struct ServeArgs {
     /// Do not require per-request instance identity on any listener
     #[arg(long, conflicts_with = "require_identity")]
     no_require_identity: bool,
+
+    /// Remote-only mode: request API through the paired relay; no local vault
+    #[arg(long, conflicts_with_all = ["all_projects", "listen", "require_identity", "no_require_identity"])]
+    relay: bool,
 }
 
 #[derive(Args)]
@@ -156,29 +160,86 @@ struct ExecArgs {
     command: Vec<String>,
 }
 
+#[derive(Args)]
+struct UnlockArgs {
+    /// Session timeout in minutes (default: 30, 0 = no expiry)
+    #[arg(long)]
+    timeout: Option<i64>,
+
+    /// Remember this unlock in the OS protector (Keychain/Credential Manager/Secret Service) or a local file protector
+    #[arg(long)]
+    remember: bool,
+
+    /// Remembered-protector timeout in minutes (default: 480, 0 = until `lock --forget`)
+    #[arg(long)]
+    protector_timeout: Option<i64>,
+
+    /// Read the master password from a file, or '-' for stdin. Never pass the password as a CLI argument.
+    #[arg(long)]
+    password_file: Option<String>,
+}
+
+#[derive(Args)]
+struct ReplaceValueArgs {
+    name: String,
+    /// Exact project (required; active project is never inferred)
+    #[arg(long)]
+    project: String,
+    /// Exact existing partition (required)
+    #[arg(long)]
+    partition: String,
+    /// Read exact UTF-8 bytes from stdin instead of a hidden confirmed prompt
+    #[arg(long)]
+    stdin: bool,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    /// Override a declared worktree setting (NAME=VALUE); repeat as needed
+    #[arg(long = "env")]
+    overrides: Vec<String>,
+    /// Inject a credential without a manifest (NAME=CREDENTIAL); repeat as needed
+    #[arg(long = "credential", conflicts_with_all = ["overrides", "manifest"])]
+    credentials: Vec<String>,
+    /// Explicit manifest; otherwise discover the repository binding (or local manifest outside Git)
+    #[arg(long)]
+    manifest: Option<String>,
+
+    /// Project (must match binding; explicit manifests default to active project)
+    #[arg(long)]
+    project: Option<String>,
+
+    /// Child command and arguments after --
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
+}
+
+#[derive(Args)]
+struct InjectArgs {
+    /// Template input file, or '-' for stdin
+    #[arg(short = 'i', long)]
+    input: String,
+
+    /// Rendered output file, written owner-only
+    #[arg(short = 'o', long)]
+    output: Option<String>,
+
+    /// Project override (default: active project)
+    #[arg(long)]
+    project: Option<String>,
+
+    /// Write rendered plaintext to stdout instead of an owner-only file
+    #[arg(long)]
+    stdout: bool,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Create a new vault with a master password
     Init,
 
     /// Unlock the vault for the current session
-    Unlock {
-        /// Session timeout in minutes (default: 30, 0 = no expiry)
-        #[arg(long)]
-        timeout: Option<i64>,
-
-        /// Remember this unlock in the OS protector (Keychain/Credential Manager/Secret Service) or a local file protector
-        #[arg(long)]
-        remember: bool,
-
-        /// Remembered-protector timeout in minutes (default: 480, 0 = until `lock --forget`)
-        #[arg(long)]
-        protector_timeout: Option<i64>,
-
-        /// Read the master password from a file, or '-' for stdin. Never pass the password as a CLI argument.
-        #[arg(long)]
-        password_file: Option<String>,
-    },
+    Unlock(UnlockArgs),
 
     /// Lock the current session and optionally forget a remembered unlock
     Lock {
@@ -198,18 +259,7 @@ enum Commands {
     Add(AddArgs),
 
     /// Replace an existing whole value, preserving identity and metadata
-    ReplaceValue {
-        name: String,
-        /// Exact project (required; active project is never inferred)
-        #[arg(long)]
-        project: String,
-        /// Exact existing partition (required)
-        #[arg(long)]
-        partition: String,
-        /// Read exact UTF-8 bytes from stdin instead of a hidden confirmed prompt
-        #[arg(long)]
-        stdin: bool,
-    },
+    ReplaceValue(ReplaceValueArgs),
 
     /// List all credentials (names only, never values)
     List {
@@ -254,6 +304,12 @@ enum Commands {
     /// Run a child process with a credential injected through controlled channels
     Exec(ExecArgs),
 
+    /// Check SSH profiles or request a named SSH operation
+    Ssh {
+        #[command(subcommand)]
+        command: SshCommands,
+    },
+
     /// Inspect local runner identity and validate a private cross-node operation catalog
     Operation {
         #[command(subcommand)]
@@ -261,41 +317,10 @@ enum Commands {
     },
 
     /// Run a child process with manifest-defined child-only environment variables
-    Run {
-        /// Override a declared worktree setting (NAME=VALUE); repeat as needed
-        #[arg(long = "env")]
-        overrides: Vec<String>,
-        /// Explicit manifest; otherwise discover the repository binding (or local manifest outside Git)
-        #[arg(long)]
-        manifest: Option<String>,
-
-        /// Project (must match binding; explicit manifests default to active project)
-        #[arg(long)]
-        project: Option<String>,
-
-        /// Child command and arguments after --
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
-    },
+    Run(RunArgs),
 
     /// Render a template with credential references
-    Inject {
-        /// Template input file, or '-' for stdin
-        #[arg(short = 'i', long)]
-        input: String,
-
-        /// Rendered output file, written owner-only
-        #[arg(short = 'o', long)]
-        output: Option<String>,
-
-        /// Project override (default: active project)
-        #[arg(long)]
-        project: Option<String>,
-
-        /// Write rendered plaintext to stdout instead of an owner-only file
-        #[arg(long)]
-        stdout: bool,
-    },
+    Inject(InjectArgs),
 
     /// Internal askpass helper
     #[command(hide = true)]
@@ -330,6 +355,12 @@ enum Commands {
 
     /// Show vault and proxy status
     Status,
+
+    /// Check local files or the selected vault project without contacting providers
+    Risk {
+        #[command(subcommand)]
+        command: cli::RiskCommand,
+    },
 
     /// Run secret-safe diagnostics
     Doctor,
@@ -454,8 +485,56 @@ enum AuditOutputFormat {
     Json,
 }
 
+#[derive(clap::Args)]
+struct NamedOperation {
+    /// Owner-defined ID from wispkey_relay_list, never a host or command
+    operation: String,
+    #[arg(long)]
+    project: String,
+    /// Credential listed with this operation for this requester
+    #[arg(long)]
+    credential: String,
+}
+#[derive(clap::Args)]
+struct NamedTransfer {
+    #[command(flatten)]
+    request: NamedOperation,
+    #[arg(long)]
+    overwrite: bool,
+}
+
+#[derive(Subcommand)]
+enum SshCommands {
+    /// Manage a local Ed25519 signing agent (does not affect relay operations)
+    #[cfg(unix)]
+    Agent {
+        #[command(subcommand)]
+        command: cli::AgentCommand,
+    },
+    /// Request one fixed SSH helper operation through the paired relay proxy
+    Exec(NamedOperation),
+    /// Send the owner's approved files to the pinned server
+    Upload(NamedTransfer),
+    /// Receive approved files into the owner's private directory
+    Download(NamedTransfer),
+    /// Validate a named SSH profile without connecting or requesting approval
+    Check {
+        profile: String,
+        /// Inspect a one-use owner grant without consuming it
+        #[arg(long)]
+        grant: Option<String>,
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+        /// Check an exact command or remote path against the profile
+        #[command(subcommand)]
+        request: Option<cli::SshRequest>,
+    },
+}
+
 #[derive(Subcommand)]
 enum OperationCommands {
+    /// Request one fixed HTTP call to a service on the owner device through the paired relay proxy
+    Http(NamedOperation),
     /// Approve one instance-bound operation with fresh interactive owner confirmation
     Authorize {
         operation: String,
@@ -497,6 +576,11 @@ enum OperationCommands {
     },
     /// Show the current OS account principal (not an agent identity or authorization)
     Identity,
+    /// Check an installed helper configuration and print the digest that the owner catalog pins
+    HelperCheck {
+        /// The helper.toml file on this destination
+        config: std::path::PathBuf,
+    },
     /// Read-only validation; does not contact targets, unlock a vault, or authorize execution
     Check {
         /// Owner-private catalog (default: the vault directory's operations.toml)
@@ -565,7 +649,7 @@ fn read_bootstrap_token_source(
     match (bootstrap_token, token_file) {
         (Some(_), Some(_)) => {
             eprintln!("Error: cannot use both <bootstrap-token> and --token-file");
-            std::process::exit(1);
+            cli::exit(1);
         }
         (Some(token), None) => {
             eprintln!(
@@ -587,13 +671,13 @@ fn read_bootstrap_token_source(
                 Ok(content) => content.trim().to_string(),
                 Err(e) => {
                     eprintln!("Error reading {}: {}", path, e);
-                    std::process::exit(1);
+                    cli::exit(1);
                 }
             }
         }
         (None, None) => {
             eprintln!("Error: provide <bootstrap-token> or --token-file");
-            std::process::exit(1);
+            cli::exit(1);
         }
     }
 }
@@ -1073,9 +1157,17 @@ enum PolicyCommands {
 
 #[derive(Subcommand)]
 enum InstanceCommands {
+    /// Manage a runner's finite, owner-approved grants
+    Session {
+        #[command(subcommand)]
+        command: cli::SessionCommand,
+    },
     /// Enroll a new instance and print its one-time secret
     Enroll {
         name: String,
+        /// Require a per-run capability for every proxied request
+        #[arg(long)]
+        session_only: bool,
         #[arg(long, default_value = "")]
         description: String,
         #[arg(long)]
@@ -1193,6 +1285,101 @@ enum InstanceScopeCommands {
 }
 
 #[derive(Subcommand)]
+enum CloudRelayCommands {
+    /// Sign in with only the `wispkey:relay` scope
+    Login {
+        /// Also initialize this device's requester keys for the signed-in account
+        #[arg(long)]
+        requester: bool,
+    },
+    /// Show relay sign-in metadata
+    Status,
+    /// Offer one local action to a hosted OAuth client
+    DotOffer {
+        action: String,
+        /// Exact OAuth client ID that Cloud allows. Omit it for the default Dot client
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        client_id: Option<String>,
+    },
+    /// Report the outcome of a claimed Dot action
+    DotFinish {
+        id: uuid::Uuid,
+        #[arg(value_parser = ["completed", "denied", "unconfirmed"])]
+        state: String,
+    },
+    /// Write a private one-use invitation from the owner device
+    Invite {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
+    /// Request enrollment from the owner tray without a local browser
+    Enroll {
+        #[arg(long)]
+        invite_file: std::path::PathBuf,
+        #[arg(long)]
+        label: String,
+        /// Renew this profile with a fresh invite and the same device key
+        #[arg(long)]
+        renew: bool,
+    },
+    /// Revoke a headless device or unused invite from the owner device
+    RevokeEnrollment {
+        #[arg(long)]
+        invite_file: std::path::PathBuf,
+    },
+    /// Pair this requester device with the owner tray for one project
+    Pair {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        label: String,
+    },
+    /// Offer selected .env keys to the owner tray using this device's saved enrollment
+    Import {
+        #[arg(long)]
+        env_file: std::path::PathBuf,
+        #[arg(long = "key", required = true)]
+        keys: Vec<String>,
+    },
+    /// Submit a one-use HTTPS API request from JSON on stdin through the relay proxy
+    Api,
+    /// Upload a file once through the relay proxy after owner review of its size and digest
+    Upload {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        credential: String,
+        #[arg(long, default_value = "post", value_parser = ["post", "put", "patch"])]
+        method: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        content_type: String,
+        /// File to upload, or `-` for stdin
+        #[arg(long)]
+        file: std::path::PathBuf,
+        /// JSON pointer to one public scalar in a 2xx response
+        #[arg(long)]
+        select: Option<String>,
+    },
+    /// Request an HTTPS read and return its status
+    Request {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        credential: String,
+        #[arg(long, default_value = "get", value_parser = ["get", "head"])]
+        method: String,
+        #[arg(long)]
+        url: String,
+    },
+    /// Clear the local relay grant, then try remote revocation
+    Logout,
+}
+
+#[derive(Subcommand)]
 enum CloudCommands {
     /// Automatically sync explicitly selected, already paired partitions while signed in
     #[cfg(feature = "experimental-sync")]
@@ -1212,6 +1399,11 @@ enum CloudCommands {
     },
     Login,
     Logout,
+    /// Separate owner-relay sign-in; it never uses or replaces the sync sign-in
+    Relay {
+        #[command(subcommand)]
+        command: CloudRelayCommands,
+    },
     /// Encrypt and conditionally upload a partition
     Push {
         partition: String,
@@ -1221,8 +1413,17 @@ enum CloudCommands {
     /// Authenticate and atomically import a partition
     Pull {
         partition: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "download_to")]
         bundle_passphrase_file: Option<String>,
+        /// Save the verified encrypted snapshot to this new file; no vault, decryption or import
+        #[arg(long, requires = "project")]
+        download_to: Option<String>,
+        /// Project of the snapshot to download (required with --download-to)
+        #[arg(long, requires = "download_to")]
+        project: Option<String>,
+        /// Fail unless the remote snapshot has this revision
+        #[arg(long, requires = "download_to")]
+        expected_revision: Option<String>,
     },
     /// Sync tracked partitions in the active project
     Sync {
@@ -1281,7 +1482,11 @@ impl From<IntegrateClient> for wispkey::integrate::IntegrateClient {
 #[derive(Subcommand)]
 enum McpCommands {
     /// Start MCP server (stdio transport)
-    Serve,
+    Serve {
+        /// Expose only remote request tools through the paired relay requester
+        #[arg(long)]
+        relay: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1325,8 +1530,14 @@ async fn main() {
         )
         .init();
 
-    let parsed = match Cli::try_parse() {
-        Ok(parsed) => parsed,
+    let parsed = match Cli::command().try_get_matches() {
+        Ok(mut matches) => {
+            cli::begin_command(&matches);
+            Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| {
+                cli::finish_command(error.exit_code());
+                error.exit()
+            })
+        }
         Err(error)
             if cli::askpass_mode_enabled()
                 && !matches!(
@@ -1341,16 +1552,43 @@ async fn main() {
     };
     cli::set_json_output(matches!(parsed.output_format, OutputFormat::Json));
 
-    match parsed.command {
+    count_usage(&parsed.command);
+    dispatch(parsed.command).await;
+    cli::finish_command(0);
+}
+
+// Counts the command group only, before handlers that can exit the process.
+fn count_usage(command: &Commands) {
+    use wispkey::usage::{Feature, count};
+    match command {
+        Commands::Doctor => count(Feature::CliDiagnostics),
+        Commands::Env {
+            command: EnvCommands::List { .. },
+        } => count(Feature::CliEnvironment),
+        Commands::Integrate { .. } => count(Feature::CliIntegration),
+        Commands::Project {
+            command:
+                ProjectCommands::List
+                | ProjectCommands::Current
+                | ProjectCommands::Create { .. }
+                | ProjectCommands::Delete { .. }
+                | ProjectCommands::Use { .. },
+        } => count(Feature::CliProject),
+        _ => {}
+    }
+}
+
+async fn dispatch(command: Commands) {
+    match command {
         Commands::Init => {
             cli::handle_init().await;
         }
-        Commands::Unlock {
+        Commands::Unlock(UnlockArgs {
             timeout,
             remember,
             protector_timeout,
             password_file,
-        } => {
+        }) => {
             cli::handle_unlock(timeout, remember, protector_timeout, password_file).await;
         }
         Commands::Lock { forget } => {
@@ -1376,7 +1614,7 @@ async fn main() {
             let resolved_value = match (&value, &value_file) {
                 (Some(_), Some(_)) => {
                     eprintln!("Error: cannot use both --value and --value-file");
-                    std::process::exit(1);
+                    cli::exit(1);
                 }
                 (_, Some(path)) => {
                     let content = if path == "-" {
@@ -1392,7 +1630,7 @@ async fn main() {
                         Ok(content) => Some(content),
                         Err(e) => {
                             eprintln!("Error reading {}: {}", path, e);
-                            std::process::exit(1);
+                            cli::exit(1);
                         }
                     }
                 }
@@ -1419,12 +1657,12 @@ async fn main() {
             })
             .await;
         }
-        Commands::ReplaceValue {
+        Commands::ReplaceValue(ReplaceValueArgs {
             name,
             project,
             partition,
             stdin,
-        } => {
+        }) => {
             cli::handle_replace_value(&name, &project, &partition, stdin);
         }
         Commands::List {
@@ -1464,7 +1702,88 @@ async fn main() {
             })
             .await;
         }
+        #[cfg(unix)]
+        Commands::Ssh {
+            command: SshCommands::Agent { command },
+        } => {
+            if let Err(reason) = cli::agent(command).await {
+                eprintln!("SSH agent: {reason}");
+                cli::exit(1);
+            }
+        }
+        Commands::Ssh {
+            command: SshCommands::Exec(req),
+        } => {
+            cli::handle_operation_request(
+                req.operation,
+                req.project,
+                req.credential,
+                cli::OperationAction::Exec,
+            )
+            .await
+        }
+        Commands::Ssh {
+            command:
+                SshCommands::Upload(NamedTransfer {
+                    request: req,
+                    overwrite,
+                }),
+        } => {
+            cli::handle_operation_request(
+                req.operation,
+                req.project,
+                req.credential,
+                if overwrite {
+                    cli::OperationAction::UploadOverwrite
+                } else {
+                    cli::OperationAction::Upload
+                },
+            )
+            .await
+        }
+        Commands::Ssh {
+            command:
+                SshCommands::Download(NamedTransfer {
+                    request: req,
+                    overwrite,
+                }),
+        } => {
+            cli::handle_operation_request(
+                req.operation,
+                req.project,
+                req.credential,
+                if overwrite {
+                    cli::OperationAction::DownloadOverwrite
+                } else {
+                    cli::OperationAction::Download
+                },
+            )
+            .await
+        }
+        Commands::Ssh {
+            command:
+                SshCommands::Check {
+                    profile,
+                    grant,
+                    config,
+                    request,
+                },
+        } => cli::handle_ssh_check(
+            config.as_deref(),
+            &profile,
+            request.as_ref(),
+            grant.as_deref(),
+        ),
         Commands::Operation { command } => match command {
+            OperationCommands::Http(req) => {
+                cli::handle_operation_request(
+                    req.operation,
+                    req.project,
+                    req.credential,
+                    cli::OperationAction::Http,
+                )
+                .await
+            }
             OperationCommands::Authorize { operation, seconds } => {
                 cli::handle_operation_authorize(&operation, seconds)
             }
@@ -1489,30 +1808,35 @@ async fn main() {
             OperationCommands::Reconcile { attempt } => cli::handle_operation_reconcile(&attempt),
             OperationCommands::Audit { limit } => cli::handle_operation_audit(limit),
             OperationCommands::Identity => cli::handle_operation_identity(),
+            OperationCommands::HelperCheck { config } => {
+                cli::handle_operation_helper_check(&config);
+            }
             OperationCommands::Check { config, operation } => {
                 cli::handle_operation_check(config.as_deref(), operation.as_deref());
             }
         },
-        Commands::Run {
+        Commands::Run(RunArgs {
             overrides,
+            credentials,
             manifest,
             project,
             command,
-        } => {
+        }) => {
             cli::handle_run(cli::RunArgs {
                 overrides: &overrides,
+                credentials: &credentials,
                 manifest: manifest.as_deref(),
                 project: project.as_deref(),
                 command: &command,
             })
             .await;
         }
-        Commands::Inject {
+        Commands::Inject(InjectArgs {
             input,
             output,
             project,
             stdout,
-        } => {
+        }) => {
             cli::handle_inject(cli::InjectArgs {
                 input: &input,
                 output: output.as_deref(),
@@ -1532,17 +1856,22 @@ async fn main() {
             listen,
             require_identity,
             no_require_identity,
+            relay,
         }) => {
             let effective_port = if random_port { 0 } else { port };
-            Box::pin(cli::handle_serve(
-                effective_port,
-                daemon,
-                all_projects,
-                listen,
-                require_identity,
-                no_require_identity,
-            ))
-            .await;
+            if relay {
+                cli::handle_relay_serve(effective_port, daemon).await;
+            } else {
+                Box::pin(cli::handle_serve(
+                    effective_port,
+                    daemon,
+                    all_projects,
+                    listen,
+                    require_identity,
+                    no_require_identity,
+                ))
+                .await;
+            }
         }
         Commands::Import {
             path,
@@ -1588,6 +1917,7 @@ async fn main() {
         Commands::Status => {
             cli::handle_status().await;
         }
+        Commands::Risk { command } => cli::handle_risk(command),
         Commands::Doctor => {
             Box::pin(cli::handle_doctor()).await;
         }
@@ -1619,7 +1949,7 @@ async fn main() {
                     ),
                     Err(error) => {
                         eprintln!("Error: {error}");
-                        std::process::exit(1);
+                        cli::exit(1);
                     }
                 }
             }
@@ -1950,7 +2280,9 @@ async fn main() {
             }
         },
         Commands::Instance { command } => match command {
+            InstanceCommands::Session { command } => cli::handle_session(command),
             InstanceCommands::Enroll {
+                session_only,
                 name,
                 description,
                 partition,
@@ -1959,6 +2291,7 @@ async fn main() {
                 tag,
             } => {
                 cli::handle_instance_enroll(
+                    session_only,
                     &name,
                     &description,
                     &partition,
@@ -2048,9 +2381,8 @@ async fn main() {
         },
         Commands::Cloud { command } => Box::pin(dispatch_cloud(command)).await,
         Commands::Mcp { command } => match command {
-            McpCommands::Serve => {
-                cli::handle_mcp_serve().await;
-            }
+            McpCommands::Serve { relay: true } => cli::handle_relay_mcp_serve().await,
+            McpCommands::Serve { relay: false } => cli::handle_mcp_serve().await,
         },
         Commands::Guard { command } => match command {
             GuardCommands::Shell => cli::handle_guard_shell().await,
@@ -2080,6 +2412,61 @@ async fn dispatch_cloud(command: CloudCommands) {
         CloudCommands::Status { remote } => Box::pin(cli::handle_cloud_status(remote)).await,
         CloudCommands::Login => cli::handle_cloud_login().await,
         CloudCommands::Logout => cli::handle_cloud_logout().await,
+        CloudCommands::Relay { command } => match command {
+            CloudRelayCommands::Login { requester } => {
+                cli::handle_cloud_relay_login(requester).await
+            }
+            CloudRelayCommands::Status => cli::handle_cloud_relay_status(),
+            CloudRelayCommands::DotOffer { action, client_id } => {
+                cli::handle_dot_offer(&action, client_id.as_deref()).await
+            }
+            CloudRelayCommands::DotFinish { id, state } => cli::handle_dot_finish(id, &state).await,
+            CloudRelayCommands::Invite { project, output } => {
+                Box::pin(cli::handle_cloud_relay_invite(&project, &output)).await
+            }
+            CloudRelayCommands::Enroll {
+                invite_file,
+                label,
+                renew,
+            } => Box::pin(cli::handle_cloud_relay_enroll(&invite_file, &label, renew)).await,
+            CloudRelayCommands::RevokeEnrollment { invite_file } => {
+                Box::pin(cli::handle_cloud_relay_revoke_enrollment(&invite_file)).await
+            }
+            CloudRelayCommands::Pair { project, label } => {
+                cli::handle_cloud_relay_pair(&project, &label).await
+            }
+            CloudRelayCommands::Import { env_file, keys } => {
+                Box::pin(cli::handle_cloud_relay_import(&env_file, &keys)).await
+            }
+            CloudRelayCommands::Api => cli::handle_cloud_relay_api().await,
+            CloudRelayCommands::Upload {
+                project,
+                credential,
+                method,
+                url,
+                content_type,
+                file,
+                select,
+            } => {
+                cli::handle_cloud_relay_upload(cli::RelayUploadArgs {
+                    project,
+                    credential,
+                    method,
+                    url,
+                    content_type,
+                    file,
+                    select,
+                })
+                .await
+            }
+            CloudRelayCommands::Request {
+                project,
+                credential,
+                method,
+                url,
+            } => cli::handle_cloud_relay_request(&project, &credential, &method, &url).await,
+            CloudRelayCommands::Logout => cli::handle_cloud_relay_logout().await,
+        },
         CloudCommands::Push {
             partition,
             bundle_passphrase_file,
@@ -2094,7 +2481,23 @@ async fn dispatch_cloud(command: CloudCommands) {
         }
         CloudCommands::Pull {
             partition,
+            download_to: Some(destination),
+            project: Some(project),
+            expected_revision,
+            ..
+        } => {
+            cli::handle_cloud_download(
+                &project,
+                &partition,
+                expected_revision.as_deref(),
+                &destination,
+            )
+            .await
+        }
+        CloudCommands::Pull {
+            partition,
             bundle_passphrase_file,
+            ..
         } => {
             Box::pin(cli::handle_cloud_transfer(
                 Some(&partition),

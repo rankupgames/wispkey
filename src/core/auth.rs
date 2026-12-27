@@ -257,7 +257,7 @@ impl Vault {
         metadata.validate()?;
         self.validate_auth_credential(&credential, &metadata)?;
         self.write_auth_metadata(&credential.id, &metadata)?;
-        crate::audit::try_log_event(
+        crate::core::audit::try_log_event(
             &self.db,
             "AuthRegistered",
             Some(name),
@@ -285,7 +285,7 @@ impl Vault {
             metadata.revoked_at = Some(Utc::now());
             metadata.revision = Uuid::new_v4().to_string();
             self.write_auth_metadata(&credential.id, &metadata)?;
-            crate::audit::try_log_event(
+            crate::core::audit::try_log_event(
                 &self.db,
                 "AuthRevoked",
                 Some(name),
@@ -391,7 +391,7 @@ impl Vault {
         Ok(())
     }
 
-    /// Delegated release also needs a routine ring. Owner-local use does not.
+    /// Delegated release also requires a noncritical credential.
     pub(crate) fn ensure_auth_usable(
         &self,
         credential_id: &str,
@@ -400,7 +400,7 @@ impl Vault {
     ) -> Result<()> {
         self.ensure_auth_lifecycle(credential_id, delegated, origin)?;
         if delegated {
-            self.ensure_access_ring(credential_id, access_ring::RingRelease::Unattended)?;
+            self.ensure_noncritical_release(credential_id)?;
         }
         Ok(())
     }
@@ -411,11 +411,10 @@ impl Vault {
         credential_id: &str,
         origin: Option<&str>,
     ) -> Result<()> {
-        self.ensure_auth_lifecycle(credential_id, true, origin)?;
-        self.ensure_access_ring(credential_id, access_ring::RingRelease::OwnerApproved)
+        self.ensure_auth_usable(credential_id, true, origin)
     }
 
-    fn ensure_auth_lifecycle(
+    pub(super) fn ensure_auth_lifecycle(
         &self,
         credential_id: &str,
         delegated: bool,
@@ -479,7 +478,7 @@ impl Vault {
         self.ensure_unlocked()?;
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         self.store_auth_bundle(bundle, false)?;
-        crate::audit::try_log_event(
+        crate::core::audit::try_log_event(
             &self.db,
             "AuthBundleSet",
             None,
@@ -531,7 +530,7 @@ impl Vault {
         .collect()
     }
 
-    fn resolve_auth_reference(
+    pub(super) fn resolve_auth_reference(
         &self,
         bundle: &AuthBundle,
         member: &AuthReference,
@@ -763,6 +762,7 @@ mod tests {
             db,
             master_key: Some([42; 32]),
             session_timeout_override: None,
+            loaded_session: None.into(),
             _lifecycle_lease: None,
         }
     }
@@ -802,6 +802,105 @@ mod tests {
                 }],
             }],
         }
+    }
+
+    #[test]
+    fn agent_session_is_bound_to_runner_bundle_and_current_authority() {
+        use crate::core::agent_session::RunScope;
+        let vault = vault();
+        let key = add(&vault, "key");
+        let other = add(&vault, "other");
+        let metadata = vault
+            .register_auth("default", "key", registration())
+            .unwrap();
+        let bundle = bundle(&metadata);
+        vault.set_auth_bundle(&bundle).unwrap();
+        let enrollment = vault
+            .enroll_session_runner(
+                "pilot",
+                "",
+                &[InstanceScopeInput::new("project", "default")],
+            )
+            .unwrap();
+        let runner = &enrollment.instance.id;
+        assert!(
+            !vault
+                .verify_instance_secret(runner, &enrollment.secret)
+                .unwrap()
+        );
+        let origin = "https://api.example.com";
+        let scope = RunScope {
+            bundle,
+            alternative: "api".into(),
+            origin: origin.into(),
+            method: "GET".into(),
+        };
+        assert!(vault.start_run(runner, scope.clone(), 0).is_err());
+        let (first, secret) = vault.start_run(runner, scope.clone(), 120).unwrap();
+        let (second, another) = vault.start_run(runner, scope, 120).unwrap();
+        let capability = format!("{}.{}", first.id, secret);
+        assert!(vault.authenticate_run("foreign", &capability).is_err());
+        assert!(
+            vault
+                .authenticate_run(runner, &format!("{}.{}", second.id, secret))
+                .is_err()
+        );
+        let active = vault.authenticate_run(runner, &capability).unwrap();
+        vault
+            .authorize_run(&active, origin, "GET", Some(&key.id))
+            .unwrap();
+        assert!(
+            vault
+                .authorize_run(&active, origin, "GET", Some(&other.id))
+                .is_err()
+        );
+        assert!(
+            vault
+                .authorize_run(&active, origin, "POST", Some(&key.id))
+                .is_err()
+        );
+        assert!(
+            vault
+                .authorize_run(&active, "https://elsewhere.example", "GET", Some(&key.id))
+                .is_err()
+        );
+        vault.revoke_run(&first.id).unwrap();
+        assert!(vault.inspect_run(&first.id).unwrap().revoked);
+        assert!(vault.authenticate_run(runner, &capability).is_err());
+        assert!(
+            vault
+                .authorize_run(&active, origin, "GET", Some(&key.id))
+                .is_err()
+        );
+        let sibling = format!("{}.{}", second.id, another);
+        vault.authenticate_run(runner, &sibling).unwrap();
+        vault
+            .db
+            .execute(
+                "UPDATE agent_sessions SET expires=0 WHERE id=?1",
+                [&second.id],
+            )
+            .unwrap();
+        assert!(vault.authenticate_run(runner, &sibling).is_err());
+        let (live, _) = vault.start_run(runner, second.scope.clone(), 120).unwrap();
+        vault
+            .remove_instance_scope(runner, "project", "default")
+            .unwrap();
+        assert!(
+            vault
+                .authorize_run(&live, origin, "GET", Some(&key.id))
+                .is_err()
+        );
+        let audit: String = vault
+            .db
+            .query_row(
+                "SELECT group_concat(deny_reason) FROM audit_log WHERE event_type LIKE 'AgentRun%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(audit.contains(runner) && audit.contains(&first.id));
+        assert!(!audit.contains(&secret) && !audit.contains(&another));
     }
 
     #[test]
@@ -1275,7 +1374,7 @@ mod tests {
     }
 
     #[test]
-    fn delegated_release_requires_routine_ring_and_owner_approval_stops_at_critical() {
+    fn delegated_and_local_egress_permit_only_noncritical_credentials() {
         let vault = vault();
         let credential = add(&vault, "key");
         let set_ring = |ring: Option<&str>| {
@@ -1290,21 +1389,29 @@ mod tests {
         let unattended = || vault.ensure_auth_usable(&credential.id, true, None);
         let approved = || vault.ensure_owner_approved_release(&credential.id, None);
         assert!(unattended().is_ok());
-        for ring in [None, Some("restricted"), Some("superuser")] {
+        for ring in [None, Some("restricted")] {
             set_ring(ring);
-            assert!(matches!(
-                unattended(),
-                Err(VaultError::AuthRejected(
-                    "access ring restricted requires owner approval"
-                ))
-            ));
+            assert!(unattended().is_ok());
             assert!(approved().is_ok());
             assert!(
                 vault
-                    .ensure_auth_usable(&credential.id, false, None)
+                    .lookup_auth_token(&credential.wisp_token, true, None)
+                    .is_ok()
+            );
+            assert!(
+                vault
+                    .decrypt_credential_for_owner_egress("default", "key")
                     .is_ok()
             );
         }
+        set_ring(Some("superuser"));
+        assert!(matches!(
+            unattended(),
+            Err(VaultError::AuthRejected(
+                "access ring classification unsupported"
+            ))
+        ));
+        assert!(approved().is_err());
         set_ring(Some("critical"));
         assert!(matches!(
             unattended(),

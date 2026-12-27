@@ -1,7 +1,7 @@
 use argon2::{Argon2, PasswordVerifier};
 use chrono::{DateTime, Utc};
 
-use crate::audit;
+use crate::core::audit;
 
 use super::protector::{self, ProtectorBackend, ProtectorStatus};
 use super::session_store::{
@@ -20,6 +20,11 @@ pub(crate) struct SessionPin {
 }
 
 impl SessionPin {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn issued_at(&self) -> DateTime<Utc> {
+        self.issued_at
+    }
+
     pub(crate) fn validate(&self, vault: &Vault) -> Result<()> {
         let record = self.store.load_locked()?;
         validate_session_key(vault, &record)?;
@@ -73,6 +78,15 @@ impl Vault {
         if let Some(timeout_minutes) = timeout_minutes {
             validate_timeout_minutes(timeout_minutes)?;
         }
+        self.master_key = Some(self.key_from_password(password)?);
+        self.session_timeout_override = timeout_minutes;
+        self.write_session()?;
+
+        tracing::info!("Vault unlocked");
+        Ok(())
+    }
+
+    pub(super) fn key_from_password(&self, password: &str) -> Result<[u8; 32]> {
         let stored_hash: String = self.db.query_row(
             "SELECT value FROM vault_meta WHERE key = 'password_hash'",
             [],
@@ -94,12 +108,7 @@ impl Vault {
             .salt
             .ok_or_else(|| VaultError::Encryption("missing salt in hash".into()))?
             .to_string();
-        self.master_key = Some(Self::derive_key(password, &salt));
-        self.session_timeout_override = timeout_minutes;
-        self.write_session()?;
-
-        tracing::info!("Vault unlocked");
-        Ok(())
+        Ok(Self::derive_key(password, &salt))
     }
 
     /// Reloads a valid session and optionally refreshes its timeout.
@@ -146,6 +155,11 @@ impl Vault {
 
     /// Deletes any remembered OS or file protector.
     pub fn forget_protector() -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let _guard = session_store().lock()?;
+            super::touch_id::remove()?;
+        }
         protector::clear_protector()
     }
 
@@ -181,20 +195,44 @@ impl Vault {
             .unwrap_or(30)
     }
 
-    pub(super) fn write_session(&self) -> Result<()> {
+    pub(super) fn write_session(&self) -> Result<DateTime<Utc>> {
+        self.loaded_session.set(None);
         let key = self.ensure_unlocked()?;
         let timeout = self
             .session_timeout_override
             .unwrap_or_else(Self::session_timeout_minutes);
-        session_store().save(key, Utc::now(), timeout)?;
-        Ok(())
+        let issued_at = Utc::now();
+        session_store().save(key, issued_at, timeout)?;
+        self.loaded_session.set(Some((issued_at, timeout)));
+        Ok(issued_at)
     }
 
     pub(super) fn load_session(&mut self) -> Result<()> {
+        self.loaded_session.set(None);
         let store = session_store();
-        // Keep legacy-format upgrades in the same lock interval as the read so
-        // an intervening lock cannot be undone by rewriting an old session.
         let guard = store.lock()?;
+        self.load_session_locked(&store, guard)
+    }
+
+    /// Returns `false` at once when another process holds the session lock.
+    pub(super) fn try_load_session(&mut self) -> Result<bool> {
+        self.loaded_session.set(None);
+        let store = session_store();
+        let Some(guard) = store.try_lock()? else {
+            return Ok(false);
+        };
+        self.load_session_locked(&store, guard)?;
+        Ok(true)
+    }
+
+    /// When the session that opened this handle was created.
+    pub(crate) fn session_issued_at(&self) -> Option<DateTime<Utc>> {
+        self.loaded_session.get().map(|(issued_at, _)| issued_at)
+    }
+
+    /// Keeps legacy-format upgrades in the same lock interval as the read so
+    /// an intervening lock cannot be undone by rewriting an old session.
+    fn load_session_locked(&mut self, store: &SessionFileStore, guard: SessionGuard) -> Result<()> {
         let record = match store.load_locked() {
             Ok(record) => record,
             Err(VaultError::SessionExpired) => {
@@ -220,6 +258,18 @@ impl Vault {
         if store.should_upgrade(&record) {
             store.save_locked(&record.key, record.issued_at, record.timeout_minutes)?;
         }
+        self.loaded_session
+            .set(Some((record.issued_at, record.timeout_minutes)));
+        Ok(())
+    }
+
+    /// Identifies the session that unlocked this handle, even after the same
+    /// password creates a replacement session.
+    pub(super) fn validate_loaded_session(&self, record: &SessionRecord) -> Result<()> {
+        validate_session_key(self, record)?;
+        if self.loaded_session.get() != Some((record.issued_at, record.timeout_minutes)) {
+            return Err(VaultError::SessionInvalid);
+        }
         Ok(())
     }
 
@@ -233,6 +283,7 @@ impl Vault {
     pub fn lock(&mut self) -> Result<()> {
         session_store().clear()?;
         self.master_key = None;
+        self.loaded_session.set(None);
         Ok(())
     }
 
@@ -245,6 +296,10 @@ impl Vault {
     /// Status of a remembered OS or file protector, if any.
     #[must_use]
     pub fn protector_status() -> ProtectorStatus {
+        protector::protector_status().unwrap_or_else(|_| protector::unavailable_status())
+    }
+
+    pub(crate) fn checked_protector_status() -> Result<ProtectorStatus> {
         protector::protector_status()
     }
 
