@@ -523,7 +523,7 @@ pub(super) fn owner_sign_in() -> Result<Value, Value> {
 }
 
 /// Runs one native scan that shows the given reason.
-type TouchIdScan = fn(&Vault, &str) -> crate::core::Result<()>;
+pub(super) type TouchIdScan = fn(&Vault, &str) -> crate::core::Result<()>;
 
 /// A critical approval without a passphrase uses Touch ID when the owner has
 /// enabled it. The scan runs here, so a client cannot supply its result.
@@ -531,7 +531,7 @@ pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
     decide_approval_with(params, touch_id_scan())
 }
 
-fn touch_id_scan() -> Option<TouchIdScan> {
+pub(super) fn touch_id_scan() -> Option<TouchIdScan> {
     #[cfg(target_os = "macos")]
     return crate::core::touch_id::enrolled()
         .then_some(crate::core::touch_id::approve as TouchIdScan);
@@ -751,7 +751,7 @@ fn scan_reason(staged: &Staged) -> String {
 }
 
 /// Keeps requester text on one short line and in its displayed order.
-fn prompt_text(value: &str) -> String {
+pub(super) fn prompt_text(value: &str) -> String {
     const MAX: usize = 120;
     let mut visible = value.chars().filter(|character| {
         !character.is_control()

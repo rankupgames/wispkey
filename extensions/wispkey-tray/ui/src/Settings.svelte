@@ -107,6 +107,13 @@
       <button onclick={() => navigate("unlock")}>{locked ? "Unlock" : "Create vault"}</button>
     </div>
   {:else}
+    {#if Array.isArray(vault.capabilities) && vault.capabilities.includes("agent_runs")}
+      <div class="row compact">
+        <span>Agent runs</span>
+        <button class:text-button={!vault.agent_run_attention_id} disabled={busy || saving} aria-label="Open agent runs"
+          onclick={() => navigate("runs")}>{vault.agent_run_attention_id ? "Review" : "Open"}</button>
+      </div>
+    {/if}
     <div class="row compact">
       <span>Vault password</span>
       <button class="text-button" aria-label="Change vault password" onclick={() => navigate("password")}>Change</button>

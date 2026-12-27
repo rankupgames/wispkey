@@ -232,6 +232,12 @@ wispkey instance session inspect <run-id>
 wispkey instance session revoke <run-id>
 ```
 
+For desktop review, add `--request-approval` to the start command. Use a running, unlocked local desktop with an approval passphrase set in **Settings → Relay → Owner approvals**. In **Settings → Vault → Agent runs**, check the runner, project and partition, bundle and alternative, HTTP method, HTTPS origin and expiry. Select **Deny** or **Allow this run**. Confirm with Touch ID when enabled or enter the approval passphrase.
+
+The CLI waits up to two minutes. The run lifetime starts when you request approval. A lock, a desktop restart or the earlier deadline cancels a pending request. Only the requesting CLI can collect the grant. Without the flag, the owner starts the run directly.
+
+Open **Agent runs** to inspect a run or choose **Revoke run**. Revoked runs remain visible until their original expiry. If the CLI loses the reply, check the run before retrying.
+
 Send the returned `capability` as `X-WispKey-Run` alongside the instance ID and secret on the identity-required reverse proxy. Use a canonical HTTPS origin in `X-Target-Url`. Requests must use a token from the selected alternative. The grant permits one method on that origin, subject to current policy, credential eligibility and runner scope. Use path rules to restrict endpoints. The proxy strips the three authentication headers before forwarding.
 
 Expiry is in Unix seconds. Runs survive a restart. Revocation affects only the selected run. A restored instance retains its session requirement but needs a new secret and fresh grants. Existing ordinary instances retain their enrollment mode.

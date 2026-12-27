@@ -42,6 +42,37 @@ pub struct AgentSession {
     pub revoked: bool,
 }
 
+/// Selectors only. The owner resolves the bundle and runner from the vault.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RunRequest {
+    pub runner: String,
+    pub project: String,
+    pub partition: String,
+    pub bundle: String,
+    pub alternative: String,
+    pub origin: String,
+    pub method: String,
+    pub ttl_seconds: u32,
+}
+
+impl RunRequest {
+    pub fn resolve(self, vault: &Vault) -> Result<(String, RunScope, u32)> {
+        let bundle = vault
+            .list_auth_bundles(&self.project, &self.partition)?
+            .into_iter()
+            .find(|b| b.name == self.bundle)
+            .ok_or(VaultError::AuthRejected("auth bundle unavailable"))?;
+        let scope = RunScope {
+            bundle,
+            alternative: self.alternative,
+            origin: normalize_origin(&self.origin)?,
+            method: self.method,
+        };
+        Ok((self.runner, scope, self.ttl_seconds))
+    }
+}
+
 impl Vault {
     pub(crate) fn enroll_session_runner(
         &self,
@@ -74,6 +105,23 @@ impl Vault {
         scope: RunScope,
         seconds: u32,
     ) -> Result<(AgentSession, String)> {
+        // Keep the direct CLI lifetime independent of the cost of hashing.
+        let secret = random::alphanumeric(48, false)?;
+        let hash = hash_instance_secret(&secret)?;
+        let tx = self.db.unchecked_transaction()?;
+        let (run, _) = self.prepare_run(runner, scope, seconds)?;
+        self.insert_run(&run, &hash)?;
+        tx.commit()?;
+        Ok((run, secret))
+    }
+
+    /// Pin the requested scope and deadline before presenting the review.
+    pub(crate) fn prepare_run(
+        &self,
+        runner: &str,
+        scope: RunScope,
+        seconds: u32,
+    ) -> Result<(AgentSession, String)> {
         self.ensure_unlocked()?;
         if seconds == 0
             || !matches!(
@@ -84,39 +132,69 @@ impl Vault {
         {
             return Err(DENIED);
         }
-        let secret = random::alphanumeric(48, false)?;
-        let hash = hash_instance_secret(&secret)?;
-        let tx = self.db.unchecked_transaction()?;
-        let runner = self.get_instance(runner)?.id;
+        let runner = self.get_instance(runner)?;
         let run = AgentSession {
             id: Uuid::new_v4().to_string(),
-            runner,
+            runner: runner.id,
             scope,
             expires: Utc::now().timestamp() + i64::from(seconds),
             revoked: false,
         };
         self.check_run(&run, None)?;
-        tx.execute("INSERT INTO agent_sessions(id,runner,scope,secret_hash,expires) VALUES(?1,?2,?3,?4,?5)",
-            params![run.id,run.runner,serde_json::to_string(&run.scope).map_err(|_|DENIED)?,hash,run.expires])?;
-        run.audit(self, "AgentRunStarted", false)?;
+        Ok((run, runner.name))
+    }
+
+    /// Only the CLI that collects the decision creates a live grant. Recheck
+    /// eligibility, the original unlock and the approval under the write lock.
+    pub(crate) fn issue_approved_run(
+        &self,
+        run: AgentSession,
+        issued_at: DateTime<Utc>,
+        verified_hash: &str,
+    ) -> Result<(AgentSession, String)> {
+        let secret = random::alphanumeric(48, false)?;
+        let hash = hash_instance_secret(&secret)?;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let pin = self.pin_current_session()?;
+        if pin.issued_at() != issued_at {
+            return Err(VaultError::SessionInvalid);
+        }
+        self.relay_critical_passphrase_unchanged(verified_hash)?;
+        self.check_run(&run, None)?;
+        self.insert_run(&run, &hash)?;
+        pin.validate(self)?;
         tx.commit()?;
         Ok((run, secret))
     }
 
+    fn insert_run(&self, run: &AgentSession, hash: &str) -> Result<()> {
+        self.db.execute("INSERT INTO agent_sessions(id,runner,scope,secret_hash,expires) VALUES(?1,?2,?3,?4,?5)",
+            params![run.id,run.runner,serde_json::to_string(&run.scope).map_err(|_|DENIED)?,hash,run.expires])?;
+        run.audit(self, "AgentRunStarted", false)
+    }
+
+    pub(crate) fn unexpired_runs(&self) -> Result<Vec<(AgentSession, String)>> {
+        self.ensure_unlocked()?;
+        let mut query = self.db.prepare(
+            "SELECT s.id, s.runner, s.scope, s.expires, s.revoked, i.name
+             FROM agent_sessions s JOIN instances i ON i.id=s.runner
+             WHERE s.expires > ?1 ORDER BY s.revoked, s.rowid DESC",
+        )?;
+        let mut rows = query.query([Utc::now().timestamp()])?;
+        let mut runs = Vec::new();
+        while let Some(row) = rows.next()? {
+            runs.push((AgentSession::from_row(row)?, row.get(5)?));
+        }
+        Ok(runs)
+    }
+
     pub(crate) fn inspect_run(&self, id: &str) -> Result<AgentSession> {
         self.ensure_unlocked()?;
-        let (runner, json, expires, revoked): (String, String, i64, bool) = self.db.query_row(
-            "SELECT runner,scope,expires,revoked FROM agent_sessions WHERE id=?1",
+        self.db.query_row(
+            "SELECT id,runner,scope,expires,revoked FROM agent_sessions WHERE id=?1",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
-        Ok(AgentSession {
-            id: id.into(),
-            runner,
-            scope: serde_json::from_str(&json).map_err(|_| DENIED)?,
-            expires,
-            revoked,
-        })
+            |row| Ok(AgentSession::from_row(row)),
+        )?
     }
 
     pub(crate) fn revoke_run(&self, id: &str) -> Result<AgentSession> {
@@ -245,6 +323,16 @@ impl Vault {
 }
 
 impl AgentSession {
+    fn from_row(row: &rusqlite::Row<'_>) -> Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            runner: row.get(1)?,
+            scope: serde_json::from_str(&row.get::<_, String>(2)?).map_err(|_| DENIED)?,
+            expires: row.get(3)?,
+            revoked: row.get(4)?,
+        })
+    }
+
     pub(crate) fn audit(&self, vault: &Vault, event: &str, denied: bool) -> Result<()> {
         audit::try_log_event(
             &vault.db,

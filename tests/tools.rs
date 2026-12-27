@@ -174,7 +174,7 @@ fn agent_session_survives_cli_restart_without_reissuing_the_capability() {
         "--credential",
         "pilot-key",
     ]);
-    let start = json_cli(&[
+    let start_args = [
         "instance",
         "session",
         "start",
@@ -193,7 +193,18 @@ fn agent_session_survives_cli_restart_without_reissuing_the_capability() {
         "GET",
         "--ttl-seconds",
         "600",
-    ]);
+    ];
+    // A missing owner must never turn a review request into a direct grant.
+    let mut review = start_args.to_vec();
+    review.push("--request-approval");
+    let unavailable = vault.command(&review, b"");
+    assert!(!unavailable.status.success());
+    assert!(unavailable.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("local owner unavailable"));
+    let history = vault.cli(&["audit", "export", "--encoding", "json"], b"");
+    assert!(!String::from_utf8_lossy(&history.stdout).contains("AgentRunStarted"));
+
+    let start = json_cli(&start_args);
     let id = start["session"]["id"].as_str().unwrap();
     let capability = start["capability"].as_str().unwrap();
     assert!(capability.starts_with(&format!("{id}.")));

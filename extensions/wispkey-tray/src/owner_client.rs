@@ -36,6 +36,8 @@ impl RelayAttention {
                     .unwrap_or_default()
                     .to_owned(),
             )
+        } else if let Some(id) = status["agent_run_attention_id"].as_str() {
+            Self::Approvals(id.to_owned())
         } else {
             Self::None
         }
@@ -242,6 +244,9 @@ mod tests {
         assert!(matches!(first, RelayAttention::Approvals(_)));
         assert!(first == RelayAttention::from_status(&status("first-pairing")));
         assert!(first != next);
+        let run = RelayAttention::from_status(&json!({"agent_run_attention_id": "run"}));
+        assert!(matches!(run, RelayAttention::Approvals(_)));
+        assert!(first != run);
     }
 
     #[test]

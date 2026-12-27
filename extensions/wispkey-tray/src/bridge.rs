@@ -242,7 +242,7 @@ fn decode(body: &str) -> Option<(Value, HostCommand)> {
 fn may_scan(request: &Value) -> bool {
     match request["method"].as_str() {
         Some("unlock_touch_id" | "enable_touch_id" | "enroll_touch_id") => true,
-        Some("relay_decide_approval") => {
+        Some("relay_decide_approval" | "agent_run_decide") => {
             cfg!(target_os = "macos")
                 && request["params"]["decision"] != "deny"
                 && request["params"].get("approval_passphrase").is_none()
@@ -378,6 +378,9 @@ fn owner_method_allowed(method: &str) -> bool {
             | "get_settings"
             | "set_settings"
             | "change_master_password"
+            | "agent_run_list"
+            | "agent_run_decide"
+            | "agent_run_revoke"
             | "relay_status"
             | "relay_list_approvals"
             | "relay_set_approval_passphrase"
@@ -470,6 +473,13 @@ mod tests {
             "id":"synthetic","decision":"allow","approval_passphrase":"synthetic"
         }))));
         assert!(!may_scan(&json!({"method":"relay_list_approvals"})));
+        assert_eq!(
+            may_scan(&json!({"method":"agent_run_decide","params":{"decision":"allow"}})),
+            cfg!(target_os = "macos")
+        );
+        assert!(!may_scan(
+            &json!({"method":"agent_run_decide","params":{"decision":"deny"}})
+        ));
     }
 
     #[test]
@@ -530,7 +540,16 @@ mod tests {
         assert!(owner_method_allowed("relay_decide_approval"));
         assert!(owner_method_allowed("relay_prepare_transfer"));
         assert!(owner_method_allowed("relay_confirm_transfer"));
-        for method in ["get_token", "shutdown", "cloud_login"] {
+        for method in ["agent_run_list", "agent_run_decide", "agent_run_revoke"] {
+            assert!(owner_method_allowed(method));
+        }
+        for method in [
+            "get_token",
+            "shutdown",
+            "cloud_login",
+            "agent_run_request",
+            "agent_run_collect",
+        ] {
             let (_, command) = decode(&json!({"method":method}).to_string()).unwrap();
             assert!(matches!(command, HostCommand::Unavailable));
         }
