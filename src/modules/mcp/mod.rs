@@ -237,7 +237,7 @@ async fn handle_jsonrpc(
                         },
                         {
                             "name": "wispkey_get_token",
-                            "description": "Get the wisp token for a named credential. Use this token in API calls through the WispKey proxy which will swap it for the real credential. For HTTPS targets, add the X-Target-Url header.",
+                            "description": "Get a local proxy token for a routine or restricted credential. For HTTPS, send the request to the proxy with X-Target-Url. Critical credentials require an approved relay request or named SSH operation.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -538,6 +538,9 @@ fn handle_tool_get_token(arguments: &Value, arrived: DateTime<Utc>) -> Value {
                     return tool_error(
                         "website login credentials require an approved local fill flow",
                     );
+                }
+                if let Err(error) = vault.ensure_noncritical_release(&cred.id) {
+                    return tool_error(&error.to_string());
                 }
                 json!({
                     "content": [{

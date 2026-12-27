@@ -242,7 +242,7 @@ Send the returned `capability` as `X-WispKey-Run` alongside the instance ID and 
 
 Expiry is in Unix seconds. Runs survive a restart. Revocation affects only the selected run. A restored instance retains its session requirement but needs a new secret and fresh grants. Existing ordinary instances retain their enrollment mode.
 
-One-use operations require an owner-reviewed catalog, a finite session, and a fresh grant for the exact request. The supported operation kinds in source cover a fixed SSH helper, a fixed SSH helper with a credential set, a Kubernetes Secret adapter, and a scoped PostgreSQL password change. Check the destination before approval and reconcile an uncertain post-dispatch outcome before retrying. [Runtime and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-runtime.md) · [Catalog preflight](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-preflight.md) · [PostgreSQL issuer](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/postgres-issuer.md)
+One-use operations require an owner-reviewed catalog, a finite session, and a fresh grant for the exact request. The supported operation kinds in source cover a [fixed SSH command](#run-one-fixed-ssh-command), SSH helpers with one or more inputs, a Kubernetes Secret adapter, and a scoped PostgreSQL password change. Check the destination before approval and reconcile an uncertain post-dispatch outcome before retrying. [Runtime and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-runtime.md) · [Catalog preflight](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-preflight.md) · [PostgreSQL issuer](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/postgres-issuer.md)
 
 Webhook verification uses a noncritical credential in the owner vault. The calling receiver owns delivery deduplication. [Webhook verification](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/webhook-verification.md)
 
@@ -381,11 +381,64 @@ In **Owner approvals**, check the device and key names. Choose an existing desti
 
 The owner saves the entire batch as API keys for process injection with HTTP substitution blocked. For example, `DATABASE_URL` in `local-test` becomes `local-test-database-url`. If the partition name has no ASCII letters or digits, WispKey uses `partition-<partition ID>` as the prefix. A name conflict stops the whole import. The requester receives a signed result without values. If confirmation is lost, check the owner vault before sending another request.
 
-For a named SSH helper operation, run `wispkey serve --relay` on the requester. The relay MCP tool `wispkey_relay_operation_request` uses that loopback proxy and returns only the request ID and outcome. The owner adds an `ssh-helper` entry to the private version 2 operation catalog with `requester_principal = "relay:<requester signing public key>"`. The catalog binds the operation ID, project ID, API-key ID and pinned SSH helper. Approve each request once in the owner tray. If the credential is `critical`, the tray also asks for Touch ID or the approval passphrase. Only the fixed destination process receives the credential on stdin.
+### Run one fixed SSH command
 
-On the paired requester, run `wispkey ssh exec <operation-id> --project <project> --credential <credential-name>` for the same named operation as the MCP tool. The owner catalog and destination helper fix the program, arguments and credential bindings. The CLI never starts a local shell. Only `released` returns exit code zero. If Cloud loses the creation reply, the requester sends the identical sealed SSH request once more with the same request ID and deadline. A failed status read gets one more read. If the outcome remains uncertain, check with the owner or destination before retrying.
+Use `ssh-command` when a server needs only SSH authentication. The key stays in the owner process and can remain `critical`. The server needs no WispKey helper or second credential. A request supplies only the operation and key names in the paired project. The owner fixes the host, account and command. No terminal, forwarding, stdin or remote output is available to the requester.
 
-Run `wispkey ssh check <operation-id>` to check a vault-backed SSH profile in the owner's private `operations.toml`. Use `--config <path>` to check another private catalog. In that catalog, the profile must be a version 2 `ssh-helper`, `ssh-credential-set` or `sftp` entry with `identity_credential_id`. This checks file permissions and catalog metadata only. It does not read the key, authenticate the requester, contact the host or grant access. Use `wispkey operation check` for file-backed identities.
+`wispkey exec --stdin` into `ssh-add` would export the key. The critical ring rejects that request before it can queue an approval.
+
+Use the owner's private `operations.toml` with one entry per command. Keep the existing `version = 2` header if the file already has one. Replace the sample address, account and placeholders.
+
+1. On the owner, find the project ID in `wispkey --format json project list`. In that project, read `credential.id` from `wispkey --format json get <key-name>`. Use that key ID in both credential fields.
+2. On the paired requester, run `wispkey cloud relay status`. Use **Requester key** for the `relay:` principal. For an enrolled instance, use its `instance:` principal instead.
+3. Verify the server's Ed25519 fingerprint independently. Check that the server offers `mlkem768x25519-sha256` and set a future UTC expiry.
+
+```toml
+version = 2
+
+[[operation]]
+id = "check-host"
+kind = "ssh-command"
+project_id = "<project UUID or default>"
+credential_id = "<key UUID>"
+requester_principal = "relay:<paired requester signing public key>"
+environment_id = "test"
+target_id = "build-host"
+expires_at = "<YYYY-MM-DDTHH:MM:SSZ>"
+max_grant_seconds = 60
+max_runtime_seconds = 30
+connect_timeout_seconds = 5
+max_concurrency = 1
+
+[operation.ssh]
+address = "192.0.2.10"
+port = 22
+account = "runner"
+host_key_algorithm = "ssh-ed25519"
+host_key_sha256 = "SHA256:<server fingerprint without padding>"
+identity_credential_id = "<key UUID>"
+
+[operation.command]
+program = "/usr/bin/uname"
+args = ["-s"]
+```
+
+Use an absolute executable path and up to 16 literal arguments. Each argument can contain ASCII letters, digits and `_ - . / = :`. The full command is limited to 255 bytes. Keep secrets out of the command. The owner sees it at approval.
+
+Run `wispkey ssh check check-host` on the owner. Then use the route that matches the catalog entry.
+
+- **Paired requester** — Run `wispkey serve --relay` on the requester. Use `wispkey ssh exec check-host --project <project> --credential <key-name>` or `wispkey_relay_operation_request` with action `exec`. The owner checks the device, key, host pin and command, then approves once. A critical key requires Touch ID or the approval passphrase. Only `released` returns exit code zero.
+- **Enrolled instance** — Set `requester_principal = "instance:<instance UUID>"`. Use the identity-required owner proxy (`wispkey serve --require-identity`) with a finite session. At the owner terminal, run `wispkey operation authorize check-host --seconds 60` and confirm with the vault password. The instance runs `wispkey operation execute --grant <grant-id> --identity-file <private-instance-json>` with its existing enrollment. The command returns status and exits nonzero on failure or uncertainty.
+
+A failed or missing reply can leave the remote outcome unknown. Check [the owner audit](#review-named-ssh-and-http-operations-locally) or `wispkey operation status --grant <grant-id>` and verify the destination before requesting a new approval.
+
+### Named SSH helpers and transfers
+
+Use `ssh-helper` when the remote process needs a separate credential on stdin. The owner binds that credential and the pinned helper in the catalog. The paired requester uses the same relay proxy and `wispkey ssh exec` or MCP tool with the delivery credential's name.
+
+If Cloud loses the creation reply, the requester sends the identical sealed SSH request once more with the same request ID and deadline. A failed status read gets one more read.
+
+Run `wispkey ssh check <operation-id>` to check a vault-backed SSH profile in the owner's private `operations.toml`. Use `--config <path>` to check another private catalog. In that catalog, the profile must be a version 2 `ssh-command`, `ssh-helper`, `ssh-credential-set` or `sftp` entry with `identity_credential_id`. This checks file permissions and catalog metadata only. It does not read the key, authenticate the requester, contact the host or grant access. Use `wispkey operation check` for file-backed identities.
 
 Run this check on the owner before the first named transfer and after each catalog change. Send the transfer only after it passes. Each result has one meaning:
 
@@ -397,7 +450,7 @@ Run this check on the owner before the first named transfer and after each catal
 
 If a named request reaches the owner without a usable catalog, it returns `failed` and never asks for approval. The requester does not see the reason. The owner finds it in `deny_reason` of the `RelaySshFailed` or `RelayHttpFailed` audit event. Fix the catalog, run the check, then send one new request.
 
-For an instance-bound SSH helper, run `wispkey ssh check <operation-id> --grant <grant-id>` on the owner. This reads grant metadata without consuming the grant or opening a session. It rejects expired, used, canceled and mismatched grants. A successful check does not authorize execution. Paired relay operations check their own signed approval at use.
+For an instance-bound SSH command or helper, run `wispkey ssh check <operation-id> --grant <grant-id>` on the owner. This reads grant metadata without consuming the grant or opening a session. It rejects expired, used, canceled and mismatched grants. A successful check does not authorize execution. Paired relay operations check their own signed approval at use.
 
 For a version 3 token helper, keep the version 2 operation catalog and add a private `ssh-profiles.toml` in the owner vault directory. Match the operation ID, project, requester, SSH target and helper digest. The operation must expire no later than its profile and cannot allow a longer grant. Specify exactly one `exec` rule matching the fixed helper program and arguments. The owner checks the profile at discovery, approval and delivery. A changed profile file requires fresh approval. The helper confirms the command digest before token release.
 

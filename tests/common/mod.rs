@@ -35,6 +35,37 @@ pub fn run_wispkey(vault_dir: &Path, args: &[&str]) -> std::process::Output {
         .expect("failed to run wispkey")
 }
 
+pub fn start_proxy(mut command: Command) -> (ChildGuard, u16) {
+    let vault = command
+        .get_envs()
+        .find_map(|(name, value)| (name == "WISPKEY_VAULT_PATH").then_some(value).flatten())
+        .map(Path::new)
+        .expect("explicit fixture vault")
+        .to_owned();
+    let mut proxy = ChildGuard(
+        command
+            .arg("--random-port")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(bytes) = std::fs::read(vault.join("proxy.json"))
+            && let Ok(info) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(port) = info["port"].as_u64()
+        {
+            return (proxy, u16::try_from(port).unwrap());
+        }
+        assert!(
+            proxy.0.try_wait().unwrap().is_none(),
+            "proxy stopped before startup"
+        );
+        assert!(Instant::now() < deadline, "proxy startup timed out");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub fn run_wispkey_json(vault_dir: &Path, args: &[&str]) -> Value {
     let output = run_wispkey(vault_dir, args);
     output_json(args, output)

@@ -413,12 +413,21 @@ fn stage_ssh_helper(fixture: &Fixture, ssh: &Value, credential: &str) -> Staged 
             "ssh": ssh
         }]
     });
+    stage_ssh_request(fixture, &catalog, credential, "operation-000002")
+}
+
+fn stage_ssh_request(
+    fixture: &Fixture,
+    catalog: &Value,
+    credential: &str,
+    request_id: &str,
+) -> Staged {
     crate::secure_files::write_private(
         &crate::operations::runtime::catalog_path(),
-        toml::to_string(&catalog).unwrap().as_bytes(),
+        toml::to_string(catalog).unwrap().as_bytes(),
     )
     .unwrap();
-    let request = cloud_request("operation-000002");
+    let request = cloud_request(request_id);
     let sealed = fixture
         .keys
         .seal_request(
@@ -437,6 +446,101 @@ fn stage_ssh_helper(fixture: &Fixture, ssh: &Value, credential: &str) -> Staged 
         panic!("the paired operation must require a one-time decision");
     };
     *staged
+}
+
+#[tokio::test]
+async fn critical_ssh_command_uses_the_pinned_key_once_without_delivery() {
+    if !isolated("critical_ssh_command_uses_the_pinned_key_once_without_delivery") {
+        return;
+    }
+    let fixture = fixture();
+    fixture
+        .vault
+        .relay_set_critical_passphrase(None, CRITICAL)
+        .unwrap();
+    let host = crate::operations::command_fixture::Host::start().await;
+    let key = fixture
+        .vault
+        .add_classified_credential(
+            AddCredentialRequest::new("ssh-identity", CredentialType::ApiKey, &host.key)
+                .project(Some("default")),
+            Some(AccessRing::Critical),
+        )
+        .unwrap();
+    let requester = fixture.keys.signing_public_key().unwrap();
+    let catalog = host.catalog(&key.id, &format!("relay:{requester}"));
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let staged = stage_ssh_request(&fixture, &catalog, &key.name, "command-000001");
+    let listed = operation_relay::references("default", &requester, Utc::now()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, key.id);
+    assert_eq!(listed[0].1, "fixture-start");
+    assert!(scan_reason(&staged).contains("/usr/bin/uname -s"));
+    let id = staged.request_id.to_string();
+    let epoch = {
+        let mut stage = bound_stage(&fixture);
+        stage.approvals.insert(id.clone(), staged);
+        stage.epoch
+    };
+    let approval = &list_approvals().unwrap()["approvals"][0];
+    assert_eq!(approval["tier"], "critical_operation");
+    let destination = approval["destination"].as_str().unwrap();
+    for part in ["runner@127.0.0.1:", "SHA256:", "/usr/bin/uname -s"] {
+        assert!(destination.contains(part));
+    }
+    for refused in [
+        json!({"id":id, "decision":"allow"}),
+        json!({"id":id, "decision":"allow", "approval_passphrase":"wrong"}),
+        json!({"id":id, "decision":"allow_24h", "approval_passphrase":CRITICAL}),
+    ] {
+        assert!(decide_approval(&refused).is_err());
+        assert!(stage().unwrap().releases.is_empty());
+    }
+    let allow = json!({"id":id, "decision":"allow", "approval_passphrase":CRITICAL});
+    let path = crate::operations::runtime::catalog_path();
+    let mut changed = catalog.clone();
+    changed["operation"][0]["command"]["args"] = json!(["-r"]);
+    std::fs::write(&path, toml::to_string(&changed).unwrap()).unwrap();
+    assert!(decide_approval(&allow).is_err());
+    assert!(stage().unwrap().releases.is_empty());
+    std::fs::write(&path, toml::to_string(&catalog).unwrap()).unwrap();
+    decide_approval(&allow).unwrap();
+    let staged = stage().unwrap().releases.pop_front().unwrap();
+    let target = staged.operation.as_ref().unwrap();
+    assert!(
+        fixture
+            .vault
+            .relay_prepare_ssh_operation(&staged.opened, &ledger, target, Utc::now())
+            .is_err()
+    );
+    host.check(0);
+    let done = execute_release(
+        &staged,
+        epoch,
+        &ledger,
+        &mut PolicyEngine::load(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.outcome, Outcome::Released);
+    host.check(1);
+    assert!(
+        fixture
+            .vault
+            .relay_load_ssh_identity(&staged.opened, &ledger, target, Utc::now())
+            .is_err()
+    );
+    assert_eq!(
+        fixture
+            .vault
+            .access_ring_in_project("default", &key.name)
+            .unwrap(),
+        AccessRing::Critical
+    );
+    assert!(decide_approval(&allow).is_err());
+    host.check(1);
 }
 
 #[tokio::test]

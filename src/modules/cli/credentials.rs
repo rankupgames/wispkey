@@ -109,6 +109,12 @@ pub async fn handle_add(args: AddCredentialArgs<'_>) {
                 return;
             }
             println!("Credential '{}' added.", args.name);
+            if ring == Some(AccessRing::Critical) {
+                println!(
+                    "The critical ring blocks local export and proxy substitution. Use an approved HTTPS relay request or a named SSH operation."
+                );
+                return;
+            }
             println!("Wisp token: {}", cred.wisp_token);
             println!();
             println!(
@@ -404,8 +410,9 @@ pub fn handle_ring(name: &str, project: Option<&str>, set: Option<&str>) {
         return;
     }
     println!(
-        "Access ring for '{}': {} (was {}).",
+        "Access ring for '{}' in project '{}': {} (was {}).",
         name,
+        project,
         requested.as_str(),
         previous.as_str()
     );

@@ -47,7 +47,7 @@ const DENIED: &str = "key or session unavailable for signing";
 const KEY_UNAVAILABLE: &str = concat!(
     "key or session unavailable for signing. The agent uses only device-local signing keys. ",
     "For a vault SSH key, use a named SSH operation with a pinned host key ",
-    "from a paired requester (wispkey ssh exec)."
+    "from a paired requester (wispkey ssh exec) or an approved instance (wispkey operation execute)."
 );
 
 fn generate() -> Result<PrivateKey> {

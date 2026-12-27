@@ -301,9 +301,8 @@ pub(crate) struct RelayLoopbackHttp<'a> {
 pub(crate) trait RelaySshTarget {
     /// The pinned SSH host. Any other endpoint has none and is refused.
     fn address(&self) -> Option<std::net::IpAddr>;
-    fn identity_only(&self) -> bool {
-        false
-    }
+    fn action(&self) -> super::OperationAction;
+    fn identity_only(&self) -> bool;
     fn max_grant_seconds(&self) -> u32;
     fn credential_id(&self) -> &str;
     fn identity(&self) -> Option<RelaySshIdentity<'_>>;
@@ -649,9 +648,7 @@ impl Vault {
         let identity = operation
             .identity()
             .ok_or(rejected("relay operation identity unavailable"))?;
-        if !request.is_named_operation()
-            || operation.identity_only() != (request.action != super::SSH_OPERATION_ACTION)
-        {
+        if request.action != operation.action().wire() {
             return Err(rejected("relay action unsupported"));
         }
         let host = ssh_host(operation)?;
@@ -694,12 +691,12 @@ impl Vault {
         if ring == AccessRing::Critical && !operation.passphrase_confirmed() {
             return Err(rejected("relay critical identity needs passphrase"));
         }
-        // Transfers have no subsequent credential delivery. Consume approval
+        // Commands and transfers have no subsequent delivery. Consume approval
         // before the only identity use, even if authentication later fails.
         if operation.identity_only() {
             if scope.id != identity.credential_id || self.auth_metadata_for_id(&scope.id)?.is_some()
             {
-                return Err(rejected("transfer identity unavailable"));
+                return Err(rejected("SSH identity unavailable"));
             }
             ledger.claim(
                 &pairing.id,

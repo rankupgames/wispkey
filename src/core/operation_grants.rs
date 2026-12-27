@@ -67,6 +67,15 @@ fn current_secret_generation(db: &Connection, id: &str, secret: &str) -> GrantRe
     Ok(hash_text(&stored_hash))
 }
 
+/// A helper has a separate input credential. For a command the only bound
+/// credential is the SSH key, which is never a delivery input.
+#[derive(Clone)]
+pub enum SshIdentity {
+    None,
+    Helper(String),
+    Command,
+}
+
 /// All strings are approved catalog metadata, never caller-provided command text.
 #[derive(Clone)]
 pub struct OperationBinding {
@@ -78,14 +87,22 @@ pub struct OperationBinding {
     pub provider_credential_id: Option<String>,
     pub provider_project_id: Option<String>,
     pub old_password_credential_id: Option<String>,
-    /// SSH only: a vault-held key used in process for authentication. It is
-    /// never released to the helper.
-    pub identity_credential_id: Option<String>,
+    pub ssh_identity: SshIdentity,
     pub catalog_revision: String,
     pub requester_instance_id: String,
     pub expires_at: DateTime<Utc>,
     pub max_grant_seconds: u32,
     pub max_runtime_seconds: u32,
+}
+
+impl OperationBinding {
+    pub fn identity_id(&self) -> Option<&str> {
+        match &self.ssh_identity {
+            SshIdentity::None => None,
+            SshIdentity::Helper(id) => Some(id),
+            SshIdentity::Command => Some(&self.credential_id),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +239,9 @@ pub fn issue_grant(
     requested_expires_at: DateTime<Utc>,
     reviewed_revision: Option<&str>,
 ) -> GrantResult<GrantStatus> {
+    if matches!(binding.ssh_identity, SshIdentity::Command) && reviewed_revision.is_none() {
+        return Err("owner review required for SSH command");
+    }
     let session = vault
         .operation_session_binding()
         .map_err(|_| "session unavailable")?;
@@ -383,6 +403,9 @@ pub fn decrypt_reserved(
     attempt: &AttemptStatus,
     binding: &OperationBinding,
 ) -> GrantResult<Vec<u8>> {
+    if matches!(binding.ssh_identity, SshIdentity::Command) {
+        return Err("SSH commands have no delivery credential");
+    }
     release_once(
         vault,
         requester,
@@ -404,10 +427,7 @@ pub fn use_identity(
     attempt: &AttemptStatus,
     binding: &OperationBinding,
 ) -> GrantResult<zeroize::Zeroizing<Vec<u8>>> {
-    let identity = binding
-        .identity_credential_id
-        .as_deref()
-        .ok_or("identity unavailable")?;
+    let identity = binding.identity_id().ok_or("identity unavailable")?;
     let tx =
         rusqlite::Transaction::new_unchecked(vault.db(), rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| "operation store unavailable")?;
@@ -418,6 +438,17 @@ pub fn use_identity(
         .and_then(|record| vault.operation_session_binding_from_record(record))
         .map_err(|_| "session unavailable")?;
     validate_live(&tx, requester, attempt, binding, &session)?;
+    if matches!(binding.ssh_identity, SshIdentity::Command) {
+        // This is the command's sole use of its reserved credential. Claim
+        // the one-use slot even when the server later refuses authentication.
+        if tx
+            .execute(CLAIM_RESERVED, [&attempt.attempt_id])
+            .map_err(|_| "operation store unavailable")?
+            != 1
+        {
+            return Err("attempt unavailable");
+        }
+    }
     let (name, _) = vault
         .operation_identity(&binding.project_id, identity)
         .map_err(|_| "identity unavailable")?;
@@ -511,6 +542,8 @@ enum ReleaseRole {
     Previous,
 }
 
+const CLAIM_RESERVED: &str = "UPDATE operation_attempts SET secret_released=1 WHERE id=?1 AND state='started' AND cancel_requested=0 AND secret_released=0";
+
 // Each role owns a separate one-use flag. Keep the flag write, release guards
 // and session recheck in one transaction so every failed release rolls it back.
 fn release_once(
@@ -524,7 +557,7 @@ fn release_once(
 ) -> GrantResult<Vec<u8>> {
     let (release_sql, unavailable, already_released) = match role {
         ReleaseRole::Reserved => (
-            "UPDATE operation_attempts SET secret_released=1 WHERE id=?1 AND state='started' AND cancel_requested=0 AND secret_released=0",
+            CLAIM_RESERVED,
             "credential unavailable",
             "attempt unavailable",
         ),
@@ -1210,9 +1243,10 @@ fn validate_binding(binding: &OperationBinding) -> GrantResult<()> {
                 && credential != &binding.credential_id => {}
         _ => return Err("invalid operation binding"),
     }
-    if let Some(identity) = &binding.identity_credential_id
+    if let Some(identity) = binding.identity_id()
         && (Uuid::parse_str(identity).is_err()
-            || identity == &binding.credential_id
+            || (matches!(binding.ssh_identity, SshIdentity::Helper(_))
+                && identity == binding.credential_id)
             || binding.provider_credential_id.is_some()
             || binding.old_password_credential_id.is_some())
     {
@@ -1252,8 +1286,12 @@ fn bound_revision(
     now: DateTime<Utc>,
 ) -> GrantResult<String> {
     let primary = credential_revision_at(db, &binding.project_id, &binding.credential_id, now)?;
-    let Some(identity) = &binding.identity_credential_id else {
-        return Ok(primary);
+    let identity = match &binding.ssh_identity {
+        SshIdentity::None => return Ok(primary),
+        SshIdentity::Helper(id) => id,
+        SshIdentity::Command => {
+            return Ok(hash_text(&format!("wispkey-ssh-command-v1\0{primary}")));
+        }
     };
     let revision = credential_revision_at(db, &binding.project_id, identity, now)?;
     Ok(hash_text(&format!(
@@ -1577,7 +1615,7 @@ mod tests {
         let (requester, other) = (enroll("scope-worker"), enroll("scope-other"));
         let mut binding = binding();
         binding.credential_id = api.clone();
-        binding.identity_credential_id = Some(key.clone());
+        binding.ssh_identity = SshIdentity::Helper(key.clone());
         binding.requester_instance_id = requester.instance_id.clone();
 
         let grant = issue_grant(&vault, &binding, binding.expires_at, None).unwrap();
@@ -1595,7 +1633,7 @@ mod tests {
         );
         assert!(use_identity(&vault, &other, &attempt, &binding).is_err());
         let mut without = binding.clone();
-        without.identity_credential_id = None;
+        without.ssh_identity = SshIdentity::None;
         assert!(use_identity(&vault, &requester, &attempt, &without).is_err());
         let identity = use_identity(&vault, &requester, &attempt, &binding).unwrap();
         assert!(identity.as_slice() == IDENTITY_KEY.as_bytes());
@@ -1671,13 +1709,29 @@ mod tests {
         cancel_grant(&vault, &grant.grant_id).unwrap();
 
         // The delivered credential cannot also be the identity.
-        binding.identity_credential_id = Some(api);
+        binding.ssh_identity = SshIdentity::Helper(api);
         assert_eq!(
             issue_grant(&vault, &binding, binding.expires_at, None)
                 .err()
                 .unwrap(),
             "invalid operation binding"
         );
+
+        // Even a noncritical key cannot be exported under a command grant.
+        binding.credential_id = key;
+        binding.ssh_identity = SshIdentity::Command;
+        assert!(issue_grant(&vault, &binding, binding.expires_at, None).is_err());
+        let reviewed = review_revision(&vault, &binding).unwrap();
+        let grant = issue_grant(&vault, &binding, binding.expires_at, Some(&reviewed)).unwrap();
+        let mut delivery = binding.clone();
+        delivery.ssh_identity = SshIdentity::None;
+        assert!(reserve(&vault, &requester, &grant.grant_id, &delivery).is_err());
+        let attempt = reserve(&vault, &requester, &grant.grant_id, &binding).unwrap();
+        assert!(decrypt_reserved(&vault, &requester, &attempt, &binding).is_err());
+        assert!(decrypt_reserved(&vault, &requester, &attempt, &delivery).is_err());
+        assert!(use_identity(&vault, &other, &attempt, &binding).is_err());
+        assert!(use_identity(&vault, &requester, &attempt, &binding).is_ok());
+        assert!(use_identity(&vault, &requester, &attempt, &binding).is_err());
     }
 
     const INSTANCE_ID: &str = "00000000-0000-4000-8000-000000000001";
@@ -1706,7 +1760,7 @@ mod tests {
             provider_credential_id: None,
             provider_project_id: None,
             old_password_credential_id: None,
-            identity_credential_id: None,
+            ssh_identity: SshIdentity::None,
             catalog_revision: "a".repeat(64),
             requester_instance_id: INSTANCE_ID.into(),
             expires_at: Utc::now() + Duration::minutes(5),

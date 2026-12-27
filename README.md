@@ -64,7 +64,7 @@ wispkey integrate codex --print
 - Treat wisp tokens as capabilities. Configure a host restriction and use identity-required listeners for untrusted workers.
 - Give the vault owner and untrusted agents separate OS identities or stronger isolation. A process with the vault owner's OS access can inspect local files and memory.
 - `exec`, `run`, and `inject` deliberately give the selected child or output destination plaintext. The proxy workflow keeps the stored credential outside the normal agent interface.
-- The unlocked proxy can use routine and restricted credentials within policy. Critical credentials require an authorized Cloud relay. [Access rings](USAGE.md#policy-and-lifecycle)
+- The unlocked proxy can use routine and restricted credentials within policy. Critical credentials require owner approval through the paired relay. A critical SSH key can also authenticate [one fixed command](USAGE.md#run-one-fixed-ssh-command) for an enrolled instance with a one-use owner grant. [Access rings](USAGE.md#policy-and-lifecycle)
 
 ## Roadmap
 

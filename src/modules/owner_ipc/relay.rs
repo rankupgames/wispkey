@@ -743,10 +743,22 @@ fn touch_id_approval(
 /// Names the exact request in the system prompt.
 fn scan_reason(staged: &Staged) -> String {
     let request = staged.opened.request();
+    // The operation ID, host, pin and command are bounded, validated ASCII
+    // from the owner catalog. Truncating this line can hide the command.
+    let destination = staged.destination();
+    let review = if staged
+        .operation
+        .as_ref()
+        .is_some_and(|op| op.is_fixed_command())
+    {
+        destination
+    } else {
+        prompt_text(&destination)
+    };
     format!(
         "Approve {} for {}",
         prompt_text(&request.credential),
-        prompt_text(&staged.destination())
+        review
     )
 }
 
