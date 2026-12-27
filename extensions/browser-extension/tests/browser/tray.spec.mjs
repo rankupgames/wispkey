@@ -55,6 +55,13 @@ async function fixture(page, view = "intake", options = {}) {
       } else if (method === "list_projects") result = { projects: options.projects || [{ name: "synthetic-project", active: true }] };
       else if (method === "list_partitions") result = { partitions: [{ name: "default" }] };
       else if (method === "list_credentials") result = { credentials: (options.credentials || []).filter((credential) => request.params.all_projects || credential.project === request.params.project) };
+      else if (method === "change_access_ring" && options.ringReplies) {
+        ({ result, error } = options.ringReplies.shift());
+        if (result?.access_ring === request.params.ring) {
+          const credential = options.credentials.find((item) => item.id === request.params.review.id);
+          credential.access_ring = result.access_ring;
+        }
+      }
       else if (method === "get_settings") result = { ...window.fixtureSettings };
       else if (method === "set_settings") {
         if ("start_at_login" in request.params) window.fixtureSettings.start_at_login = request.params.start_at_login;
@@ -658,6 +665,44 @@ test("a silent IPC transport times out and clears the entered master password", 
   await expect(page.getByLabel("Master password", { exact: true })).toHaveValue("");
 });
 
+
+for (const [outcome, reply, message] of [
+  ["cancelled", { result: { cancelled: true } }, null],
+  ["refused", { error: { code: "refused", message: "Change refused" } }, "Change refused"],
+  ["stale", { error: { code: "stale_review", message: "Review again" } }, "Review again"],
+  ["unconfirmed", { result: { access_ring: "critical" } }, "Could not confirm the access ring change"],
+]) {
+  test(`access ring change clears the previous success after blur (${outcome})`, async ({ page }) => {
+    await fixture(page, "list", {
+      credentials: [{ id: "synthetic-id", name: "synthetic-key", project: scope, project_id: "synthetic-project-id",
+        type: "api_key", updated_at: "2026-01-01T00:00:00Z", access_ring: "restricted" }],
+      ringReplies: [{ result: { access_ring: "critical" } }, reply],
+      holdMethods: ["change_access_ring"],
+    });
+    const success = page.getByText("Access ring changed", { exact: true });
+    const critical = page.getByRole("button", { name: /^Critical access ring/ });
+    async function change(button, ring) {
+      await button.click();
+      await page.getByLabel("Access ring", { exact: true }).selectOption(ring);
+      await page.getByRole("button", { name: "Continue" }).click();
+      await expect(button).toBeDisabled();
+    }
+    await change(page.getByRole("button", { name: /^Restricted access ring/ }), "critical");
+    await page.evaluate(() => window.releaseReply("change_access_ring"));
+    await expect(success).toBeVisible();
+    await change(critical, "restricted");
+    await expect(success).toHaveCount(0);
+    await page.evaluate(() => window.releaseReply("change_access_ring"));
+    await expect(critical).toBeEnabled();
+    if (message) await expect(page.getByRole("alert")).toContainText(message);
+    else await expect(page.getByRole("alert")).toHaveCount(0);
+    if (outcome === "stale") await expect.poll(async () => (await operations(page, "list_credentials")).length).toBe(3);
+    await expect(success).toHaveCount(0);
+    await page.evaluate(() => window.__wispkeyBlur());
+    await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
+    await expect(success).toHaveCount(0);
+  });
+}
 
 for (const delivery of ["dropped", "oversized", "delayed approval", "dropped reply"]) {
   test(`access ring IPC recovers from ${delivery}`, async ({ page }) => {

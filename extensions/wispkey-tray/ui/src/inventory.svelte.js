@@ -28,6 +28,8 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
   async function credentialAction(method, credential, ring) {
     if (session.busy) return;
     feedback.message = "";
+    feedback.notice = "";
+    feedback.mutationNotice = "";
     const owner = session.begin();
     const epoch = session.generation;
     const isRingChange = method === "change_access_ring";
