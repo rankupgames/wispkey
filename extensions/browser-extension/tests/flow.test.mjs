@@ -29,6 +29,22 @@ test("HTTPS origin checks reject userinfo, insecure URLs and sibling origins", (
   }
 });
 
+test("native transport failures point to host setup without exposing browser details", async () => {
+  const f = flow();
+  const expected = { message: "Cannot reach WispKey. Check that the native host is installed for this browser, then refresh requests." };
+  function fail() { throw new Error("private browser detail"); }
+  assert.throws(() => f.nativeClient({ runtime: { connectNative: fail } }), expected);
+  for (const mode of ["send", "disconnect"]) {
+    const native = port();
+    if (mode === "send") native.postMessage = fail;
+    const client = f.nativeClient({ runtime: { connectNative: () => native } });
+    const reply = client.request({ method: "pending", origin: "https://example.test" });
+    if (mode === "disconnect") native.disconnect();
+    await assert.rejects(reply, expected);
+    client.close();
+  }
+});
+
 function nativeReply(message, response) {
   const native = port();
   const client = flow().nativeClient({ runtime: { connectNative: () => native } });

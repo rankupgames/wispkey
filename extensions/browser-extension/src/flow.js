@@ -107,7 +107,13 @@ globalThis.WispKeyFlow = (() => {
     return true;
   }
 
-  function nextMessage(port, timeoutMs = 120000, outgoing) {
+  class NativeHostUnavailable extends Error {
+    constructor() {
+      super("Cannot reach WispKey. Check that the native host is installed for this browser, then refresh requests.");
+    }
+  }
+
+  function nextMessage(port, timeoutMs, outgoing, connectionError) {
     return new Promise((resolve, reject) => {
       const done = () => {
         clearTimeout(timer);
@@ -115,13 +121,13 @@ globalThis.WispKeyFlow = (() => {
         port.onDisconnect.removeListener(disconnect);
       };
       const message = (value) => { done(); resolve(value); };
-      const disconnect = () => { done(); reject(new Error("Connection closed. The page may have navigated.")); };
+      const disconnect = () => { done(); reject(connectionError ?? new Error("Connection closed. The page may have navigated.")); };
       const timer = setTimeout(() => { done(); reject(new Error("Approval or fill timed out.")); }, timeoutMs);
       port.onMessage.addListener(message);
       port.onDisconnect.addListener(disconnect);
       if (outgoing !== undefined) {
         try { port.postMessage(outgoing); }
-        catch { done(); reject(new Error("Connection closed before delivery.")); }
+        catch { done(); reject(connectionError ?? new Error("Connection closed before delivery.")); }
       }
     });
   }
@@ -169,12 +175,14 @@ globalThis.WispKeyFlow = (() => {
   }
 
   function nativeClient(api) {
-    const port = api.runtime.connectNative("com.wispkey.browser");
+    let port;
+    try { port = api.runtime.connectNative("com.wispkey.browser"); }
+    catch { throw new NativeHostUnavailable(); }
     // Consume Chromium's lastError without logging anything from native messages.
     port.onDisconnect.addListener(() => { void api.runtime.lastError; });
     return {
       async request(message) {
-        return nativeResult(message, await nextMessage(port, 120000, message));
+        return nativeResult(message, await nextMessage(port, 120000, message, new NativeHostUnavailable()));
       },
       close() { port.disconnect(); },
     };
@@ -218,5 +226,5 @@ globalThis.WispKeyFlow = (() => {
       content.disconnect();
     }
   }
-  return { httpsOrigin, installReceiver, nativeClient, fill };
+  return { httpsOrigin, installReceiver, nativeClient, fill, NativeHostUnavailable };
 })();
