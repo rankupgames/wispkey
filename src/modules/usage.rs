@@ -18,7 +18,10 @@ pub enum Feature {
 /// Counts one use when `WISPKEY_LOCAL_USAGE_PORT` names a loopback port.
 /// The CLI waits for delivery. The tray event loop never waits for network I/O.
 pub fn count(feature: Feature) {
-    if !crate::IS_DEV || std::env::var_os("DO_NOT_TRACK").is_some_and(|v| !v.is_empty() && v != "0")
+    if !crate::IS_DEV
+        || std::env::var_os("CI").is_some()
+        || std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("DO_NOT_TRACK").is_some_and(|v| !v.is_empty() && v != "0")
     {
         return;
     }
@@ -28,7 +31,7 @@ pub fn count(feature: Feature) {
     let Some(port) = port
         .to_str()
         .and_then(|v| v.parse().ok())
-        .filter(|p| *p != 0)
+        .filter(|p| *p >= 1024)
     else {
         tracing::warn!("WISPKEY_LOCAL_USAGE_PORT is not a port; usage was not counted");
         return;

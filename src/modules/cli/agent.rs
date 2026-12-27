@@ -43,6 +43,12 @@ pub enum Purpose {
 type Result<T> = std::result::Result<T, &'static str>;
 const INVALID: &str = "expected an unencrypted OpenSSH Ed25519 key";
 const DENIED: &str = "key or session unavailable for signing";
+/// Do not distinguish a missing name from a credential in the vault.
+const KEY_UNAVAILABLE: &str = concat!(
+    "key or session unavailable for signing. The agent uses only device-local signing keys. ",
+    "For a vault SSH key, use a named SSH operation with a pinned host key ",
+    "from a paired requester (wispkey ssh exec)."
+);
 
 fn generate() -> Result<PrivateKey> {
     PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519)
@@ -94,10 +100,17 @@ pub async fn agent(command: AgentCommand) -> Result<()> {
                 .map_err(|_| "could not create signing key")?;
             key
         }
-        AgentCommand::Public { name } => vault.signing_key(&project, &name).map_err(|_| DENIED)?.0,
+        AgentCommand::Public { name } => {
+            vault
+                .signing_key(&project, &name)
+                .map_err(|_| KEY_UNAVAILABLE)?
+                .0
+        }
         AgentCommand::Revoke { name } => {
             let session = vault.import_session_revision().map_err(|_| DENIED)?;
-            let (key, id) = vault.signing_key(&project, &name).map_err(|_| DENIED)?;
+            let (key, id) = vault
+                .signing_key(&project, &name)
+                .map_err(|_| KEY_UNAVAILABLE)?;
             let fingerprint = key.public_key().fingerprint(HashAlg::Sha256);
             drop(key);
             let phrase=confirm(&format!("Permanently remove {project:?}/{name:?} ({fingerprint})? Enter owner approval passphrase: ")).ok_or(DENIED)?;
@@ -155,7 +168,9 @@ impl Grant {
             return Err("approval must last 1 to 300 seconds");
         }
         let session = v.import_session_revision().map_err(|_| DENIED)?;
-        let (key, revision) = v.signing_key(&project, &name).map_err(|_| DENIED)?;
+        let (key, revision) = v
+            .signing_key(&project, &name)
+            .map_err(|_| KEY_UNAVAILABLE)?;
         let public = key.public_key().to_bytes().map_err(|_| INVALID)?;
         let fingerprint = key.public_key().fingerprint(HashAlg::Sha256);
         drop(key);

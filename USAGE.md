@@ -273,7 +273,9 @@ If the provider issues a refresh token while the vault is unlocked, WispKey encr
 
 Older sessions need a new login to enable renewal. If the provider rejects the refresh or the exchange outcome is unknown, WispKey does not replay it. Sign in again when the access token expires. Logging out removes local renewal data. [Cloud sign-in](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-login.md) · [Sync and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/cloud-sync.md)
 
-The default build provides manual sync. `experimental-sync` enables a bounded foreground watch with an explicit owner invocation. [Foreground watch](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/foreground-sync-watch.md)
+Run `wispkey cloud watch personal work --bundle-passphrase-file PATH` to sync one to ten previously synced partitions in the active project. Use an owner-only file containing the separate bundle passphrase shared by those partitions. The foreground process stops on lock, session expiry, account or scope change, or Ctrl+C. Use `--for-seconds 300` to stop sooner (1 to 3600 seconds). Watch does not unlock the vault, renew a session or enroll a device.
+
+When both sides change, bidirectional sync can acknowledge identical snapshots after verifying the encrypted remote copy and rechecking local state. Different contents still require explicit conflict resolution.
 
 ## Paired remote requests
 

@@ -40,7 +40,7 @@ pub fn run_wispkey_json(vault_dir: &Path, args: &[&str]) -> Value {
     output_json(args, output)
 }
 
-fn output_json(args: &[&str], output: std::process::Output) -> Value {
+pub fn output_json(args: &[&str], output: std::process::Output) -> Value {
     assert!(
         output.status.success(),
         "command failed: {:?}\nstdout:\n{}\nstderr:\n{}",
