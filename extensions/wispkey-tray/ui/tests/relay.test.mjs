@@ -1,19 +1,10 @@
 // Runs the approval controller against synthetic owner replies, without a
 // window, a browser or owner IPC.
-import { after, test } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
-import { createServer } from "vite";
+import { createSession, loadController } from "./controllers.mjs";
 
-const vite = await createServer({
-  root: fileURLToPath(new URL("..", import.meta.url)),
-  appType: "custom",
-  server: { middlewareMode: true, hmr: false, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-});
-after(() => vite.close());
-const { createRelay } = await vite.ssrLoadModule("/src/relay.svelte.js");
-const { createSession } = await vite.ssrLoadModule("/src/session.svelte.js");
+const { createRelay } = await loadController("relay");
 
 const ok = (result) => ({ ok: true, result });
 const refused = { ok: false, error: { code: "not_found", message: "Synthetic refusal" } };

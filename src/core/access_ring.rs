@@ -15,7 +15,8 @@ pub(crate) const RING_PASSWORD_REQUIRED: &str = "broadening an access ring requi
 const CRITICAL_RELEASE_DENIED: &str = concat!(
     "access ring critical denies local and delegated release. This request queued no approval. ",
     "Use a paired HTTPS relay request. For a vault SSH key, use a named SSH operation ",
-    "with a pinned host key from a paired requester (wispkey ssh exec)."
+    "with a pinned host key. Use wispkey ssh exec on a paired requester or ",
+    "wispkey operation execute with an owner-approved instance grant."
 );
 
 /// Records the ring policy for a new or migrated vault. An existing row is kept,
@@ -249,10 +250,13 @@ impl Vault {
         if current.access_ring == Some(ring) {
             return Ok(previous);
         }
-        self.db.execute(
+        let changed = self.db.execute(
             "UPDATE credentials SET access_ring=?1, updated_at=?2 WHERE id=?3",
             params![ring.as_str(), Utc::now().to_rfc3339(), current.id],
         )?;
+        if changed != 1 || self.explicit_access_ring(&current.id)? != Some(ring) {
+            return Err(rejected(STALE_RING_REVIEW));
+        }
         self.log_access_ring_change(
             &current.name,
             previous.as_str(),
