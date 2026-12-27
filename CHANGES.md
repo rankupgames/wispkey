@@ -5,6 +5,12 @@
 - A failed first `cloud pull` still shows an error in status. It no longer
   causes `cloud sync` to upload a local partition with the same name. Pending
   uploads still retry with the original encrypted data after you reopen the vault.
+- Machine reports are off by default. In an installed release, run
+  `wispkey cloud relay reports on` to send this device's version, platform,
+  health checks and basic activity to Cloud. On the owner, add
+  `--create-projects` to create assigned Cloud projects locally.
+- A paired machine verifies the owner's authorization for a specific update,
+  the publisher attestation and the file digest. It does not install the update.
 
 ## 0.9.0
 
@@ -47,13 +53,6 @@
   and `wispkey_relay_upload_request`. API calls and uploads use the running relay
   proxy and need one owner approval each. MCP uploads take inline data up to
   64 KiB and never read files.
-
-- Machine reports are off by default. `wispkey cloud relay reports on` sends the
-  version, platform, fixed checks and basic activity of this device to Cloud.
-  Add `--create-projects` on the owner to create assigned Cloud projects locally.
-- The owner can authorize one exact update for one machine. The machine checks
-  the owner signature, publisher attestation and digest. It does not install the
-  update yet.
 
 ## 0.8.8
 
