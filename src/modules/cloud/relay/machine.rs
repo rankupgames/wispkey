@@ -119,11 +119,19 @@ struct DecisionBody<'a> {
 }
 
 fn next_report_proof(now: u64) -> u64 {
-    let next = |last: u64| now.max(last + 1);
-    let last = LAST_REPORT_PROOF
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |last| Some(next(last)))
-        .unwrap_or_else(|last| last);
-    next(last)
+    let mut last = LAST_REPORT_PROOF.load(Ordering::Acquire);
+    loop {
+        let next = now.max(last + 1);
+        match LAST_REPORT_PROOF.compare_exchange_weak(
+            last,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return next,
+            Err(observed) => last = observed,
+        }
+    }
 }
 
 /// Splits one extra field from an update, then rejects every other unknown field.
