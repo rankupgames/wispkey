@@ -150,7 +150,7 @@ The supported desktop targets and runners are in [`ci/desktop-targets.json`](ci/
 
 Record publication with the `publish` commit, the successful Desktop GitHub Release job, and the published tag. Record the `main` verification run on its own commit.
 
-Protect `publish` with required pull requests. Limit the release writer to WispKey and keep it separate from CI. If packaging exceeds the timeout, rerun promotion for the same current `main` SHA after Release passes.
+Protect `publish` with required pull requests. Limit the release writer to WispKey and keep it separate from CI. Verify that it can read Actions runs and write contents and pull requests. Before merging, check that the candidate records the exact `main` commit that passed InstaBox and Release and that `publish` still points to the last release. If packaging exceeds the timeout, rerun promotion for the same current `main` SHA after Release passes.
 
 Run **Promote & Backmerge** manually when you need to reconcile `development`, `release`, and `main`.
 
