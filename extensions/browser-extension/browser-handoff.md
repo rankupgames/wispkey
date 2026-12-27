@@ -199,6 +199,9 @@ Confirm account creation yourself, then use `wispkey login activate <name>`.
 - Native messaging uses framed stdin/stdout as required by the browser protocol.
   `wispkey-browser-host` is a dedicated transport binary, not a reveal command or
   normal JSON CLI. Do not capture its transport output or enable payload logging.
+- The extension checks each reply against the request. If the host does not
+  confirm completion, the fields may already contain the login. Check the form
+  and the request status before you request another fill.
 - Request, approval, denial, completion and failure events contain metadata only.
   Approval fails closed if its audit write fails. Expiry is applied when requests
   are next accessed; terminal request metadata is retained for up to a day.
