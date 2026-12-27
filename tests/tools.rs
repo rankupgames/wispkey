@@ -87,6 +87,324 @@ fn assert_tools(vault: &VaultFixture, relay: bool, names: &[&str]) {
     assert_eq!(actual, names, "exercise each advertised tool");
 }
 
+fn start_proxy(mut command: std::process::Command) -> (common::ChildGuard, u16) {
+    use std::time::{Duration, Instant};
+    let path = command.get_current_dir().unwrap().to_owned();
+    let _proxy = common::ChildGuard(
+        command
+            .arg("--random-port")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let port = loop {
+        if let Ok(bytes) = std::fs::read(path.join("vault/proxy.json"))
+            && let Ok(info) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(port) = info["port"].as_u64()
+        {
+            break u16::try_from(port).unwrap();
+        }
+        assert!(Instant::now() < deadline, "proxy startup timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    (_proxy, port)
+}
+
+#[test]
+fn agent_session_survives_cli_restart_without_reissuing_the_capability() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("https://{}", upstream.local_addr().unwrap());
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    vault.cli(
+        &[
+            "add",
+            "pilot-key",
+            "--type",
+            "api_key",
+            "--ring",
+            "routine",
+            "--hosts",
+            "127.0.0.1",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let json_cli = |args: &[&str]| -> Value {
+        let args = [&["--format", "json"][..], args].concat();
+        serde_json::from_slice(&vault.cli(&args, b"").stdout).unwrap()
+    };
+    let until = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let registration = json_cli(&[
+        "auth",
+        "register",
+        "pilot-key",
+        "--project",
+        "default",
+        "--origin",
+        &origin,
+        "--provider",
+        "fixture",
+        "--account",
+        "test",
+        "--provider-expiry",
+        "unknown",
+        "--use-until",
+        &until,
+    ]);
+    let auth = &registration["auth"];
+    let bundle = json!({"name":"pilot","project":"default","partition":"personal","account":"test",
+        "alternatives":[{"name":"api","members":[{"auth_id":auth["id"],"revision":auth["revision"],"role":"token"}]}]});
+    std::fs::write(
+        vault.directory.path().join("bundle.json"),
+        bundle.to_string(),
+    )
+    .unwrap();
+    vault.cli(&["auth", "bundle", "set", "--file", "bundle.json"], b"");
+    let runner = json_cli(&[
+        "instance",
+        "enroll",
+        "worker",
+        "--session-only",
+        "--credential",
+        "pilot-key",
+    ]);
+    let start = json_cli(&[
+        "instance",
+        "session",
+        "start",
+        "worker",
+        "--project",
+        "default",
+        "--partition",
+        "personal",
+        "--bundle",
+        "pilot",
+        "--alternative",
+        "api",
+        "--origin",
+        &origin,
+        "--method",
+        "GET",
+        "--ttl-seconds",
+        "600",
+    ]);
+    let id = start["session"]["id"].as_str().unwrap();
+    let capability = start["capability"].as_str().unwrap();
+    assert!(capability.starts_with(&format!("{id}.")));
+    assert_eq!(start["session"]["runner"], runner["id"]);
+    let inspect = || json_cli(&["instance", "session", "inspect", id]);
+    assert_eq!(inspect()["session"], start["session"]);
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let trust = vault.directory.path().join("fixture.pem");
+    std::fs::write(&trust, cert.cert.pem()).unwrap();
+    let tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    let mut command = vault.process();
+    command
+        .arg("serve")
+        .arg("--require-identity")
+        .env("SSL_CERT_FILE", trust);
+    let (_proxy, port) = start_proxy(command);
+    let token = json_cli(&["get", "pilot-key", "--show-token"]);
+    let token = token["credential"]["wisp_token"].as_str().unwrap();
+    let request = |method: &str, cap: &str| {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(45)))
+            .unwrap();
+        let worker = runner["id"].as_str().unwrap();
+        let secret = runner["secret"].as_str().unwrap();
+        write!(client,"{method} / HTTP/1.1\r\nHost: localhost\r\nX-Target-Url: {origin}/health\r\nX-WispKey-Instance-Id: {worker}\r\nX-WispKey-Instance-Secret: {secret}\r\n{cap}Authorization: Bearer {token}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(!response.contains(SECRET) && !response.contains(capability));
+        response
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap()
+    };
+    let header = format!("X-WispKey-Run: {capability}\r\n");
+    assert_eq!(request("GET", ""), 401);
+    assert_eq!(request("POST", &header), 403);
+    let service = std::thread::spawn(move || {
+        let (stream, _) = upstream.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut peer =
+            rustls::StreamOwned::new(rustls::ServerConnection::new(tls.into()).unwrap(), stream);
+        let mut authorized = false;
+        for line in BufReader::new(&mut peer).lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            assert!(!line.to_ascii_lowercase().starts_with("x-wispkey-"));
+            authorized |= line.eq_ignore_ascii_case(&format!("Authorization: Bearer {SECRET}"));
+        }
+        assert!(authorized);
+        peer.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        peer.flush().unwrap();
+    });
+    assert_eq!(request("GET", &header), 204);
+    service.join().unwrap();
+    json_cli(&["instance", "session", "revoke", id]);
+    assert_eq!(request("GET", &header), 401);
+    assert_eq!(inspect()["session"]["revoked"], true);
+    let audit = vault.cli(&["audit", "export", "--encoding", "json"], b"");
+    let history = String::from_utf8(audit.stdout).unwrap();
+    assert!(history.contains("AgentRunRevoked") && history.contains(id));
+    assert!(history.contains("AgentRunDenied") && history.contains("AgentRunAuthorized"));
+    let inspected = inspect().to_string();
+    for private in [SECRET, capability, runner["secret"].as_str().unwrap()] {
+        assert!(!history.contains(private) && !inspected.contains(private));
+    }
+}
+
+#[test]
+fn risk_scan_is_redacted_stable_and_clears_after_remediation() {
+    let fixture = VaultFixture::new();
+    let file = fixture.directory.path().join("fixture.txt");
+    let canary = format!("ghp_{}", "Z".repeat(36));
+    let clean = format!("Bearer wk_{}\nordinary text", "x".repeat(44));
+    std::fs::write(&file, format!("{clean}\n{canary}")).unwrap();
+    let scan = || fixture.command(&["risk", "scan", "fixture.txt"], b"");
+    let result = scan();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stdout, scan().stdout);
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["report"]["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(report["report"]["findings"][0]["line"], 3);
+    assert!(!report.to_string().contains(&canary));
+    assert!(result.stderr.is_empty());
+    std::fs::write(&file, clean).unwrap();
+    assert!(scan().status.success());
+    std::fs::write(&file, vec![b'a'; 1024 * 1024 + 1]).unwrap();
+    assert_eq!(scan().status.code(), Some(2));
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("../outside", &file).unwrap();
+        assert_eq!(scan().status.code(), Some(2));
+    }
+}
+
+#[test]
+fn risk_vault_checks_only_eligible_records_and_never_prints_passwords() {
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    let login = |mode: &str, name: &str, password: &str| {
+        vault.cli(
+            &[
+                "login",
+                mode,
+                name,
+                "--project",
+                "default",
+                "--partition",
+                "personal",
+                "--origin",
+                ORIGIN,
+                "--stdin",
+            ],
+            json!({"username":IDENTITY,"password":password})
+                .to_string()
+                .as_bytes(),
+        );
+    };
+    login("add-existing", "first", "short-test");
+    login("add-existing", "second", "short-test");
+    let run = |code| {
+        let result = vault.command(&["risk", "vault"], b"");
+        assert_eq!(result.status.code(), Some(code));
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        for private in ["short-test", IDENTITY, SECRET, "first", "second"] {
+            assert!(!report.to_string().contains(private));
+        }
+        report
+    };
+    let report = run(1);
+    assert_eq!(report, run(1));
+    for kind in ["weak_password", "reused_password"] {
+        assert_eq!(
+            report["report"]["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["kind"] == kind)
+                .count(),
+            2
+        );
+    }
+    login("update-existing", "first", "first-distinct-synthetic-value");
+    login(
+        "update-existing",
+        "second",
+        "second-distinct-synthetic-value",
+    );
+    assert_eq!(run(0)["report"]["findings"], json!([]));
+    vault.cli(
+        &[
+            "add",
+            "expired-key",
+            "--hosts",
+            "account.example.test",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    vault.cli(
+        &[
+            "auth",
+            "register",
+            "expired-key",
+            "--project",
+            "default",
+            "--provider",
+            "fixture",
+            "--account",
+            "test",
+            "--origin",
+            ORIGIN,
+            "--provider-expiry",
+            "unknown",
+            "--use-until",
+            &past,
+        ],
+        b"",
+    );
+    assert_eq!(run(1)["report"]["findings"][0]["kind"], "expired");
+    vault.cli(&["login", "archive", "first"], b"");
+    let partial = run(2);
+    assert_eq!(partial["report"]["not_evaluated"], 1);
+    assert!(
+        partial["report"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "not_evaluated")
+    );
+    vault.cli(&["lock"], b"");
+    assert_eq!(run(2)["complete"], false);
+}
+
 #[test]
 fn cli_scopes_credentials_and_injects_the_current_value() {
     let vault = VaultFixture::new();
@@ -635,6 +953,83 @@ fn exec_stage_events_separate_preflight_launch_and_child_failures() {
 }
 
 #[test]
+fn backup_recovers_on_a_new_machine_with_only_the_archive_and_both_passwords() {
+    const PASSPHRASE: &str = "synthetic-backup-passphrase";
+    let run = |vault: &VaultFixture, args: &[&str], secret: (&str, &str)| {
+        let output = vault
+            .process()
+            .args(args)
+            .env(secret.0, secret.1)
+            .stdin(Stdio::null())
+            .output()
+            .expect("WispKey result");
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(
+                ![PASSWORD, SECRET, PASSPHRASE]
+                    .iter()
+                    .any(|v| text.contains(v))
+            );
+        }
+        output.status.success()
+    };
+    let backup = |vault: &VaultFixture, args: &[&str], passphrase: &str| {
+        let args = [&["backup"], args].concat();
+        run(vault, &args, ("WISPKEY_BUNDLE_PASSPHRASE", passphrase))
+    };
+
+    let original = VaultFixture::new();
+    original.cli(&["init"], b"");
+    original.cli(
+        &[
+            "add",
+            "fixture-api",
+            "--type",
+            "api_key",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let create = ["create", "--output", "vault.wkbackup"];
+    assert!(backup(&original, &create, PASSPHRASE));
+    let archive = std::fs::read(original.directory.path().join("vault.wkbackup")).unwrap();
+    drop(original);
+
+    let machine = VaultFixture::new();
+    let directory = machine.directory.path();
+    let restored = directory.join("vault").join("vault.db");
+    let mut altered = archive.clone();
+    altered[archive.len() / 2] ^= 1;
+    std::fs::write(directory.join("vault.wkbackup"), &archive).unwrap();
+    std::fs::write(directory.join("altered.wkbackup"), altered).unwrap();
+    for (action, file, passphrase) in [
+        ("restore", "vault.wkbackup", PASSWORD),
+        ("verify", "altered.wkbackup", PASSPHRASE),
+        ("restore", "altered.wkbackup", PASSPHRASE),
+    ] {
+        assert!(
+            !backup(&machine, &[action, file], passphrase),
+            "{action} {file}"
+        );
+        assert!(!restored.exists(), "{action} {file}");
+    }
+    assert!(backup(&machine, &["verify", "vault.wkbackup"], PASSPHRASE));
+    let preview = ["restore", "vault.wkbackup", "--dry-run"];
+    assert!(backup(&machine, &preview, PASSPHRASE));
+    assert!(!restored.exists());
+    assert!(backup(&machine, &["restore", "vault.wkbackup"], PASSPHRASE));
+
+    let inject = ["inject", "-i", "-", "--stdout"];
+    let template = b"{{ cred:fixture-api }}";
+    let wrong_password = ("WISPKEY_PASSWORD", PASSPHRASE);
+    assert!(!run(&machine, &["unlock"], wrong_password));
+    assert!(!machine.command(&inject, template).status.success());
+    machine.cli(&["unlock"], b"");
+    assert!(machine.cli(&inject, template).stdout == SECRET.as_bytes());
+}
+
+#[test]
 fn owner_tools_use_the_same_vault_as_the_cli() {
     let vault = VaultFixture::new();
     vault.cli(&["init"], b"");
@@ -657,6 +1052,9 @@ fn owner_tools_use_the_same_vault_as_the_cli() {
     );
 
     let status = body(vault.tool(false, "wispkey_proxy_status", json!({}), false));
+    if wispkey::IS_DEV {
+        assert!(status.get("proxy_address").is_none());
+    }
     assert_eq!(status["vault"], "initialized");
     assert_eq!(status["session"], "active");
 
@@ -740,6 +1138,210 @@ fn owner_tools_use_the_same_vault_as_the_cli() {
         body(vault.tool(false, "wispkey_proxy_status", json!({}), false))["session"],
         "active"
     );
+}
+
+/// Holds the session lock like a Touch ID scan in the tray does.
+fn hold_session(vault: &VaultFixture) -> std::fs::File {
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(vault.directory.path().join("vault/session.lock"))
+        .expect("session lock file");
+    fs2::FileExt::lock_exclusive(&lock).expect("hold session lock");
+    lock
+}
+
+#[test]
+fn owner_tools_never_act_for_a_request_from_before_the_unlock() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    for name in ["fixture-api", "fixture-kept"] {
+        vault.cli(
+            &["add", name, "--type", "api_key", "--value-file", "-"],
+            SECRET.as_bytes(),
+        );
+    }
+    vault.cli(
+        &[
+            "login",
+            "generate",
+            "fixture-login",
+            "--username",
+            IDENTITY,
+            "--url",
+            ORIGIN,
+        ],
+        b"",
+    );
+    // A plaintext session lets this test complete the unlock while it holds the
+    // lock, as a scan does.
+    let session = vault.directory.path().join("vault/session");
+    let unlocked = vault
+        .process()
+        .args(["unlock"])
+        .env("WISPKEY_PASSWORD", PASSWORD)
+        .env("WISPKEY_SESSION_PLAINTEXT", "1")
+        .output()
+        .unwrap();
+    assert!(unlocked.status.success());
+    let record = std::fs::read_to_string(&session).unwrap();
+    let mut record: Vec<_> = record.lines().map(String::from).collect();
+    assert_eq!(record.len(), 3, "plaintext session record");
+    vault.cli(&["lock"], b"");
+
+    let scan = hold_session(&vault);
+    let mut server = vault
+        .process()
+        .args(["mcp", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start MCP server");
+    let mut requests = server.stdin.take().unwrap();
+    let mut replies = BufReader::new(server.stdout.take().unwrap()).lines();
+    let mut reply = || -> Value {
+        serde_json::from_str(&replies.next().expect("reply").expect("read reply")).unwrap()
+    };
+    let call = |id: usize, name: &str, arguments: &Value| {
+        format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments}})
+        )
+    };
+    let calls = [
+        ("wispkey_delete", json!({"name":"fixture-api"})),
+        (
+            "wispkey_set",
+            json!({"name":"fixture-new","value":"synthetic-new-value"}),
+        ),
+        (
+            "wispkey_generate_login",
+            json!({"name":"fixture-second","username":IDENTITY,"url":ORIGIN}),
+        ),
+        (
+            "wispkey_request_browser_fill",
+            json!({"name":"fixture-login","origin":ORIGIN,"requester":"fixture","reason":"test"}),
+        ),
+        ("wispkey_get_token", json!({"name":"fixture-kept"})),
+        (
+            "wispkey_issue_cert",
+            json!({"ca_credential":"fixture-kept","common_name":"leaf.example.test"}),
+        ),
+    ];
+    // One write, so every request arrives while the first one waits.
+    let mut batch = String::new();
+    for (id, (name, arguments)) in calls.iter().enumerate() {
+        batch += &call(id, name, arguments);
+        batch += &format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}})
+        );
+    }
+    requests.write_all(batch.as_bytes()).unwrap();
+    let started = std::time::Instant::now();
+    while vault.tool_events("mcp/wispkey_delete").is_empty() {
+        assert!(started.elapsed().as_secs() < 20, "first request start");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    record[1] = chrono::Utc::now().to_rfc3339();
+    std::fs::write(&session, record.join("\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    drop(scan);
+
+    for (id, (name, _)) in calls.iter().enumerate() {
+        let reply = reply();
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["isError"], true, "{name}: {reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("Nothing was changed or issued"),
+            "{name}: {text}"
+        );
+    }
+    let listed = body(vault.tool(false, "wispkey_list", json!({}), false));
+    let mut names: Vec<_> = listed["credentials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|credential| credential["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["fixture-api", "fixture-kept", "fixture-login"]);
+
+    // The same request, sent again after the unlock, takes effect.
+    let (name, arguments) = &calls[0];
+    requests
+        .write_all(call(9, name, arguments).as_bytes())
+        .unwrap();
+    let retried = reply();
+    assert_eq!(retried["id"], 9);
+    assert!(retried["result"]["isError"].is_null(), "{retried}");
+    drop(requests);
+    assert!(server.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_stops_on_a_signal_while_another_process_holds_the_session() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    vault.cli(
+        &[
+            "add",
+            "fixture-api",
+            "--type",
+            "api_key",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let ran = vault.directory.path().join("ran");
+    let exec = || {
+        let mut command = vault.process();
+        command
+            .args(["exec", "--credential", "fixture-api", "--env", "FIXTURE"])
+            .args(["--", "sh", "-c", "echo > ran; exit 7"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        default_signals(&mut command);
+        command.spawn().expect("start exec")
+    };
+
+    let scan = hold_session(&vault);
+    // A signal before `exec` handles signals ends it without a message, so give
+    // a slow start more time.
+    let stopped = [200, 1000, 5000].into_iter().any(|delay| {
+        let mut wrapper = exec();
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        let pid = wrapper.id() as i32;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        let status = wait_for_exit(&mut wrapper, pid);
+        assert_eq!(status.signal(), Some(libc::SIGINT));
+        let output = wrapper.wait_with_output().unwrap();
+        String::from_utf8_lossy(&output.stderr).contains("no secret released")
+    });
+    assert!(stopped, "exec must handle the signal during the wait");
+    assert!(!ran.exists(), "the child must not start");
+
+    // Contention alone does not fail an unlocked vault.
+    let wrapper = exec();
+    drop(scan);
+    let output = wrapper.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert!(ran.exists());
 }
 
 #[test]
@@ -971,6 +1573,26 @@ fn relay_tools_require_a_paired_requester_and_never_use_a_local_vault() {
         true,
     ));
     assert_eq!(no_proxy["error"], "relay_proxy_unavailable");
+    let hint = no_proxy["hint"].as_str().unwrap();
+    assert!(hint.contains("wispkey proxy status"));
+    let cli = vault.command(
+        &[
+            "ssh",
+            "exec",
+            "read-fixture",
+            "--project",
+            "default",
+            "--credential",
+            "fixture-api",
+        ],
+        b"",
+    );
+    assert!(!cli.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&cli.stdout).trim(),
+        "relay_proxy_unavailable"
+    );
+    assert!(String::from_utf8_lossy(&cli.stderr).contains(hint));
     let invalid_operation = body(vault.tool(
         true,
         "wispkey_relay_operation_request",
@@ -1017,6 +1639,31 @@ fn relay_api_tools_use_only_the_relay_proxy_and_keep_terminal_replies() {
     for (name, arguments) in tools {
         let result = body(vault.tool(true, name, arguments.clone(), true));
         assert_eq!(result["error"], "relay_proxy_unavailable");
+    }
+    // Only body numbers are forwarded. Unrelated metadata must not block a call.
+    for (number, error) in [
+        ("", "relay_proxy_unavailable"),
+        ("18446744073709551615", "relay_proxy_unavailable"),
+        ("18446744073709551617", "arguments_invalid"),
+        ("0.10000000000000000001", "arguments_invalid"),
+    ] {
+        let mut arguments = api.clone();
+        if number.is_empty() {
+            arguments["method"] = json!("GET");
+            arguments.as_object_mut().unwrap().remove("json");
+        } else {
+            arguments["json"] = json!({"nested":["NUMBER"]});
+        }
+        let line = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"wispkey_relay_api_request","arguments":arguments,"_meta":{"id":"META"}}})
+        .to_string()
+        .replace("\"META\"", "18446744073709551617")
+        .replace("\"NUMBER\"", number);
+        let reply = vault.cli(&["mcp", "serve", "--relay"], format!("{line}\n").as_bytes());
+        let reply: Value = serde_json::from_slice(&reply.stdout).unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(body(text.to_owned())["error"], error, "{number}");
     }
     let offline = json!({"requester":"not_signed_in","project":null,"owner":"not_checked","relay_proxy":"not_running"});
     let status = body(vault.tool(true, "wispkey_relay_status", json!({}), false));
@@ -1156,25 +1803,10 @@ fn proxy_substitutes_only_at_the_loopback_destination() {
     let token = metadata["credential"]["wisp_token"].as_str().unwrap();
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = upstream.local_addr().unwrap();
-    let _proxy = common::ChildGuard(
-        vault
-            .process()
-            .args(["serve", "--random-port"])
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let mut command = vault.process();
+    command.arg("serve");
+    let (_proxy, port) = start_proxy(command);
     let deadline = Instant::now() + Duration::from_secs(10);
-    let port = loop {
-        if let Ok(bytes) = std::fs::read(vault.directory.path().join("vault/proxy.json"))
-            && let Ok(info) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(port) = info["port"].as_u64()
-        {
-            break u16::try_from(port).unwrap();
-        }
-        assert!(Instant::now() < deadline, "proxy startup timed out");
-        std::thread::sleep(Duration::from_millis(20));
-    };
     let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -1271,4 +1903,97 @@ fn local_tool_audit_tracks_results_without_caller_text() {
         );
     }
     assert!(!String::from_utf8(events.stdout).unwrap().contains(SECRET));
+}
+
+#[test]
+fn local_usage_counts_only_opted_in_feature_groups() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let fixture = VaultFixture::new();
+    fixture.cli(&["init"], b"");
+    let run = |args: &[&str], environment: &[(&str, &str)]| {
+        let mut command = fixture.process();
+        command.env_remove("DO_NOT_TRACK");
+        command.envs(environment.iter().copied());
+        command.args(args).stdin(Stdio::null()).output().unwrap()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let (sender, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = Vec::new();
+            // The codes are not line feeds, so the byte after the headers ends the request.
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") || request.ends_with(b"\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            sender.send(request).unwrap();
+            // A slow test host can pass the client's time limit first.
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+        }
+    });
+
+    let opted_in = ("WISPKEY_LOCAL_USAGE_PORT", port.as_str());
+    let features: [(&[&str], u8); 4] = [
+        (&["doctor"], 1),
+        (&["env", "list", "."], 2),
+        (&["integrate", "cursor", "--print"], 3),
+        (&["project", "list"], 4),
+    ];
+    for (args, code) in features {
+        run(args, &[opted_in]);
+        let mut expected = format!(
+            "POST /api/v1/usage HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Content-Type: application/octet-stream\r\nContent-Length: 1\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        expected.push(code);
+        let request = received.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(request, Ok(expected), "{args:?}");
+    }
+
+    run(&["list"], &[opted_in]);
+    run(
+        &[
+            "env",
+            "attach",
+            "missing.env",
+            "--project",
+            "fixture",
+            "--key",
+            "TEST",
+        ],
+        &[opted_in],
+    );
+    run(&["project", "import", "missing.wkbundle"], &[opted_in]);
+    run(
+        &[
+            "project",
+            "export",
+            "missing",
+            "--output",
+            "unused.wkbundle",
+        ],
+        &[opted_in],
+    );
+    run(&["project", "list"], &[]);
+    run(&["project", "list"], &[opted_in, ("DO_NOT_TRACK", "1")]);
+    assert!(received.try_recv().is_err());
+
+    let disabled = run(&["project", "list"], &[]);
+    assert!(disabled.status.success());
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port().to_string();
+    drop(closed);
+    for value in ["", "0", "65536", "private-host.test", &closed_port] {
+        let failed = run(&["project", "list"], &[("WISPKEY_LOCAL_USAGE_PORT", value)]);
+        assert_eq!(failed.status, disabled.status, "{value}");
+        assert_eq!(failed.stdout, disabled.stdout, "{value}");
+        assert!(!String::from_utf8_lossy(&failed.stderr).contains("private-host"));
+    }
 }

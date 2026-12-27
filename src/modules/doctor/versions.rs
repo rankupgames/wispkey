@@ -124,18 +124,18 @@ pub(super) async fn check_proxy_version(status: &ProxyStatus) -> Check {
         );
     };
     match fetch_proxy_version(metadata).await {
-        Ok(version) if version == env!("CARGO_PKG_VERSION") => Check::pass(
+        Ok(version) if version == crate::BUILD_VERSION => Check::pass(
             "proxy.version",
             format!(
                 "authenticated proxy and CLI both report {}",
-                env!("CARGO_PKG_VERSION")
+                crate::BUILD_VERSION
             ),
         ),
         Ok(_) => Check::warn(
             "proxy.version",
             format!(
                 "authenticated running proxy reports a different version from CLI {}",
-                env!("CARGO_PKG_VERSION")
+                crate::BUILD_VERSION
             ),
             "Run `wispkey proxy stop`, then start `wispkey serve` with the intended binary when ready.",
         ),
@@ -274,7 +274,7 @@ mod tests {
         for (status, body, expected, message) in [
             (
                 "200 OK",
-                valid(env!("CARGO_PKG_VERSION"), pid),
+                valid(crate::BUILD_VERSION, pid),
                 CheckStatus::Pass,
                 "both report",
             ),

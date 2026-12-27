@@ -9,8 +9,10 @@ pub async fn handle_relay_mcp_serve() {
 }
 
 pub async fn handle_mcp_serve() {
-    if Vault::open_with_session().is_err()
-        && let Ok(password) = std::env::var("WISPKEY_PASSWORD")
+    // Without a password, do not wait here for a scan that holds the session:
+    // the server must read requests at once to know that they came before it.
+    if let Ok(password) = std::env::var("WISPKEY_PASSWORD")
+        && Vault::open_with_session().is_err()
     {
         match Vault::open() {
             Ok(mut vault) => {

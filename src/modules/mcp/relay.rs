@@ -27,13 +27,15 @@ pub(super) const RELAY_TOOL: &str = "wispkey_relay_http_request";
 const REFERENCES_TOOL: &str = "wispkey_relay_list";
 const OPERATION_TOOL: &str = "wispkey_relay_operation_request";
 const STATUS_TOOL: &str = "wispkey_relay_status";
-const API_TOOL: &str = "wispkey_relay_api_request";
+pub(super) const API_TOOL: &str = "wispkey_relay_api_request";
 const UPLOAD_TOOL: &str = "wispkey_relay_upload_request";
 
 pub(super) const INSTRUCTIONS: &str = concat!(
     "This server uses Cloud relay. Local vault lock state applies only to the local vault. ",
     "Use wispkey_relay_status to check the requester, owner and relay proxy. ",
-    "Use wispkey_relay_list to discover current project references. ",
+    "Check credentials and operations with wispkey_relay_list. ",
+    "If a named operation and credential are not listed together, stop and verify the requester binding with the owner. ",
+    "The relay does not provide a shell. Do not fall back to direct SSH. ",
     "Confirm active project pairing and the exact request capability with the owner. ",
     "API calls, uploads and named operations need a running proxy in relay mode. ",
     "Each one needs its own owner approval. Never send secret values in their arguments. ",
@@ -59,7 +61,7 @@ const OWNER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) fn tool_definitions() -> Value {
     json!([{
         "name": REFERENCES_TOOL,
-        "description": "List current HTTPS credential names and named SSH, SFTP and loopback HTTP operations for a paired project. Omit project for a saved enrollment. Each use still requires owner policy checks.",
+        "description": "List HTTPS credential names and named SSH, SFTP and loopback HTTP operations for a paired project. Omit project for a saved enrollment. An empty operations list means no named operation is available to this requester. Listing does not run, approve or deny an operation.",
         "inputSchema": {"type":"object", "properties":{"project":{"type":"string"}}, "additionalProperties":false}
     }, {
         "name": RELAY_TOOL,
@@ -77,7 +79,7 @@ pub(super) fn tool_definitions() -> Value {
         }
     }, {
         "name": OPERATION_TOOL,
-        "description": "Request a fixed SSH helper, SFTP transfer or loopback HTTP operation from the owner catalog using a running requester proxy in relay mode. Confirm the operation ID and its project, credential, and requester binding with the owner. Ask the owner to approve the request once in the tray. Returns only the request ID and outcome. Check with the owner before retrying an uncertain outcome.",
+        "description": "Request a fixed SSH helper, SFTP transfer or loopback HTTP operation through the relay proxy. Use the project and exact operation and credential pair from wispkey_relay_list. Never pass a host or command. Each request needs owner approval. Returns only the request ID and outcome. Stop on denial. Check uncertain outcomes with the owner before retrying.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -308,6 +310,28 @@ fn scoped_project(
     Ok(project)
 }
 
+/// Inspect only the outbound body. MCP metadata is never sent upstream.
+pub(super) fn exact_api_body(line: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Call<'a> {
+        #[serde(borrow)]
+        params: Params<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Params<'a> {
+        #[serde(borrow)]
+        arguments: Arguments<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Arguments<'a> {
+        #[serde(borrow)]
+        json: &'a serde_json::value::RawValue,
+    }
+    serde_json::from_str::<Call<'_>>(line).is_ok_and(|call| {
+        crate::core::relay::numbers_are_exact(call.params.arguments.json.get().as_bytes())
+    })
+}
+
 fn parse_api_arguments(arguments: &Value, enrolled: Option<&str>) -> Result<Vec<u8>, &'static str> {
     let fields = argument_fields(
         arguments,
@@ -374,8 +398,14 @@ fn api_input(
         return Err("url_invalid");
     }
     let select = fields
-        .contains_key("select")
-        .then(|| text_field(fields, "select", 128))
+        .get("select")
+        .map(|value| {
+            let path = value.as_str().ok_or("argument_missing")?;
+            if !crate::core::relay::valid_pointer(path) {
+                return Err("argument_invalid");
+            }
+            Ok(path.to_owned())
+        })
         .transpose()?;
     let input = json!({
         "project": scoped_project(fields, enrolled)?,
@@ -480,7 +510,7 @@ fn outcome_result(
     tool_text(body, outcome != RequesterOutcome::Released)
 }
 
-fn relay_error(code: &str, request_id: Option<uuid::Uuid>) -> Value {
+pub(super) fn relay_error(code: &str, request_id: Option<uuid::Uuid>) -> Value {
     tool_text(error_body(code, request_id), true)
 }
 
@@ -500,42 +530,11 @@ fn error_body(code: &str, request_id: Option<uuid::Uuid>) -> Value {
     body
 }
 
-fn relay_hint(code: &str) -> Option<&'static str> {
-    match code {
-        "relay_not_signed_in" | "relay_requester_unavailable" | "relay_binding_changed" => Some(
-            "check requester sign-in or saved enrollment with `wispkey cloud relay status` and confirm active project pairing with the owner",
-        ),
-        "relay_owner_unavailable" => {
-            Some("check whether the Cloud Relay owner tray is signed out or offline")
-        }
-        "relay_owner_locked" => Some("unlock the vault in the owner tray"),
-        "relay_owner_session_expired" => Some("sign in to Cloud Relay from the owner tray"),
-        "relay_proxy_unavailable"
-        | "relay_proxy_required"
-        | "relay_proxy_operation_unavailable" => Some(
-            "check `wispkey proxy status` for a running relay proxy that supports this request",
-        ),
-        "relay_paused" => Some("the operator paused relay requests on this device"),
-        "selection_unavailable" => Some(
-            "the destination accepted the request but the selected field was missing or blocked; do not repeat a write",
-        ),
-        "relay_unconfirmed"
-        | "relay_proxy_unconfirmed"
-        | "relay_proxy_response_invalid"
-        | "relay_deadline_passed"
-        | "relay_result_mismatch"
-        | "outcome_unknown" => {
-            Some("check the request with the owner or destination before retrying")
-        }
-        _ => None,
-    }
-}
-
 fn tool_text(mut body: Value, is_error: bool) -> Value {
     if let Some(hint) = body["error"]
         .as_str()
         .or_else(|| body["outcome"].as_str())
-        .and_then(relay_hint)
+        .and_then(crate::proxy::relay_hint)
     {
         body["hint"] = json!(hint);
     }

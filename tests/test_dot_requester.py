@@ -11,8 +11,8 @@ import unittest
 from unittest.mock import patch
 
 
-ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "plugins/wispkey/skills/wispkey/scripts/dot.py"
+PLUGIN = Path(__file__).resolve().parents[1] / "Plugin"
+SCRIPT = PLUGIN / "skills/codex/wispkey/scripts/dot.py"
 
 
 class DotRequesterTests(unittest.TestCase):
@@ -21,6 +21,23 @@ class DotRequesterTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.home = Path(directory.name)
         self.main = runpy.run_path(str(SCRIPT))["main"]
+
+    def test_client_manifests_keep_local_and_hosted_tools_separate(self):
+        codex = json.loads((PLUGIN / ".codex-plugin/plugin.json").read_text())
+        cursor = json.loads((PLUGIN / ".cursor-plugin/plugin.json").read_text())
+        root = json.loads((PLUGIN.parent / ".cursor-plugin/plugin.json").read_text())
+        self.assertEqual(PLUGIN / codex["skills"] / "wispkey/scripts/dot.py", SCRIPT)
+        self.assertTrue((SCRIPT.parents[1] / "SKILL.md").is_file())
+        self.assertNotIn(PLUGIN / cursor["skills"], SCRIPT.parents)
+        for field in ("logo", "rules", "skills", "agents", "commands", "hooks"):
+            path = PLUGIN / cursor[field]
+            self.assertTrue(path.exists(), path)
+            self.assertEqual(path, PLUGIN.parent / root[field])
+        self.assertEqual(PLUGIN / codex["interface"]["logo"], PLUGIN / cursor["logo"])
+        hosted = json.loads((PLUGIN / codex["mcpServers"]).read_text())["mcpServers"]
+        local = json.loads((PLUGIN / "mcp.json").read_text())["mcpServers"]
+        self.assertEqual(list(hosted), ["wispkey-cloud"])
+        self.assertEqual(list(local), ["wispkey"])
 
     def invoke(self, *args):
         with patch.object(Path, "home", return_value=self.home), patch.object(

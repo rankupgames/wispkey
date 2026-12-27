@@ -13,6 +13,7 @@
 
 use std::io::{self, BufRead, Write};
 
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use crate::audit;
@@ -20,6 +21,7 @@ use crate::core::{
     self, AddCredentialRequest, CredentialType, UpdateCredentialRequest, Vault, VaultError,
 };
 use crate::env_sideload::EnvSideloadCredential;
+use crate::owner_unlock;
 use crate::pki::{IssueCertRequest, LeafKeyType, issue_certificate};
 use crate::proxy::lifecycle;
 
@@ -47,14 +49,44 @@ pub async fn run_relay_mcp_server() -> ServeResult {
     result
 }
 
+// Timestamp queued calls before an unlock. Stop on overflow instead of
+// reading an old backlog under a newer session after the queue drains.
+fn read_requests(
+    input: impl BufRead,
+    sender: std::sync::mpsc::SyncSender<(DateTime<Utc>, String)>,
+) -> io::Result<()> {
+    use std::sync::mpsc::TrySendError;
+    for line in input.lines() {
+        match sender.try_send((Utc::now(), line?)) {
+            Ok(()) => {}
+            Err(TrySendError::Disconnected(_)) => break,
+            Err(TrySendError::Full(_)) => {
+                return Err(io::Error::other(
+                    "MCP input queue full. Reconnect and retry.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn overloaded_reader_stops_before_retimestamping_the_backlog() {
+    let (sender, lines) = std::sync::mpsc::sync_channel(1);
+    let mut input = &b"first\nsecond\nthird\n"[..];
+    assert!(read_requests(&mut input, sender).is_err());
+    assert_eq!(lines.recv().unwrap().1, "first");
+    assert!(lines.recv().is_err());
+    assert_eq!(input, b"third\n");
+}
+
 async fn serve(mode: Mode) -> ServeResult {
-    let stdin = io::stdin();
     let mut stdout = io::stdout();
 
     tracing::info!("MCP server started (stdio transport)");
 
     // The server's own inventory is the allowlist. Never log a caller-supplied tool name.
-    let inventory = handle_jsonrpc(&json!({"method":"tools/list","id":0}), mode)
+    let inventory = handle_jsonrpc(&json!({"method":"tools/list","id":0}), "", mode, Utc::now())
         .await
         .unwrap();
     let names: Vec<_> = inventory["result"]["tools"]
@@ -64,8 +96,10 @@ async fn serve(mode: Mode) -> ServeResult {
         .filter_map(|tool| tool["name"].as_str())
         .collect();
 
-    for line in stdin.lock().lines() {
-        let line = line?;
+    let (sender, lines) = std::sync::mpsc::sync_channel(64);
+    let reader = std::thread::spawn(move || read_requests(io::stdin().lock(), sender));
+
+    for (arrived, line) in lines {
         if line.trim().is_empty() {
             continue;
         }
@@ -85,7 +119,7 @@ async fn serve(mode: Mode) -> ServeResult {
         };
 
         let respond = async {
-            if let Some(response) = handle_jsonrpc(&request, mode).await {
+            if let Some(response) = handle_jsonrpc(&request, &line, mode, arrived).await {
                 let failed =
                     response["result"]["isError"] == true || response.get("error").is_some();
                 audit::tools::step(
@@ -125,10 +159,19 @@ async fn serve(mode: Mode) -> ServeResult {
         }
     }
 
+    reader
+        .join()
+        .map_err(|_| io::Error::other("MCP input reader failed"))??;
     Ok(())
 }
 
-async fn handle_jsonrpc(request: &Value, mode: Mode) -> Option<Value> {
+/// `line` is the raw text of `request`, which still holds numbers that parsing rounds.
+async fn handle_jsonrpc(
+    request: &Value,
+    line: &str,
+    mode: Mode,
+    arrived: DateTime<Utc>,
+) -> Option<Value> {
     let method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
     if method.starts_with("notifications/")
@@ -157,7 +200,7 @@ async fn handle_jsonrpc(request: &Value, mode: Mode) -> Option<Value> {
                     },
                     "serverInfo": {
                         "name": "wispkey",
-                        "version": env!("CARGO_PKG_VERSION")
+                        "version": crate::BUILD_VERSION
                     },
                     "instructions": instructions
                 }
@@ -323,18 +366,25 @@ async fn handle_jsonrpc(request: &Value, mode: Mode) -> Option<Value> {
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
 
             let result = match tool_name {
+                relay::API_TOOL
+                    if mode == Mode::Relay
+                        && arguments.get("json").is_some()
+                        && !relay::exact_api_body(line) =>
+                {
+                    relay::relay_error("arguments_invalid", None)
+                }
                 _ if mode == Mode::Relay => relay::call_tool(tool_name, &arguments).await,
                 "wispkey_list" => handle_tool_list(&arguments),
-                "wispkey_get_token" => handle_tool_get_token(&arguments),
+                "wispkey_get_token" => handle_tool_get_token(&arguments, arrived),
                 "wispkey_proxy_status" => handle_tool_proxy_status().await,
                 "wispkey_project_list" => handle_tool_project_list(),
-                "wispkey_set" => handle_tool_set(&arguments),
+                "wispkey_set" => handle_tool_set(&arguments, arrived),
                 "wispkey_signup_profile_list" => handle_tool_signup_profile_list(&arguments),
-                "wispkey_generate_login" => handle_tool_generate_login(&arguments),
-                "wispkey_request_browser_fill" => handle_browser_request(&arguments, false),
-                "wispkey_browser_fill_status" => handle_browser_request(&arguments, true),
-                "wispkey_delete" => handle_tool_delete(&arguments),
-                "wispkey_issue_cert" => handle_tool_issue_cert(&arguments),
+                "wispkey_generate_login" => handle_tool_generate_login(&arguments, arrived),
+                "wispkey_request_browser_fill" => handle_browser_request(&arguments, Some(arrived)),
+                "wispkey_browser_fill_status" => handle_browser_request(&arguments, None),
+                "wispkey_delete" => handle_tool_delete(&arguments, arrived),
+                "wispkey_issue_cert" => handle_tool_issue_cert(&arguments, arrived),
                 _ => tool_error(&format!("unknown tool: {}", tool_name)),
             };
 
@@ -467,7 +517,7 @@ fn handle_tool_project_list() -> Value {
     }
 }
 
-fn handle_tool_get_token(arguments: &Value) -> Value {
+fn handle_tool_get_token(arguments: &Value, arrived: DateTime<Utc>) -> Value {
     let name = match arguments.get("name").and_then(|n| n.as_str()) {
         Some(n) => n,
         None => return tool_error("missing required argument: name"),
@@ -475,7 +525,13 @@ fn handle_tool_get_token(arguments: &Value) -> Value {
 
     let proxy_address = read_proxy_address();
 
-    match Vault::open_with_session() {
+    // A sideload needs no unlock, so only a vault credential may ask for one.
+    let vault = if crate::env_sideload::credential_for_name(name).is_some() {
+        Vault::open_with_session()
+    } else {
+        owner_unlock::open_vault(arrived)
+    };
+    match vault {
         Ok(vault) => match vault.get_credential(name) {
             Ok(cred) => {
                 if cred.credential_type == CredentialType::WebsiteLogin {
@@ -500,6 +556,8 @@ fn handle_tool_get_token(arguments: &Value) -> Value {
         },
         Err(e) => match crate::env_sideload::credential_for_name(name) {
             Some(credential) => sideload_token_response(name, &credential, &proxy_address),
+            // The message already says what to do. A sideload hint would mislead.
+            None if matches!(e, VaultError::AuthRejected(_)) => tool_error(&e.to_string()),
             None => {
                 let hint = crate::env_sideload::env_key_for_name(name)
                     .map(|env_key| format!(" Set {} to sideload this credential.", env_key))
@@ -545,15 +603,17 @@ async fn handle_tool_proxy_status() -> Value {
     let session_active = Vault::open_with_session().is_ok();
     let sideload_count = crate::env_sideload::list_available().len();
 
-    let status_json = json!({
+    let mut status_json = json!({
         "vault": if vault_exists { "initialized" } else { "not_initialized" },
         "session": if session_active { "active" } else { "locked" },
         "proxy": proxy_status.public_json(),
-        "proxy_address": proxy_status.address_or_default(),
         "env_sideloads": sideload_count,
         "https": "supported via X-Target-Url header",
     });
 
+    if let Some(address) = proxy_status.client_address() {
+        status_json["proxy_address"] = json!(address);
+    }
     json!({
         "content": [{
             "type": "text",
@@ -663,7 +723,7 @@ fn edit_distance(left: &str, right: &str) -> usize {
     previous[right_chars.len()]
 }
 
-fn handle_tool_set(arguments: &Value) -> Value {
+fn handle_tool_set(arguments: &Value, arrived: DateTime<Utc>) -> Value {
     let name = match arguments.get("name").and_then(|n| n.as_str()) {
         Some(n) => n,
         None => return tool_error("missing required argument: name"),
@@ -698,7 +758,7 @@ fn handle_tool_set(arguments: &Value) -> Value {
             Err(e) => return tool_error(&format!("invalid credential type: {}", e)),
         };
 
-    let vault = match Vault::open_with_session() {
+    let vault = match owner_unlock::open_vault(arrived) {
         Ok(v) => v,
         Err(e) => return tool_error(&format!("vault error: {}", e)),
     };
@@ -805,17 +865,24 @@ fn handle_tool_set(arguments: &Value) -> Value {
     }
 }
 
-fn handle_browser_request(arguments: &Value, status_only: bool) -> Value {
+/// Queues a request that `arrived` at that time, or reads a status without one.
+fn handle_browser_request(arguments: &Value, arrived: Option<DateTime<Utc>>) -> Value {
     let result = (|| -> core::browser::Result<Value> {
-        let vault = Vault::open_with_session()
-            .map_err(|_| "unlock WispKey before requesting browser fill")?;
+        let vault = match arrived {
+            Some(arrived) => owner_unlock::open_vault(arrived),
+            None => Vault::open_with_session(),
+        }
+        .map_err(|error| match error {
+            VaultError::AuthRejected(message) => message,
+            _ => "unlock WispKey before requesting browser fill",
+        })?;
         let field = |key: &str| {
             arguments
                 .get(key)
                 .and_then(Value::as_str)
                 .ok_or("missing required browser argument")
         };
-        if status_only {
+        if arrived.is_none() {
             let request = core::browser::status(&vault, field("request_id")?)?;
             Ok(
                 json!({ "request_id": request.request_id, "status": request.status, "expires_at": request.expires_at }),
@@ -843,7 +910,7 @@ fn handle_browser_request(arguments: &Value, status_only: bool) -> Value {
     }
 }
 
-fn handle_tool_generate_login(arguments: &Value) -> Value {
+fn handle_tool_generate_login(arguments: &Value, arrived: DateTime<Utc>) -> Value {
     let name = match arguments.get("name").and_then(|n| n.as_str()) {
         Some(n) => n,
         None => return tool_error("missing required argument: name"),
@@ -911,7 +978,7 @@ fn handle_tool_generate_login(arguments: &Value) -> Value {
         None => Some(chrono::Utc::now() + chrono::Duration::days(180)),
     };
 
-    let vault = match Vault::open_with_session() {
+    let vault = match owner_unlock::open_vault(arrived) {
         Ok(v) => v,
         Err(e) => return tool_error(&format!("vault error: {}", e)),
     };
@@ -1006,14 +1073,14 @@ fn parse_review_after(value: &str) -> std::result::Result<chrono::Duration, Stri
     .ok_or_else(|| "review_after is too large".into())
 }
 
-fn handle_tool_delete(arguments: &Value) -> Value {
+fn handle_tool_delete(arguments: &Value, arrived: DateTime<Utc>) -> Value {
     let name = match arguments.get("name").and_then(|n| n.as_str()) {
         Some(n) => n,
         None => return tool_error("missing required argument: name"),
     };
     let project = arguments.get("project").and_then(|p| p.as_str());
 
-    let vault = match Vault::open_with_session() {
+    let vault = match owner_unlock::open_vault(arrived) {
         Ok(v) => v,
         Err(e) => return tool_error(&format!("vault error: {}", e)),
     };
@@ -1052,7 +1119,7 @@ fn handle_tool_delete(arguments: &Value) -> Value {
     }
 }
 
-fn handle_tool_issue_cert(arguments: &Value) -> Value {
+fn handle_tool_issue_cert(arguments: &Value, arrived: DateTime<Utc>) -> Value {
     let ca_credential = match arguments
         .get("ca_credential")
         .and_then(|value| value.as_str())
@@ -1096,7 +1163,7 @@ fn handle_tool_issue_cert(arguments: &Value) -> Value {
         return tool_error("missing required argument: common_name (or provide csr)");
     }
 
-    let vault = match Vault::open_with_session() {
+    let vault = match owner_unlock::open_vault(arrived) {
         Ok(vault) => vault,
         Err(error) => return tool_error(&format!("vault error: {error}")),
     };

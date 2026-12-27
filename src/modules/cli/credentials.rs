@@ -3,6 +3,7 @@ use crate::core::access_ring::AccessRing;
 use crate::core::{self, AddCredentialRequest, CredentialType, Vault};
 use crate::migrate;
 
+use super::exec::open_unlocked_vault;
 use super::shared::{credential_json, json_output, print_json, prompt_password_confirm};
 
 pub struct AddCredentialArgs<'a> {
@@ -27,13 +28,7 @@ fn parse_ring_or_exit(value: &str) -> AccessRing {
 }
 
 pub async fn handle_add(args: AddCredentialArgs<'_>) {
-    let vault = match Vault::open_with_session() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            crate::cli::exit(1);
-        }
-    };
+    let vault = open_unlocked_vault();
 
     let credential_type = match CredentialType::from_str_with_params(
         args.type_str,
@@ -220,13 +215,7 @@ pub async fn handle_list(partition: Option<&str>, project: Option<&str>, all_pro
 
 /// Prints metadata for a credential, optionally including its wisp token.
 pub async fn handle_get(name: &str, show_token: bool) {
-    let vault = match Vault::open_with_session() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            crate::cli::exit(1);
-        }
-    };
+    let vault = open_unlocked_vault();
 
     match vault.get_credential(name) {
         Ok(cred) => {
@@ -282,13 +271,7 @@ pub async fn handle_get(name: &str, show_token: bool) {
 
 /// Removes a credential from the vault by name.
 pub async fn handle_remove(name: &str) {
-    let vault = match Vault::open_with_session() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            crate::cli::exit(1);
-        }
-    };
+    let vault = open_unlocked_vault();
 
     match vault.remove_credential(name) {
         Ok(()) => {
@@ -323,13 +306,7 @@ pub async fn handle_remove(name: &str) {
 
 /// Rotates the wisp token for the named credential.
 pub async fn handle_rotate(name: &str) {
-    let vault = match Vault::open_with_session() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            crate::cli::exit(1);
-        }
-    };
+    let vault = open_unlocked_vault();
 
     match vault.rotate_wisp_token(name) {
         Ok(new_token) => {
@@ -367,13 +344,7 @@ pub async fn handle_rotate(name: &str) {
 /// Shows or sets an access ring. Broadening needs the owner password typed at an
 /// interactive terminal; `WISPKEY_PASSWORD` and a cached unlock never count.
 pub fn handle_ring(name: &str, project: Option<&str>, set: Option<&str>) {
-    let vault = match Vault::open_with_session() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            crate::cli::exit(1);
-        }
-    };
+    let vault = open_unlocked_vault();
     let project = project
         .map(String::from)
         .unwrap_or_else(core::resolve_active_project);
@@ -446,13 +417,7 @@ pub async fn handle_import(
     partition: Option<&str>,
     project: Option<&str>,
 ) {
-    let vault = match Vault::open_with_session() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            crate::cli::exit(1);
-        }
-    };
+    let vault = open_unlocked_vault();
 
     match migrate::import_env_file(&vault, path, prefix, partition, project) {
         Ok(results) => {

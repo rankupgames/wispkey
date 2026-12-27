@@ -167,7 +167,20 @@ fn owner_proof_matches_cloud_message_and_verifies() {
     ] {
         assert!(proof_message("v", "a", method, path, account, 1, b"").is_err());
     }
-    assert!(requester_proof_message("approve", "POST", "/v1", ACCOUNT, 1, b"").is_err());
+    let enrollment = uuid::Uuid::new_v4();
+    let proof = |action: &str| requester_proof_message(action, "POST", "/v1", ACCOUNT, 1, b"");
+    assert!(proof(&format!("dot:{enrollment}")).is_ok());
+    for action in [
+        "approve".to_owned(),
+        format!("approve:{enrollment}"),
+        "dot".to_owned(),
+        "dot:".to_owned(),
+        "dot:not-a-uuid".to_owned(),
+        format!("dot:{}", enrollment.simple()),
+        format!("dots:{enrollment}"),
+    ] {
+        assert!(proof(&action).is_err(), "{action}");
+    }
 }
 
 #[test]
@@ -1082,7 +1095,7 @@ mod http {
                             _ => break,
                         }
                     }
-                    if head.starts_with(b"PUT ") {
+                    if head.starts_with(b"PUT ") || head.starts_with(b"POST ") {
                         // Reads the whole body declared by content-length.
                         let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
                         let start = text.find("\r\n\r\n").unwrap() + 4;
@@ -1098,19 +1111,11 @@ mod http {
                             }
                         }
                     }
-                    if head.starts_with(b"POST ") {
-                        while !head.ends_with(br#"{"enabled":true}"#) {
-                            match stream.read(&mut chunk) {
-                                Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
-                                _ => break,
-                            }
-                        }
-                    }
                     log.lock()
                         .unwrap()
                         .push(String::from_utf8_lossy(&head).to_ascii_lowercase());
                     let _ = stream.write_all(
-                        b"HTTP/1.1 200 X\r\ncontent-length: 25\r\nconnection: close\r\n\r\n{\"ok\":true,\"private\":123}",
+                        b"HTTP/1.1 200 X\r\ncontent-length: 30\r\nconnection: close\r\n\r\n{\"a/b~c.d\":true,\"private\":123}",
                     );
                     stream.conn.send_close_notify();
                     let _ = stream.flush();
@@ -1305,7 +1310,7 @@ mod http {
         add_bearer(&vault, "api-bearer", Some(HOST));
         let ledger = ledger();
         let target = format!(
-            r#"{{"url":"https://{HOST}:{}/items","json":{{"enabled":true}},"select":"/ok"}}"#,
+            r#"{{"url":"https://{HOST}:{}/items","json":{{"amounts":[18446744073709551615,-9007199254740993,0.1,1e-7],"enabled":true}},"select":"/a~1b~0c.d"}}"#,
             upstream.port
         );
         let request = http_request("api-bearer", "api.post", &target);
@@ -1324,7 +1329,7 @@ mod http {
             .unwrap();
         for changed in [
             target.replace("true", "false"),
-            target.replace("/ok", "/private"),
+            target.replace("/a~1b~0c.d", "/private"),
         ] {
             let mut request = request.clone();
             request.target = changed;
@@ -1357,7 +1362,9 @@ mod http {
         let seen = upstream.seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert!(seen[0].starts_with("post /items http/1.1"));
-        assert!(seen[0].ends_with(r#"{"enabled":true}"#));
+        assert!(seen[0].ends_with(
+            r#"{"amounts":[18446744073709551615,-9007199254740993,0.1,1e-7],"enabled":true}"#
+        ));
         assert!(seen[0].contains(&format!("authorization: bearer {SECRET}")));
     }
 

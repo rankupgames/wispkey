@@ -18,7 +18,7 @@ use wispkey::{cli, cloud};
 #[derive(Parser)]
 #[command(name = "wispkey")]
 #[command(about = "Credential firewall for AI agents with wisp token proxy")]
-#[command(version)]
+#[command(version = wispkey::BUILD_VERSION)]
 struct Cli {
     /// Output format for machine consumers such as WispKey Desktop
     #[arg(long = "format", global = true, value_enum, default_value_t = OutputFormat::Text)]
@@ -101,7 +101,7 @@ struct RingArgs {
 #[derive(Args)]
 struct ServeArgs {
     /// Port to listen on (ignored when --random-port is set)
-    #[arg(long, default_value = "7700")]
+    #[arg(long, default_value_t = if wispkey::IS_DEV { 0 } else { 7700 })]
     port: u16,
 
     /// Let the OS pick a random available port (written to proxy.json for discovery)
@@ -356,6 +356,12 @@ enum Commands {
     /// Show vault and proxy status
     Status,
 
+    /// Check local files or the selected vault project without contacting providers
+    Risk {
+        #[command(subcommand)]
+        command: cli::RiskCommand,
+    },
+
     /// Run secret-safe diagnostics
     Doctor,
 
@@ -481,9 +487,11 @@ enum AuditOutputFormat {
 
 #[derive(clap::Args)]
 struct NamedOperation {
+    /// Owner-defined ID from wispkey_relay_list, never a host or command
     operation: String,
     #[arg(long)]
     project: String,
+    /// Credential listed with this operation for this requester
     #[arg(long)]
     credential: String,
 }
@@ -1149,9 +1157,17 @@ enum PolicyCommands {
 
 #[derive(Subcommand)]
 enum InstanceCommands {
+    /// Manage a runner's finite, owner-approved grants
+    Session {
+        #[command(subcommand)]
+        command: cli::SessionCommand,
+    },
     /// Enroll a new instance and print its one-time secret
     Enroll {
         name: String,
+        /// Require a per-run capability for every proxied request
+        #[arg(long)]
+        session_only: bool,
         #[arg(long, default_value = "")]
         description: String,
         #[arg(long)]
@@ -1534,8 +1550,30 @@ async fn main() {
     };
     cli::set_json_output(matches!(parsed.output_format, OutputFormat::Json));
 
+    count_usage(&parsed.command);
     dispatch(parsed.command).await;
     cli::finish_command(0);
+}
+
+// Counts the command group only, before handlers that can exit the process.
+fn count_usage(command: &Commands) {
+    use wispkey::usage::{Feature, count};
+    match command {
+        Commands::Doctor => count(Feature::CliDiagnostics),
+        Commands::Env {
+            command: EnvCommands::List { .. },
+        } => count(Feature::CliEnvironment),
+        Commands::Integrate { .. } => count(Feature::CliIntegration),
+        Commands::Project {
+            command:
+                ProjectCommands::List
+                | ProjectCommands::Current
+                | ProjectCommands::Create { .. }
+                | ProjectCommands::Delete { .. }
+                | ProjectCommands::Use { .. },
+        } => count(Feature::CliProject),
+        _ => {}
+    }
 }
 
 async fn dispatch(command: Commands) {
@@ -1877,6 +1915,7 @@ async fn dispatch(command: Commands) {
         Commands::Status => {
             cli::handle_status().await;
         }
+        Commands::Risk { command } => cli::handle_risk(command),
         Commands::Doctor => {
             Box::pin(cli::handle_doctor()).await;
         }
@@ -2239,7 +2278,9 @@ async fn dispatch(command: Commands) {
             }
         },
         Commands::Instance { command } => match command {
+            InstanceCommands::Session { command } => cli::handle_session(command),
             InstanceCommands::Enroll {
+                session_only,
                 name,
                 description,
                 partition,
@@ -2248,6 +2289,7 @@ async fn dispatch(command: Commands) {
                 tag,
             } => {
                 cli::handle_instance_enroll(
+                    session_only,
                     &name,
                     &description,
                     &partition,

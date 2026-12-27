@@ -29,6 +29,13 @@ pub struct PartitionState {
     pending: Option<PendingUpload>,
 }
 
+impl PartitionState {
+    /// A pending first upload needs a retry. An error alone never enables sync.
+    pub(super) fn is_tracked(&self) -> bool {
+        self.revision.is_some() || self.pending.is_some()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct PendingUpload {
     expected_revision: Option<String>,
@@ -920,8 +927,11 @@ impl CloudClient {
         } else {
             Vec::new()
         };
+        let mut tracked = 0;
         let mut partitions = Vec::new();
+        // Keep diagnostics for failed first transfers visible even when sync skips them.
         for state in self.partition_states(vault)? {
+            tracked += usize::from(state.is_tracked());
             let local_changed = if vault.is_unlocked() {
                 let local = vault.cloud_snapshot(&state.project, &state.partition)?;
                 let hash = local
@@ -948,7 +958,7 @@ impl CloudClient {
         }
         Ok(
             json!({"authenticated": self.ensure_authenticated().is_ok(),"source":if remote { "remote" } else { "local" },
-            "remote_verified":remote,"sync_available":true,"tracked_partitions":partitions.len(),"partitions":partitions}),
+            "remote_verified":remote,"sync_available":true,"tracked_partitions":tracked,"partitions":partitions}),
         )
     }
 }

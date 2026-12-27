@@ -30,7 +30,7 @@
     "ai-safety"
   ],
   "rules": "rules/",
-  "skills": "skills/",
+  "skills": "skills/cursor/",
   "agents": "agents/",
   "commands": "commands/",
   "hooks": "hooks/hooks.json"

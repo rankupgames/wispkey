@@ -11,6 +11,29 @@ cargo build
 cargo test
 ```
 
+### Development identity
+
+Use local binaries only for WispKey tests. Both debug and optimized source
+builds report a `-dev` version. WispKey Dev uses `~/.wispkey-dev` for the
+vault, session, IPC, relay pairing and proxy discovery. Its proxy chooses
+a free port. For unattended tests set `WISPKEY_VAULT_PATH` to a new private
+directory under the system temporary directory. Use synthetic credentials.
+Never copy an owner vault into a test directory.
+
+Use the installed CLI and tray for owner operations. If the installed release
+cannot read a newer schema, use a compatible published release. Do not launch
+a source build as a repair tool or change the database version by hand.
+The release workflow sets `WISPKEY_RELEASE_VERSION` only while building
+distribution binaries. Cargo registry packages also use the release identity.
+
+Source builds can send feature counts to a local WispKey Cloud development
+service. This is off by default. In a `wispkey-cloud` checkout with the
+`dev:usage` script, run `npm run dev:usage` and set `WISPKEY_LOCAL_USAGE_PORT`
+to its port. Each invocation of `doctor`, `env list`, `integrate` or
+`project list/current/create/delete/use` sends one fixed byte to `127.0.0.1`,
+even if the command fails. Opening the tray from its icon or menu also counts.
+Set `DO_NOT_TRACK=1` to stop it. Distribution builds send nothing.
+
 ### Prerequisites
 
 - Current stable **Rust** via [rustup](https://rustup.rs)
@@ -44,7 +67,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 ```
 
-Default `cargo test` and `cargo clippy` build the CLI crate only (`default-members = ["."]`). Bootstrap workflows keep their prior automatic triggers and Linux, Windows, and macOS matrices until matching Jenkins lanes prove parity. Linux Jenkins results do not establish Windows or macOS coverage. GUI dependencies remain optional for CLI development. To reproduce the native tray checks on Debian/Ubuntu:
+Default `cargo test` and `cargo clippy` build the CLI crate only (`default-members = ["."]`). InstaBox runs the Linux checks. Windows and macOS have [separate native checks](.github/workflows/ci.yml). GUI dependencies remain optional for CLI development. To reproduce the native tray checks on Debian/Ubuntu:
 
 ```bash
 sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev
@@ -55,8 +78,8 @@ cargo test --locked -p wispkey-tray
 ```
 
 On macOS and Windows, run the same commands without the Linux package install.
-The tray test harness runs without opening windows. The default CLI matrix also
-runs `cargo test --locked --test owner_ipc`, including concurrent clients,
+The tray test harness runs without opening windows. The CLI test suite
+includes `cargo test --locked --test owner_ipc`, including concurrent clients,
 bounded log-pressure capture, authentication, and redaction with temporary
 vaults and synthetic values. Interactive tray menus, webview focus, OS approval,
 and desktop integration still need a manual check in a real desktop session.
@@ -77,60 +100,32 @@ Firecracker UDS bridge.
 
 See [tray usage](USAGE.md#desktop-and-browser-handoff) for owner IPC and tray usage.
 
+4. Open a PR against `main`.
+
 ### CI credential ownership
 
-Jenkins and the release workflows use infrastructure-managed credentials scoped to each job. An operator can use WispKey to inspect a failure or provision a credential directly into the platform's secret store. Keep that handoff outside the pipeline.
+Use infrastructure-managed credentials scoped to each job. Keep release credentials out of InstaBox checks. An operator can use WispKey to inspect a failure or provision a credential directly into the platform's secret store. Keep that handoff outside the pipeline.
 
 When changing authentication, verify that checks, status reporting and authorized deployment steps work with the owner device offline. A missing binding must fail the affected step without falling back to a personal vault. Tests of WispKey itself use disposable vaults and synthetic secrets.
 
-### Jenkins checks
+### InstaBox checks
 
-`.github/workflows/jenkins.yml` owns the Linux CI contract and status names.
-Each lane calls the local generic `jenkins-submit.yml`, which submits metadata only.
-Jenkins reads the exact committed workflow and source before execution.
-Rust and browser use the existing Jenkins VM runner and request 40 GiB of disk.
-The `linux-tray` lane uses the existing local small-web worker with Linux GUI
-development packages. Its status is `jenkins/wispkey/tray`. PostgreSQL and
-tray submit independently. Jenkins waits for an idle local worker before
-it admits PostgreSQL. The cross-node acceptance workflow
-uses a disposable GitHub Actions runner for kind.
-A started failure never moves to another runner.
-Worker toolchains, credential references, capacity, and trust policy stay private.
-Unsupported profiles or resources fail explicitly.
+[InstaBox CI](.github/workflows/instabox.yml) checks pushes to `main` and
+`development`, plus same-repository PRs into those branches or `release`.
+Each job checks out the exact head with read-only access. Release jobs handle
+signing, provenance and publication separately.
 
-Run `bash ci/jenkins/check.sh rust|tray|browser|postgres` on a prepared Linux
-worker. Run `python3 ci/verify.py --suite cross-node` for the standalone
-cross-node fixture on a disposable Linux runner with Docker and kind.
-The `rust` lane uses the GitHub Releases packaging script and verifies the
-extracted Linux binary, version, and commit.
-The browser lane archives `target/jenkins/artifacts/wispkey-browser-extensions.tar`
-and checks its unpacked contents. These checks do not publish packages.
-Use GitHub Release jobs for Windows and macOS downloads. Release assets,
-attestations, native test artifacts, and registry publication keep their separate
-workflow gates.
+On a disposable Linux runner, run one check with `bash ci/check.sh rust`.
+Replace `rust` with `tray`, `browser` or `postgres` for the other jobs.
+The Rust job checks the packaged CLI against the build, version and commit.
+The browser job compares the downloaded extension artifacts with the build.
+For the separate cross-node fixture, use `python3 ci/verify.py --suite cross-node`
+on a disposable Linux runner with Docker and kind.
 
-During bootstrap, retain `Jenkinsfile`, `ci/jenkins/request.py`, and automatic
-bootstrap workflows. The additive bootstrap can merge under the existing hosted
-required checks before its first default-branch Jenkins job exists. The ordinary
-default-branch submission creates that job after integration. This bootstrap merge
-does not establish native parity.
-To print a dispatch request, run
-`python3 ci/jenkins/request.py --branch <branch> --source-sha <sha> --lane <lane>`.
-This command only prints the request.
-
-Remove bootstrap checks only after matching lane and native OS coverage is proven
-in Jenkins. Delete the replaced loader and request emitter after ordinary committed
-PR and post-merge default-branch submissions prove the trusted pending-to-terminal
-status, native build URL, exact source, actual route, artifact retention, and
-owned-resource cleanup. Keep existing required checks until that acceptance and
-an authorized cutover.
-
-Size each lane from full-build CPU, aggregate memory, filesystem and temporary-data
-measurements, including toolchain, browser and artifact growth with the required
-free-space floor. Cache footprints alone do not establish those requirements.
-Unsupported requests remain blocked until the owning runtime policy supports them.
-
-4. Open a PR against `main`
+Run `python3 ci/verify.py --suite automation` for CI fixtures and the Dot
+requester tests in [tests/](tests/). [Plugin/](Plugin/) contains both clients.
+Cursor uses the local CLI and [Cursor skills](Plugin/skills/cursor/).
+Codex uses the hosted Cloud endpoint and [Codex skills](Plugin/skills/codex/).
 
 ## Cutting a Release
 
@@ -149,13 +144,13 @@ External publication is sequential rather than atomic. If a post-publication job
 Desktop releases go through the `publish` branch. The workflow creates the tag.
 The supported desktop targets and runners are in [`ci/desktop-targets.json`](ci/desktop-targets.json).
 
-1. After Jenkins accepts `main`, the promotion job runs `release.promoteCommand` from `ci/pipeline.json`. It waits up to ten minutes for the exact successful Release run, then opens or updates one PR from `publish-candidate` to `publish`. The candidate records the accepted source in `.github/release.json` and takes a higher version from `main` or increments the highest published patch.
+1. After InstaBox checks pass on `main`, run `release.promoteCommand` from [ci/pipeline.json](ci/pipeline.json) in a trusted release environment. Set `SOURCE_SHA` to the checked-out `main` head and `RELEASE_SOURCE_REPOSITORY` to `release.repository` from that file. The command waits up to ten minutes for a successful Release run on that commit, then opens or updates one PR from `publish-candidate` to `publish`. The candidate records the accepted source in `.github/release.json` and takes a higher version from `main` or increments the highest published patch.
 2. Review and merge the release PR when ready to publish. Keep the generated release tree intact.
 3. Release checks the candidate tree and exact successful `main` run. It builds and attests the macOS and Windows bundles from the `publish` commit. The job publishes `desktop-vX.Y.Z` after it verifies all draft assets against those bundles and their checksums.
 
 Record publication with the `publish` commit, the successful Desktop GitHub Release job, and the published tag. Record the `main` verification run on its own commit.
 
-Protect `publish` with required pull requests. Bind the existing Jenkins release caller in its `promote` phase to WispKey's trusted main check and a WispKey-scoped release writer. Keep that writer separate from the check runner. If packaging exceeds the timeout, rerun promotion for the same current `main` SHA after Release passes.
+Protect `publish` with required pull requests. Limit the release writer to WispKey and keep it separate from CI. If packaging exceeds the timeout, rerun promotion for the same current `main` SHA after Release passes.
 
 Run **Promote & Backmerge** manually when you need to reconcile `development`, `release`, and `main`.
 

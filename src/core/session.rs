@@ -210,9 +210,29 @@ impl Vault {
     pub(super) fn load_session(&mut self) -> Result<()> {
         self.loaded_session.set(None);
         let store = session_store();
-        // Keep legacy-format upgrades in the same lock interval as the read so
-        // an intervening lock cannot be undone by rewriting an old session.
         let guard = store.lock()?;
+        self.load_session_locked(&store, guard)
+    }
+
+    /// Returns `false` at once when another process holds the session lock.
+    pub(super) fn try_load_session(&mut self) -> Result<bool> {
+        self.loaded_session.set(None);
+        let store = session_store();
+        let Some(guard) = store.try_lock()? else {
+            return Ok(false);
+        };
+        self.load_session_locked(&store, guard)?;
+        Ok(true)
+    }
+
+    /// When the session that opened this handle was created.
+    pub(crate) fn session_issued_at(&self) -> Option<DateTime<Utc>> {
+        self.loaded_session.get().map(|(issued_at, _)| issued_at)
+    }
+
+    /// Keeps legacy-format upgrades in the same lock interval as the read so
+    /// an intervening lock cannot be undone by rewriting an old session.
+    fn load_session_locked(&mut self, store: &SessionFileStore, guard: SessionGuard) -> Result<()> {
         let record = match store.load_locked() {
             Ok(record) => record,
             Err(VaultError::SessionExpired) => {
