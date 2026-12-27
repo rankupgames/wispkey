@@ -192,6 +192,39 @@ async fn agent_child() {
         )
         .is_err()
     );
+    v.add_classified_credential(
+        core::AddCredentialRequest {
+            name: "vault-ssh",
+            credential_type: core::CredentialType::ApiKey,
+            value: "fixture-vault-value",
+            hosts: None,
+            tags: None,
+            description: None,
+            partition: None,
+            project: Some("default"),
+            origin: None,
+            lifecycle_state: None,
+            review_at: None,
+        },
+        Some(core::access_ring::AccessRing::Critical),
+    )
+    .unwrap();
+    let refuse = |name: &str| {
+        Grant::approve(
+            &v,
+            "default".into(),
+            name.into(),
+            Purpose::Auth,
+            120,
+            |_| panic!("unavailable key reached approval"),
+        )
+        .err()
+        .unwrap()
+    };
+    let refused = refuse("vault-ssh");
+    assert_eq!(refused, refuse("absent"));
+    assert!(refused.contains("device-local signing keys"));
+    assert!(refused.contains("named SSH operation"));
     let public_bytes = public.to_bytes().unwrap();
     let request = sshsig_request(&public_bytes, b"git");
     let auth = approve(Purpose::Auth);

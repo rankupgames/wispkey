@@ -11,6 +11,12 @@ pub(crate) const ACCESS_RING_POLICY_KEY: &str = "access_ring_policy";
 pub(crate) const ACCESS_RING_POLICY_VERSION: &str = "1";
 pub(crate) const STALE_RING_REVIEW: &str = "access ring review is stale";
 pub(crate) const RING_PASSWORD_REQUIRED: &str = "broadening an access ring requires owner password";
+/// Shared by every local and delegated path, so it names no credential.
+const CRITICAL_RELEASE_DENIED: &str = concat!(
+    "access ring critical denies local and delegated release. This request queued no approval. ",
+    "Use a paired HTTPS relay request. For a vault SSH key, use a named SSH operation ",
+    "with a pinned host key from a paired requester (wispkey ssh exec)."
+);
 
 /// Records the ring policy for a new or migrated vault. An existing row is kept,
 /// so an unsupported stored policy still fails closed.
@@ -111,9 +117,7 @@ impl Vault {
     pub(crate) fn ensure_noncritical_release(&self, credential_id: &str) -> Result<()> {
         self.ensure_access_ring_policy()?;
         if self.stored_access_ring(credential_id)? == AccessRing::Critical {
-            return Err(rejected(
-                "access ring critical denies release without trusted-device presence",
-            ));
+            return Err(rejected(CRITICAL_RELEASE_DENIED));
         }
         Ok(())
     }

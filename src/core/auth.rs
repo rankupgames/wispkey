@@ -1423,11 +1423,18 @@ mod tests {
                 .lookup_auth_token(&credential.wisp_token, true, None)
                 .is_err()
         );
-        assert!(
-            vault
-                .decrypt_credential_for_owner_egress("default", "key")
-                .is_err()
-        );
+        let denial = vault
+            .decrypt_credential_for_owner_egress("default", "key")
+            .unwrap_err()
+            .to_string();
+        for guidance in [
+            "denies local and delegated release",
+            "queued no approval",
+            "vault SSH key",
+            "named SSH operation",
+        ] {
+            assert!(denial.contains(guidance), "{denial}");
+        }
         assert_eq!(
             vault
                 .decrypt_credential_value_in_project("default", "key")
