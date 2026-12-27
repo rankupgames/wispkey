@@ -7,6 +7,7 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
   let removeTarget = $state(null);
   let rotateTarget = $state(null);
   let ringTarget = $state(null);
+  let inventoryRead = 0;
   const filteredCredentials = $derived.by(() => {
     const rows = credentials.filter((item) => item.name.toLowerCase().includes(search.toLowerCase()));
     if (filter !== "recent") return rows;
@@ -16,13 +17,15 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
   async function loadCredentials() {
     if (!isUnlocked() || !project) return;
     const epoch = session.generation;
+    const read = ++inventoryRead;
     const response = await request("list_credentials", filter === "project" ? { project } : { all_projects: true });
-    if (epoch !== session.generation) return;
+    if (epoch !== session.generation || read !== inventoryRead) return;
     if (!response.ok) { credentials = []; fail(response); return; }
     if (!Array.isArray(response.result.credentials) || !response.result.credentials.every((item) => typeof item.name === "string" && typeof item.type === "string" && typeof item.project === "string")) {
       credentials = []; feedback.message = "Invalid credential list"; return;
     }
     credentials = response.result.credentials;
+    return credentials;
   }
 
   async function credentialAction(method, credential, ring) {
@@ -39,8 +42,11 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
       ? { review: { ...scope, id, project_id, updated_at, access_ring }, ring }
       : { ...scope, ...(["remove_credential", "rotate_credential"].includes(method) ? { destination_confirmed: true } : {}) };
     const response = await request(method, params);
-    session.finish(owner);
     if (epoch === session.generation) dismissReview();
+    // Keep the controls busy until a fresh inventory confirms the reviewed key.
+    const refreshed = isRingChange && response.ok && !response.result.cancelled && epoch === session.generation
+      ? await loadCredentials() : undefined;
+    session.finish(owner);
     if (!response.ok) {
       if (epoch === session.generation) {
         fail(response);
@@ -52,8 +58,10 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
     }
     if (isRingChange) {
       if (response.result.cancelled === true) return;
-      if (response.result.access_ring !== ring) {
-        feedback.message = "Could not confirm the access ring change. Check the credential before retrying.";
+      if (response.result.access_ring !== ring || epoch !== session.generation || !refreshed?.some((item) =>
+        item.id === id && item.project_id === project_id && item.name === name &&
+        item.project === scope.project && item.access_ring === ring)) {
+        feedback.message ||= "Could not confirm the access ring change. Check the credential before retrying.";
         return;
       }
       feedback.notice = "Access ring changed";
@@ -61,7 +69,7 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
       feedback.notice = method === "copy_token" ? "Token copied" : method === "rotate_credential" ? "Token rotated" : "Credential removed";
     }
     if (method !== "copy_token") feedback.mutationNotice = feedback.notice;
-    if (method !== "copy_token" && epoch === session.generation) await loadCredentials();
+    if (!isRingChange && method !== "copy_token" && epoch === session.generation) await loadCredentials();
   }
 
   function clearPrivate() {

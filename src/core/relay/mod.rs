@@ -60,7 +60,7 @@ pub(crate) use execute::{
     RelayCredentialBinding, RelayLoopbackHttp, RelaySshIdentity, RelaySshTarget,
     parse_relay_http_target,
 };
-/// How the owner's catalog runs a named operation. The default is a fixed SSH helper.
+/// The owner catalog selects the fixed command or helper for an SSH exec request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OperationAction {
@@ -102,6 +102,7 @@ impl OperationAction {
     }
 }
 
+// Both SSH exec modes use the existing signed request format.
 pub(crate) const SSH_OPERATION_ACTION: &str = "operation.ssh-helper";
 pub(crate) const HTTP_OPERATION_ACTION: &str = "operation.http-loopback";
 pub use pairing::{OpenedRelayPairIntent, RelayPairOutcome, RequesterPairIntent};

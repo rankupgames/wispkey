@@ -58,7 +58,8 @@
             : [["Device", item.device], ["Device code", item.code, true]])}
           <p class="muted">{item.headless ? "Match this code with the agent before approving." : "Match this code on the device before approving."}</p>
         {:else}
-          {@render metadata([["Credential", item.credential], ["Agent", `${item.agent} · ${item.device}`], ["Action", item.action], ["Destination", item.destination, true]])}
+          {@const action = item.action === "operation.ssh-helper" ? "SSH operation" : item.action}
+          {@render metadata([["Credential", item.credential], ["Agent", `${item.agent} · ${item.device}`], ["Action", action], ["Destination", item.destination, true]])}
         {/if}
         {#if needsPassphrase(item.tier)}
           {#if relay.touchId}

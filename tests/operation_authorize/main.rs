@@ -1,6 +1,8 @@
 //! Owner approval of a critical vault-held SSH key at a real terminal.
 #![cfg(unix)]
 
+#[path = "../../src/modules/operations/command_fixture.rs"]
+mod command_fixture;
 #[path = "../common/mod.rs"]
 mod common;
 
@@ -55,14 +57,14 @@ fn echo_is_off(terminal: &File) -> bool {
     }
 }
 
-/// Runs `operation authorize` on its own terminal and types one password.
+/// Runs an owner confirmation on its own terminal and types one password.
 /// `WISPKEY_PASSWORD` holds the correct password, so a refusal also proves
 /// that the approval ignores it.
-fn authorize(vault_dir: &Path, typed: &str) -> (ExitStatus, String) {
+fn confirm(vault_dir: &Path, args: &[&str], typed: &str) -> (ExitStatus, String) {
     let (mut owner, child_side) = terminal();
     let mut command = wispkey_bin();
     command
-        .args(["operation", "authorize", "maintenance", "--seconds", "60"])
+        .args(args)
         .env("WISPKEY_VAULT_PATH", vault_dir)
         .env("WISPKEY_PASSWORD", PASSWORD)
         .env("WISPKEY_PROTECTOR", "file")
@@ -136,16 +138,19 @@ fn grant_events(vault_dir: &Path) -> Vec<Value> {
         .clone()
 }
 
-#[test]
-fn critical_ssh_key_needs_the_typed_owner_password() {
+fn critical_key_fixture() -> tempfile::TempDir {
+    vault_with_credentials(&[
+        ("release-token", "synthetic-release-token", "routine"),
+        ("deploy-ssh-key", KEY, "critical"),
+    ])
+}
+
+fn vault_with_credentials(entries: &[(&str, &str, &str)]) -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
     let vault_dir = directory.path().canonicalize().unwrap();
     common::init_vault(&vault_dir);
     assert!(run_wispkey(&vault_dir, &["unlock"]).status.success());
-    for (name, value, ring) in [
-        ("release-token", "synthetic-release-token", "routine"),
-        ("deploy-ssh-key", KEY, "critical"),
-    ] {
+    for &(name, value, ring) in entries {
         let mut child = ChildGuard(
             wispkey_bin()
                 .args([
@@ -174,6 +179,211 @@ fn critical_ssh_key_needs_the_typed_owner_password() {
             .unwrap();
         assert!(child.0.wait().unwrap().success(), "add {name}");
     }
+    directory
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approved_ssh_command_runs_once_through_the_instance_proxy() {
+    let host = command_fixture::Host::start().await;
+    let directory = vault_with_credentials(&[("deploy-ssh-key", &host.key, "critical")]);
+    let dir = directory.path().canonicalize().unwrap();
+    let key_id = credential_id(&dir, "deploy-ssh-key");
+    let worker = run_wispkey_json(
+        &dir,
+        &[
+            "--format",
+            "json",
+            "instance",
+            "enroll",
+            "worker",
+            "--credential",
+            "deploy-ssh-key",
+        ],
+    );
+    let worker_id = worker["id"].as_str().unwrap();
+    let identity = dir.join("worker.json");
+    write_private_test_file(
+        &identity,
+        &json!({
+            "instance_id": worker_id, "instance_secret": worker["secret"]
+        })
+        .to_string(),
+    );
+    let catalog = host.catalog(&key_id, &format!("instance:{worker_id}"));
+    let configure = |catalog: &Value| {
+        write_private_test_file(
+            &dir.join("operations.toml"),
+            &toml::to_string(catalog).unwrap(),
+        );
+    };
+    configure(&catalog);
+    let mut serve = wispkey_bin();
+    serve
+        .args(["serve", "--require-identity"])
+        .env("WISPKEY_VAULT_PATH", &dir)
+        .env("WISPKEY_PROTECTOR", "file");
+    let (_proxy, _) = common::start_proxy(serve);
+    let authorize = ["operation", "authorize", "fixture-start", "--seconds", "60"];
+    let approve = || {
+        let (status, output) = confirm(&dir, &authorize, PASSWORD);
+        assert!(status.success());
+        for part in [
+            "runner@127.0.0.1:",
+            "SHA256:",
+            "SSH key deploy-ssh-key (critical)",
+            "/usr/bin/uname",
+        ] {
+            assert!(output.contains(part));
+        }
+        let approval: Value = serde_json::from_str(&output[output.find('{').unwrap()..]).unwrap();
+        approval["grant_id"].as_str().unwrap().to_owned()
+    };
+    let execute = |grant: &str| {
+        // Only the saved instance identity is used by the requester.
+        let result = wispkey_bin()
+            .env("WISPKEY_VAULT_PATH", &dir)
+            .env_remove("WISPKEY_PASSWORD")
+            .args(["operation", "execute", "--grant", grant, "--identity-file"])
+            .arg(&identity)
+            .output()
+            .unwrap();
+        for bytes in [&result.stdout, &result.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            for private in [
+                "PRIVATE KEY",
+                "canary",
+                worker["secret"].as_str().unwrap(),
+                "uname",
+            ] {
+                assert!(!text.contains(private));
+            }
+        }
+        result
+    };
+    assert!(!confirm(&dir, &authorize, "wrong-password").0.success());
+    assert!(grant_events(&dir).is_empty());
+    let grant = approve();
+    assert!(
+        run_wispkey(&dir, &["ssh", "check", "fixture-start", "--grant", &grant])
+            .status
+            .success()
+    );
+    let mut changed = catalog.clone();
+    changed["operation"][0]["command"]["args"] = json!(["-r"]);
+    configure(&changed);
+    assert!(!execute(&grant).status.success());
+    host.check(0);
+    configure(&catalog);
+    let outcome = execute(&grant);
+    assert!(outcome.status.success());
+    let report: Value = serde_json::from_slice(&outcome.stdout).unwrap();
+    assert_eq!(report["state"], "succeeded");
+    assert_eq!(report["exit_code"], 0);
+    assert!(!execute(&grant).status.success());
+    host.check(1);
+    let mut untrusted = catalog.clone();
+    untrusted["operation"][0]["ssh"]["host_key_sha256"] =
+        json!(format!("SHA256:{}", "A".repeat(43)));
+    configure(&untrusted);
+    let refusal = execute(&approve());
+    assert!(!refusal.status.success());
+    let report: Value = serde_json::from_slice(&refusal.stdout).unwrap();
+    assert_eq!(report["state"], "failed_child");
+    host.check(1);
+    let ring = run_wispkey_json(&dir, &["--format", "json", "ring", "deploy-ssh-key"]);
+    assert_eq!(ring["access_ring"], "critical");
+    let db = rusqlite::Connection::open(dir.join("vault.db")).unwrap();
+    let uses: i64 = db
+        .query_row(
+            "SELECT count(*) FROM audit_log WHERE event_type='OperationIdentityUsed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        uses, 1,
+        "the wrong host pin must not trigger a second key use"
+    );
+    for (arg, state, exit) in [
+        ("-r", "failed_child", json!(17)),
+        ("-m", "outcome_unknown", Value::Null),
+    ] {
+        changed["operation"][0]["command"]["args"] = json!([arg]);
+        configure(&changed);
+        let grant = approve();
+        let result = execute(&grant);
+        assert!(!result.status.success());
+        let status: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(status["state"], state);
+        assert_eq!(status["exit_code"], exit);
+        assert!(!execute(&grant).status.success());
+    }
+    host.check(3);
+}
+
+#[test]
+fn ring_changes_control_the_next_exec_and_survive_reopening() {
+    let directory = critical_key_fixture();
+    let dir = directory.path();
+    let ring = || run_wispkey_json(dir, &["--format", "json", "ring", "deploy-ssh-key"]);
+    let change = [
+        "ring",
+        "deploy-ssh-key",
+        "--project",
+        "default",
+        "--set",
+        "restricted",
+    ];
+    // This child proves receipt without copying the input into the test output.
+    let execute = || {
+        run_wispkey(
+            dir,
+            &[
+                "exec",
+                "--credential",
+                "deploy-ssh-key",
+                "--stdin",
+                "--",
+                "sh",
+                "-c",
+                "test -n \"$(cat)\" && printf received",
+            ],
+        )
+    };
+    let denied = || {
+        let result = execute();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        let reason = String::from_utf8(result.stderr).unwrap();
+        assert!(reason.contains("queued no approval") && reason.contains("named SSH operation"));
+        assert!(!reason.contains(KEY));
+    };
+    denied();
+    assert!(!run_wispkey(dir, &change).status.success());
+    assert!(!confirm(dir, &change, "wrong-password").0.success());
+    assert_eq!(ring()["access_ring"], "critical");
+    denied();
+    let (approved, message) = confirm(dir, &change, PASSWORD);
+    assert!(approved.success());
+    assert!(message.contains("default") && message.contains("restricted"));
+    assert_eq!(ring()["access_ring"], "restricted");
+    let result = execute();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"received");
+    assert!(
+        run_wispkey(dir, &["ring", "deploy-ssh-key", "--set", "critical"])
+            .status
+            .success()
+    );
+    assert_eq!(ring()["access_ring"], "critical");
+    denied();
+}
+
+#[test]
+fn critical_ssh_key_needs_the_typed_owner_password() {
+    let directory = critical_key_fixture();
+    let vault_dir = directory.path().canonicalize().unwrap();
+    let authorize = ["operation", "authorize", "maintenance", "--seconds", "60"];
     let worker = run_wispkey_json(
         &vault_dir,
         &[
@@ -208,12 +418,12 @@ fn critical_ssh_key_needs_the_typed_owner_password() {
     );
     let before = grant_events(&vault_dir);
 
-    let (refused, output) = authorize(&vault_dir, "wrong-password");
+    let (refused, output) = confirm(&vault_dir, &authorize, "wrong-password");
     assert!(!refused.success());
     assert!(output.contains("SSH key deploy-ssh-key (critical)"));
     assert_eq!(grant_events(&vault_dir), before);
 
-    let (approved, output) = authorize(&vault_dir, PASSWORD);
+    let (approved, output) = confirm(&vault_dir, &authorize, PASSWORD);
     assert!(approved.success());
     assert!(output.contains("grant_id"));
     assert_eq!(grant_events(&vault_dir).len(), before.len() + 1);

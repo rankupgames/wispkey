@@ -1,6 +1,6 @@
-//! In-process, pinned SSH transport for one restricted helper invocation.
+//! In-process, pinned SSH transport for one owner-approved operation.
 //! The caller must reserve the one-use grant and persist `started` before calling this module.
-//! No SSH config, agent, proxy, shell argument, forwarding, or terminal is consulted.
+//! No user SSH configuration, agent, forwarding or terminal is consulted.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 use zeroize::Zeroizing;
 
-use super::catalog::SshTarget;
+use super::catalog::{FixedCommand, SshTarget};
 #[cfg(test)]
 use super::credential_set;
 use super::credential_set::BindingType;
@@ -429,6 +429,97 @@ where
     Ok((session, channel))
 }
 
+/// Commands and SFTP use a single vault key and never invoke a helper.
+async fn vault_channel<I>(
+    target: &SshTarget,
+    connect_deadline: Instant,
+    cancel: &mut watch::Receiver<bool>,
+    load_identity: I,
+) -> Result<(client::Handle<PinnedHost>, russh::Channel<client::Msg>), SshResult>
+where
+    I: FnOnce() -> Result<Zeroizing<Vec<u8>>, &'static str>,
+{
+    if target.helper_path.is_some()
+        || target.identity_file.is_some()
+        || target.identity_credential_id.is_none()
+        || Instant::now() >= connect_deadline
+    {
+        return Err(SshResult::new(SshOutcome::FailedChild));
+    }
+    authenticated_channel(target, connect_deadline, cancel, load_identity).await
+}
+
+/// Execute the exact catalog line. The server gets no stdin, agent, PTY or
+/// environment. Consume both output streams privately and return status only.
+pub(super) async fn execute_command<I, F>(
+    target: &SshTarget,
+    command: &FixedCommand,
+    deadline: Instant,
+    connect_timeout: Duration,
+    mut cancel: watch::Receiver<bool>,
+    load_identity: I,
+    recheck: F,
+) -> SshResult
+where
+    I: FnOnce() -> Result<Zeroizing<Vec<u8>>, &'static str>,
+    F: FnOnce() -> Result<(), &'static str>,
+{
+    let connect_deadline = deadline.min(Instant::now() + connect_timeout);
+    let (_session, mut channel) =
+        match vault_channel(target, connect_deadline, &mut cancel, load_identity).await {
+            Ok(pair) => pair,
+            Err(result) => return result,
+        };
+    // A slow sign-in can outlive the reviewed command, session or key.
+    if recheck().is_err() {
+        failed("approval_recheck_failed");
+        return SshResult::new(SshOutcome::Canceled);
+    }
+    if Instant::now() >= deadline {
+        return SshResult::new(SshOutcome::TimedOut);
+    }
+    step("RelaySshCommandStarting");
+    let run = async {
+        channel.exec(true, command.line().as_bytes()).await.ok()?;
+        let mut accepted = false;
+        let mut exit_code = None;
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) if !accepted => {
+                    accepted = true;
+                    channel.eof().await.ok()?;
+                }
+                Some(ChannelMsg::Failure) if !accepted => {
+                    return Some(SshResult::new(SshOutcome::FailedChild));
+                }
+                Some(ChannelMsg::WindowAdjusted { .. }) => {}
+                Some(
+                    ChannelMsg::Data { .. } | ChannelMsg::ExtendedData { .. } | ChannelMsg::Eof,
+                ) if accepted => {}
+                Some(ChannelMsg::ExitStatus { exit_status }) if accepted && exit_code.is_none() => {
+                    exit_code = Some(i32::try_from(exit_status).ok()?);
+                }
+                Some(ChannelMsg::Close) | None => {
+                    return Some(SshResult {
+                        outcome: if exit_code? == 0 {
+                            SshOutcome::Succeeded
+                        } else {
+                            SshOutcome::FailedChild
+                        },
+                        exit_code,
+                    });
+                }
+                _ => return None,
+            }
+        }
+    };
+    // Once dispatch starts, a lost acknowledgement or timeout is never safe to retry.
+    match guarded(run, deadline, &mut cancel).await {
+        Ok(Some(result)) => result,
+        _ => SshResult::new(SshOutcome::OutcomeUnknown),
+    }
+}
+
 pub(super) async fn transfer<I>(
     target: &SshTarget,
     plan: &super::transfer::Manifest,
@@ -441,16 +532,9 @@ pub(super) async fn transfer<I>(
 where
     I: FnOnce() -> Result<Zeroizing<Vec<u8>>, &'static str>,
 {
-    if target.helper_path.is_some()
-        || target.identity_file.is_some()
-        || target.identity_credential_id.is_none()
-        || Instant::now() >= deadline
-    {
-        return SshResult::new(SshOutcome::FailedChild);
-    }
     let connect_deadline = deadline.min(Instant::now() + connect_timeout);
     let (_session, mut channel) =
-        match authenticated_channel(target, connect_deadline, &mut cancel, load_identity).await {
+        match vault_channel(target, connect_deadline, &mut cancel, load_identity).await {
             Ok(pair) => pair,
             Err(result) => return result,
         };
@@ -737,6 +821,34 @@ pub(crate) mod tests {
 
     pub(crate) fn no_identity() -> Result<Zeroizing<Vec<u8>>, &'static str> {
         Err("identity not configured")
+    }
+
+    #[tokio::test]
+    async fn ssh_command_rechecks_authority_after_authentication() {
+        use crate::operations::{catalog, command_fixture::Host};
+        let host = Host::start().await;
+        let raw = host.catalog(
+            &uuid::Uuid::new_v4().to_string(),
+            &format!("instance:{}", uuid::Uuid::new_v4()),
+        );
+        let catalog = catalog::parse_catalog(&toml::to_string(&raw).unwrap()).unwrap();
+        let catalog::OperationKind::SshCommand(target, command) = &catalog.operations[0].kind
+        else {
+            panic!("expected a fixed command");
+        };
+        let (_sender, cancel) = watch::channel(false);
+        let result = execute_command(
+            target,
+            command,
+            Instant::now() + Duration::from_secs(10),
+            Duration::from_secs(5),
+            cancel,
+            || Ok(Zeroizing::new(host.key.as_bytes().to_vec())),
+            || Err("session revoked"),
+        )
+        .await;
+        assert_eq!(result.outcome, SshOutcome::Canceled);
+        host.check(0);
     }
 
     /// Accepts only the fixture's client key on the fixed account.

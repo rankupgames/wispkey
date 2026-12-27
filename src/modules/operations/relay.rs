@@ -10,7 +10,7 @@ use super::relay_audit::{self, Trace, failed, step};
 use super::{catalog, identity, loopback_http, runtime, ssh};
 use crate::core::access_ring::AccessRing;
 use crate::core::relay::{
-    BoundOperation, OpenedRelayRequest, RelayApprovalView, RelayCredentialBinding,
+    BoundOperation, OpenedRelayRequest, OperationAction, RelayApprovalView, RelayCredentialBinding,
     RelayDeliveryLedger, RelayLoopbackHttp, RelaySshIdentity,
 };
 use crate::core::{CredentialType, Vault, VaultError};
@@ -45,7 +45,9 @@ pub(crate) fn references(
             continue;
         }
         let required = match &entry.kind {
-            catalog::OperationKind::SshHelper(_) => Some(CredentialType::ApiKey),
+            catalog::OperationKind::SshHelper(_) | catalog::OperationKind::SshCommand(..) => {
+                Some(CredentialType::ApiKey)
+            }
             catalog::OperationKind::Sftp(..) => {
                 super::ssh_profile::bind_transfer(&entry)?;
                 Some(CredentialType::ApiKey)
@@ -66,6 +68,7 @@ pub(crate) fn references(
 pub(crate) struct ApprovedTarget {
     revision: ring::digest::Digest,
     operation_id: String,
+    action: OperationAction,
     endpoint: Endpoint,
     credential_set: Option<ApprovedCredentialSet>,
     transfer: Option<super::transfer::Manifest>,
@@ -84,6 +87,7 @@ pub(crate) struct ApprovedTarget {
 
 enum Endpoint {
     Ssh(catalog::SshTarget),
+    Command(catalog::SshTarget, catalog::FixedCommand),
     Http(loopback_http::HttpTarget),
 }
 
@@ -104,12 +108,15 @@ struct ApprovedCredentialSet {
 }
 
 impl crate::core::relay::RelaySshTarget for ApprovedTarget {
+    fn action(&self) -> OperationAction {
+        self.action
+    }
     fn identity_only(&self) -> bool {
-        self.transfer.is_some()
+        self.transfer.is_some() || matches!(self.endpoint, Endpoint::Command(..))
     }
     fn address(&self) -> Option<std::net::IpAddr> {
         match &self.endpoint {
-            Endpoint::Ssh(ssh) => Some(ssh.address),
+            Endpoint::Ssh(ssh) | Endpoint::Command(ssh, _) => Some(ssh.address),
             Endpoint::Http(_) => None,
         }
     }
@@ -153,7 +160,6 @@ impl ApprovedTarget {
                         == Some(&view.requester_signing_key)
             })
             .ok_or("relay operation unavailable")?;
-        use crate::core::relay::OperationAction;
         let expected = match &entry.kind {
             catalog::OperationKind::Sftp(_, plan) => match (plan.upload(), plan.overwrite) {
                 (true, false) => OperationAction::Upload,
@@ -173,6 +179,7 @@ impl ApprovedTarget {
         let encoded = serde_json::to_vec(&entry).map_err(|_| "relay operation unavailable")?;
         let (endpoint, credential_set) = match entry.kind {
             catalog::OperationKind::SshHelper(ssh) => (Endpoint::Ssh(ssh), None),
+            catalog::OperationKind::SshCommand(ssh, fixed) => (Endpoint::Command(ssh, fixed), None),
             catalog::OperationKind::HttpLoopback(target) => (Endpoint::Http(target), None),
             catalog::OperationKind::Sftp(ssh, manifest) => {
                 transfer = Some(manifest);
@@ -224,7 +231,7 @@ impl ApprovedTarget {
             revision.update(cmd.revision.as_bytes());
         }
         let mut identity = None;
-        if let Endpoint::Ssh(ssh) = &endpoint
+        if let Endpoint::Ssh(ssh) | Endpoint::Command(ssh, _) = &endpoint
             && let Some(id) = &ssh.identity_credential_id
         {
             let current = crate::core::operation_grants::credential_revision_at(
@@ -249,6 +256,7 @@ impl ApprovedTarget {
         Ok(Self {
             revision: revision.finish(),
             operation_id: entry.id,
+            action: expected,
             endpoint,
             credential_set,
             transfer,
@@ -268,6 +276,9 @@ impl ApprovedTarget {
     pub(crate) fn destination(&self) -> String {
         let ssh = match &self.endpoint {
             Endpoint::Ssh(ssh) => ssh,
+            Endpoint::Command(ssh, command) => {
+                return format!("{} ({})", self.target_id, command.review(ssh));
+            }
             Endpoint::Http(target) => return format!("{} ({})", self.target_id, target.display()),
         };
         let mut target = format!(
@@ -294,6 +305,10 @@ impl ApprovedTarget {
             .map(|binding| binding.credential_name.as_str())
             .collect();
         format!("{target}, credentials: {}", names.join(", "))
+    }
+
+    pub(crate) fn is_fixed_command(&self) -> bool {
+        matches!(self.endpoint, Endpoint::Command(..))
     }
 
     /// The owner must confirm each request with Touch ID or the approval passphrase.
@@ -417,7 +432,7 @@ impl ApprovedTarget {
         }
         step("RelaySshRevalidated");
         let ssh = match &self.endpoint {
-            Endpoint::Ssh(ssh) => ssh,
+            Endpoint::Ssh(ssh) | Endpoint::Command(ssh, _) => ssh,
             Endpoint::Http(target) => {
                 // Cloud refuses a late reply, so keep time to report the result.
                 let reply_by =
@@ -442,6 +457,18 @@ impl ApprovedTarget {
                 .map_err(release_error)
         };
         let delivery = async {
+            if let Endpoint::Command(_, command) = &self.endpoint {
+                return ssh::execute_command(
+                    ssh,
+                    command,
+                    deadline,
+                    self.connect_timeout,
+                    cancelled,
+                    load_identity,
+                    || recheck().map(|_| ()),
+                )
+                .await;
+            }
             if let Some(plan) = &self.transfer {
                 return ssh::transfer(
                     ssh,

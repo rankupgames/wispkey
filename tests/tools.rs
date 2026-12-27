@@ -1,4 +1,5 @@
 mod common;
+use common::start_proxy;
 #[path = "common/vault.rs"]
 mod vault;
 
@@ -85,30 +86,6 @@ fn assert_tools(vault: &VaultFixture, relay: bool, names: &[&str]) {
         .collect();
     actual.sort_unstable();
     assert_eq!(actual, names, "exercise each advertised tool");
-}
-
-fn start_proxy(mut command: std::process::Command) -> (common::ChildGuard, u16) {
-    use std::time::{Duration, Instant};
-    let path = command.get_current_dir().unwrap().to_owned();
-    let _proxy = common::ChildGuard(
-        command
-            .arg("--random-port")
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let port = loop {
-        if let Ok(bytes) = std::fs::read(path.join("vault/proxy.json"))
-            && let Ok(info) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(port) = info["port"].as_u64()
-        {
-            break u16::try_from(port).unwrap();
-        }
-        assert!(Instant::now() < deadline, "proxy startup timed out");
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    (_proxy, port)
 }
 
 #[test]
@@ -1041,6 +1018,36 @@ fn backup_recovers_on_a_new_machine_with_only_the_archive_and_both_passwords() {
 }
 
 #[test]
+fn critical_keys_do_not_offer_local_token_substitution() {
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    let added = vault.cli(
+        &[
+            "add",
+            "fixture-key",
+            "--type",
+            "api_key",
+            "--ring",
+            "critical",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let output = String::from_utf8(added.stdout).unwrap();
+    assert!(!output.contains("proxy will swap"));
+    assert!(output.contains("critical") && output.contains("SSH"));
+    let error = vault.tool(
+        false,
+        "wispkey_get_token",
+        json!({"name":"fixture-key"}),
+        true,
+    );
+    assert!(error.contains("queued no approval") && error.contains("named SSH operation"));
+    assert!(!error.contains("wk_"));
+}
+
+#[test]
 fn owner_tools_use_the_same_vault_as_the_cli() {
     let vault = VaultFixture::new();
     vault.cli(&["init"], b"");
@@ -1586,6 +1593,7 @@ fn relay_tools_require_a_paired_requester_and_never_use_a_local_vault() {
     assert_eq!(no_proxy["error"], "relay_proxy_unavailable");
     let hint = no_proxy["hint"].as_str().unwrap();
     assert!(hint.contains("wispkey proxy status"));
+    assert!(hint.contains("wispkey serve --relay"));
     let cli = vault.command(
         &[
             "ssh",

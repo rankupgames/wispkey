@@ -9,7 +9,7 @@ use tokio::time::{Instant, interval};
 
 use super::{catalog, environment, identity, postgres, ssh};
 use crate::core::{Vault, operation_grants as grants};
-use grants::{AuthenticatedRequester, GrantState, OperationBinding};
+use grants::{AuthenticatedRequester, GrantState, OperationBinding, SshIdentity};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -21,7 +21,7 @@ pub(crate) fn load_operation(
     path: &Path,
     id: &str,
 ) -> Result<(catalog::Operation, OperationBinding)> {
-    let raw = identity::read_private_catalog(path)?;
+    let raw = identity::read_operation_catalog(path)?;
     let parsed = catalog::parse_catalog(&raw)?;
     bind_operation(&parsed, id)
 }
@@ -48,13 +48,19 @@ pub(super) fn bind_operation(
         .strip_prefix("instance:")
         .ok_or("authenticated instance required")?;
     let mut expires_at = entry.expires_at;
-    let identity_credential_id = match &entry.kind {
-        catalog::OperationKind::SshHelper(target) => target.identity_credential_id.clone(),
-        _ => None,
+    let ssh_identity = match &entry.kind {
+        catalog::OperationKind::SshHelper(target) => target
+            .identity_credential_id
+            .clone()
+            .map_or(SshIdentity::None, SshIdentity::Helper),
+        catalog::OperationKind::SshCommand(..) => SshIdentity::Command,
+        _ => SshIdentity::None,
     };
     let (provider_credential_id, provider_project_id, old_password_credential_id) =
         match &entry.kind {
-            catalog::OperationKind::SshHelper(_) => (None, None, None),
+            catalog::OperationKind::SshHelper(_) | catalog::OperationKind::SshCommand(..) => {
+                (None, None, None)
+            }
             catalog::OperationKind::SshCredentialSet(_)
             | catalog::OperationKind::Sftp(..)
             | catalog::OperationKind::HttpLoopback(_) => {
@@ -98,7 +104,7 @@ pub(super) fn bind_operation(
         provider_credential_id,
         provider_project_id,
         old_password_credential_id,
-        identity_credential_id,
+        ssh_identity,
     };
     Ok((entry, binding))
 }
@@ -125,14 +131,13 @@ pub(crate) fn authorize(
     let expires = Utc::now()
         .checked_add_signed(chrono::Duration::seconds(i64::from(seconds)))
         .ok_or("invalid grant lifetime")?;
-    if !matches!(
-        &entry.kind,
+    match &entry.kind {
+        catalog::OperationKind::SshCommand(..) => {}
         catalog::OperationKind::KubernetesSecret(target)
-            if target.action == environment::KubernetesAction::Revoke
-    ) {
-        vault
+            if target.action == environment::KubernetesAction::Revoke => {}
+        _ => vault
             .ensure_owner_approved_release(&binding.credential_id, None)
-            .map_err(|_| "auth unavailable")?;
+            .map_err(|_| "auth unavailable")?,
     }
     for credential in [
         binding.provider_credential_id.as_deref(),
@@ -147,7 +152,7 @@ pub(crate) fn authorize(
     }
     // The identity stays in this process, so its ring is not lowered and a
     // critical key is allowed: the owner password above confirms it.
-    if let Some(identity) = &binding.identity_credential_id {
+    if let Some(identity) = binding.identity_id() {
         vault
             .operation_identity(&binding.project_id, identity)
             .map_err(|_| "identity unavailable")?;
@@ -205,24 +210,47 @@ async fn execute(
         let vault = Vault::open_with_session().map_err(|_| "session unavailable")?;
         grants::decrypt_reserved(&vault, requester, &attempt, &binding)
     };
+    let recheck = |vault: &Vault| {
+        let (_, binding) = load_operation(&catalog_path(), &entry.id)?;
+        grants::attempt_still_authorized(vault, requester, &attempt, &binding)
+    };
+    let recheck_session = || {
+        let vault = Vault::open_with_session().map_err(|_| "session unavailable")?;
+        recheck(&vault)
+    };
     let mut transport = Box::pin(async {
         match &entry.kind {
-            catalog::OperationKind::SshHelper(target) => {
+            catalog::OperationKind::SshHelper(target)
+            | catalog::OperationKind::SshCommand(target, _) => {
                 let identity = || {
                     let (_, binding) = load_operation(&catalog_path(), &entry.id)?;
                     let vault = Vault::open_with_session().map_err(|_| "session unavailable")?;
                     grants::use_identity(&vault, requester, &attempt, &binding)
                 };
-                let observed = ssh::execute(
-                    target,
-                    &attempt.attempt_id,
-                    deadline,
-                    Duration::from_secs(u64::from(entry.connect_timeout_seconds)),
-                    cancellation,
-                    identity,
-                    release,
-                )
-                .await;
+                let timeout = Duration::from_secs(u64::from(entry.connect_timeout_seconds));
+                let observed = if let catalog::OperationKind::SshCommand(_, command) = &entry.kind {
+                    ssh::execute_command(
+                        target,
+                        command,
+                        deadline,
+                        timeout,
+                        cancellation,
+                        identity,
+                        recheck_session,
+                    )
+                    .await
+                } else {
+                    ssh::execute(
+                        target,
+                        &attempt.attempt_id,
+                        deadline,
+                        timeout,
+                        cancellation,
+                        identity,
+                        release,
+                    )
+                    .await
+                };
                 let state = match observed.outcome {
                     ssh::SshOutcome::Succeeded => GrantState::Succeeded,
                     ssh::SshOutcome::FailedChild => GrantState::FailedChild,
@@ -308,12 +336,7 @@ async fn execute(
         tokio::select! {
             result = &mut transport => break result,
             _ = tick.tick() => {
-                let valid = (|| {
-                    let (_, binding) = load_operation(&catalog_path(), &entry.id)?;
-                    let vault = Vault::open_with_session().map_err(|_| "session unavailable")?;
-                    grants::attempt_still_authorized(&vault, requester, &attempt, &binding)
-                })();
-                if valid.is_err() { let _ = cancel.send(true); }
+                if recheck_session().is_err() { let _ = cancel.send(true); }
             }
         }
     };
@@ -323,13 +346,9 @@ async fn execute(
     if matches!(
         observed.0,
         GrantState::Succeeded | GrantState::DeliveryAcknowledged
-    ) {
-        let valid = load_operation(&catalog_path(), &entry.id).and_then(|(_, binding)| {
-            grants::attempt_still_authorized(&vault, requester, &attempt, &binding)
-        });
-        if valid.is_err() {
-            observed = (GrantState::OutcomeUnknown, None);
-        }
+    ) && recheck(&vault).is_err()
+    {
+        observed = (GrantState::OutcomeUnknown, None);
     }
     Ok(grants::finish_attempt(
         &vault,

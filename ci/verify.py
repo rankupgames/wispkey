@@ -13,7 +13,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def suites(root=ROOT):
+def suites(root=ROOT, *, debug=False):
     """Each step is (working directory, argv); never invoke a shell."""
     browser = root / "extensions/browser-extension"
     tray = root / "extensions/wispkey-tray/ui"
@@ -24,6 +24,7 @@ def suites(root=ROOT):
         (root, ["cargo", "test", "--locked", "-p", "wispkey-tray"]),
     ]
     return {
+        "local": [(root, [sys.executable, "-I", "-B", "ci/fixtures/local.py", *(["--debug"] if debug else [])])],
         "cli": [
             (root, ["cargo", "fmt", "--all", "--", "--check"]),
             (root, ["cargo", "clippy", "--locked", "--all-targets", "--all-features", "--", "-D", "warnings"]),
@@ -73,7 +74,10 @@ def run(selected, catalog, *, dry_run=False, execute=subprocess.run, find=shutil
     failed = []
     for name in dict.fromkeys(selected):
         for directory, argv in catalog[name]:
-            print(f"[{name}] {directory}: {' '.join(argv)}", flush=True)
+            if name == "local":
+                print(f"[local] python3 {' '.join(argv[1:])}", flush=True)
+            else:
+                print(f"[{name}] {directory}: {' '.join(argv)}", flush=True)
             if dry_run:
                 continue
             executable = find(argv[0])
@@ -102,15 +106,17 @@ def run(selected, catalog, *, dry_run=False, execute=subprocess.run, find=shutil
 
 
 def main(argv=None):
-    catalog = suites()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", action="append", choices=catalog, help="repeat to combine; defaults to cli")
+    parser.add_argument("--suite", action="append", choices=suites(), help="repeat to combine; defaults to cli")
     parser.add_argument("--all", action="store_true", help="cli, browser and automation; optional suites require explicit --suite")
     parser.add_argument("--dry-run", action="store_true", help="print commands without executing or claiming a pass")
+    parser.add_argument("--debug", action="store_true", help="show safe local test details, counts and timing")
     args = parser.parse_args(argv)
     selected = (["cli", "browser", "automation"] if args.all else []) + (args.suite or [])
+    if args.debug and "local" not in selected:
+        parser.error("--debug requires --suite local")
     try:
-        return run(selected or ["cli"], catalog, dry_run=args.dry_run)
+        return run(selected or ["cli"], suites(debug=args.debug), dry_run=args.dry_run)
     except KeyboardInterrupt:
         print("Validation interrupted; incomplete suites did not pass.", file=sys.stderr)
         return 130

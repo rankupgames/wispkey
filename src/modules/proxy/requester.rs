@@ -135,7 +135,7 @@ pub(crate) fn relay_hint(code: &str) -> Option<&'static str> {
         "relay_owner_locked" => Some("unlock the vault in the owner tray"),
         "relay_owner_session_expired" => Some("sign in to Cloud Relay from the owner tray"),
         "relay_proxy_unavailable" | "relay_proxy_required" => Some(
-            "check `wispkey proxy status` for a running relay proxy that supports this request",
+            "check `wispkey proxy status` on the paired requester. Named relay operations require `wispkey serve --relay`",
         ),
         "relay_proxy_operation_unavailable" => Some(
             "check the request with the owner or destination before retrying. Check `wispkey proxy status` for relay support",

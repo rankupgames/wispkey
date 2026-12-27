@@ -56,8 +56,10 @@ async function fixture(page, view = "intake", options = {}) {
       else if (method === "list_partitions") result = { partitions: [{ name: "default" }] };
       else if (method === "list_credentials") result = { credentials: (options.credentials || []).filter((credential) => request.params.all_projects || credential.project === request.params.project) };
       else if (method === "change_access_ring" && options.ringReplies) {
-        ({ result, error } = options.ringReplies.shift());
-        if (result?.access_ring === request.params.ring) {
+        const reply = options.ringReplies.shift();
+        ({ result, error } = reply);
+        if (reply.inventory) options.credentials = reply.inventory;
+        else if (result?.access_ring === request.params.ring) {
           const credential = options.credentials.find((item) => item.id === request.params.review.id);
           credential.access_ring = result.access_ring;
         }
@@ -704,11 +706,64 @@ for (const [outcome, reply, message] of [
   });
 }
 
+for (const outcome of ["unchanged", "replaced", "missing", "different project", "saved"]) {
+  test(`access ring success requires the saved credential (${outcome})`, async ({ page }) => {
+    const key = { id: "synthetic-id", name: "synthetic-key", project: scope, project_id: "synthetic-project-id",
+      type: "api_key", updated_at: "2026-01-01T00:00:00Z", access_ring: "critical" };
+    const saved = { ...key, access_ring: "restricted", updated_at: "2026-01-01T00:01:00Z" };
+    const inventory = {
+      unchanged: [key], replaced: [{ ...saved, id: "replacement" }], missing: [],
+      "different project": [{ ...saved, project_id: "other-id", project: "other" }], saved: [saved],
+    }[outcome];
+    await fixture(page, "list", { credentials: [key], ringReplies: [{ result: { access_ring: "restricted" }, inventory }] });
+    await page.getByRole("button", { name: /^Critical access ring/ }).click();
+    await page.getByLabel("Access ring", { exact: true }).selectOption("restricted");
+    await page.getByRole("button", { name: "Continue" }).click();
+    const success = page.getByText("Access ring changed", { exact: true });
+    if (outcome === "saved") {
+      await expect(success).toBeVisible();
+      await expect(page.getByRole("button", { name: /^Restricted access ring/ })).toBeEnabled();
+    } else {
+      await expect(page.getByRole("alert")).toContainText("Could not confirm the access ring change");
+      await expect(success).toHaveCount(0);
+      await page.evaluate(() => window.__wispkeyBlur());
+      await expect(success).toHaveCount(0);
+    }
+    expect(await operations(page, "change_access_ring")).toHaveLength(1);
+  });
+}
+
+test("access ring waits for readback and ignores an older inventory reply", async ({ page }) => {
+  const key = { id: "synthetic-id", name: "synthetic-key", project: scope, project_id: "synthetic-project-id",
+    type: "api_key", updated_at: "2026-01-01T00:00:00Z", access_ring: "critical" };
+  await fixture(page, "list", { credentials: [key], holdMethods: ["list_credentials"],
+    ringReplies: [{ result: { access_ring: "restricted" }, inventory: [{ ...key, access_ring: "restricted" }] }] });
+  const reads = async () => (await operations(page, "list_credentials")).length;
+  await expect.poll(reads).toBe(1);
+  await page.evaluate(() => window.releaseReply("list_credentials"));
+  await page.getByRole("button", { name: "Recent", exact: true }).click();
+  await expect.poll(reads).toBe(2);
+  const critical = page.getByRole("button", { name: /^Critical access ring/ });
+  await critical.click();
+  await page.getByLabel("Access ring", { exact: true }).selectOption("restricted");
+  await page.getByRole("button", { name: "Continue" }).click();
+  await expect.poll(reads).toBe(3);
+  await expect(critical).toBeDisabled();
+  const success = page.getByText("Access ring changed", { exact: true });
+  await expect(success).toHaveCount(0);
+  await page.evaluate(() => window.releaseReply("list_credentials", 1));
+  await expect(success).toBeVisible();
+  await page.evaluate(() => window.releaseReply("list_credentials"));
+  await expect(page.getByRole("button", { name: /^Restricted access ring/ })).toBeEnabled();
+  await expect(critical).toHaveCount(0);
+});
+
 for (const delivery of ["dropped", "oversized", "delayed approval", "dropped reply"]) {
   test(`access ring IPC recovers from ${delivery}`, async ({ page }) => {
     await page.clock.install();
     await fixture(page, "list", {
       holdMethods: ["change_access_ring"],
+      ringReplies: [{ result: { access_ring: "critical" } }],
       credentials: [{
         id: "synthetic-id",
         name: "synthetic-key",
@@ -745,9 +800,7 @@ for (const delivery of ["dropped", "oversized", "delayed approval", "dropped rep
         await expect(ring).toBeDisabled();
         await page.evaluate(id => window.__wispkeyProgress(id, "dispatch"), id);
         if (delivery === "delayed approval") {
-          await page.evaluate(id => {
-            window.__wispkeyResolve(id, { ok: true, result: { access_ring: "critical" } });
-          }, id);
+          await page.evaluate(() => window.releaseReply("change_access_ring"));
           await expect(page.getByText("Access ring changed", { exact: true })).toBeVisible();
         } else {
           await page.clock.runFor(65001);
@@ -756,7 +809,8 @@ for (const delivery of ["dropped", "oversized", "delayed approval", "dropped rep
       }
       expect(await operations(page, "change_access_ring")).toHaveLength(1);
     }
-    await expect(ring).toBeEnabled();
+    if (delivery === "delayed approval") await expect(page.getByRole("button", { name: /^Critical access ring/ })).toBeEnabled();
+    else await expect(ring).toBeEnabled();
   });
 }
 
@@ -1264,12 +1318,15 @@ test("a critical operation needs the passphrase and offers one request only", as
   const operation = {
     id: "synthetic-operation-request", tier: "critical_operation", credential: "synthetic-deploy-key",
     agent: "synthetic-agent", device: "synthetic-laptop", action: "operation.ssh-helper",
-    destination: "deploy on build-host (runner@192.0.2.10:22), SSH key: synthetic-ssh-key",
+    destination: `check-host on build-host (runner@192.0.2.10:22 (SHA256:${"A".repeat(43)}), command: /usr/bin/uname -s)`,
   };
   await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, approvals: [operation] } });
   await openApprovals(page);
   const card = page.getByRole("region", { name: "Critical operation" });
-  await expect(card.getByText(operation.destination, { exact: true })).toBeVisible();
+  await expect(card.getByText("SSH operation", { exact: true })).toBeVisible();
+  const destination = card.getByText(operation.destination, { exact: true });
+  await expect(destination).toBeVisible();
+  expect(await destination.evaluate((row) => row.scrollWidth <= row.clientWidth && row.scrollHeight <= row.clientHeight)).toBe(true);
   await expect(card.getByRole("button")).toHaveText(["Deny", "Approve"]);
   await card.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");

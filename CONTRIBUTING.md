@@ -35,6 +35,41 @@ even if the command fails. Opening the tray from its icon or menu also counts.
 Use a port from 1024 to 65535. Set `DO_NOT_TRACK=1` to stop counting.
 Distribution builds and sessions with `CI` or `SSH_CONNECTION` set send nothing.
 
+### Local verification
+
+Run this from the WispKey checkout or a linked worktree.
+
+```bash
+python3 ci/verify.py --suite local
+```
+
+Use Python 3.10+, Git, Bash, the Rust toolchain below, Node 24.21+ (24 LTS)
+and npm 11.14.1+. On macOS and Linux, install the OpenSSH client tools
+(`ssh`, `ssh-add`, `ssh-keygen`) for local authentication and Git signing.
+Keep `wispkey-cloud` and `wispkey-browser-extension` beside
+the main checkout, or set `WISPKEY_CLOUD_DIR` and `WISPKEY_EXTENSION_DIR`
+to their absolute paths. The first run can download locked packages and
+Playwright Chromium. It requires no Clerk, Cloud or PostHog account.
+
+Add `--debug` for stage times, source revision, development version, test
+counts and encryption checks. Child logs and environment values stay private.
+The suite reuses Cargo's build directory. Each run installs Cloud and UI dependencies
+in its own temporary directory and removes its vaults, browser profile, local
+databases and signing material on exit. It leaves peer checkouts untouched.
+
+The suite checks loopback OAuth, signed Clerk fixtures, scoped sessions,
+browser handoff, consent and local feature counts. Node tests check approval
+and inventory state, including a ring change that reports success while
+the stored ring stays unchanged. The suite verifies critical-key
+denial and a fixed SSH command against a disposable loopback server with
+one key and no remote helper. On macOS and Linux it also tests one-use
+instance grants, host pin rejection, failed and uncertain command outcomes,
+and the next `exec` after a ring change in a private terminal. Two synthetic CLI sessions
+exercise encrypted sync and recovery against a local Worker. The suite tests
+the CLI archive with an ephemeral key and signs a temporary CLI copy ad hoc
+on macOS. Keep installed-client, live sign-in and signed distribution checks
+in release acceptance. This command never starts the desktop tray.
+
 ### Prerequisites
 
 - Current stable **Rust** via [rustup](https://rustup.rs)

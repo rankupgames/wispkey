@@ -511,7 +511,7 @@ enum SshCommands {
         #[command(subcommand)]
         command: cli::AgentCommand,
     },
-    /// Request one fixed SSH helper operation through the paired relay proxy
+    /// Request one fixed SSH command or helper through the paired relay proxy
     Exec(NamedOperation),
     /// Send the owner's approved files to the pinned server
     Upload(NamedTransfer),
