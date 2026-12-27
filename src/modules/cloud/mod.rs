@@ -221,9 +221,10 @@ impl CloudClient {
         vault: &Vault,
         passphrase: &str,
     ) -> CloudResult<Vec<SyncManifest>> {
-        self.ensure_authenticated()?;
-        self.check_tier_limit("sync_all")?;
         let project = crate::core::resolve_active_project();
+        let guard = self.manual_sync_guard(vault, &project)?;
+        guard()?;
+        self.check_tier_limit("sync_all")?;
         let mut results = Vec::new();
         for state in self.partition_states(vault)? {
             if state.project != project || !state.is_tracked() {
@@ -237,7 +238,7 @@ impl CloudClient {
                     passphrase,
                     SyncMode::Sync,
                     None,
-                    &|| Ok(()),
+                    &guard,
                 )
                 .await?,
             );

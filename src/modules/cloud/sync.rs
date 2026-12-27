@@ -1,6 +1,6 @@
 //! Conditional, client-encrypted partition synchronization.
 use super::*;
-use crate::core::{cloud_sync::Snapshot, resolve_active_project};
+use crate::core::{SessionPin, cloud_sync::Snapshot, resolve_active_project};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
@@ -130,6 +130,42 @@ impl Drop for SyncLock {
     }
 }
 
+fn check_cloud_session(start: &CloudConfig) -> crate::core::Result<()> {
+    if !start.has_active_session() || load_config().ok().as_ref() != Some(start) {
+        return Err(VaultError::AuthRejected(
+            "Cloud sign-in changed or expired during sync",
+        ));
+    }
+    Ok(())
+}
+
+fn local_scope<'a>(
+    vault: &'a Vault,
+    project: &'a str,
+) -> CloudResult<impl Fn() -> crate::core::Result<SessionPin> + 'a> {
+    let project_id = vault.get_project(project)?.id;
+    Ok(move || {
+        if resolve_active_project() != project || vault.get_project(project)?.id != project_id {
+            return Err(VaultError::AuthRejected(
+                "active project changed during sync",
+            ));
+        }
+        vault.pin_loaded_session()
+    })
+}
+
+// The database writer must come first. Hold both pins only through the local
+// commit so a lock or logout can still interrupt an in-flight network request.
+fn pin_sync_commit(
+    vault: &Vault,
+    guard: &dyn Fn() -> crate::core::Result<()>,
+) -> crate::core::Result<(ConfigLock, SessionPin)> {
+    let auth = ConfigLock::acquire()
+        .map_err(|_| VaultError::AuthRejected("Cloud sign-in unavailable during sync"))?;
+    guard()?;
+    Ok((auth, vault.pin_loaded_session()?))
+}
+
 /// Restore an authenticated recovery snapshot locally, without claiming a sync
 /// acknowledgement or requiring a live Cloud session.
 pub fn recover_partition(
@@ -137,6 +173,9 @@ pub fn recover_partition(
     path: &std::path::Path,
     password: &str,
 ) -> CloudResult<serde_json::Value> {
+    let project = resolve_active_project();
+    let guard = local_scope(vault, &project)?;
+    guard()?;
     let _lock = SyncLock::acquire()?;
     let metadata = std::fs::metadata(path).map_err(|_| invalid("recovery_file_unavailable"))?;
     if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
@@ -146,7 +185,7 @@ pub fn recover_partition(
     let snapshot: Snapshot =
         crate::bundle::decrypt_payload_bytes(MAGIC, &bytes, password, MAX_BYTES as u64)
             .map_err(|_| invalid("bundle_authentication_failed"))?;
-    if snapshot.project != resolve_active_project() {
+    if snapshot.project != project {
         return Err(invalid("recovery_project_mismatch"));
     }
     // An uncertain upload must be reconciled before changing its source. Otherwise
@@ -186,13 +225,14 @@ pub fn recover_partition(
         .map_err(|_| invalid("recovery_encryption_failed"))?;
         let backup =
             Vault::vault_dir().join(format!("cloud-recovery-{}.wkcs", uuid::Uuid::new_v4()));
+        let _pin = guard()?;
         if !secure_files::create_private(&backup, &bytes)? {
             return Err(invalid("recovery_file_exists"));
         }
         recovery_path = Some(backup.to_string_lossy().into_owned());
     }
     vault
-        .cloud_apply(&snapshot, hash.as_deref(), None)
+        .cloud_apply_guarded(&snapshot, hash.as_deref(), None, &guard)
         .map_err(|_| invalid("atomic_recovery_failed; local partition unchanged"))?;
     Ok(
         json!({"ok":true,"project":snapshot.project,"partition":snapshot.partition,"recovery_path":recovery_path,"remote_modified":false}),
@@ -321,18 +361,35 @@ impl CloudClient {
         Ok(format!("{}{id}", self.scope_prefix()?))
     }
 
+    fn decode_state(&self, key: &str, value: &str) -> CloudResult<PartitionState> {
+        let state: PartitionState =
+            serde_json::from_str(value).map_err(|_| invalid("invalid_sync_state"))?;
+        if state.remote_id != self.remote_partition_id(&state.project, &state.partition)?
+            || key != self.state_key(&state.remote_id)?
+            || state
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.body.partition_name != state.partition)
+        {
+            return Err(invalid("invalid_sync_state"));
+        }
+        Ok(state)
+    }
+
     pub fn partition_states(&self, vault: &Vault) -> CloudResult<Vec<PartitionState>> {
         let prefix = self.scope_prefix()?;
         let mut statement = vault
             .db()
-            .prepare("SELECT value FROM vault_meta WHERE key LIKE ?1 ORDER BY key")
+            .prepare("SELECT key,value FROM vault_meta WHERE key GLOB ?1 ORDER BY key")
             .map_err(|_| invalid("sync_state_unavailable"))?;
         let rows = statement
-            .query_map([format!("{prefix}%")], |row| row.get::<_, String>(0))
+            .query_map([format!("{prefix}*")], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .map_err(|_| invalid("sync_state_unavailable"))?;
         rows.map(|row| {
-            serde_json::from_str(&row.map_err(|_| invalid("sync_state_unavailable"))?)
-                .map_err(|_| invalid("invalid_sync_state"))
+            let (key, value) = row.map_err(|_| invalid("sync_state_unavailable"))?;
+            self.decode_state(&key, &value)
         })
         .collect()
     }
@@ -344,17 +401,16 @@ impl CloudClient {
         partition: &str,
     ) -> CloudResult<PartitionState> {
         let id = self.remote_partition_id(project, partition)?;
+        let key = self.state_key(&id)?;
         let value: Option<String> = vault
             .db()
-            .query_row(
-                "SELECT value FROM vault_meta WHERE key=?1",
-                [self.state_key(&id)?],
-                |row| row.get(0),
-            )
+            .query_row("SELECT value FROM vault_meta WHERE key=?1", [&key], |row| {
+                row.get(0)
+            })
             .optional()
             .map_err(|_| invalid("sync_state_unavailable"))?;
         match value {
-            Some(value) => serde_json::from_str(&value).map_err(|_| invalid("invalid_sync_state")),
+            Some(value) => self.decode_state(&key, &value),
             None => Ok(PartitionState {
                 project: project.to_owned(),
                 partition: partition.to_owned(),
@@ -377,11 +433,7 @@ impl CloudClient {
         partition: &str,
     ) -> CloudResult<bool> {
         let state = self.load_state(vault, project, partition)?;
-        let expected_id = self.remote_partition_id(project, partition)?;
-        Ok(state.project == project
-            && state.partition == partition
-            && state.remote_id == expected_id
-            && state.revision.as_deref().is_some_and(valid_revision)
+        Ok(state.revision.as_deref().is_some_and(valid_revision)
             && state
                 .local_hash
                 .as_deref()
@@ -394,9 +446,21 @@ impl CloudClient {
             && state.conflict_revision.is_none())
     }
 
-    fn save_state(&self, vault: &Vault, state: &PartitionState) -> CloudResult<()> {
+    fn save_state(
+        &self,
+        vault: &Vault,
+        state: &PartitionState,
+        guard: &dyn Fn() -> crate::core::Result<()>,
+    ) -> CloudResult<()> {
         let value = serde_json::to_string(state).map_err(|_| invalid("invalid_sync_state"))?;
-        vault.db().execute("INSERT INTO vault_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![self.state_key(&state.remote_id)?, value]).map_err(|_| invalid("sync_state_write_failed"))?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            vault.db(),
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(VaultError::from)?;
+        tx.execute("INSERT INTO vault_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![self.state_key(&state.remote_id)?, value]).map_err(|_| invalid("sync_state_write_failed"))?;
+        let _pins = pin_sync_commit(vault, guard)?;
+        tx.commit().map_err(VaultError::from)?;
         Ok(())
     }
 
@@ -539,7 +603,11 @@ impl CloudClient {
         expected_revision: Option<&str>,
         destination: &std::path::Path,
     ) -> CloudResult<serde_json::Value> {
+        // Verification updates the in-memory tier. Compare with the original
+        // saved sign-in, even when no local vault is open.
+        let start = self.config.clone();
         self.refresh_account().await?;
+        check_cloud_session(&start)?;
         self.check_tier_limit("pull")?;
         let id = self.remote_partition_id(project, partition)?;
         let remote = self
@@ -549,9 +617,12 @@ impl CloudClient {
         if expected_revision.is_some_and(|revision| revision != remote.revision) {
             return Err(invalid("revision_mismatch"));
         }
+        check_cloud_session(&start)?;
         let bytes = self.fetch_ciphertext(&remote).await?;
         crate::bundle::validate_encrypted_payload_frame(MAGIC, &bytes, MAX_BYTES as u64)
             .map_err(|_| invalid("invalid_ciphertext_frame"))?;
+        let _auth = ConfigLock::acquire()?;
+        check_cloud_session(&start)?;
         if !crate::secure_files::publish_private(destination, &bytes)? {
             return Err(invalid("download_destination_exists"));
         }
@@ -605,14 +676,34 @@ impl CloudClient {
         {
             return Err(invalid("invalid_upload_receipt"));
         }
-        guard()?;
-        state.local_hash = Some(pending.local_hash.clone());
-        state.revision = Some(receipt.data.revision);
-        state.pending = None;
-        state.last_error = None;
-        state.conflict_revision = None;
-        state.last_success = Some(chrono::Utc::now().to_rfc3339());
-        self.save_state(vault, state)
+        // Leave the original pending mutation intact until the receipt commits.
+        let confirmed = PartitionState {
+            project: state.project.clone(),
+            partition: state.partition.clone(),
+            remote_id: state.remote_id.clone(),
+            local_hash: Some(pending.local_hash.clone()),
+            revision: Some(receipt.data.revision),
+            pending: None,
+            last_error: None,
+            conflict_revision: None,
+            last_success: Some(chrono::Utc::now().to_rfc3339()),
+        };
+        self.save_state(vault, &confirmed, guard)?;
+        *state = confirmed;
+        Ok(())
+    }
+
+    pub(super) fn manual_sync_guard<'a>(
+        &'a self,
+        vault: &'a Vault,
+        project: &'a str,
+    ) -> CloudResult<impl Fn() -> crate::core::Result<()> + 'a> {
+        self.ensure_authenticated()?;
+        let local = local_scope(vault, project)?;
+        Ok(move || {
+            local()?;
+            check_cloud_session(&self.config)
+        })
     }
 
     pub async fn synchronize_partition(
@@ -623,14 +714,10 @@ impl CloudClient {
         mode: SyncMode,
         resolution: Option<(&str, &str)>,
     ) -> CloudResult<SyncManifest> {
+        let project = resolve_active_project();
+        let guard = self.manual_sync_guard(vault, &project)?;
         self.synchronize_scoped(
-            vault,
-            &resolve_active_project(),
-            partition,
-            password,
-            mode,
-            resolution,
-            &|| Ok(()),
+            vault, &project, partition, password, mode, resolution, &guard,
         )
         .await
     }
@@ -670,7 +757,10 @@ impl CloudClient {
             }
             other => other,
         };
-        if let Err(error) = &result {
+        // Keep the original failure. A changed session cannot update its old journal.
+        if let Err(error) = &result
+            && guard().is_ok()
+        {
             // Fixed category only: never persist provider errors, URLs or payloads.
             state.last_error = Some(
                 match error {
@@ -698,7 +788,7 @@ impl CloudClient {
                 }
                 .into(),
             );
-            self.save_state(vault, &state)?;
+            self.save_state(vault, &state, guard)?;
         }
         result
     }
@@ -801,6 +891,7 @@ impl CloudClient {
                         .map_err(|_| invalid("recovery_encryption_failed"))?
                 };
                 if let Some(bytes) = recovery {
+                    let _pins = pin_sync_commit(vault, guard)?;
                     let path = Vault::vault_dir()
                         .join(format!("cloud-recovery-{}.wkcs", uuid::Uuid::new_v4()));
                     if !secure_files::create_private(&path, &bytes)? {
@@ -864,7 +955,7 @@ impl CloudClient {
                     };
                     guard()?;
                     state.pending = Some(pending);
-                    self.save_state(vault, state)?;
+                    self.save_state(vault, state, guard)?;
                     self.send_pending(vault, state, guard).await?;
                     outcome = "uploaded";
                 }
@@ -889,7 +980,7 @@ impl CloudClient {
                                 serde_json::to_value(&committed)
                                     .map_err(|_| invalid("invalid_sync_state"))?,
                             )),
-                            guard,
+                            &|| pin_sync_commit(vault, guard),
                         )
                         .map_err(|error| match error {
                             VaultError::WatchDurationElapsed => CloudError::Vault(error),
@@ -908,7 +999,7 @@ impl CloudClient {
         {
             state.last_error = None;
             state.conflict_revision = None;
-            self.save_state(vault, state)?;
+            self.save_state(vault, state, guard)?;
         }
         let current_hash = current
             .as_ref()
@@ -968,7 +1059,7 @@ impl CloudClient {
                 local_hash,
                 &self.state_key(&state.remote_id)?,
                 serde_json::to_value(&committed).map_err(|_| invalid("invalid_sync_state"))?,
-                guard,
+                &|| pin_sync_commit(vault, guard),
             )?;
             Ok::<_, CloudError>(Some(committed))
         };

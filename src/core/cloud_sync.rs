@@ -222,14 +222,14 @@ impl Vault {
     /// hash equals the local partition, without rewriting any rows. The local
     /// hash is rechecked under SQLite's write lock so a concurrent local edit is
     /// never acknowledged as synced.
-    pub(crate) fn cloud_acknowledge_guarded(
+    pub(crate) fn cloud_acknowledge_guarded<Pin>(
         &self,
         project: &str,
         partition: &str,
         expected_hash: &str,
         state_key: &str,
         state: serde_json::Value,
-        guard: &dyn Fn() -> Result<()>,
+        guard: &dyn Fn() -> Result<Pin>,
     ) -> Result<()> {
         guard()?;
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
@@ -244,13 +244,12 @@ impl Vault {
             ));
         }
         self.db.execute("INSERT INTO vault_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![state_key, state.to_string()])?;
-        guard()?;
+        let _pin = guard()?;
         tx.commit()?;
         Ok(())
     }
 
-    /// The caller holds the cloud process lock. Local credential writers are
-    /// checked again under SQLite's write lock immediately before replacement.
+    #[cfg(test)]
     pub(crate) fn cloud_apply(
         &self,
         snapshot: &Snapshot,
@@ -260,12 +259,14 @@ impl Vault {
         self.cloud_apply_guarded(snapshot, expected_hash, state_update, &|| Ok(()))
     }
 
-    pub(crate) fn cloud_apply_guarded(
+    /// The caller holds the cloud process lock. Local credential writers are
+    /// checked again under SQLite's write lock immediately before replacement.
+    pub(crate) fn cloud_apply_guarded<Pin>(
         &self,
         snapshot: &Snapshot,
         expected_hash: Option<&str>,
         state_update: Option<(&str, serde_json::Value)>,
-        guard: &dyn Fn() -> Result<()>,
+        guard: &dyn Fn() -> Result<Pin>,
     ) -> Result<String> {
         guard()?;
         let key = self.ensure_unlocked()?;
@@ -517,7 +518,8 @@ impl Vault {
             state["local_hash"] = serde_json::json!(hash);
             self.db.execute("INSERT INTO vault_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![state_key,state.to_string()])?;
         }
-        guard()?;
+        // Keep the caller's session and account locks through the SQLite commit.
+        let _pin = guard()?;
         tx.commit()?;
         Ok(hash)
     }

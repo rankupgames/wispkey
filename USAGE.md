@@ -267,6 +267,8 @@ Unlock both vaults. On each client, run `wispkey cloud login` and use the system
 
 After an edit or deletion, run `wispkey cloud sync` on the client you changed, then on the other client. Each run covers all tracked partitions in the project active when sync starts. If both copies changed, inspect the conflict on both devices before using `cloud resolve`. Use `cloud recover` to restore a saved encrypted recovery copy locally.
 
+If the vault locks, you unlock it again, you switch projects, or your Cloud session changes during a transfer, WispKey stops before applying a download or accepting an upload receipt. A lock cannot recall data already sent. Unlock the vault and select the original project and account to retry. An encrypted download with `--download-to` needs only the original Cloud session.
+
 **Zero tracked partitions** is normal on a new client. Remote status compares Cloud revisions with records in this vault. It does not import partitions. A failed first pull can leave an error in status without enabling uploads. Check the account, project and partition name, then repeat the named pull. If an upload is pending, `cloud sync` retries the original encrypted request even after a restart.
 
 If the provider issues a refresh token while the vault is unlocked, WispKey encrypts it under the vault key and binds it to the sync account and deployment. While unlocked, the owner checks once a minute and renews within five minutes of expiry. Remote status, transfers and downloads also check before use. Local status does not contact the provider.
