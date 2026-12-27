@@ -44,7 +44,7 @@ async function fixture(page, view = "intake", options = {}) {
         result = { started: true };
       }
       else if (method === "update_install") result = { started: true };
-      else if (method === "unlock" || method === "initialize") {
+      else if (["unlock", "unlock_touch_id", "initialize"].includes(method)) {
         window.fixtureState.initialized = true;
         window.fixtureState.session_active = true;
         result = { initialized: true, session_active: true };
@@ -183,6 +183,17 @@ test("a refused Start at login change restores the switch and reports the error"
   await expect(setting).toBeEnabled();
 });
 
+test("Start at login on macOS stays off and says what an unsupported install needs", async ({ page }) => {
+  await fixture(page, "settings");
+  await page.evaluate(() => { window.fixtureSettings.platform = "macos"; });
+  await page.getByRole("button", { name: "Intake", exact: true }).click();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(page.getByText("Needs an installed desktop release and the default vault.")).toBeVisible();
+  const setting = page.getByRole("switch", { name: "Start at login" });
+  await expect(setting).toBeDisabled();
+  await expect(setting).not.toBeChecked();
+});
+
 test("embedded vault unlock works without a secure web origin", async ({ page }) => {
   await fixture(page, "unlock", { insecureOrigin: true });
   expect(await page.evaluate(() => window.isSecureContext)).toBe(false);
@@ -204,6 +215,63 @@ test("the preloaded tray waits for its first open before asking for vault state"
   await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
   await expect(page.locator("main")).toHaveCount(1);
   expect(await operations(page, "status")).toHaveLength(1);
+});
+
+const touchLocked = { session_active: false, touch_id_supported: true, touch_id_available: true, touch_id_enabled: true };
+
+// Matches the native tray, which repeats a request after the page loads.
+async function requestUnlock(page, number) {
+  await page.evaluate((number) => {
+    for (let delivery = 0; delivery < 2; delivery += 1) {
+      window.__wispkeyUnlockRequest = number;
+      window.dispatchEvent(new Event("wispkey-unlock"));
+    }
+  }, number);
+}
+
+test("a command's unlock request starts enabled Touch ID once and closes after success", async ({ page }) => {
+  await fixture(page, "intake", { preload: true, status: touchLocked });
+  await requestUnlock(page, 1);
+  await page.evaluate(() => {
+    window.__wispkeyOpened = true;
+    window.dispatchEvent(new Event("wispkey-open"));
+  });
+  await expect.poll(async () => (await operations(page, "close_window")).length).toBe(1);
+  await requestUnlock(page, 1);
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
+});
+
+test("a cancelled automatic Touch ID unlock waits for the owner or a new request", async ({ page }) => {
+  await page.clock.install();
+  await fixture(page, "intake", { status: touchLocked, failMethod: "unlock_touch_id" });
+  await requestUnlock(page, 1);
+  await expect(page.getByRole("alert")).toHaveText("Synthetic owner refusal");
+  await requestUnlock(page, 1);
+  await page.clock.runFor(10000);
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
+  await requestUnlock(page, 2);
+  await expect.poll(async () => (await operations(page, "unlock_touch_id")).length).toBe(2);
+  await page.getByLabel("Master password", { exact: true }).fill("synthetic-master-password");
+  await page.getByRole("button", { name: "Unlock", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Lock vault", exact: true })).toBeVisible();
+});
+
+for (const [state, change] of [["is not enabled", { touch_id_enabled: false }], ["is unavailable", { touch_id_available: false }]]) {
+  test(`an unlock request shows the password form when Touch ID ${state}`, async ({ page }) => {
+    await fixture(page, "settings", { status: { ...touchLocked, ...change } });
+    await requestUnlock(page, 1);
+    await expect(page.getByLabel("Master password", { exact: true })).toBeVisible();
+    for (const method of ["unlock_touch_id", "enable_touch_id", "enroll_touch_id"]) expect(await operations(page, method)).toHaveLength(0);
+  });
+}
+
+test("opening or locking the tray never starts Touch ID", async ({ page }) => {
+  await page.clock.install();
+  await fixture(page, "intake", { status: { ...touchLocked, session_active: true } });
+  await page.getByRole("button", { name: "Lock vault", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Unlock with Touch ID", exact: true })).toBeVisible();
+  await page.clock.runFor(10000);
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(0);
 });
 
 test("dropzone reveals integrated actions for keyboard and hover without changing height", async ({ page }) => {
@@ -983,24 +1051,61 @@ test("approval decisions send exact request IDs and clear the critical passphras
   await expect(critical.getByText("admin.example.test", { exact: true })).toBeVisible();
   await device.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("status")).toHaveText("Request allowed");
-  await critical.getByRole("button", { name: "Allow paired agents for 24 hours", exact: true }).click();
+  await critical.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
   expect(await operations(page, "relay_decide_approval")).toHaveLength(1);
   await critical.getByLabel("Approval passphrase", { exact: true }).fill("synthetic-passphrase");
-  await critical.getByRole("button", { name: "Allow paired agents for 24 hours", exact: true }).click();
+  await critical.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(2);
   await expect(critical.getByLabel("Approval passphrase", { exact: true })).toHaveValue("");
-  await page.evaluate(() => {
-    window.fixtureRelay.status.approval_day_expires_at = new Date(Date.now() + 86400000).toISOString();
-  });
-  await expect(page.getByText(/^Daily approval ends at /)).toBeVisible();
   await critical.getByRole("button", { name: "Deny", exact: true }).click();
   await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(3);
   expect((await operations(page, "relay_decide_approval")).map((call) => call.params)).toEqual([
     { id: "synthetic-device-request", decision: "allow" },
-    { id: "synthetic-critical-request", decision: "allow_24h", approval_passphrase: "synthetic-passphrase" },
+    { id: "synthetic-critical-request", decision: "allow", approval_passphrase: "synthetic-passphrase" },
     { id: "synthetic-critical-request", decision: "deny" },
   ]);
+});
+
+test("approval buttons stay inside their row at fractional label widths", async ({ page }) => {
+  await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, approvals: [relayRequests.approvals[1]] } });
+  await openApprovals(page);
+  const row = page.getByRole("region", { name: "Critical request" }).locator(".actions");
+  await expect(row.getByRole("button")).toHaveText(["Deny", "Approve"]);
+  // System fonts give each label a different size and fractional width.
+  const failures = await row.evaluate((node) => {
+    const bounds = node.getBoundingClientRect();
+    const buttons = [...node.children];
+    const spacings = Array.from({ length: 240 }, (_, step) => step / 200);
+    return [13, 15, 17].flatMap((size) => spacings.filter((spacing) => {
+      for (const button of buttons) Object.assign(button.style, { fontSize: `${size}px`, letterSpacing: `${spacing}px` });
+      return buttons.some((button) => {
+        const { left, right } = button.getBoundingClientRect();
+        return left < bounds.left || right > bounds.right || button.scrollWidth > button.clientWidth;
+      });
+    }).map((spacing) => ({ size, spacing })));
+  });
+  expect(failures).toEqual([]);
+});
+
+test("an automatic unlock never decides a waiting approval", async ({ page }) => {
+  const critical = relayRequests.approvals[1];
+  await fixture(page, "intake", {
+    status: { ...relayCapable, ...touchLocked, relay_pending: true, relay_attention_id: critical.id },
+    relay: { status: relayReady, approvals: [critical] },
+  });
+  await requestUnlock(page, 1);
+  const approve = page.getByRole("region", { name: "Critical request" }).getByRole("button", { name: "Approve", exact: true });
+  await expect(approve).toBeEnabled();
+  await requestUnlock(page, 2);
+  await expect(approve).toBeEnabled();
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
+  expect(await operations(page, "relay_decide_approval")).toHaveLength(0);
+  expect(await operations(page, "close_window")).toHaveLength(0);
+  await approve.click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).map((call) => call.params))
+    .toEqual([{ id: critical.id, decision: "allow" }]);
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
 });
 
 test("a critical operation needs the passphrase and offers one request only", async ({ page }) => {
@@ -1040,19 +1145,19 @@ test("enabled Touch ID is the default approval and the passphrase stays an expli
     return { count: buttons.length, rows: new Set(buttons.map((node) => node.getBoundingClientRect().y)).size,
       outside: buttons.some((node) => node.getBoundingClientRect().left < bounds.left || node.getBoundingClientRect().right > bounds.right), clipped: buttons.some((node) => node.scrollWidth > node.clientWidth) };
   });
-  expect(fits).toEqual({ count: 3, rows: 1, outside: false, clipped: false });
-  await card.getByRole("button", { name: "Allow once", exact: true }).click();
+  expect(fits).toEqual({ count: 2, rows: 1, outside: false, clipped: false });
+  await card.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.poll(decisions).toEqual([{ id: critical.id, decision: "allow" }]);
 
   await card.getByRole("button", { name: "Use approval passphrase", exact: true }).click();
-  await card.getByRole("button", { name: "Allow once", exact: true }).click();
+  await card.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
   await passphrase.fill("synthetic-passphrase");
   await card.getByRole("button", { name: "Use Touch ID", exact: true }).click();
   await card.getByRole("button", { name: "Use approval passphrase", exact: true }).click();
   await expect(passphrase).toHaveValue("");
   await passphrase.fill("synthetic-passphrase");
-  await card.getByRole("button", { name: "Allow once", exact: true }).click();
+  await card.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.poll(decisions).toEqual([
     { id: critical.id, decision: "allow" },
     { id: critical.id, decision: "allow", approval_passphrase: "synthetic-passphrase" },
@@ -1075,7 +1180,7 @@ test("Cloud pairing refusals explain the device limit and closed requests", asyn
   await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, unavailable } });
   await openApprovals(page);
   const list = page.getByRole("region", { name: "Unavailable requests" });
-  await expect(list.getByText(/5 devices/)).toBeVisible();
+  await expect(list.getByText(/device limit/)).toBeVisible();
   await expect(list.getByText("This pairing request is closed.")).toBeVisible();
 });
 
@@ -1289,7 +1394,7 @@ test("the last action of each long view stays reachable by keyboard below the fi
     await fixture(page, "settings", { status: relayCapable, relay: { status: relayReady, ...relayRequests } });
     await page.getByRole("button", { name: /owner approvals/ }).click();
     const decisions = page.getByRole("region", { name: "Critical request" }).locator(".actions button");
-    await expect(decisions).toHaveCount(3);
+    await expect(decisions).toHaveCount(2);
     await expect(decisions.first()).toBeVisible();
     const boxes = await decisions.evaluateAll((nodes) => nodes.map((node) => {
       const { x, y, right } = node.getBoundingClientRect();

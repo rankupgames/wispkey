@@ -63,7 +63,7 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
             crate::cli::exit(1);
         }
     };
-    let vault = open_unlocked_vault();
+    let vault = open_unlocked_vault_while(|| stop_before_release(&mut session_signals, None));
     let secret = match vault.decrypt_credential_for_owner_egress(&project, args.credential) {
         Ok(value) => Zeroizing::new(value),
         Err(error) => {
@@ -226,7 +226,11 @@ pub fn askpass_mode_enabled() -> bool {
 }
 
 pub(super) fn open_unlocked_vault() -> Vault {
-    match Vault::open_with_session() {
+    open_unlocked_vault_while(|| {})
+}
+
+fn open_unlocked_vault_while(on_wait: impl FnMut()) -> Vault {
+    match crate::owner_unlock::open_vault_while(on_wait) {
         Ok(vault) => vault,
         Err(e) => {
             eprintln!("Error: {}", e);

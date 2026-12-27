@@ -161,7 +161,13 @@ pub(super) fn requester_proof_message(
                 && uuid.to_string() == id
         })
     });
-    if !matches!(verb, "create" | "read" | "cancel") || !enrollment_valid {
+    // Cloud accepts `dot` only from an enrolled device.
+    let verb_valid = match verb {
+        "create" | "read" | "cancel" | "upload" | "upload-chunk" => true,
+        "dot" => enrollment_id.is_some(),
+        _ => false,
+    };
+    if !verb_valid || !enrollment_valid {
         return Err(rejected("relay proof input invalid"));
     }
     proof_message(

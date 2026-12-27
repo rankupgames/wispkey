@@ -55,7 +55,9 @@ pub(super) fn bind_operation(
     let (provider_credential_id, provider_project_id, old_password_credential_id) =
         match &entry.kind {
             catalog::OperationKind::SshHelper(_) => (None, None, None),
-            catalog::OperationKind::SshCredentialSet(_) | catalog::OperationKind::Sftp(..) => {
+            catalog::OperationKind::SshCredentialSet(_)
+            | catalog::OperationKind::Sftp(..)
+            | catalog::OperationKind::HttpLoopback(_) => {
                 return Err("operation requires a relay requester");
             }
             catalog::OperationKind::KubernetesSecret(target) => {
@@ -230,9 +232,9 @@ async fn execute(
                 };
                 (state, observed.exit_code)
             }
-            catalog::OperationKind::SshCredentialSet(_) | catalog::OperationKind::Sftp(..) => {
-                (GrantState::FailedChild, None)
-            }
+            catalog::OperationKind::SshCredentialSet(_)
+            | catalog::OperationKind::Sftp(..)
+            | catalog::OperationKind::HttpLoopback(_) => (GrantState::FailedChild, None),
             catalog::OperationKind::KubernetesSecret(target) => {
                 let revision = (|| {
                     let (_, binding) = load_operation(&catalog_path(), &entry.id)?;

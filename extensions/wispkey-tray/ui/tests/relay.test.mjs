@@ -66,8 +66,11 @@ test("an import and a Touch ID approval close after the last decision", async ()
 
   const scanned = await open([critical], { touchId: true });
   await scanned.relay.decide(critical, "allow_24h");
+  assert.equal(scanned.feedback.message, "Invalid decision");
+  assert.equal(scanned.owner.sent.length, 0);
+  await scanned.relay.decide(critical, "allow");
   assert.equal(scanned.owner.closed, 1);
-  assert.deepEqual(scanned.owner.sent, [{ id: "critical", decision: "allow_24h" }]);
+  assert.deepEqual(scanned.owner.sent, [{ id: "critical", decision: "allow" }]);
 });
 
 test("unconfirmed decisions and failed refreshes keep the tray open", async () => {

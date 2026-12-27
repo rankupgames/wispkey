@@ -30,6 +30,7 @@ pub(crate) use oauth::refresh::{
 pub use oauth::relay::{RelayStatus, relay_status};
 pub(crate) use oauth::relay::{relay_diagnostics, relay_status_with_expiry};
 pub use oauth::{LogoutReport, OAuthSession};
+pub(crate) use relay::OwnerPresence;
 pub(crate) use requester::{
     ENROLLMENT_REJECTED_HINT, RequesterCallback, RequesterError, RequesterFlow, RequesterOutcome,
     RequesterReceipt, RequesterSigner,
@@ -211,7 +212,8 @@ impl CloudClient {
             .await
     }
 
-    /// Syncs explicitly tracked partitions in the active project, stopping on conflict.
+    /// Syncs tracked partitions in the project selected at the start of the command.
+    /// Stop on the first error, including a conflict.
     pub async fn sync_all(
         &self,
         vault: &Vault,
@@ -219,19 +221,21 @@ impl CloudClient {
     ) -> CloudResult<Vec<SyncManifest>> {
         self.ensure_authenticated()?;
         self.check_tier_limit("sync_all")?;
+        let project = crate::core::resolve_active_project();
         let mut results = Vec::new();
-        for state in self
-            .partition_states(vault)?
-            .into_iter()
-            .filter(|state| state.project == crate::core::resolve_active_project())
-        {
+        for state in self.partition_states(vault)? {
+            if state.project != project || !state.is_tracked() {
+                continue;
+            }
             results.push(
-                self.synchronize_partition(
+                self.synchronize_scoped(
                     vault,
+                    &project,
                     &state.partition,
                     passphrase,
                     SyncMode::Sync,
                     None,
+                    &|| Ok(()),
                 )
                 .await?,
             );

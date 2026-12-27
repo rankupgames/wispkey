@@ -399,7 +399,7 @@ pub(crate) fn recovery_limits() -> Vec<String> {
         "Database rows are snapshotted in one SQLite read transaction, but sidecars are read separately; stop WispKey and quiesce the vault for a cross-file-consistent backup.".into(),
         "Restore can roll back ordinary process I/O failures, but SQLite and multiple sidecar renames are not power-loss atomic; verify after a crash or interrupted restore.".into(),
         "Replace refuses stale sessions, remembered protectors, SQLite WAL/journal files, live IPC state, and omitted target sidecars instead of claiming those files were restored.".into(),
-        "Instance bearer secrets and bootstrap tokens are never stored at rest. Restored instances are marked needs_reenrollment; run `wispkey instance rotate-secret` to mint a new secret.".into(),
+        "Instance bearer secrets and bootstrap tokens are never stored at rest. Restored instances are marked needs_reenrollment; run `wispkey instance rotate-secret` to mint a new secret. Session-only runners still require a new grant after restore.".into(),
         "Env-sideload secrets live in process environment only and are not part of a vault backup.".into(),
         "Cross-node operation audit rows are backed up when audits are included. Pending grants and execution attempts are never restored and must be reauthorized.".into(),
     ]
@@ -1265,6 +1265,68 @@ mod tests {
         assert!(contents.get("operation_audit").is_none());
         let decoded: BackupContents = serde_json::from_value(contents).unwrap();
         assert!(decoded.operation_audit.is_empty());
+    }
+
+    #[test]
+    fn agent_session_restore_keeps_runner_restricted_and_drops_live_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Vault::initialize_database_file(&dir.path().join("fixture.db")).unwrap();
+        let mut payload = auth_payload();
+        let now = &payload.exported_at;
+        db.execute("INSERT INTO instances(id,name,secret_hash,created_at,updated_at,secret_rotated_at,session_only)
+                    VALUES('worker','pilot','synthetic-hash',?1,?1,?1,1)",[now]).unwrap();
+        db.execute(
+            "INSERT INTO agent_sessions(id,runner,scope,secret_hash,expires)
+                    VALUES('run','worker','{}','grant-canary',4102444800)",
+            [],
+        )
+        .unwrap();
+        let contents = dump_contents(&db, &payload.scope).unwrap();
+        assert!(
+            !serde_json::to_string(&contents)
+                .unwrap()
+                .contains("grant-canary")
+        );
+        payload.contents.instances = contents.instances;
+        payload.integrity = compute_integrity(&payload).unwrap();
+        let archive = dir.path().join("fixture.wkbackup");
+        let path = archive.to_str().unwrap();
+        let passphrase = "synthetic-fixture-passphrase";
+        bundle::write_encrypted_payload_with_limit(
+            VAULT_BACKUP_MAGIC,
+            &payload,
+            passphrase,
+            path,
+            MAX_VAULT_BACKUP_BYTES,
+        )
+        .unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let restore = |pass| {
+            restore_backup(
+                path,
+                pass,
+                RestoreOptions {
+                    target_dir: target.path(),
+                    dry_run: false,
+                    replace: false,
+                    on_conflict: ConflictPolicy::Fail,
+                },
+            )
+        };
+        assert!(restore("wrong-fixture-passphrase").is_err());
+        assert!(!target.path().join("vault.db").exists());
+        restore(passphrase).unwrap();
+        let restored = Connection::open(target.path().join("vault.db")).unwrap();
+        let (restricted,status,count):(bool,String,i64)=restored.query_row(
+            "SELECT session_only,status,(SELECT COUNT(*) FROM agent_sessions) FROM instances WHERE id='worker'",[],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert!(restricted);
+        assert_eq!(status, "needs_reenrollment");
+        assert_eq!(count, 0);
+        let mut bytes = std::fs::read(&archive).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&archive, bytes).unwrap();
+        assert!(verify_backup(path, passphrase).is_err());
     }
 
     #[test]

@@ -167,7 +167,20 @@ fn owner_proof_matches_cloud_message_and_verifies() {
     ] {
         assert!(proof_message("v", "a", method, path, account, 1, b"").is_err());
     }
-    assert!(requester_proof_message("approve", "POST", "/v1", ACCOUNT, 1, b"").is_err());
+    let enrollment = uuid::Uuid::new_v4();
+    let proof = |action: &str| requester_proof_message(action, "POST", "/v1", ACCOUNT, 1, b"");
+    assert!(proof(&format!("dot:{enrollment}")).is_ok());
+    for action in [
+        "approve".to_owned(),
+        format!("approve:{enrollment}"),
+        "dot".to_owned(),
+        "dot:".to_owned(),
+        "dot:not-a-uuid".to_owned(),
+        format!("dot:{}", enrollment.simple()),
+        format!("dots:{enrollment}"),
+    ] {
+        assert!(proof(&action).is_err(), "{action}");
+    }
 }
 
 #[test]
@@ -433,7 +446,15 @@ fn result_is_sealed_to_reply_key_and_signed_by_device() {
     let (vault, device, keys, _) = session_paired();
     let at = now();
     let (opened, decision) = authorize(&vault, &device, &keys, REQUEST_ID, "routine-key");
-    assert_eq!(decision.outcome, RelayOutcome::Allowed);
+    assert_eq!(decision.outcome, RelayOutcome::NeedsApproval);
+    assert!(
+        vault
+            .relay_seal_result(&opened, RelayOutcome::Allowed, Some(b"ok"), now_ms(at))
+            .is_err()
+    );
+    vault
+        .relay_resolve(&opened, RelayResolution::AllowOnce, at)
+        .unwrap();
     assert!(
         vault
             .relay_seal_result(&opened, RelayOutcome::Denied, None, now_ms(at))
@@ -480,8 +501,8 @@ fn result_is_sealed_to_reply_key_and_signed_by_device() {
 }
 
 #[test]
-fn routine_is_allowed_only_after_pairing() {
-    if !isolated("routine_is_allowed_only_after_pairing") {
+fn routine_reaches_the_owner_only_after_pairing() {
+    if !isolated("routine_reaches_the_owner_only_after_pairing") {
         return;
     }
     let (vault, device, keys, _) = session_paired();
@@ -504,7 +525,8 @@ fn routine_is_allowed_only_after_pairing() {
         "relay requester already paired"
     );
     let (_, decision) = authorize(&vault, &device, &keys, REQUEST_ID, "routine-key");
-    assert_eq!(decision.reason, "noncritical");
+    assert_eq!(decision.outcome, RelayOutcome::NeedsApproval);
+    assert_eq!(decision.reason, "request needs approval");
     let (missing, decision) = authorize(
         &vault,
         &device,
@@ -527,6 +549,9 @@ fn replayed_and_expired_requests_are_rejected() {
     let (vault, device, keys, _) = session_paired();
     let at = now();
     let (opened, _) = authorize(&vault, &device, &keys, REQUEST_ID, "routine-key");
+    vault
+        .relay_resolve(&opened, RelayResolution::AllowOnce, at)
+        .unwrap();
     assert_eq!(
         rejected_reason(vault.relay_authorize(&opened, at)),
         "relay request replayed"
@@ -732,15 +757,19 @@ fn critical_allow_once_binds_only_the_opened_request() {
 }
 
 #[test]
-fn restricted_requests_finalize_without_manual_or_daily_approval() {
-    if !isolated("restricted_requests_finalize_without_manual_or_daily_approval") {
+fn each_restricted_request_waits_for_its_own_approval() {
+    if !isolated("each_restricted_request_waits_for_its_own_approval") {
         return;
     }
     let (vault, device, keys, _) = session_paired();
     for request_id in [REQUEST_ID, "req-synthetic-000002"] {
         let (request, decision) = authorize(&vault, &device, &keys, request_id, "restricted-key");
-        assert_eq!(decision.outcome, RelayOutcome::Allowed);
-        assert_eq!(decision.reason, "noncritical");
+        assert_eq!(decision.outcome, RelayOutcome::NeedsApproval);
+        assert_eq!(status(&vault, &request), RelayRequestStatus::Pending);
+        let decision = vault
+            .relay_resolve(&request, RelayResolution::AllowOnce, now())
+            .unwrap();
+        assert_eq!(decision.reason, "owner approved request");
         assert_eq!(status(&vault, &request), RelayRequestStatus::Allowed);
     }
 }
@@ -764,280 +793,108 @@ fn prune_removes_stale_decision_metadata_only() {
     let credentials_before = vault.list_credentials().unwrap().len();
     assert_eq!(vault.relay_prune_stale(now()).unwrap(), 1);
     assert_eq!(decision_rows(&vault).len(), 1);
-    assert_eq!(status(&vault, &live), RelayRequestStatus::Allowed);
+    assert_eq!(status(&vault, &live), RelayRequestStatus::Pending);
     assert_eq!(vault.list_credentials().unwrap().len(), credentials_before);
     assert!(vault.relay_pairings().unwrap()[0].active);
     assert_eq!(vault.relay_device_public().unwrap(), Some(device));
 }
 
 #[test]
-fn daily_relay_approval_covers_paired_requests_and_expires() {
-    if !isolated_with(
-        "daily_relay_approval_covers_paired_requests_and_expires",
-        "0",
-    ) {
+fn an_earlier_approval_never_releases_a_later_read() {
+    if !isolated_with("an_earlier_approval_never_releases_a_later_read", "0") {
         return;
     }
     let (vault, device, keys, _) = session_paired();
     vault.relay_set_critical_passphrase(None, CRITICAL).unwrap();
-    let mut critical_http = relay_request("critical-http");
-    critical_http.action = "http.get".into();
+    for (name, ring) in [
+        ("routine-http", AccessRing::Routine),
+        ("restricted-http", AccessRing::Restricted),
+        ("critical-http", AccessRing::Critical),
+    ] {
+        vault
+            .add_classified_credential(
+                AddCredentialRequest::new(name, CredentialType::BearerToken, "synthetic-secret")
+                    .hosts(Some("api.example.test"))
+                    .project(Some("default")),
+                Some(ring),
+            )
+            .unwrap();
+    }
+    let ledger = RelayDeliveryLedger::new(now() - Duration::seconds(1));
+    let prepare =
+        |opened: &OpenedRelayRequest| vault.relay_prepare_http(opened, &ledger, |_| Ok(()), now());
+    let resolutions = || {
+        [
+            RelayResolution::AllowOnce,
+            RelayResolution::AllowCritical {
+                passphrase: CRITICAL,
+            },
+        ]
+    };
+    for (credential, tier) in [
+        ("routine-http", 0),
+        ("restricted-http", 0),
+        ("critical-http", 1),
+    ] {
+        for (index, action) in ["http.get", "http.head"].into_iter().enumerate() {
+            // The second round is the same read under a new request ID.
+            for round in 0..2 {
+                let mut request = relay_request(credential);
+                request.action = action.into();
+                let id = format!("req-{credential}-{index}-{round}");
+                let opened = open_request(&vault, &device, &keys, &id, &request, now());
+                assert_eq!(
+                    vault.relay_authorize(&opened, now()).unwrap().outcome,
+                    RelayOutcome::NeedsApproval
+                );
+                assert_eq!(
+                    rejected_reason(prepare(&opened)),
+                    "relay decision unavailable"
+                );
+                assert_eq!(
+                    rejected_reason(vault.relay_resolve(&opened, resolutions()[1 - tier], now())),
+                    "relay approval tier unsupported"
+                );
+                vault
+                    .relay_resolve(&opened, resolutions()[tier], now())
+                    .unwrap();
+                prepare(&opened).unwrap();
+                assert_eq!(
+                    rejected_reason(prepare(&opened)),
+                    "relay request already delivered"
+                );
+            }
+        }
+    }
+
+    // A decision that an older owner stored under a 24-hour grant is void.
+    let mut request = relay_request("critical-http");
+    request.action = "http.get".into();
+    let opened = open_request(&vault, &device, &keys, REQUEST_ID, &request, now());
+    vault.relay_authorize(&opened, now()).unwrap();
     vault
-        .add_classified_credential(
-            AddCredentialRequest::new(
-                &critical_http.credential,
-                CredentialType::BearerToken,
-                "synthetic-critical-http-secret",
-            )
-            .hosts(Some("api.example.test"))
-            .project(Some("default")),
-            Some(AccessRing::Critical),
-        )
-        .unwrap();
-    let critical = open_request(&vault, &device, &keys, REQUEST_ID, &critical_http, now());
-    vault.relay_authorize(&critical, now()).unwrap();
-    let (next_critical, _) = authorize(
-        &vault,
-        &device,
-        &keys,
-        "req-daily-critical-next",
-        "critical-key",
-    );
-    let (changed, _) = authorize(&vault, &device, &keys, "req-daily-changed", "critical-key");
-    let (changed_without_day, _) = authorize(
-        &vault,
-        &device,
-        &keys,
-        "req-daily-changed-inactive",
-        "critical-key",
-    );
-    let at = now();
-    let ledger = RelayDeliveryLedger::new(at);
-    assert!(matches!(
-        vault.relay_resolve_for_day(&critical, "wrong passphrase", at),
-        Err(VaultError::AuthRejected(
-            "relay critical passphrase rejected"
-        ))
-    ));
-    let day = vault
-        .relay_resolve_for_day(&critical, CRITICAL, at)
-        .unwrap();
-    let daily_start_events: u32 = vault
         .db
-        .query_row(
-            "SELECT COUNT(*) FROM audit_log WHERE event_type='RelayDailyApprovalStarted'",
-            [],
-            |row| row.get(0),
+        .execute(
+            "UPDATE relay_decisions SET outcome='allowed', credential_revision='daily:synthetic:' || credential_revision
+             WHERE client_request_id=?1",
+            [REQUEST_ID],
         )
         .unwrap();
-    assert_eq!(daily_start_events, 1);
     assert_eq!(
-        rejected_reason(vault.relay_prepare_http(&critical, &ledger, |_| Ok(()), at)),
-        "daily relay approval ended"
-    );
-    assert!(
-        vault
-            .relay_prepare_http_with_day(&critical, &ledger, |_| Ok(()), at, Some(&day))
-            .is_ok()
-    );
-    assert_eq!(
-        vault
-            .relay_authorize_with_day(&next_critical, at, Some(&day))
-            .unwrap()
-            .outcome,
-        RelayOutcome::Allowed
-    );
-    update_critical(&vault, "changed synthetic credential");
-    assert_eq!(
-        vault
-            .relay_authorize(&changed_without_day, at)
-            .unwrap()
-            .reason,
-        "relay credential changed"
-    );
-    assert!(
-        vault
-            .relay_resolve(
-                &changed_without_day,
-                RelayResolution::AllowCritical {
-                    passphrase: CRITICAL
-                },
-                at
-            )
-            .is_err()
-    );
-    assert_eq!(
-        vault
-            .relay_authorize_with_day(&changed, at, Some(&day))
-            .unwrap()
-            .reason,
+        rejected_reason(prepare(&opened)),
         "relay credential changed"
     );
 
-    let other = RequesterKeys::generate().unwrap();
-    let unpaired = open(
-        &vault,
-        &device,
-        &other,
-        "req-daily-unpaired",
-        "critical-key",
-        at,
-    );
+    // The owner reviews the value that was current when the request arrived.
+    let (changed, _) = authorize(&vault, &device, &keys, "req-changed-value", "critical-key");
+    update_critical(&vault, "changed synthetic credential");
     assert_eq!(
-        vault
-            .relay_authorize_with_day(&unpaired, at, Some(&day))
-            .unwrap()
-            .reason,
-        "requester not paired"
-    );
-    let pairing = open(
-        &vault,
-        &device,
-        &other,
-        "pair-daily-second",
-        "routine-key",
-        at,
-    );
-    let second_pairing = vault
-        .relay_pair(&pairing, "default", "second synthetic agent")
-        .unwrap();
-    let another = open(
-        &vault,
-        &device,
-        &other,
-        "req-daily-another",
-        "critical-key",
-        at,
-    );
-    assert_eq!(
-        vault
-            .relay_authorize_with_day(&another, at, Some(&day))
-            .unwrap()
-            .reason,
-        "daily relay approval"
-    );
-    assert_eq!(
-        rejected_reason(vault.relay_authorize_with_day(&another, at, Some(&day))),
-        "relay request replayed"
-    );
-    vault.relay_revoke_pairing(&second_pairing.id).unwrap();
-    let revoked = open(
-        &vault,
-        &device,
-        &other,
-        "req-daily-revoked",
-        "critical-key",
-        at,
-    );
-    assert_eq!(
-        vault
-            .relay_authorize_with_day(&revoked, at, Some(&day))
-            .unwrap()
-            .reason,
-        "requester not paired"
-    );
-    let expires_at = at + Duration::hours(24);
-    assert_eq!(day.effective_deadline(None), expires_at);
-    let queued_at = expires_at - Duration::seconds(1);
-    let queued = open_request(
-        &vault,
-        &device,
-        &keys,
-        "req-daily-queued",
-        &critical_http,
-        queued_at,
-    );
-    assert_eq!(
-        vault
-            .relay_authorize_with_day(&queued, queued_at, Some(&day))
-            .unwrap()
-            .outcome,
-        RelayOutcome::Allowed
-    );
-    assert_eq!(
-        rejected_reason(vault.relay_prepare_http_with_day(
-            &queued,
-            &ledger,
-            |_| Ok(()),
-            expires_at,
-            Some(&day)
-        )),
-        "daily relay approval ended"
-    );
-    let expired = open(
-        &vault,
-        &device,
-        &keys,
-        "req-daily-expired",
-        "critical-key",
-        expires_at,
-    );
-    assert_eq!(
-        vault
-            .relay_authorize_with_day(&expired, expires_at, Some(&day))
-            .unwrap()
-            .outcome,
-        RelayOutcome::NeedsApproval
-    );
-    vault
-        .relay_set_critical_passphrase(Some(CRITICAL), NEXT_CRITICAL)
-        .unwrap();
-    let rotated = open(
-        &vault,
-        &device,
-        &keys,
-        "req-daily-rotated",
-        "critical-key",
-        at,
-    );
-    assert_eq!(
-        vault
-            .relay_authorize_with_day(&rotated, at, Some(&day))
-            .unwrap()
-            .outcome,
-        RelayOutcome::NeedsApproval
-    );
-    let fresh_day = vault
-        .relay_resolve_for_day(&rotated, NEXT_CRITICAL, now())
-        .unwrap();
-    assert_eq!(
-        rejected_reason(vault.relay_prepare_http_with_day(
-            &queued,
-            &ledger,
-            |_| Ok(()),
-            queued_at,
-            Some(&day)
-        )),
-        "daily relay approval ended"
-    );
-    assert_eq!(
-        rejected_reason(vault.relay_prepare_http_with_day(
-            &queued,
-            &ledger,
-            |_| Ok(()),
-            queued_at,
-            Some(&fresh_day)
-        )),
+        rejected_reason(vault.relay_resolve(&changed, resolutions()[1], now())),
         "relay credential changed"
     );
-    Vault::lock_session().unwrap();
-    let mut reopened_vault = Vault::open().unwrap();
-    reopened_vault.unlock(OLD).unwrap();
-    let at = now();
-    let reopened = open(
-        &reopened_vault,
-        &device,
-        &keys,
-        "req-daily-reopened",
-        "critical-key",
-        at,
-    );
     assert_eq!(
-        reopened_vault
-            .relay_authorize_with_day(&reopened, at, Some(&fresh_day))
-            .unwrap()
-            .outcome,
-        RelayOutcome::NeedsApproval
+        vault.relay_authorize(&changed, now()).unwrap().reason,
+        "relay credential changed"
     );
 }
 
@@ -1184,6 +1041,7 @@ mod http {
 
     const HOST: &str = "api.example";
     const SECRET: &str = "synthetic-bearer-secret";
+    const SEND_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
     /// Local HTTPS upstream that records each request head.
     struct Upstream {
@@ -1237,11 +1095,27 @@ mod http {
                             _ => break,
                         }
                     }
+                    if head.starts_with(b"PUT ") || head.starts_with(b"POST ") {
+                        // Reads the whole body declared by content-length.
+                        let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                        let start = text.find("\r\n\r\n").unwrap() + 4;
+                        let length: usize = text
+                            .split("\r\n")
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .and_then(|value| value.trim().parse().ok())
+                            .unwrap_or(0);
+                        while head.len() < start + length {
+                            match stream.read(&mut chunk) {
+                                Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
+                                _ => break,
+                            }
+                        }
+                    }
                     log.lock()
                         .unwrap()
                         .push(String::from_utf8_lossy(&head).to_ascii_lowercase());
                     let _ = stream.write_all(
-                        b"HTTP/1.1 200 X\r\ncontent-length: 13\r\nconnection: close\r\n\r\nupstream-body",
+                        b"HTTP/1.1 200 X\r\ncontent-length: 30\r\nconnection: close\r\n\r\n{\"a/b~c.d\":true,\"private\":123}",
                     );
                     stream.conn.send_close_notify();
                     let _ = stream.flush();
@@ -1295,8 +1169,11 @@ mod http {
     fn allowed(vault: &Vault, opened: &OpenedRelayRequest) {
         assert_eq!(
             vault.relay_authorize(opened, now()).unwrap().outcome,
-            RelayOutcome::Allowed
+            RelayOutcome::NeedsApproval
         );
+        vault
+            .relay_resolve(opened, RelayResolution::AllowOnce, now())
+            .unwrap();
     }
 
     fn refusal(
@@ -1335,6 +1212,160 @@ mod http {
                 deny,
             }],
         })
+    }
+
+    #[test]
+    fn relay_upload_sends_the_reviewed_body_once() {
+        if !isolated("http::relay_upload_sends_the_reviewed_body_once") {
+            return;
+        }
+        let upstream = Upstream::start();
+        let (vault, device, keys, _) = session_paired();
+        add_bearer(&vault, "api-bearer", Some(HOST));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // 7000 bytes fit inline only because the body is raw, not base64, in the envelope.
+        for (round, size) in [(1usize, 7000usize), (2, (1 << 20) + 5)] {
+            let ledger = ledger();
+            let plain: Vec<u8> = (0..size).map(|i| b'a' + (i % 26) as u8).collect();
+            let meta = UploadMeta::for_body("application/zip", &plain);
+            let target = serde_json::to_string(&ApiTarget {
+                url: format!("https://{HOST}:{}/artifacts", upstream.port),
+                json: None,
+                upload: Some(meta.clone()),
+                select: None,
+            })
+            .unwrap();
+            let request = http_request("api-bearer", "api.put", &target);
+            request.validate_delivery_input().unwrap();
+            let id = format!("req-synthetic-upload-{round}");
+            let context = context(&keys, &id, now());
+            let (source, chunks) = if round == 1 {
+                (UploadSource::inline(&plain), Vec::new())
+            } else {
+                seal_chunks(&plain).unwrap()
+            };
+            let mut wrong = request.clone();
+            wrong.target = target.replace(&meta.sha256, &"0".repeat(64));
+            assert!(
+                keys.seal_upload_request(
+                    &device.encryption_public_key,
+                    &context,
+                    &wrong,
+                    UploadSource::inline(&plain)
+                )
+                .is_err()
+            );
+            assert!(
+                keys.seal_request(&device.encryption_public_key, &context, &request)
+                    .is_err()
+            );
+            let sealed = keys
+                .seal_upload_request(&device.encryption_public_key, &context, &request, source)
+                .unwrap();
+            let opened = vault
+                .relay_open_request(&context, &sealed, now_ms(now()))
+                .unwrap();
+            assert_eq!(opened.upload().unwrap().chunks().is_none(), round == 1);
+            assert_eq!(
+                vault.relay_authorize(&opened, now()).unwrap().outcome,
+                RelayOutcome::NeedsApproval
+            );
+            vault
+                .relay_resolve(&opened, RelayResolution::AllowOnce, now())
+                .unwrap();
+            let body = opened.upload().unwrap().body(&meta, &chunks).unwrap();
+            let prepare =
+                |body| prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), body);
+            let mut altered = body.clone();
+            altered[0] ^= 1;
+            assert!(prepare(None).is_err());
+            assert!(prepare(Some(altered)).is_err());
+            let prepared = prepare(Some(body)).unwrap();
+            assert!(prepare(Some(zeroize::Zeroizing::new(plain.clone()))).is_err());
+            assert_eq!(
+                runtime.block_on(send_relay_http(prepared, &upstream.client, SEND_LIMIT)),
+                RelayHttpReport::Delivered { status: 200 }
+            );
+            let seen = upstream.seen.lock().unwrap();
+            let last = seen.last().unwrap();
+            assert_eq!(seen.len(), round);
+            assert!(last.starts_with("put /artifacts http/1.1"));
+            assert!(last.contains("content-type: application/zip\r\n"));
+            assert!(last.contains(&format!("content-length: {size}\r\n")));
+            assert!(last.contains(&format!("authorization: bearer {SECRET}")));
+            assert!(last.ends_with(std::str::from_utf8(&plain).unwrap()));
+        }
+    }
+
+    #[test]
+    fn relay_api_requires_one_exact_owner_decision() {
+        if !isolated("http::relay_api_requires_one_exact_owner_decision") {
+            return;
+        }
+        let upstream = Upstream::start();
+        let (vault, device, keys, _) = session_paired();
+        add_bearer(&vault, "api-bearer", Some(HOST));
+        let ledger = ledger();
+        let target = format!(
+            r#"{{"url":"https://{HOST}:{}/items","json":{{"amounts":[18446744073709551615,-9007199254740993,0.1,1e-7],"enabled":true}},"select":"/a~1b~0c.d"}}"#,
+            upstream.port
+        );
+        let request = http_request("api-bearer", "api.post", &target);
+        request.validate_delivery_input().unwrap();
+        let opened = open_http(&vault, &device, &keys, REQUEST_ID, request.clone());
+        assert_eq!(
+            vault.relay_authorize(&opened, now()).unwrap().outcome,
+            RelayOutcome::NeedsApproval
+        );
+        assert_eq!(
+            refusal(&vault, &ledger, &no_policy(), &opened),
+            "relay decision unavailable"
+        );
+        vault
+            .relay_resolve(&opened, RelayResolution::AllowOnce, now())
+            .unwrap();
+        for changed in [
+            target.replace("true", "false"),
+            target.replace("/a~1b~0c.d", "/private"),
+        ] {
+            let mut request = request.clone();
+            request.target = changed;
+            let sealed = keys
+                .seal_request(&device.encryption_public_key, opened.context(), &request)
+                .unwrap();
+            let altered = vault
+                .relay_open_request(opened.context(), &sealed, now_ms(now()))
+                .unwrap();
+            assert!(
+                prepare_relay_http(&vault, &ledger, &no_policy(), &altered, now(), None).is_err()
+            );
+        }
+        let prepared =
+            prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), None).unwrap();
+        assert!(prepare_relay_http(&vault, &ledger, &no_policy(), &opened, now(), None).is_err());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let body = runtime
+            .block_on(send_relay_http(prepared, &upstream.client, SEND_LIMIT))
+            .to_body();
+        assert_eq!(
+            RelayHttpReport::delivered(&body, true),
+            Some((200, Some(serde_json::json!(true))))
+        );
+        assert!(RelayHttpReport::delivered(&body, false).is_none());
+        assert!(!String::from_utf8_lossy(&body).contains("private"));
+        let seen = upstream.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].starts_with("post /items http/1.1"));
+        assert!(seen[0].ends_with(
+            r#"{"amounts":[18446744073709551615,-9007199254740993,0.1,1e-7],"enabled":true}"#
+        ));
+        assert!(seen[0].contains(&format!("authorization: bearer {SECRET}")));
     }
 
     #[test]
@@ -1392,7 +1423,7 @@ mod http {
             .enable_all()
             .build()
             .unwrap();
-        let report = runtime.block_on(send_relay_http(prepared, &upstream.client));
+        let report = runtime.block_on(send_relay_http(prepared, &upstream.client, SEND_LIMIT));
         assert_eq!(report, RelayHttpReport::Delivered { status: 200 });
         let seen = upstream.seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 1);
@@ -1813,7 +1844,7 @@ fn approved_pairing_binds_one_project_and_rejects_replay() {
     );
     assert_eq!(
         vault.relay_authorize(&request, now()).unwrap().outcome,
-        RelayOutcome::Allowed
+        RelayOutcome::NeedsApproval
     );
 
     // Replay with the same requester key fails closed, also after revocation.
@@ -2105,8 +2136,11 @@ fn transfer_result_binds_offer_to_intent_requester_and_owner() {
             .relay_authorize(&approved, now())
             .unwrap()
             .outcome,
-        RelayOutcome::Allowed
+        RelayOutcome::NeedsApproval
     );
+    owner_vault
+        .relay_resolve(&approved, RelayResolution::AllowOnce, now())
+        .unwrap();
 
     // The owner refuses an offer for other keys, generation, origin or account.
     let mut wrong_origin = transfer_offer(&replacement, 1);

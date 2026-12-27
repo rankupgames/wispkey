@@ -20,6 +20,7 @@ pub(crate) struct SessionPin {
 }
 
 impl SessionPin {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn issued_at(&self) -> DateTime<Utc> {
         self.issued_at
     }
@@ -209,9 +210,29 @@ impl Vault {
     pub(super) fn load_session(&mut self) -> Result<()> {
         self.loaded_session.set(None);
         let store = session_store();
-        // Keep legacy-format upgrades in the same lock interval as the read so
-        // an intervening lock cannot be undone by rewriting an old session.
         let guard = store.lock()?;
+        self.load_session_locked(&store, guard)
+    }
+
+    /// Returns `false` at once when another process holds the session lock.
+    pub(super) fn try_load_session(&mut self) -> Result<bool> {
+        self.loaded_session.set(None);
+        let store = session_store();
+        let Some(guard) = store.try_lock()? else {
+            return Ok(false);
+        };
+        self.load_session_locked(&store, guard)?;
+        Ok(true)
+    }
+
+    /// When the session that opened this handle was created.
+    pub(crate) fn session_issued_at(&self) -> Option<DateTime<Utc>> {
+        self.loaded_session.get().map(|(issued_at, _)| issued_at)
+    }
+
+    /// Keeps legacy-format upgrades in the same lock interval as the read so
+    /// an intervening lock cannot be undone by rewriting an old session.
+    fn load_session_locked(&mut self, store: &SessionFileStore, guard: SessionGuard) -> Result<()> {
         let record = match store.load_locked() {
             Ok(record) => record,
             Err(VaultError::SessionExpired) => {
@@ -270,13 +291,6 @@ impl Vault {
     pub fn session_metadata() -> Result<(DateTime<Utc>, i64)> {
         let record = session_store().load()?;
         Ok((record.issued_at, record.timeout_minutes))
-    }
-
-    pub(crate) fn session_deadline(
-        issued_at: DateTime<Utc>,
-        timeout_minutes: i64,
-    ) -> Result<Option<DateTime<Utc>>> {
-        super::session_store::session_deadline(issued_at, timeout_minutes)
     }
 
     /// Status of a remembered OS or file protector, if any.

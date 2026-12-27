@@ -17,6 +17,7 @@ def suites(root=ROOT):
     """Each step is (working directory, argv); never invoke a shell."""
     browser = root / "extensions/browser-extension"
     tray = root / "extensions/wispkey-tray/ui"
+    browser_deps = ["--with-deps"] if sys.platform == "linux" and os.environ.get("GITHUB_ACTIONS") == "true" else []
     tray_build = [(tray, ["npm", "ci"]), (tray, ["npm", "test"]), (tray, ["npm", "run", "build"])]
     tray_checks = [
         (root, ["cargo", "clippy", "--locked", "-p", "wispkey-tray", "--all-targets", "--", "-D", "warnings"]),
@@ -35,10 +36,13 @@ def suites(root=ROOT):
             (browser, ["npm", "test"]),
             (browser, ["npm", "run", "build"]),
             *tray_build,
-            (browser, ["npx", "--no-install", "playwright", "install", "chromium", "firefox"]),
+            (browser, ["npx", "--no-install", "playwright", "install", *browser_deps, "chromium", "firefox"]),
             (browser, ["npm", "run", "test:browser"]),
         ],
-        "automation": [(root, [sys.executable, "-m", "unittest", "discover", "-s", "ci/tests", "-v"])],
+        "automation": [
+            (root, [sys.executable, "-B", "-m", "unittest", "discover", "-s", directory, "-v"])
+            for directory in ("ci/tests", "tests")
+        ],
         # Compiles the real platform backend, but never opens its OS prompt.
         "native-host": [
             (root, ["cargo", "test", "--locked", "--lib", "core::browser::tests"]),

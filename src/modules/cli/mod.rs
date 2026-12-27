@@ -26,6 +26,8 @@ mod egress;
 mod env;
 mod exec;
 mod guard;
+mod risk;
+pub use risk::{RiskCommand, handle_risk};
 mod inject;
 mod instances;
 mod integrate;
@@ -47,7 +49,7 @@ mod status;
 mod tray;
 mod vault;
 
-pub use crate::core::relay::SshAction;
+pub use crate::core::relay::OperationAction;
 pub use crate::operations::SshRequest;
 pub use audit::{AuditExportFormat, handle_audit_export, handle_audit_tail};
 pub use auth::{
@@ -60,11 +62,12 @@ pub use backup::{
 #[cfg(feature = "experimental-sync")]
 pub use cloud::handle_cloud_watch;
 pub use cloud::{
-    handle_cloud_download, handle_cloud_login, handle_cloud_logout, handle_cloud_recover,
-    handle_cloud_relay_enroll, handle_cloud_relay_import, handle_cloud_relay_invite,
-    handle_cloud_relay_login, handle_cloud_relay_logout, handle_cloud_relay_pair,
-    handle_cloud_relay_request, handle_cloud_relay_revoke_enrollment, handle_cloud_relay_status,
-    handle_cloud_status, handle_cloud_transfer,
+    RelayUploadArgs, handle_cloud_download, handle_cloud_login, handle_cloud_logout,
+    handle_cloud_recover, handle_cloud_relay_api, handle_cloud_relay_enroll,
+    handle_cloud_relay_import, handle_cloud_relay_invite, handle_cloud_relay_login,
+    handle_cloud_relay_logout, handle_cloud_relay_pair, handle_cloud_relay_request,
+    handle_cloud_relay_revoke_enrollment, handle_cloud_relay_status, handle_cloud_relay_upload,
+    handle_cloud_status, handle_cloud_transfer, handle_dot_finish, handle_dot_offer,
 };
 pub use credential_sharing::{handle_credential_export, handle_credential_import};
 pub use credentials::{
@@ -77,11 +80,11 @@ pub use exec::{ExecArgs, askpass_mode_enabled, handle_askpass, handle_exec};
 pub use guard::handle_guard_shell;
 pub use inject::{InjectArgs, handle_inject};
 pub use instances::{
-    handle_instance_approve, handle_instance_bootstrap_create, handle_instance_bootstrap_list,
-    handle_instance_bootstrap_revoke, handle_instance_deny, handle_instance_enroll,
-    handle_instance_join, handle_instance_list, handle_instance_requests, handle_instance_revoke,
-    handle_instance_rotate_secret, handle_instance_scope_add, handle_instance_scope_remove,
-    handle_instance_show,
+    SessionCommand, handle_instance_approve, handle_instance_bootstrap_create,
+    handle_instance_bootstrap_list, handle_instance_bootstrap_revoke, handle_instance_deny,
+    handle_instance_enroll, handle_instance_join, handle_instance_list, handle_instance_requests,
+    handle_instance_revoke, handle_instance_rotate_secret, handle_instance_scope_add,
+    handle_instance_scope_remove, handle_instance_show, handle_session,
 };
 pub use integrate::handle_integrate;
 pub use log::handle_log;
@@ -93,8 +96,8 @@ pub use mcp::{handle_mcp_serve, handle_relay_mcp_serve};
 pub use operations::{
     handle_operation_audit, handle_operation_authorize, handle_operation_cancel,
     handle_operation_check, handle_operation_execute, handle_operation_helper_check,
-    handle_operation_identity, handle_operation_reconcile, handle_operation_status,
-    handle_ssh_check, handle_ssh_request,
+    handle_operation_identity, handle_operation_reconcile, handle_operation_request,
+    handle_operation_status, handle_ssh_check,
 };
 pub use partitions::{
     handle_partition_assign, handle_partition_create, handle_partition_delete,

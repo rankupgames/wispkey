@@ -94,7 +94,7 @@ impl RelayRequest {
         if !valid_text(&self.project, 128)
             || !valid_text(&self.credential, 128)
             || !valid_action(&self.action)
-            || !valid_text(&self.target, 512)
+            || !valid_text(&self.target, if self.is_api() { 3072 } else { 512 })
         {
             return Err(rejected("relay request invalid"));
         }
@@ -136,6 +136,8 @@ struct RequestPayload {
     target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     import: Option<super::RelayImport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upload: Option<super::upload::UploadWire>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -159,6 +161,7 @@ pub struct OpenedRelayRequest {
     reply_key: String,
     request: RelayRequest,
     pub(super) import: Option<(super::RelayImport, String)>,
+    upload: Option<super::UploadSource>,
 }
 
 impl OpenedRelayRequest {
@@ -182,6 +185,26 @@ impl OpenedRelayRequest {
 
     pub fn request(&self) -> &RelayRequest {
         &self.request
+    }
+
+    /// Where the reviewed upload body is. Never log or display it.
+    pub(crate) fn upload(&self) -> Option<&super::UploadSource> {
+        self.upload.as_ref()
+    }
+}
+
+/// An upload source must exist exactly when the signed target names an upload,
+/// and must match its size, digest and chunk count.
+fn validate_upload(request: &RelayRequest, upload: Option<&super::UploadSource>) -> Result<()> {
+    let meta = if request.is_api() {
+        request.api_target()?.upload
+    } else {
+        None
+    };
+    match (meta, upload) {
+        (None, None) => Ok(()),
+        (Some(meta), Some(source)) => source.validate(&meta),
+        _ => Err(rejected("relay upload invalid")),
     }
 }
 
@@ -378,7 +401,7 @@ impl RequesterKeys {
         ))
     }
 
-    /// Signs a Cloud requester proof (`create`, `read` or `cancel`).
+    /// Signs a Cloud requester proof for one action allowed by `requester_proof_message`.
     pub fn sign_proof(
         &self,
         action: &str,
@@ -438,7 +461,24 @@ impl RequesterKeys {
         context: &RelayContext,
         request: &RelayRequest,
     ) -> Result<String> {
-        self.seal_payload(owner_encryption_public_key, context, request, None)
+        self.seal_payload(owner_encryption_public_key, context, request, None, None)
+    }
+
+    /// Seals a reviewed API upload with its body source.
+    pub(crate) fn seal_upload_request(
+        &self,
+        owner_encryption_public_key: &str,
+        context: &RelayContext,
+        request: &RelayRequest,
+        upload: super::UploadSource,
+    ) -> Result<String> {
+        self.seal_payload(
+            owner_encryption_public_key,
+            context,
+            request,
+            None,
+            Some(upload),
+        )
     }
 
     pub(crate) fn seal_import(
@@ -453,6 +493,7 @@ impl RequesterKeys {
             context,
             &RelayRequest::import(project),
             Some(batch),
+            None,
         )
     }
 
@@ -462,10 +503,16 @@ impl RequesterKeys {
         context: &RelayContext,
         request: &RelayRequest,
         import: Option<super::RelayImport>,
+        upload: Option<super::UploadSource>,
     ) -> Result<String> {
         context.validate()?;
         request.validate()?;
         super::RelayImport::validate_payload(request, import.as_ref())?;
+        validate_upload(request, upload.as_ref())?;
+        let (upload, tail) = upload.as_ref().map_or((None, &[][..]), |source| {
+            let (wire, tail) = source.to_wire();
+            (Some(wire), tail)
+        });
         if context.requester_signing_key != self.signing_public_key()? {
             return Err(rejected("relay context invalid"));
         }
@@ -482,10 +529,13 @@ impl RequesterKeys {
             action: request.action.clone(),
             target: request.target.clone(),
             import,
+            upload,
         };
-        let json = Zeroizing::new(
+        // An inline upload follows the JSON as raw bytes; both are signed.
+        let mut json = Zeroizing::new(
             serde_json::to_vec(&payload).map_err(|_| rejected("relay request invalid"))?,
         );
+        json.extend_from_slice(tail);
         let aad = context.aad(KIND_REQUEST);
         let signature =
             self.signing_pair()?
@@ -580,8 +630,18 @@ impl Vault {
             &Zeroizing::new(signed_message(KIND_REQUEST, &aad, json)),
             signature,
         )?;
-        let payload: RequestPayload =
-            serde_json::from_slice(json).map_err(|_| rejected("relay request invalid"))?;
+        // Only an inline upload may follow the JSON; see `seal_payload`.
+        let mut stream = serde_json::Deserializer::from_slice(json).into_iter::<RequestPayload>();
+        let payload = stream
+            .next()
+            .and_then(std::result::Result::ok)
+            .ok_or(rejected("relay request invalid"))?;
+        let tail = &json[stream.byte_offset()..];
+        let upload = match payload.upload {
+            Some(wire) => Some(super::UploadSource::from_wire(wire, tail)?),
+            None if tail.is_empty() => None,
+            None => return Err(rejected("relay request invalid")),
+        };
         if payload.v != PAYLOAD_VERSION
             || payload.account != context.account
             || payload.owner_generation != context.owner_generation
@@ -600,7 +660,9 @@ impl Vault {
         };
         request.validate()?;
         super::RelayImport::validate_payload(&request, payload.import.as_ref())?;
+        validate_upload(&request, upload.as_ref())?;
         Ok(OpenedRelayRequest {
+            upload,
             import: payload.import.map(|batch| {
                 // Bind the decision to the ciphertext, never to a guessable plaintext hash.
                 let digest = ring::digest::digest(&ring::digest::SHA256, sealed.as_bytes());

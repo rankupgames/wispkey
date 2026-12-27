@@ -6,7 +6,7 @@ use hyper::{Response, StatusCode};
 use regex::Regex;
 
 use crate::audit;
-use crate::core::{CredentialType, Vault};
+use crate::core::{CredentialType, Vault, agent_session::AgentSession};
 use crate::policy::PolicyEngine;
 
 use super::management::json_response;
@@ -191,6 +191,29 @@ pub(super) fn revalidate_tokens_before_forward(
     context: &TokenRequestContext<'_>,
     used_credentials: &[UsedCredential],
 ) -> ProxyActionResult<()> {
+    if let Some(run) = context.instance.and_then(|i| i.run.as_ref()) {
+        let Some(vault) = vault else {
+            return Err(Box::new(error_response(
+                StatusCode::FORBIDDEN,
+                "agent session denied",
+            )));
+        };
+        if used_credentials.is_empty()
+            || used_credentials.iter().any(|used| {
+                !used.vault_id.as_deref().is_some_and(|id| {
+                    vault
+                        .authorize_run(run, context.target_origin, context.http_method, Some(id))
+                        .is_ok()
+                })
+            })
+        {
+            let _ = run.audit(vault, "AgentRunDenied", true);
+            return Err(Box::new(error_response(
+                StatusCode::FORBIDDEN,
+                "agent session denied",
+            )));
+        }
+    }
     for used in used_credentials {
         if let Some(id) = &used.vault_id {
             let Some(vault) = vault else {
@@ -217,6 +240,31 @@ pub(super) fn revalidate_tokens_before_forward(
         }
     }
     Ok(())
+}
+
+/// Recheck a run after the upstream connection is ready. Authority can end while
+/// that connection is pending, so reopen the vault to observe a lock as well.
+pub(super) fn release_run_credentials(
+    run: &AgentSession,
+    context: &TokenRequestContext<'_>,
+    used_credentials: &[UsedCredential],
+) -> ProxyActionResult<()> {
+    let released = Vault::open_with_session().and_then(|vault| {
+        let credentials = used_credentials
+            .iter()
+            .filter_map(|used| Some((used.vault_id.as_deref()?, used.token.as_str())));
+        vault
+            .release_run(run, context.target_origin, context.http_method, credentials)
+            .inspect_err(|_| {
+                let _ = run.audit(&vault, "AgentRunDenied", true);
+            })
+    });
+    released.map_err(|_| {
+        Box::new(error_response(
+            StatusCode::FORBIDDEN,
+            "agent session denied",
+        ))
+    })
 }
 
 fn replace_tokens_in_candidate(
@@ -354,6 +402,22 @@ fn try_resolve_exact_token_for_request(
             }
 
             if let Some(instance) = context.instance {
+                if let Some(run) = &instance.run
+                    && vault
+                        .authorize_run(
+                            run,
+                            context.target_origin,
+                            context.http_method,
+                            Some(&cred.id),
+                        )
+                        .is_err()
+                {
+                    let _ = run.audit(vault, "AgentRunDenied", true);
+                    return TokenResolution::Denied(Box::new(error_response(
+                        StatusCode::FORBIDDEN,
+                        "agent session denied",
+                    )));
+                }
                 let in_scope = vault
                     .credential_in_scope(&instance.id, &cred.id)
                     .unwrap_or(false);
@@ -600,6 +664,9 @@ fn audit_denial(
     context: &TokenRequestContext<'_>,
     reason: &str,
 ) {
+    if let Some(run) = context.instance.and_then(|i| i.run.as_ref()) {
+        let _ = run.audit(vault, "AgentRunDenied", true);
+    }
     audit::log_event(
         vault.db(),
         event_type,

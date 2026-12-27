@@ -168,6 +168,7 @@ fn spawn(install: &Path, args: &[&str], configure: impl FnOnce(&mut Command)) ->
         .current_dir(install)
         .stdout(Stdio::null())
         .env_remove("WISPKEY_PASSWORD")
+        .env_remove(owner_ipc::UNLOCK_ENV)
         .env_remove(RESULT_ENV);
     configure(&mut command);
     quiet(command).spawn()

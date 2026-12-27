@@ -1,5 +1,7 @@
 //! A project inventory is metadata only. It never grants a delivery.
-use super::{OpenedRelayRequest, RelayRequest, decode_key32, rejected, valid_text};
+use super::{
+    OpenedRelayRequest, OperationAction, RelayRequest, decode_key32, rejected, valid_text,
+};
 use crate::core::{CredentialType, Result, Vault, operation_grants::credential_revision_at};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -17,7 +19,16 @@ pub(crate) struct References {
 pub(crate) struct OperationReference {
     pub credential: String,
     pub operation: String,
+    /// Set only for a loopback HTTP operation, so requesters that predate it
+    /// still read inventories without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<OperationAction>,
 }
+
+/// A bound operation: the credential ID, the operation and the one credential
+/// type it accepts. No type means a loopback HTTP operation, which accepts
+/// every type that has an HTTP header.
+pub(crate) type BoundOperation = (String, String, Option<CredentialType>);
 
 impl std::fmt::Debug for References {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -68,10 +79,7 @@ impl Vault {
             &str,
             &str,
             DateTime<Utc>,
-        ) -> std::result::Result<
-            Vec<(String, String, CredentialType)>,
-            &'static str,
-        >,
+        ) -> std::result::Result<Vec<BoundOperation>, &'static str>,
     ) -> Result<String> {
         let request = opened.request();
         let pairing = self
@@ -112,14 +120,22 @@ impl Vault {
             let mut named = operations
                 .iter()
                 .filter(|(id, _, required)| {
-                    *id == credential.id && *required == credential.credential_type
+                    *id == credential.id
+                        && required.as_ref().map_or_else(
+                            || {
+                                super::execute::credential_header(&credential.credential_type)
+                                    .is_ok()
+                            },
+                            |required| *required == credential.credential_type,
+                        )
                 })
                 .peekable();
             if named.peek().is_some() && self.auth_metadata_for_id(&credential.id)?.is_none() {
                 data.operations
-                    .extend(named.map(|(_, operation, _)| OperationReference {
+                    .extend(named.map(|(_, operation, required)| OperationReference {
                         credential: credential.name.clone(),
                         operation: operation.clone(),
+                        action: required.is_none().then_some(OperationAction::Http),
                     }));
             }
         }
