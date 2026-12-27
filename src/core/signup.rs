@@ -331,6 +331,7 @@ mod tests {
             db,
             master_key: Some([9; 32]),
             session_timeout_override: None,
+            loaded_session: None.into(),
             _lifecycle_lease: None,
         }
     }
@@ -1012,6 +1013,7 @@ mod tests {
             db: Connection::open(target.path().join("vault.db")).unwrap(),
             master_key: Some([9; 32]),
             session_timeout_override: None,
+            loaded_session: None.into(),
             _lifecycle_lease: None,
         };
         assert!(
@@ -1079,6 +1081,7 @@ mod tests {
             db: Connection::open(&path).unwrap(),
             master_key: Some([9; 32]),
             session_timeout_override: None,
+            loaded_session: None.into(),
             _lifecycle_lease: None,
         };
         let first = open();

@@ -54,19 +54,19 @@ jobs:
           shared-key: macos-staging-default-off
       - name: Test packaging, native installer and default-off browser guards
         run: |
-          python3 -B -m unittest discover -s scripts/tests -p 'test_*.py'
+          python3 -B -m unittest discover -s ci/tests -p 'test_*.py'
           cargo test --locked --no-default-features --lib schema
           cargo test --locked --no-default-features --lib browser_host
           cargo test --locked --no-default-features --lib core::browser::tests
       - name: Build CLI and native host without experimental features
         run: cargo build --release --locked --no-default-features --target aarch64-apple-darwin --bin wispkey --bin wispkey-browser-host --message-format=json > cargo-artifacts.json
       - name: Build matching extension without package installation
-        working-directory: browser-extension
+        working-directory: extensions/browser-extension
         run: |
           node --test tests/*.test.mjs
           node build.mjs
       - name: Package exact-source staging bundle
-        run: python3 -B scripts/macos_staging_artifact.py package --cargo-log cargo-artifacts.json --directory dist --commit "$CHECKED_SHA"
+        run: python3 -B packaging/browser/macos_staging_artifact.py package --cargo-log cargo-artifacts.json --directory dist --commit "$CHECKED_SHA"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: unvalidated-macos-staging-${{ env.CHECKED_SHA }}
@@ -88,7 +88,7 @@ jobs:
           name: unvalidated-macos-staging-${{ env.CHECKED_SHA }}
           path: dist
       - name: Verify, extract and smoke only disposable synthetic state
-        run: python3 -B scripts/macos_staging_artifact.py smoke --directory dist --commit "$CHECKED_SHA"
+        run: python3 -B packaging/browser/macos_staging_artifact.py smoke --directory dist --commit "$CHECKED_SHA"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: verified-macos-staging-${{ env.CHECKED_SHA }}

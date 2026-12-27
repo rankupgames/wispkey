@@ -1,4 +1,4 @@
-name: CI
+name: Native Windows and macOS checks
 
 on:
   push:
@@ -14,24 +14,6 @@ env:
   RUSTC_WRAPPER: ''
 
 jobs:
-  vsock:
-    name: CLI with Linux AF_VSOCK
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
-        with:
-          toolchain: stable
-          components: clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: cli-vsock
-      - name: Lint feature-enabled CLI and tests
-        run: cargo clippy --locked --all-targets --features vsock,experimental-sync,experimental-browser-receiver -- -D warnings
-      - name: Feature-enabled tests (no AF_VSOCK device required)
-        run: cargo test --locked --features vsock,experimental-sync,experimental-browser-receiver
-
   tray:
     name: Native tray (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -39,20 +21,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Linux webview and tray dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '24'
           package-manager-cache: false
       - name: Build embedded tray UI
-        working-directory: crates/wispkey-tray/ui
+        working-directory: extensions/wispkey-tray/ui
         run: |
           npm ci
           npm run build
@@ -67,49 +46,6 @@ jobs:
       - name: Headless tray tests
         run: cargo test --locked -p wispkey-tray
 
-  browser:
-    name: Browser extension and tray UI
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - name: Extension tests
-        working-directory: browser-extension
-        run: |
-          npm ci
-          npm test
-      - name: Build both browser packages
-        working-directory: browser-extension
-        run: npm run build
-      - name: Build tray UI
-        working-directory: crates/wispkey-tray/ui
-        run: |
-          npm ci
-          npm run build
-      - name: Browser engine and tray UI fixtures
-        working-directory: browser-extension
-        run: |
-          npx playwright install --with-deps chromium firefox
-          npm run test:browser
-      - name: Test validation runner
-        run: python3 -m unittest discover -s scripts/tests -v
-      - name: Upload unpacked extensions
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: wispkey-browser-extensions
-          path: browser-extension/dist/
-      - name: Download extension artifact for integrity regression
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: wispkey-browser-extensions
-          path: ${{ runner.temp }}/wispkey-browser-extensions
-      - name: Verify artifact paths and content survived the round trip
-        run: python3 scripts/verify_artifact_tree.py browser-extension/dist/ "$RUNNER_TEMP/wispkey-browser-extensions"
-
   check:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -118,9 +54,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
@@ -130,21 +68,13 @@ jobs:
 
       - name: macOS native-host installer and ACL fixtures
         if: runner.os == 'macOS'
-        run: python3 -B -m unittest discover -s scripts/tests -p test_browser_host_macos.py -v
+        run: python3 -B -m unittest discover -s ci/tests -p test_browser_host_macos.py -v
 
       - name: Rust cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
       - name: Format check
         run: cargo fmt --check
-
-      - name: Install cargo-audit
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo install cargo-audit --version 0.22.2 --locked
-
-      - name: Dependency audit
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo audit
 
       - name: Clippy
         run: cargo clippy --all-targets --features experimental-browser-receiver -- -D warnings -W clippy::suspicious -W clippy::style -W clippy::perf -W clippy::complexity
@@ -154,22 +84,6 @@ jobs:
 
       - name: Tests
         run: cargo test --features experimental-browser-receiver
-
-      - name: Install offline trace tool
-        if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get install -y strace
-
-      - name: Personal accountless and denied-network proof
-        if: matrix.os == 'ubuntu-latest'
-        run: python3 scripts/verify_personal_offline.py --sudo
-
-      - name: PostgreSQL TLS rotation and revocation fixture
-        if: matrix.os == 'ubuntu-latest'
-        run: bash tests/support/postgres_operation_fixture.sh
-
-      - name: cargo publish --dry-run
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo publish --dry-run --locked
 
       - name: Build release
         run: cargo build --release

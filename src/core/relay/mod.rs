@@ -1,5 +1,5 @@
 //! Owner relay core: owner device keys, sealed request/result envelopes and
-//! vault-local approval records. Transport and sign-in live in `src/cloud`.
+//! vault-local approval records. Transport and sign-in live in `src/modules/cloud`.
 //!
 //! The relay tables are created on first relay use with `IF NOT EXISTS`, so
 //! the vault schema version does not change and older clients ignore them.
@@ -12,16 +12,38 @@ use rusqlite::Connection;
 
 use super::{Result, VaultError};
 
+pub(crate) fn valid_operation_id(value: &str) -> bool {
+    value.len() <= 64
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+mod api;
+pub(crate) use api::{ApiTarget, numbers_are_exact, valid_pointer};
 mod approval;
 mod device;
 mod envelope;
 mod execute;
+mod import;
+pub(crate) use import::{IMPORTED, NO_HTTP_HOST, RelayImport};
 mod pairing;
+mod references;
+pub(crate) use references::{BoundOperation, References, reference_revision};
 #[cfg(test)]
 mod tests;
 mod transfer;
+mod upload;
+pub(crate) use upload::{
+    MAX_INLINE_ATTEMPT_BYTES, MAX_SEALED_CHUNK_BYTES, MAX_UPLOAD_BYTES, MAX_UPLOAD_CHUNKS,
+    UploadMeta, UploadSource, seal_chunks,
+};
 
-pub(crate) use approval::RelayApprovalDay;
+pub(crate) use approval::{CriticalConfirmation, RelayTouchIdApproval};
 pub use approval::{
     RelayApprovalView, RelayDecision, RelayPairing, RelayRequestStatus, RelayResolution,
 };
@@ -30,16 +52,60 @@ pub use envelope::{
     MAX_SEALED_REQUEST_BYTES, MAX_SEALED_RESULT_BYTES, OpenedRelayRequest, OpenedRelayResult,
     RelayContext, RelayOutcome, RelayRequest, RequesterKeys,
 };
-pub(crate) use execute::parse_relay_http_target;
 pub use execute::{PreparedRelayHttp, RelayDeliveryLedger, RelayDestination, RelayHttpMethod};
+pub(crate) use execute::{
+    RelayCredentialBinding, RelayLoopbackHttp, RelaySshIdentity, RelaySshTarget,
+    parse_relay_http_target,
+};
+/// How the owner's catalog runs a named operation. The default is a fixed SSH helper.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OperationAction {
+    #[default]
+    Exec,
+    Upload,
+    Download,
+    UploadOverwrite,
+    DownloadOverwrite,
+    /// One owner-cataloged request to a loopback HTTP service.
+    Http,
+}
+
+impl OperationAction {
+    pub(crate) fn is_exec(&self) -> bool {
+        matches!(self, Self::Exec)
+    }
+    pub(crate) fn wire(self) -> &'static str {
+        match self {
+            Self::Exec => SSH_OPERATION_ACTION,
+            Self::Upload => "operation.sftp-upload",
+            Self::Download => "operation.sftp-download",
+            Self::UploadOverwrite => "operation.sftp-upload-replace",
+            Self::DownloadOverwrite => "operation.sftp-download-replace",
+            Self::Http => HTTP_OPERATION_ACTION,
+        }
+    }
+    pub(crate) fn recognizes(action: &str) -> bool {
+        [
+            Self::Exec,
+            Self::Upload,
+            Self::Download,
+            Self::UploadOverwrite,
+            Self::DownloadOverwrite,
+            Self::Http,
+        ]
+        .iter()
+        .any(|a| a.wire() == action)
+    }
+}
+
 pub(crate) const SSH_OPERATION_ACTION: &str = "operation.ssh-helper";
+pub(crate) const HTTP_OPERATION_ACTION: &str = "operation.http-loopback";
 pub use pairing::{OpenedRelayPairIntent, RelayPairOutcome, RequesterPairIntent};
 pub use transfer::{OpenedRelayTransferIntent, RelayTransferOffer, RequesterTransferIntent};
 
 /// Cloud request lifetime plus the accepted clock skew.
 pub const MAX_REQUEST_LIFETIME_MS: u64 = 5 * 60 * 1000 + 60 * 1000;
-/// Lifetime of a critical relay approval day, bounded by the vault session.
-const CRITICAL_APPROVAL_DAY_SECONDS: i64 = 24 * 60 * 60;
 
 fn rejected(reason: &'static str) -> VaultError {
     VaultError::AuthRejected(reason)

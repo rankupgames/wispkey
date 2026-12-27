@@ -1,7 +1,7 @@
 ---
 version: 1
 slug: "crates-wispkey-tray-ui-src-app-svelte"
-primary_target: "crates/wispkey-tray/ui/src/App.svelte"
+primary_target: "extensions/wispkey-tray/ui/src/App.svelte"
 related_targets: ["site/landing"]
 ---
 

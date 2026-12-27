@@ -64,7 +64,7 @@ struct TransferResultPayload {
     offer: RelayTransferOffer,
 }
 
-/// Cloud owner-claim body for `mode: "transfer"`, as `src/cloud/relay.rs`
+/// Cloud owner-claim body for `mode: "transfer"`, as `src/modules/cloud/relay.rs`
 /// `ClaimBody` writes it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -6,7 +6,7 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-use crate::secure_files;
+use crate::core::secure_files;
 
 use super::access_ring::insert_access_ring_policy;
 use super::rows::table_has_column;
@@ -49,12 +49,69 @@ impl Drop for MigrationSavepoint<'_> {
 
 impl Vault {
     pub fn vault_dir() -> PathBuf {
-        if let Ok(path) = std::env::var("WISPKEY_VAULT_PATH") {
-            return PathBuf::from(path);
+        let dir = std::env::var_os("WISPKEY_VAULT_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                if crate::IS_DEV {
+                    Self::default_vault_dir().with_file_name(".wispkey-dev")
+                } else {
+                    Self::default_vault_dir()
+                }
+            });
+        if let Err(error) = Self::check_dev_directory(&dir) {
+            eprintln!("WispKey Dev: {error}");
+            std::process::exit(2);
         }
+        dir
+    }
+
+    /// Keep the installed owner path distinct even for login and unlock checks.
+    pub(crate) fn default_vault_dir() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".wispkey")
+    }
+
+    pub(crate) fn check_dev_directory(dir: &Path) -> Result<()> {
+        if !crate::IS_DEV {
+            return Ok(());
+        }
+        let denied = VaultError::AuthRejected(
+            "use ~/.wispkey-dev or a disposable test directory under the system temporary directory",
+        );
+        let Some(home) = dirs::home_dir() else {
+            return Err(denied);
+        };
+        if !dir.is_absolute()
+            || dir.components().any(|part| {
+                part == std::path::Component::ParentDir
+                    || part.as_os_str().eq_ignore_ascii_case(".wispkey")
+            })
+        {
+            return Err(denied);
+        }
+        // Resolve existing ancestors before creating any directories or opening SQLite.
+        let Some(parent) = dir.ancestors().find(|path| path.exists()) else {
+            return Err(denied);
+        };
+        let resolved = parent
+            .canonicalize()?
+            .join(dir.strip_prefix(parent).expect("ancestor"));
+        let home = home.canonicalize()?;
+        let dev = home.join(".wispkey-dev");
+        let temporary = std::env::temp_dir().canonicalize()?;
+        if resolved
+            .components()
+            .any(|part| part.as_os_str().eq_ignore_ascii_case(".wispkey"))
+            || resolved == home
+            || dir.is_symlink()
+            || !(resolved.starts_with(&dev)
+                || (resolved != temporary && resolved.starts_with(&temporary)))
+            || dir.join("vault.db").is_symlink()
+        {
+            return Err(denied);
+        }
+        Ok(())
     }
 
     pub(super) fn db_path() -> PathBuf {
@@ -113,7 +170,7 @@ impl Vault {
         insert_access_ring_policy(&db)?;
         // A newly created audit table contains no legacy tokens. Initialize its
         // marker now so concurrent first opens do not both need to write it.
-        crate::audit::redact_legacy_audit_tokens(&db)?;
+        crate::core::audit::redact_legacy_audit_tokens(&db)?;
 
         let now = Utc::now().to_rfc3339();
         db.execute(
@@ -131,6 +188,7 @@ impl Vault {
             db,
             master_key: Some(master_key),
             session_timeout_override: None,
+            loaded_session: None.into(),
             _lifecycle_lease: Some(lifecycle_lease),
         };
         vault.write_session()?;
@@ -157,6 +215,7 @@ impl Vault {
             db,
             master_key: None,
             session_timeout_override: None,
+            loaded_session: None.into(),
             _lifecycle_lease: Some(lifecycle_lease),
         })
     }
@@ -166,6 +225,13 @@ impl Vault {
         let mut vault = Self::open()?;
         vault.load_session()?;
         Ok(vault)
+    }
+
+    /// Like [`Self::open_with_session`], but returns `None` instead of waiting
+    /// while another process holds the session lock, such as a Touch ID scan.
+    pub(crate) fn try_open_with_session() -> Result<Option<Self>> {
+        let mut vault = Self::open()?;
+        Ok(vault.try_load_session()?.then_some(vault))
     }
 
     pub(crate) fn migrate_schema(db: &Connection) -> Result<()> {
@@ -181,7 +247,7 @@ impl Vault {
         // Most opens need no schema writes or repeated version probes. Read
         // errors (including SQLITE_BUSY) must never select an older migration.
         if version == CURRENT_SCHEMA_VERSION {
-            crate::audit::redact_legacy_audit_tokens(db)?;
+            crate::core::audit::redact_legacy_audit_tokens(db)?;
             return Ok(());
         }
 
@@ -602,7 +668,9 @@ impl Vault {
             super::signup::create_schema(db)?;
             db.execute("UPDATE vault_meta SET value=?1 WHERE key='version'", ["15"])?;
             migration.commit()?;
-        } else if !matches!(version.as_str(), "15" | "16") && version != CURRENT_SCHEMA_VERSION {
+        } else if !matches!(version.as_str(), "15" | "16" | "17" | "18")
+            && version != CURRENT_SCHEMA_VERSION
+        {
             return Err(VaultError::AuthRejected("unsupported vault schema"));
         }
 
@@ -637,6 +705,15 @@ impl Vault {
                 db.execute("ALTER TABLE credentials ADD COLUMN access_ring TEXT", [])?;
             }
             insert_access_ring_policy(db)?;
+            db.execute("UPDATE vault_meta SET value='17' WHERE key='version'", [])?;
+            migration.commit()?;
+        }
+
+        if matches!(version.as_str(), "16" | "17" | "18") {
+            let migration = MigrationSavepoint::begin(db)?;
+            super::signing_keys::create_schema(db)?;
+            create_instance_tables(db)?;
+            super::agent_session::create_schema(db)?;
             db.execute(
                 "UPDATE vault_meta SET value=?1 WHERE key='version'",
                 [CURRENT_SCHEMA_VERSION],
@@ -647,7 +724,7 @@ impl Vault {
         // Older releases stored reusable capability tokens in audit rows. Remove
         // them on every open so databases do not retain credentials in history.
         if table_has_column(db, "audit_log", "wisp_token")? {
-            crate::audit::redact_legacy_audit_tokens(db)?;
+            crate::core::audit::redact_legacy_audit_tokens(db)?;
         }
 
         Ok(())
@@ -720,6 +797,8 @@ impl Vault {
 			);",
         )?;
         create_instance_tables(db)?;
+        super::agent_session::create_schema(db)?;
+        super::signing_keys::create_schema(db)?;
         create_bootstrap_token_table(db)?;
         super::browser::create_schema(db)?;
         super::operation_grants::create_schema(db)?;
@@ -911,6 +990,34 @@ pub(super) fn harden_db_file(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_18_upgrades_once_and_preserves_owner_metadata() {
+        let db = Connection::open_in_memory().unwrap();
+        Vault::create_schema(&db).unwrap();
+        db.execute_batch(
+            "DROP TABLE agent_sessions;
+            ALTER TABLE instances DROP COLUMN session_only;
+            INSERT INTO vault_meta VALUES ('version','18'), ('password_hash','synthetic');",
+        )
+        .unwrap();
+        Vault::migrate_schema(&db).unwrap();
+        Vault::migrate_schema(&db).unwrap();
+        assert!(table_has_column(&db, "instances", "session_only").unwrap());
+        db.prepare("SELECT runner FROM agent_sessions").unwrap();
+        for (key, expected) in [
+            ("version", CURRENT_SCHEMA_VERSION),
+            ("password_hash", "synthetic"),
+        ] {
+            assert_eq!(
+                db.query_row("SELECT value FROM vault_meta WHERE key=?1", [key], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn schema_read_errors_never_select_legacy_migrations() {

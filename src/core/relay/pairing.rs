@@ -335,6 +335,61 @@ impl Vault {
         Ok(pairing)
     }
 
+    /// A new headless grant can reuse a pairing only after the owner approves
+    /// this specific invite. Never replace a revoked key or widen its project.
+    pub(crate) fn relay_decide_enrollment(
+        &self,
+        intent: &OpenedRelayPairIntent,
+        project: &str,
+        outcome: RelayPairOutcome,
+        now_ms: u64,
+    ) -> Result<(String, Option<String>)> {
+        let _ = self.ensure_unlocked()?;
+        create_schema(&self.db)?;
+        if intent.project != project || intent.context.expires_at_ms <= now_ms {
+            return Err(rejected("relay enrollment unavailable"));
+        }
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let session = self.pin_current_session()?;
+        self.relay_current_device(&intent.owner_signing_key, &intent.owner_encryption_key)?;
+        let mut created = None;
+        if outcome == RelayPairOutcome::Paired {
+            let project_id = self.resolve_project_id(project)?;
+            let existing: Option<bool> = self
+                .db
+                .query_row(
+                    "SELECT account=?2 AND owner_generation=?3 AND reply_key=?4 AND project_id=?5
+                    AND state='active' FROM relay_pairings WHERE requester_signing_key=?1",
+                    params![
+                        intent.context.requester_signing_key,
+                        intent.context.account,
+                        intent.context.owner_generation as i64,
+                        intent.reply_key,
+                        project_id
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing == Some(false) {
+                return Err(rejected("relay enrollment unavailable"));
+            }
+            if existing.is_none() {
+                let pairing = self.relay_insert_pairing(
+                    &intent.context,
+                    &intent.reply_key,
+                    project_id,
+                    &intent.label,
+                )?;
+                created = Some(pairing.id);
+            }
+        }
+        // Denying a renewal leaves the earlier pairing and grant alone.
+        let sealed = self.seal_pair_decision(intent, outcome)?;
+        session.validate(self)?;
+        tx.commit()?;
+        Ok((sealed, created))
+    }
+
     /// Seals the owner decision for an opened intent, signed by the active
     /// device. `Paired` needs the matching active pairing; `Denied` needs no
     /// active pairing for the requester key.
@@ -349,7 +404,6 @@ impl Vault {
             return Err(rejected("relay request expired"));
         }
         create_schema(&self.db)?;
-        let device = self.relay_device_secret()?;
         self.relay_current_device(&intent.owner_signing_key, &intent.owner_encryption_key)?;
         let active: Option<(String, i64, String, String)> = self
             .db
@@ -374,6 +428,16 @@ impl Vault {
         if !consistent {
             return Err(rejected("relay pairing unavailable"));
         }
+        self.seal_pair_decision(intent, outcome)
+    }
+
+    fn seal_pair_decision(
+        &self,
+        intent: &OpenedRelayPairIntent,
+        outcome: RelayPairOutcome,
+    ) -> Result<String> {
+        let context = &intent.context;
+        let device = self.relay_device_secret()?;
         let payload = PairResultPayload {
             v: PAYLOAD_VERSION,
             account: context.account.clone(),

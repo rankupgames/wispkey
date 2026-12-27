@@ -5,7 +5,7 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 
 use super::{CredentialType, LIFECYCLE_ARCHIVED, Vault, WebsiteLoginPayload, parse_https_origin};
-use crate::audit;
+use crate::core::audit;
 
 const TTL_SECONDS: i64 = 300;
 const MAX_PENDING: i64 = 32;
@@ -404,6 +404,7 @@ mod tests {
             db,
             master_key: Some([7; 32]),
             session_timeout_override: None,
+            loaded_session: None.into(),
             _lifecycle_lease: None,
         };
         vault.write_session().unwrap();
@@ -753,6 +754,7 @@ mod tests {
                         db,
                         master_key: Some([7; 32]),
                         session_timeout_override: None,
+                        loaded_session: None.into(),
                         _lifecycle_lease: None,
                     };
                     barrier.wait();

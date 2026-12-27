@@ -12,8 +12,8 @@ use zeroize::Zeroizing;
 
 use super::instances::INSTANCE_STATUS_ACTIVE;
 use super::rows::credential_from_row;
+use super::webhook::{SignedWebhook, VERIFY_PATH, WebhookDenial, WebhookResult};
 use super::{Credential, CredentialType, LIFECYCLE_ACTIVE, Vault, VaultError};
-use crate::webhooks::{SignedWebhook, VERIFY_PATH, WebhookDenial, WebhookResult};
 
 /// Proof that the caller presented a valid instance secret in this request.
 pub(crate) struct WebhookInstance {
@@ -119,7 +119,7 @@ impl Vault {
             WebhookResult::Stale => Some("timestamp_outside_tolerance"),
         };
         let instance_principal = format!("instance:{}", instance.id);
-        crate::audit::try_log_event(
+        crate::core::audit::try_log_event(
             &self.db,
             if result == WebhookResult::Valid {
                 "WebhookVerified"
@@ -229,7 +229,7 @@ impl Vault {
         instance: Option<&WebhookInstance>,
     ) {
         let instance_principal = instance.map(|instance| format!("instance:{}", instance.id));
-        crate::audit::log_event(
+        crate::core::audit::log_event(
             &self.db,
             "WebhookDenied",
             None,
