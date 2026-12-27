@@ -4,7 +4,7 @@ use super::protocol::{
     PROTOCOL_VERSION, clear_request_values, error_body, optional_string,
     require_destination_confirmation, required_string, vault_error,
 };
-use super::{imports, relay, settings};
+use super::{agent_runs, imports, relay, settings};
 use crate::audit;
 #[cfg(target_os = "macos")]
 use crate::core::access_ring::{
@@ -47,6 +47,7 @@ pub(super) fn handle_request(mut request: Value) -> Value {
             touch_id_response(&method, params)
         }
         "lock" => {
+            agent_runs::clear();
             imports::clear_imports();
             relay::clear_relay();
             lock_response()
@@ -70,6 +71,11 @@ pub(super) fn handle_request(mut request: Value) -> Value {
         "import_review" => imports::review(params),
         "import_commit" => imports::commit(params),
         "import_cancel" => imports::cancel(params),
+        "agent_run_request" => agent_runs::request(params),
+        "agent_run_collect" => agent_runs::collect(params),
+        "agent_run_list" => agent_runs::list(),
+        "agent_run_decide" => agent_runs::decide(params),
+        "agent_run_revoke" => agent_runs::revoke(params),
         "relay_status" => relay::status(),
         "relay_list_approvals" => relay::list_approvals(),
         "relay_set_approval_passphrase" => relay::set_approval_passphrase(params),
@@ -106,6 +112,7 @@ pub(super) fn handle_request(mut request: Value) -> Value {
 fn status_response() -> Result<Value, Value> {
     imports::expire_imports();
     if !Vault::exists() {
+        agent_runs::clear();
         return Ok(json!({
             "initialized": false,
             "session_active": false,
@@ -125,6 +132,7 @@ fn status_response() -> Result<Value, Value> {
     let unlocked_vault = Vault::open_with_session().ok();
     let session_active = unlocked_vault.is_some();
     if !session_active {
+        agent_runs::clear();
         imports::clear_imports();
         relay::clear_relay();
     }
@@ -144,7 +152,8 @@ fn status_response() -> Result<Value, Value> {
         "owner_pid": std::process::id(),
         "protocol_version": PROTOCOL_VERSION,
         "desktop_build": super::DESKTOP_BUILD,
-        "capabilities": ["relay"],
+        "capabilities": ["relay", "agent_runs"],
+        "agent_run_attention_id": unlocked_vault.as_ref().map(agent_runs::attention).transpose()?.flatten(),
         "relay_pending": relay_attention_id.is_some(),
         "relay_pairing_waiting": !session_active && relay::pairing_waiting(),
         "relay_attention_id": relay_attention_id.map(|id| id.to_string()),

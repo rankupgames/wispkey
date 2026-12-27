@@ -2288,7 +2288,7 @@ async fn dispatch(command: Commands) {
             }
         },
         Commands::Instance { command } => match command {
-            InstanceCommands::Session { command } => cli::handle_session(command),
+            InstanceCommands::Session { command } => cli::handle_session(command).await,
             InstanceCommands::Enroll {
                 session_only,
                 name,

@@ -95,10 +95,6 @@
   form, .relay-card { display: flex; flex-direction: column; gap: 12px; }
   form h1 { margin: 0; }
   .password-field { display: flex; flex-direction: column; gap: 6px; }
-  .metadata { display: flex; flex-direction: column; gap: 4px; margin: 0; }
-  .metadata div { display: flex; align-items: center; gap: 12px; min-height: 24px; }
-  .metadata dt { width: 88px; flex-shrink: 0; color: var(--muted); font-size: 12px; line-height: 16px; font-weight: 600; }
-  .metadata dd { margin: 0; min-width: 0; color: var(--ink); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; }
   .unavailable-list { display: flex; flex-direction: column; gap: 12px; }
   .unavailable-row { display: flex; align-items: center; gap: 8px; }
   .unavailable-row .grow { display: flex; flex-direction: column; gap: 2px; }

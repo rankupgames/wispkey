@@ -115,6 +115,10 @@ form > label:not(:first-child), .field-row { margin-top: 6px; }
 .text-button:hover:not(:disabled) { background: transparent; text-decoration: underline; }
 .title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .mono { font-family: var(--font-mono); }
+.metadata { display: flex; flex-direction: column; gap: 4px; margin: 0; }
+.metadata div { display: flex; align-items: center; gap: 12px; min-height: 24px; }
+.metadata dt { width: 88px; flex-shrink: 0; color: var(--muted); font-size: 12px; line-height: 16px; font-weight: 600; }
+.metadata dd { margin: 0; min-width: 0; color: var(--ink); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; }
 .muted { color: var(--muted); font-size: 12px; line-height: 16px; }
 .error-text { color: var(--error); font-size: 12px; line-height: 16px; }
 form > .error-text:last-child { padding-top: 4px; }

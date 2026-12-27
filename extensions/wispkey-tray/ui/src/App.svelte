@@ -10,12 +10,14 @@
   import Settings from "./Settings.svelte";
   import ChangePassword from "./ChangePassword.svelte";
   import Relay from "./Relay.svelte";
+  import AgentRuns from "./AgentRuns.svelte";
   import { request, cancelPending } from "./ipc.js";
   import { createSession } from "./session.svelte.js";
   import { createCredentialEntry } from "./credential-entry.svelte.js";
   import { createInventory } from "./inventory.svelte.js";
   import { createIntake } from "./intake.svelte.js";
   import { createRelay } from "./relay.svelte.js";
+  import { createAgentRuns } from "./agent-runs.svelte.js";
   import "./app.css";
 
   const requestedView = window.__WISPKEY_VIEW;
@@ -30,6 +32,7 @@
   const inventory = createInventory({ session, request, feedback, fail: failure, isUnlocked: () => unlocked });
   const intake = createIntake({ session, request, feedback, fail: failure, isUnlocked: () => unlocked, navigation });
   const relay = createRelay({ session, request, feedback, fail: failure, isAvailable: () => relayAvailable, isTouchIdReady: () => touchIdReady, onAllDecided: closeToHome });
+  const runs = createAgentRuns({ session, request, feedback, fail: failure, isTouchIdReady: () => touchIdReady });
   let vault = $state(null);
   let dragging = $state(false);
   let projects = $state([]);
@@ -45,6 +48,7 @@
   let content;
   let scopeInitialized = false;
   let openedRelayAttention;
+  let openedRun;
   let handledUnlockRequest;
   const view = $derived(navigation.view);
   const busy = $derived(session.busy);
@@ -53,7 +57,16 @@
   const unlocked = $derived(vault?.initialized === true && vault?.session_active === true);
   const relaySupported = $derived(Array.isArray(vault?.capabilities) && vault.capabilities.includes("relay"));
   const relayAvailable = $derived(unlocked && relaySupported);
+  const runsAvailable = $derived(unlocked && Array.isArray(vault.capabilities) && vault.capabilities.includes("agent_runs"));
   const touchIdReady = $derived(vault?.touch_id_enabled === true && vault?.touch_id_supported === true);
+  const panelHeight = $derived(view !== "runs" || !runs.selected ? 370
+    : runs.selected.state !== "pending" ? 383 : runs.touchId ? 411 : touchIdReady ? 465 : 453);
+  let appliedHeight = 370;
+  $effect(() => {
+    if (panelHeight === appliedHeight) return;
+    appliedHeight = panelHeight;
+    void request("resize_window", { height: panelHeight });
+  });
   const updateProgress = $derived({
     downloading: "Downloading the desktop bundle",
     verifying: "Verifying the published bundle",
@@ -72,6 +85,7 @@
     entry.clearSecrets();
     intake.clearSecrets();
     relay.clearSecrets();
+    runs.clearSecrets();
   }
 
   function clearPrivateState() {
@@ -83,6 +97,8 @@
     if (view === "scanning") session.abandonPreview();
     inventory.clearPrivate();
     relay.clearPrivate();
+    runs.clearPrivate();
+    openedRun = undefined;
     ++readRevision;
     settingsReadPending = false;
     settings = null;
@@ -128,6 +144,10 @@
       relay.clearPrivate();
       navigation.view = unlocked ? "settings" : "unlock";
     }
+    if (view === "runs" && !runsAvailable) {
+      runs.clearPrivate();
+      navigation.view = unlocked ? "settings" : "unlock";
+    }
     if (view === "unlock" && relaySupported && !unlocked &&
       (next.relay_pairing_waiting === true || next.relay_session_expired === true)) {
       navigation.view = "relay";
@@ -151,6 +171,14 @@
       await navigate("relay");
       return;
     }
+    const pendingRun = next.agent_run_attention_id;
+    if (!pendingRun) openedRun = undefined;
+    if (view === "intake" && runsAvailable && !busy && typeof pendingRun === "string" && pendingRun && pendingRun !== openedRun) {
+      openedRun = pendingRun;
+      await navigate("runs", pendingRun);
+      return;
+    }
+    if (view === "runs" && runsAvailable && !busy) await runs.load();
     if (view === "settings") await loadSettings();
     if (view === "relay" && relayAvailable && !busy) {
       openedRelayAttention = attention;
@@ -171,7 +199,7 @@
     else await intake.loadPartitions();
   }
 
-  async function navigate(next) {
+  async function navigate(next, runId) {
     session.invalidate();
     feedback.message = "";
     feedback.notice = "";
@@ -179,6 +207,7 @@
     updateNotice = null;
     clearSecrets();
     if (view === "relay") relay.clearPrivate();
+    if (view === "runs") runs.clearPrivate();
     if (view === "scanning") session.abandonPreview();
     intake.discardPlan();
     intake.outcome = null;
@@ -188,6 +217,7 @@
     if (next === "add") await entry.loadPartitions(entry.form.project);
     if (next === "settings") await loadSettings();
     if (next === "relay") await relay.load();
+    if (next === "runs" && runsAvailable) await runs.load(runId);
   }
 
   async function unlockVault(event) {
@@ -436,7 +466,7 @@
 </script>
 
 <svelte:window onwispkey-unlock={requestUnlock} onkeydown={(event) => { escape(event); session.activity(); }} onpointerdown={session.activity} />
-<main>
+<main style:height={`min(${panelHeight}px, 100vh)`}>
   <header>
     <button type="button" class="logo icon-button" aria-label={unlocked ? "Intake" : "Vault"} title={unlocked ? "Intake" : "Vault"} aria-current={view === "intake" || view === "unlock" ? "page" : undefined} onclick={() => navigate(unlocked ? "intake" : "unlock")}>
       {#if unlocked}<img src={brandIcon} alt="" width="24" />{:else}<img src={brandLogo} alt="" width="85" />{/if}
@@ -452,7 +482,7 @@
     {#if vault}
       <button class="lock-control" class:unlocked class:locked={vault.initialized === true && !unlocked} disabled={!unlocked || busy} aria-label={unlocked ? "Lock vault" : vault.initialized === false ? "No vault" : "Vault locked"} title={unlocked ? "Lock vault" : undefined} onclick={lockVault}><Icon name={unlocked ? "unlock" : "lock"} />{#if !unlocked}{vault.initialized === false ? "No vault" : "Locked"}{/if}</button>
     {/if}
-    <button type="button" class="icon-button" aria-label="Settings" title="Settings" aria-current={view === "settings" ? "page" : undefined} onclick={() => navigate("settings")}><Icon name="settings" /></button>
+    <button type="button" class="icon-button" aria-label="Settings" title="Settings" aria-current={view === "settings" || view === "runs" ? "page" : undefined} onclick={() => navigate("settings")}><Icon name="settings" /></button>
   </header>
   <section bind:this={content} class="content" aria-busy={busy}>
     <div class="content-body" class:grouped={view === "settings"}>
@@ -487,6 +517,8 @@
           saving={settingsWritePending} save={(params) => updateSettings("set_settings", params)}
           syncAction={(action) => updateSettings("cloud_sync_" + action)}
           toggleTouch={(on) => on ? navigate("touch_setup") : disableTouchId()} />
+      {:else if view === "runs" && runsAvailable}
+        <AgentRuns {runs} {busy} {navigate} {touchIdReady} />
       {:else if view === "touch_setup" && unlocked}
         <h1>Set up Touch ID</h1>
         <Unlock {vault} {fields} message="" {busy} {unlockVault} {submitUnlock} cancelSetup={() => navigate("settings")} />

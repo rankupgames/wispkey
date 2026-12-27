@@ -20,6 +20,7 @@ async function fixture(page, view = "intake", options = {}) {
       window.__wispkeyResolve(reply.id, reply.response);
     };
     window.fixtureRelay = options.relay || {};
+    window.fixtureRuns = options.runs || [];
     window.fixtureSettings = { start_at_login: false, start_at_login_supported: options.autostartSupported === true,
       cloud_sync: { state: "signed_out" }, relay: { role: "owner", state: "connected" }, ...options.settings };
     window.fixtureUpdate = options.update || { phase: "current", version: null };
@@ -74,6 +75,21 @@ async function fixture(page, view = "intake", options = {}) {
       };
       else if (method === "import_commit") result = { imported: 1, reused: 0, skipped: 0, credentials: [], files: [{ path: ".env", status: options.sourceFailure ? "failed" : request.params.rewrite_http ? "updated" : "unchanged", ...(options.sourceFailure ? { message: "Synthetic source is read-only" } : {}) }] };
       else if (method === "copy_token") result = { copied: true };
+      else if (method === "agent_run_list") result = { runs: window.fixtureRuns };
+      else if (method === "agent_run_decide" || method === "agent_run_revoke") {
+        const run = window.fixtureRuns.find((item) => item.id === request.params.id);
+        if (!run) error = { code: "not_found", message: "Run no longer pending" };
+        else if (method === "agent_run_revoke") {
+          run.state = "revoked";
+          result = { ...run };
+        } else {
+          window.fixtureState.agent_run_attention_id = null;
+          const allow = request.params.decision === "allow";
+          result = { id: run.id, state: allow ? "starting" : "denied" };
+          if (allow) run.state = "active";
+          else window.fixtureRuns = window.fixtureRuns.filter((other) => other.id !== run.id);
+        }
+      }
       else if (method === "relay_status" && window.fixtureRelay.statusError) error = window.fixtureRelay.statusError;
       else if (method === "relay_status") result = window.fixtureRelay.status;
       else if (method === "relay_list_approvals") result = { approvals: window.fixtureRelay.approvals || [], unavailable: window.fixtureRelay.unavailable || [] };
@@ -103,6 +119,97 @@ async function fixture(page, view = "intake", options = {}) {
 async function operations(page, method) {
   return page.evaluate((method) => window.calls.filter((call) => call.method === method), method);
 }
+
+const runFixture = () => ({
+  id: "14d93c3a-c265-4e19-a108-0d82fa270a1d", state: "pending", runner: "DEV-3", runner_id: "synthetic-runner",
+  project: "WispKey", partition: "docs", bundle: "Docs", alternative: "read", method: "GET",
+  origin: "https://api.example.test", expires: Math.floor(Date.now() / 1000) + 900,
+});
+
+test("agent run review, active grant and revocation use only the reviewed ID", async ({ page }) => {
+  const run = runFixture();
+  await page.setViewportSize({ width: 460, height: 370 });
+  await page.exposeFunction("fitFixtureWindow", (height) => page.setViewportSize({ width: 460, height }));
+  await fixture(page, "intake", { fitWindow: true, runs: [run],
+    status: { capabilities: ["agent_runs"], agent_run_attention_id: run.id } });
+  const fits = () => page.locator(".content").evaluate((node) =>
+    node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight);
+  await expect(page.getByRole("heading", { name: "Allow agent run?" })).toBeVisible();
+  for (const text of ["Docs", "read", "WispKey", "docs", "GET", "DEV-3", run.origin]) {
+    await expect(page.locator(".metadata")).toContainText(text);
+  }
+  await expect.poll(fits).toBe(true);
+  await page.getByLabel("Approval passphrase").fill("synthetic-approval");
+  await page.getByRole("button", { name: "Allow this run" }).click();
+  await expect(page.getByRole("heading", { name: "Agent run active" })).toBeVisible();
+  await expect.poll(fits).toBe(true);
+  expect((await operations(page, "agent_run_decide")).map((entry) => entry.params))
+    .toEqual([{ id: run.id, decision: "allow", approval_passphrase: "synthetic-approval" }]);
+  await expect(page.getByLabel("Approval passphrase")).toHaveCount(0);
+  await page.getByRole("button", { name: "Revoke run" }).click();
+  await expect(page.getByRole("heading", { name: "Agent run revoked" })).toBeVisible();
+  await expect.poll(fits).toBe(true);
+  await expect(page.getByRole("button", { name: "Revoke run" })).toHaveCount(0);
+  expect((await operations(page, "agent_run_revoke")).map((entry) => entry.params)).toEqual([{ id: run.id }]);
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Agent runs" })).toBeVisible();
+  await expect.poll(() => page.viewportSize().height).toBe(370);
+  for (const method of ["agent_run_request", "agent_run_collect"]) expect(await operations(page, method)).toEqual([]);
+});
+
+test("agent run review uses native Touch ID and clears the alternative passphrase", async ({ page }) => {
+  const run = runFixture();
+  await fixture(page, "settings", { runs: [run],
+    status: { capabilities: ["agent_runs"], touch_id_enabled: true, touch_id_supported: true } });
+  await page.getByRole("button", { name: "Open agent runs" }).click();
+  await page.getByRole("button", { name: /Docs.*Review/ }).click();
+  await page.getByRole("button", { name: "Use approval passphrase" }).click();
+  await page.getByLabel("Approval passphrase").fill("discard-me");
+  await page.getByRole("button", { name: "Use Touch ID" }).click();
+  await page.getByRole("button", { name: "Allow this run" }).click();
+  await expect(page.getByRole("heading", { name: "Agent run active" })).toBeVisible();
+  expect((await operations(page, "agent_run_decide")).map((entry) => entry.params))
+    .toEqual([{ id: run.id, decision: "allow" }]);
+});
+
+test("a denied run sends no passphrase or grant and does not select a different run", async ({ page }) => {
+  const run = runFixture();
+  await fixture(page, "intake", { runs: [run, { ...run, id: "another", bundle: "Second" }],
+    status: { capabilities: ["agent_runs"], agent_run_attention_id: run.id } });
+  await page.getByLabel("Approval passphrase").fill("discard-me");
+  await page.getByRole("button", { name: "Deny" }).click();
+  await expect(page.getByText("Agent run denied.")).toBeVisible();
+  expect((await operations(page, "agent_run_decide")).map((entry) => entry.params))
+    .toEqual([{ id: run.id, decision: "deny" }]);
+  await page.getByRole("button", { name: /Second.*Review/ }).click();
+  await expect(page.getByLabel("Approval passphrase")).toHaveValue("");
+  await page.evaluate(() => window.__wispkeyBlur());
+  await expect(page.getByLabel("Approval passphrase")).toHaveCount(0);
+  await expect(page.getByText(run.origin)).toHaveCount(0);
+});
+
+test("a stale decision cannot restore run details after the vault locks", async ({ page }) => {
+  const run = runFixture();
+  await fixture(page, "intake", { runs: [run], holdMethods: ["agent_run_decide"],
+    status: { capabilities: ["agent_runs"], agent_run_attention_id: run.id } });
+  await page.getByLabel("Approval passphrase").fill("synthetic-approval");
+  await page.getByRole("button", { name: "Allow this run" }).click();
+  await expect(page.getByLabel("Approval passphrase")).toHaveValue("");
+  await page.evaluate(() => { window.fixtureState.session_active = false; });
+  await expect(page.getByRole("button", { name: "Unlock", exact: true })).toBeVisible();
+  await page.evaluate(() => window.releaseReply("agent_run_decide"));
+  await expect(page.getByText(run.origin)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Revoke run" })).toHaveCount(0);
+});
+
+test("an ambiguous agent run list offers no approval", async ({ page }) => {
+  const run = runFixture();
+  await fixture(page, "intake", { runs: [run, { ...run, method: "DELETE" }],
+    status: { capabilities: ["agent_runs"], agent_run_attention_id: run.id } });
+  await expect(page.getByRole("alert")).toHaveText("Invalid agent run list");
+  await expect(page.getByRole("button", { name: "Allow this run" })).toHaveCount(0);
+  expect(await operations(page, "agent_run_decide")).toEqual([]);
+});
 
 async function completeManual(page) {
   await page.getByLabel("Name", { exact: true }).fill("synthetic-key");

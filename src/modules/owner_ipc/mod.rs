@@ -17,6 +17,8 @@ use tokio::io::AsyncWriteExt;
 use crate::core::{Vault, VaultError};
 use crate::secure_files;
 
+mod agent_runs;
+pub(crate) use agent_runs::request_approval;
 mod dispatch;
 mod imports;
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
@@ -64,6 +66,8 @@ const SECRET_FIELD_NAMES: &[&str] = &[
     "application_secret",
     "consumer_key",
     "approval_passphrase",
+    "receipt",
+    "capability",
     "confirm_approval_passphrase",
 ];
 
@@ -441,7 +445,7 @@ mod unix {
         }
         serde_json::from_slice::<Header>(line).is_ok_and(|header| match header.method.as_str() {
             "enroll_touch_id" => true,
-            "relay_decide_approval" => {
+            "relay_decide_approval" | "agent_run_decide" => {
                 header.params.decision.as_deref() == Some("allow")
                     && header.params.approval_passphrase.is_none()
                     && enrolled()
@@ -751,6 +755,14 @@ fn only_setup_and_approvals_without_a_passphrase_leave_the_ipc_loop() {
         false
     ));
     assert!(scans(touch, true));
+    assert!(scans(
+        &touch.replace("relay_decide_approval", "agent_run_decide"),
+        true
+    ));
+    assert!(!scans(
+        &passphrase.replace("relay_decide_approval", "agent_run_decide"),
+        true
+    ));
     assert!(!scans(touch, false));
     assert!(!scans(passphrase, true));
     assert!(!scans(r#"{"method":"status"}"#, true));

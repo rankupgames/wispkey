@@ -27,6 +27,9 @@ pub enum SessionCommand {
         method: String,
         #[arg(long)]
         ttl_seconds: u32,
+        /// Wait for a one-run approval from the unlocked local desktop.
+        #[arg(long)]
+        request_approval: bool,
     },
     /// Show scope, expiry (Unix seconds) and revocation state
     Inspect { id: String },
@@ -34,11 +37,10 @@ pub enum SessionCommand {
     Revoke { id: String },
 }
 
-pub fn handle_session(command: SessionCommand) {
-    use crate::core::{VaultError, agent_session::RunScope, auth::normalize_origin};
-    let vault = open_vault();
-    let execute = || -> crate::core::Result<serde_json::Value> {
-        Ok(match command {
+pub async fn handle_session(command: SessionCommand) {
+    use crate::core::agent_session::RunRequest;
+    let result = async {
+        let value = match command {
             SessionCommand::Start {
                 runner,
                 project,
@@ -48,28 +50,37 @@ pub fn handle_session(command: SessionCommand) {
                 origin,
                 method,
                 ttl_seconds,
+                request_approval,
             } => {
-                let bundle = vault
-                    .list_auth_bundles(&project, &partition)?
-                    .into_iter()
-                    .find(|b| b.name == bundle)
-                    .ok_or(VaultError::AuthRejected("auth bundle unavailable"))?;
-                let scope = RunScope {
+                let request = RunRequest {
+                    runner,
+                    project,
+                    partition,
                     bundle,
                     alternative,
-                    origin: normalize_origin(&origin)?,
+                    origin,
                     method,
+                    ttl_seconds,
                 };
+                if request_approval {
+                    return crate::owner_ipc::request_approval(request).await;
+                }
+                let vault = open_vault();
+                let (runner, scope, ttl_seconds) = request.resolve(&vault)?;
                 let (run, secret) = vault.start_run(&runner, scope, ttl_seconds)?;
                 serde_json::json!({"session":run,"capability":format!("{}.{}",run.id,secret)})
             }
             SessionCommand::Inspect { id } => {
-                serde_json::json!({"session":vault.inspect_run(&id)?})
+                serde_json::json!({"session":open_vault().inspect_run(&id)?})
             }
-            SessionCommand::Revoke { id } => serde_json::json!({"session":vault.revoke_run(&id)?}),
-        })
-    };
-    match execute() {
+            SessionCommand::Revoke { id } => {
+                serde_json::json!({"session":open_vault().revoke_run(&id)?})
+            }
+        };
+        Ok(value)
+    }
+    .await;
+    match result {
         Ok(value) => print_json(value),
         Err(error) => exit_error(error),
     }

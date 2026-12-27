@@ -812,7 +812,7 @@ impl Vault {
         self.relay_touch_id_for(&opened.context().client_request_id, request_digest(opened))
     }
 
-    pub(super) fn relay_touch_id_for(
+    pub(crate) fn relay_touch_id_for(
         &self,
         id: &str,
         digest: String,
@@ -840,7 +840,7 @@ impl Vault {
         )
     }
 
-    pub(super) fn relay_verify_confirmation_for(
+    pub(crate) fn relay_verify_confirmation_for(
         &self,
         id: &str,
         digest: &str,

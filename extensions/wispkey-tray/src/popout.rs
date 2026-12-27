@@ -21,6 +21,8 @@ use crate::{APP_NAME, UserEvent};
 const UI_HTML: &str = include_str!("../ui-dist/index.html");
 const WIDTH: f64 = 460.0;
 const HEIGHT: f64 = 370.0;
+// The full run review includes the optional Touch ID / passphrase selector.
+const MAX_REVIEW_HEIGHT: f64 = 465.0;
 const DEV_ICON_COLOR: [u8; 3] = [0xe0, 0x8a, 0x00];
 
 pub(super) struct Popout {
@@ -110,7 +112,7 @@ impl Popout {
     }
 
     pub(super) fn resize(&self, height: f64, anchor: Option<Anchor>) {
-        let height = height.min(HEIGHT);
+        let height = height.min(MAX_REVIEW_HEIGHT);
         let height = monitor_height(&self.window).map_or(height, |limit| height.min(limit));
         self.window.set_inner_size(LogicalSize::new(WIDTH, height));
         position_popout(&self.window, anchor, height);
