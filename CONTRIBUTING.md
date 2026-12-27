@@ -147,7 +147,8 @@ The supported desktop targets and runners are in [`ci/desktop-targets.json`](ci/
 
 1. After InstaBox checks pass on `main`, run `release.promoteCommand` from [ci/pipeline.json](ci/pipeline.json) in a trusted release environment. Set `SOURCE_SHA` to the checked-out `main` head and `RELEASE_SOURCE_REPOSITORY` to `release.repository` from that file. The command waits up to ten minutes for a successful Release run on that commit, then opens or updates one PR from `publish-candidate` to `publish`. The candidate records the accepted source in `.github/release.json` and takes a higher version from `main` or increments the highest published patch.
 2. Review and merge the release PR when ready to publish. Keep the generated release tree intact.
-3. Release checks the candidate tree and exact successful `main` run. It builds and attests the macOS and Windows bundles from the `publish` commit. The job publishes `desktop-vX.Y.Z` after it verifies all draft assets against those bundles and their checksums.
+3. Release checks the candidate tree and the successful run on the exact `main` commit. It builds the macOS and Windows bundles from `publish` and checks the tray's CycloneDX inventory against the resolved Cargo graph and `Cargo.lock`.
+4. The signing job attests the inventory and binds it to the desktop archives. The publication job verifies the signature against the `publish` commit, compares the checksums with the signing job and checks every draft asset before publishing `desktop-vX.Y.Z`.
 
 Record publication with the `publish` commit, the successful Desktop GitHub Release job, and the published tag. Record the `main` verification run on its own commit.
 
