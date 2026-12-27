@@ -159,12 +159,20 @@ fn main() {
                     dismiss(&mut popout, &owner);
                 } else {
                     popout = open_popout(target, &proxy, anchor, &mut prepared);
+                    #[cfg(debug_assertions)]
+                    if popout.is_some() {
+                        wispkey::usage::tray_opened();
+                    }
                 }
             }
             Event::UserEvent(UserEvent::Menu(id)) if id == open_id => {
                 if popout.is_none() {
                     anchor = tray_anchor(tray.rect()).or(anchor);
                     popout = open_popout(target, &proxy, anchor, &mut prepared);
+                    #[cfg(debug_assertions)]
+                    if popout.is_some() {
+                        wispkey::usage::tray_opened();
+                    }
                 }
                 if let Some(dialog) = &popout {
                     dialog.focus();

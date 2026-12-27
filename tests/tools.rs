@@ -1097,3 +1097,61 @@ fn local_tool_audit_tracks_results_without_caller_text() {
     }
     assert!(!String::from_utf8(events.stdout).unwrap().contains(SECRET));
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn local_usage_requires_explicit_loopback_and_excludes_sensitive_commands() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let fixture = VaultFixture::new();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let run = |args: &[&str], setting: &str, disabled: Option<&str>| {
+        let mut command = fixture.process();
+        for key in ["CI", "SSH_CONNECTION", "DO_NOT_TRACK"] {
+            command.env_remove(key);
+        }
+        if let Some(key) = disabled {
+            command.env(key, "1");
+        }
+        command
+            .env("WISPKEY_LOCAL_USAGE_PORT", setting)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let baseline = run(&["status"], "", None);
+    for key in ["DO_NOT_TRACK", "CI", "SSH_CONNECTION"] {
+        run(&["status"], &port, Some(key));
+    }
+    run(&["get", "synthetic-private-name"], &port, None);
+    run(&["status"], "https://example.invalid", None);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    // The server never replies. The command must still finish normally.
+    let result = run(&["status"], &port, None);
+    assert_eq!(result.status, baseline.status);
+    let (mut socket, _) = listener.accept().unwrap();
+    let mut request = Vec::new();
+    socket.read_to_end(&mut request).unwrap();
+    let (headers, body) = std::str::from_utf8(&request)
+        .unwrap()
+        .split_once("\r\n\r\n")
+        .unwrap();
+    assert_eq!(body.as_bytes(), &[1]);
+    let mut lines = headers.lines();
+    assert_eq!(lines.next(), Some("POST /api/v1/usage HTTP/1.1"));
+    for line in lines {
+        assert!(
+            matches!(
+                line,
+                "accept: */*" | "content-length: 1" | "content-type: application/octet-stream"
+            ) || line == format!("host: 127.0.0.1:{port}")
+        );
+    }
+}

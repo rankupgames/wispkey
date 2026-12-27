@@ -1498,6 +1498,17 @@ async fn main() {
     };
     cli::set_json_output(matches!(parsed.output_format, OutputFormat::Json));
 
+    #[cfg(debug_assertions)]
+    {
+        use wispkey::usage::{Feature, count};
+        match &parsed.command {
+            Commands::Status | Commands::Doctor => count(Feature::Diagnostics).await,
+            Commands::Env { .. } => count(Feature::Environment).await,
+            Commands::Integrate { .. } => count(Feature::Integration).await,
+            Commands::Project { .. } => count(Feature::Project).await,
+            _ => {}
+        }
+    }
     dispatch(parsed.command).await;
     cli::finish_command(0);
 }

@@ -13,6 +13,9 @@
 pub mod core;
 mod extensions;
 mod modules;
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub mod usage;
 
 pub use core::{random, secure_files};
 pub use extensions::browser_host;
