@@ -5,6 +5,35 @@ use ring::digest;
 use rusqlite::{Transaction, TransactionBehavior};
 use x509_parser::{pem::parse_x509_pem, prelude::parse_x509_certificate};
 
+const EXPIRED: &str = "leaf certificate expired";
+const FUTURE: &str = "leaf certificate is not yet valid";
+
+impl LeafIdentity {
+    /// Use the signed UTC seconds. Do not add another skew allowance to the
+    /// issuer's backdating or extend the cut-off at notAfter.
+    fn require_current(&self, now: i64) -> Result<()> {
+        if now < self.not_before {
+            return Err(VaultError::AuthRejected(FUTURE));
+        }
+        if now >= self.not_after {
+            return Err(VaultError::AuthRejected(EXPIRED));
+        }
+        Ok(())
+    }
+}
+
+fn clock() -> i64 {
+    Utc::now().timestamp()
+}
+
+fn denial_reason(error: &VaultError) -> &'static str {
+    match error {
+        VaultError::AuthRejected(EXPIRED) => EXPIRED,
+        VaultError::AuthRejected(FUTURE) => FUTURE,
+        _ => "ownership unavailable",
+    }
+}
+
 const INVALID: VaultError = VaultError::AuthRejected("invalid issued leaf certificate");
 const UNAVAILABLE: VaultError = VaultError::AuthRejected("certificate ownership unavailable");
 const MISMATCH: VaultError = VaultError::AuthRejected("certificate scope mismatch");
@@ -368,23 +397,61 @@ impl Vault {
         owner_id: &str,
         pem: &str,
     ) -> Result<IssuedLeaf> {
+        self.check_leaf_with_clock(scope, owner_id, pem, clock)
+    }
+
+    // Only the test module substitutes the wall clock. Public callers cannot
+    // choose a check time, cache a positive result or skip an endpoint.
+    fn check_leaf_with_clock(
+        &self,
+        scope: LeafScope<'_>,
+        owner_id: &str,
+        pem: &str,
+        mut now: impl FnMut() -> i64,
+    ) -> Result<IssuedLeaf> {
         let identity = LeafIdentity::from_pem(pem)?;
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let mut tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let pin = self.pin_loaded_session()?;
-        let check = self.match_leaf(scope, owner_id, &identity);
-        if check.is_ok() {
-            self.leaf_audit("CertificateChecked", scope.project, &identity, None)?;
-        } else {
-            self.leaf_audit(
-                "CertificateDenied",
-                scope.project,
-                &identity,
-                Some("ownership unavailable"),
-            )?;
-        }
+        let check = self
+            .match_leaf(scope, owner_id, &identity)
+            .and_then(|leaf| {
+                leaf.identity.require_current(now())?;
+                Ok(leaf)
+            });
+        let decision = match check {
+            Ok(leaf) => {
+                let mut allow = tx.savepoint()?;
+                self.leaf_audit("CertificateChecked", scope.project, &identity, None)?;
+                // Keep the writer reservation while replacing a late allow
+                // with a denial. The session lock was acquired second.
+                if let Err(error) = leaf.identity.require_current(now()) {
+                    allow.rollback()?;
+                    allow.commit()?;
+                    self.leaf_audit(
+                        "CertificateDenied",
+                        scope.project,
+                        &identity,
+                        Some(denial_reason(&error)),
+                    )?;
+                    Err(error)
+                } else {
+                    allow.commit()?;
+                    Ok(leaf)
+                }
+            }
+            Err(error) => {
+                self.leaf_audit(
+                    "CertificateDenied",
+                    scope.project,
+                    &identity,
+                    Some(denial_reason(&error)),
+                )?;
+                Err(error)
+            }
+        };
         pin.validate(self)?;
         tx.commit()?;
-        check
+        decision
     }
 
     pub(crate) fn record_issued_leaf(
@@ -441,8 +508,12 @@ impl Vault {
         }
         self.leaf_audit("CertificateIssued", scope.project, id, None)?;
         self.match_leaf(scope, &authority.owner_id, id)?;
+        id.require_current(clock())?;
         pin.validate(self)?;
         tx.commit()?;
         Ok(leaf)
     }
 }
+
+#[cfg(test)]
+mod tests;
