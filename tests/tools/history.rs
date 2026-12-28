@@ -314,6 +314,25 @@ fn history_never_restores_revoked_authority() {
 }
 
 #[test]
+fn history_mcp_overwrite_is_atomic_and_never_returns_prior_values() {
+    let v = new_vault();
+    let input = serde_json::json!({"name":"history-key","type":"api_key","value":"synthetic-edit-mcp","overwrite":true});
+    let db = db(&v);
+    db.execute_batch("CREATE TRIGGER audit_denied BEFORE INSERT ON audit_log WHEN NEW.event_type='CredentialUpdated' BEGIN SELECT RAISE(ABORT,'audit denied'); END;").unwrap();
+    let failure = v.tool(false, "wispkey_set", input.clone(), true);
+    assert!(!failure.contains("synthetic-edit"));
+    assert!(list(&v, "list").is_empty());
+    value_is(&v, SECRET);
+    db.execute_batch("DROP TRIGGER audit_denied").unwrap();
+    let response = v.tool(false, "wispkey_set", input, false);
+    assert!(!response.contains("synthetic-edit"));
+    let first = &list(&v, "list")[0];
+    assert_eq!(first["revisions"].as_array().unwrap().len(), 1);
+    assert!(restore(&v, first, 0));
+    value_is(&v, SECRET);
+}
+
+#[test]
 fn history_expired_provider_stays_in_trash() {
     let v = new_vault();
     v.cli(

@@ -674,73 +674,41 @@ impl Vault {
         )?;
         let active = resolve_active_project();
         let project_name = request.project.unwrap_or(&active);
-        let project_id = self.resolve_project_id(project_name)?;
-
-        let (cred_id, partition_id, created_at_str, wisp_token, origin, lifecycle_state, review_at_str): (
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-        ) = self
-            .db
-            .query_row(
-                "SELECT c.id, c.partition_id, c.created_at, c.wisp_token, c.origin, c.lifecycle_state, c.review_at FROM credentials c JOIN partitions p ON c.partition_id = p.id WHERE p.project_id = ?1 AND c.name = ?2",
-                params![project_id, request.name],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ))
-                },
-            )
-            .map_err(|_| VaultError::CredentialNotFound(request.name.to_string()))?;
-
-        if self.auth_metadata_for_id(&cred_id)?.is_some() {
+        let pin = self.pin_loaded_session()?;
+        let credential = self.get_credential_in_project(project_name, request.name)?;
+        if self.auth_metadata_for_id(&credential.id)?.is_some() {
             return Err(VaultError::AuthRejected(
                 "registered auth cannot be overwritten; create a new credential",
             ));
         }
+        self.capture_revision(project_name, &credential, history::Action::Edit)?;
         let encrypted_value = self.encrypt_bytes(key, request.value.as_bytes())?;
         let type_json = serde_json::to_string(&request.credential_type)
             .expect("CredentialType serializes to json");
-        let desc = request.description.unwrap_or("");
-        let hosts_csv = request.hosts.unwrap_or("");
-        let tags_csv = request.tags.unwrap_or("");
-        let now = Utc::now().to_rfc3339();
-
-        self.db.execute(
+        if self.db.execute(
             "UPDATE credentials SET credential_type = ?1, encrypted_value = ?2, description = ?3, hosts = ?4, tags = ?5, updated_at = ?6 WHERE id = ?7",
-            params![type_json, BASE64.encode(&encrypted_value), desc, hosts_csv, tags_csv, now, cred_id],
+            params![type_json, BASE64.encode(&encrypted_value), request.description.unwrap_or(""),
+                request.hosts.unwrap_or(""),request.tags.unwrap_or(""),Utc::now().to_rfc3339(),credential.id],
+        )? != 1 {
+            return Err(VaultError::AuthRejected("credential changed during overwrite"));
+        }
+        let updated = self.get_credential_in_project(project_name, request.name)?;
+        audit::try_log_event(
+            &self.db,
+            "CredentialUpdated",
+            Some(request.name),
+            Some(&credential.wisp_token),
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(project_name),
         )?;
-
-        let created_at =
-            rows::parse_datetime_column(0, &created_at_str).unwrap_or_else(|_| Utc::now());
-
+        pin.validate(self)?;
         tx.commit()?;
-        Ok(Credential {
-            id: cred_id,
-            name: request.name.to_string(),
-            description: desc.to_string(),
-            credential_type: request.credential_type,
-            wisp_token,
-            hosts: parse_csv(hosts_csv),
-            tags: parse_csv(tags_csv),
-            created_at,
-            updated_at: Utc::now(),
-            last_used_at: None,
-            partition_id: Some(partition_id),
-            origin,
-            lifecycle_state,
-            review_at: review_at_str.and_then(|value| parse_optional_review_at(&value)),
-        })
+        Ok(updated)
     }
 
     /// Creates a partition; uses `project` or the active project when unset.
