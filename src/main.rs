@@ -274,6 +274,10 @@ enum Commands {
     #[command(subcommand)]
     History(cli::HistoryCommand),
 
+    /// Inspect and verify locally issued leaf certificates
+    #[command(subcommand)]
+    Certificate(cli::CertificateCommand),
+
     /// List all credentials (names only, never values)
     List {
         /// Filter by partition
@@ -1716,6 +1720,7 @@ async fn dispatch(command: Commands) {
             cli::handle_replace_value(&name, &project, &partition, stdin);
         }
         Commands::History(command) => cli::handle_history(command),
+        Commands::Certificate(command) => cli::handle_certificate(command),
         Commands::List {
             partition,
             project,
