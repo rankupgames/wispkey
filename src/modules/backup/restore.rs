@@ -1527,7 +1527,10 @@ fn open_merge_planning_db(path: &Path) -> Result<Connection> {
 fn validate_replace_target(target: &Path, payload: &VaultBackupPayload) -> Result<()> {
     // A database restored over an earlier copy of the same vault could
     // otherwise match a still-live device key, consent and receipt.
-    for name in ["cloud-auto.json", "cloud-auto-checkpoint.json"] {
+    for name in [
+        crate::cloud::AUTO_CONSENT_FILE,
+        crate::cloud::AUTO_CHECKPOINT_FILE,
+    ] {
         if path_entry_exists(&target.join(name))? {
             return Err(VaultError::Backup(
                 "restore into a separate directory to preserve the existing sync device".into(),

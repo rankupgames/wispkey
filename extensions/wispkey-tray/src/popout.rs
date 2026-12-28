@@ -21,8 +21,8 @@ use crate::{APP_NAME, UserEvent};
 const UI_HTML: &str = include_str!("../ui-dist/index.html");
 const WIDTH: f64 = 460.0;
 const HEIGHT: f64 = 370.0;
-// The full run review includes the optional Touch ID / passphrase selector.
-const MAX_REVIEW_HEIGHT: f64 = 465.0;
+// The selected agent run is the tallest panel requested by App.svelte.
+const MAX_REVIEW_HEIGHT: f64 = 383.0;
 const DEV_ICON_COLOR: [u8; 3] = [0xe0, 0x8a, 0x00];
 
 pub(super) struct Popout {

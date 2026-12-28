@@ -198,8 +198,7 @@ fn current_status(vault: &Vault) -> CloudResult<serde_json::Value> {
         } else if progress.state != State::Acknowledged {
             progress.state
         } else if !progress.session_matches(vault, &client)
-            || now() < progress.checked_ms
-            || now() - progress.checked_ms >= FRESH_MS
+            || !within_budget(progress.checked_ms, i64::MAX, now())
         {
             State::StalePolicy
         } else if pending || journal.revision != progress.checkpoint.cursor {
@@ -259,7 +258,7 @@ impl Poller {
         choice: Option<(&str, &str)>,
     ) -> CloudResult<Option<SyncManifest>> {
         permit.active(vault)?;
-        let client = permit.client(choice)?;
+        let client = permit.client(choice.map(|(side, _)| side))?;
         let b = &permit.binding;
         let mut progress = Progress::load(vault, permit)?;
         if self
@@ -286,7 +285,7 @@ impl Poller {
         let elapsed = Instant::now();
         let guard = || {
             local()?;
-            if !(0..FRESH_MS).contains(&(now() - started))
+            if !within_budget(started, i64::MAX, now())
                 || elapsed.elapsed() >= Duration::from_millis(FRESH_MS as u64)
             {
                 return Err(stale());
@@ -323,6 +322,11 @@ impl Poller {
         let result = tokio::time::timeout(Duration::from_millis(FRESH_MS as u64), operation)
             .await
             .unwrap_or_else(|_| Err(CloudError::Network("request_timed_out".into())));
+        // A competing sync owns the journal. Leave this attempt pending without
+        // backoff or overwriting the other process's checkpoint.
+        if matches!(&result, Err(CloudError::ApiError(code)) if code == SYNC_BUSY) {
+            return Err(invalid(SYNC_BUSY));
+        }
         let seconds = self.epoch.elapsed().as_secs();
         progress.fresh_until = 0;
         progress.peer_conflict = false;
@@ -365,12 +369,7 @@ impl Poller {
                 progress.state = match &error {
                     CloudError::Network(_) => State::Offline,
                     CloudError::ApiError(code) if code == "rate_limited" => State::Offline,
-                    CloudError::SyncConflict(_, _) => State::Conflict,
-                    CloudError::ApiError(code)
-                        if matches!(code.as_str(), "peer_conflict" | "device_conflict") =>
-                    {
-                        State::Conflict
-                    }
+                    error if error.is_sync_conflict() => State::Conflict,
                     CloudError::NotAuthenticated
                     | CloudError::TierLimit(_)
                     | CloudError::Vault(_) => State::StalePolicy,

@@ -39,8 +39,8 @@ function projectApproval(item) {
     if (item.headless && !text(item.project)) return null;
     return { id: item.id, tier: "device", device: item.device, code: item.code, headless: item.headless === true, project: item.project };
   }
-  if (!fields(item, ["credential", "agent", "device", "action", "destination"])) return null;
-  return { id: item.id, tier: item.tier, credential: item.credential, agent: item.agent, device: item.device, action: item.action, destination: item.destination };
+  if (!fields(item, criticalFields)) return null;
+  return Object.fromEntries(criticalFields.map(key => [key, item[key]]));
 }
 
 function projectUnavailable(item) {

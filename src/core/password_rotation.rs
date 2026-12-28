@@ -408,10 +408,24 @@ impl Vault {
             params![updated, state.key, state.value],
         )?)
     }
+
+    // A production rotation also clears the OS protector, even in file mode.
+    #[cfg(test)]
+    pub(crate) fn change_fixture_password(
+        current: &str,
+        new: &str,
+    ) -> Result<MasterPasswordChange> {
+        assert_eq!(std::env::var("WISPKEY_PROTECTOR").as_deref(), Ok("file"));
+        assert_eq!(
+            Self::vault_dir().canonicalize()?.parent(),
+            Some(std::env::temp_dir().canonicalize()?.as_path())
+        );
+        Self::change_master_password_with(current, new, new, protector::clear_protector)
+    }
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
     use crate::core::auth::{AuthRegistration, ProviderExpiry};
     use crate::core::signup::SignupIdentity;
@@ -445,19 +459,6 @@ pub(super) mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         false
-    }
-
-    // Both isolated rotation fixtures use only the file protector.
-    pub(in crate::core) fn change_fixture_password(
-        current: &str,
-        new: &str,
-    ) -> Result<MasterPasswordChange> {
-        assert_eq!(std::env::var("WISPKEY_PROTECTOR").as_deref(), Ok("file"));
-        assert_eq!(
-            Vault::vault_dir().canonicalize()?.parent(),
-            Some(std::env::temp_dir().canonicalize()?.as_path())
-        );
-        Vault::change_master_password_with(current, new, new, protector::clear_protector)
     }
 
     fn fixture() -> Vault {
@@ -573,11 +574,8 @@ pub(super) mod tests {
         vault.delete_project("retired").unwrap();
         drop(vault);
 
-        assert!(
-            Vault::change_master_password(OLD, NEW, NEW)
-                .unwrap()
-                .session_active
-        );
+        let change = Vault::change_fixture_password(OLD, NEW).unwrap();
+        assert!(change.session_active);
         let vault = Vault::open_with_session().unwrap();
         assert_eq!(
             vault.decrypt_credential_value("moved-key").unwrap(),
@@ -640,7 +638,7 @@ pub(super) mod tests {
             .unwrap();
         drop(vault);
 
-        let change = change_fixture_password(OLD, NEW).unwrap();
+        let change = Vault::change_fixture_password(OLD, NEW).unwrap();
         assert!(change.session_active);
 
         assert!(!unlocks_with(OLD));
@@ -733,7 +731,7 @@ pub(super) mod tests {
         let mut stale = Vault::open_with_session().unwrap();
         // Release the shared lease so the rotation can run, keeping the old key.
         stale._lifecycle_lease = None;
-        Vault::change_master_password(OLD, NEW, NEW).unwrap();
+        Vault::change_fixture_password(OLD, NEW).unwrap();
         assert!(matches!(
             stale.pin_current_session(),
             Err(VaultError::SessionInvalid)

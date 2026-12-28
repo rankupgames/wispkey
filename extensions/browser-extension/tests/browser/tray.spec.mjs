@@ -69,6 +69,7 @@ async function fixture(page, view = "intake", options = {}) {
         }
       }
       else if (method === "get_settings") result = { ...window.fixtureSettings };
+      else if (method === "trusted_devices" && request.params.command?.action === "list") result = { devices: options.devices };
       else if (method === "set_settings") {
         if ("start_at_login" in request.params) window.fixtureSettings.start_at_login = request.params.start_at_login;
         if ("relay_enabled" in request.params) window.fixtureSettings.relay.enabled = request.params.relay_enabled;
@@ -322,6 +323,49 @@ test("the fitted tray keeps its frame across navigation", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
   await expect.poll(() => page.viewportSize().height).toBe(intakeHeight);
   await expect.poll(aligned).toEqual([0, 0]);
+});
+
+test("a refused lock clears trusted device details and returns to intake", async ({ page }) => {
+  await fixture(page, "settings", {
+    settings: { trusted_devices: true, cloud_sync: { state: "signed_in" } },
+    devices: [{ id: "test-peer", state: "pending", expires: Date.now() + 60_000,
+      scope: { label: "Synthetic peer", project: scope, partition: "default", permissions: { use: true } } }],
+    failMethod: "lock",
+  });
+  await page.getByRole("button", { name: "Manage trusted devices" }).click();
+  await page.getByRole("button", { name: "Choose access" }).click();
+  await page.getByLabel("Code shown on the requesting device").fill("0000");
+  await page.getByRole("button", { name: "Back", exact: true }).click();
+  await page.getByRole("button", { name: "Choose access" }).click();
+  await expect(page.getByLabel("Code shown on the requesting device")).toHaveValue("");
+  await expect(page.getByText("Synthetic peer")).toBeVisible();
+  await page.getByRole("button", { name: "Lock vault" }).click();
+  await expect(page.getByRole("alert")).toHaveText("Synthetic owner refusal");
+  await expect(page.getByText("Synthetic peer")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
+});
+
+test("turning off automatic sync needs a fresh owner status and leaves Cloud signed in", async ({ page }) => {
+  const automatic = { enabled: true, state: "pending", project: scope, partition: "default" };
+  await fixture(page, "settings", {
+    settings: { cloud_sync: { state: "signed_in", automatic } }, holdMethods: ["set_settings"],
+  });
+  const stop = page.getByRole("button", { name: "Turn off automatic sync" });
+  await stop.click();
+  await expect(stop).toBeDisabled();
+  await page.evaluate(() => window.releaseReply("set_settings"));
+  await expect(page.getByRole("alert")).toHaveText("Could not confirm the setting");
+  await stop.click();
+  await expect(stop).toBeDisabled();
+  await page.evaluate(() => {
+    delete window.fixtureSettings.cloud_sync.automatic;
+    window.releaseReply("set_settings");
+  });
+  await expect(stop).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Sign out of Cloud Sync" })).toBeVisible();
+  expect((await operations(page, "set_settings")).map((call) => call.params))
+    .toEqual([{ automatic_sync: false }, { automatic_sync: false }]);
 });
 
 test("changing Start at login saves once and shows the owner setting when reopened", async ({ page }) => {

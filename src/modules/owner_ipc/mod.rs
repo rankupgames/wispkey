@@ -764,7 +764,7 @@ mod windows {
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
-fn only_setup_and_approvals_without_a_passphrase_leave_the_ipc_loop() {
+fn only_touch_id_setup_and_scan_candidates_leave_the_ipc_loop() {
     let scans = |line: &str, enrolled: bool| unix::may_scan(line.as_bytes(), || enrolled);
     let touch =
         r#"{"method":"relay_decide_approval","params":{"id":"synthetic","decision":"allow"}}"#;

@@ -143,6 +143,13 @@ fn verify_phc(secret: &str, stored: &str) -> Result<bool> {
         .is_ok())
 }
 
+fn verify_approval_passphrase(input: &str, hash: &str) -> Result<()> {
+    if input.is_empty() || !verify_phc(input, hash)? {
+        return Err(rejected("relay critical passphrase rejected"));
+    }
+    Ok(())
+}
+
 /// Local verifiers captured before the owner prompt. Equality is checked
 /// again under the writer lock. A password check never renews the session.
 #[derive(PartialEq)]
@@ -169,10 +176,7 @@ impl ApprovalEnrollment {
             .passphrase
             .as_ref()
             .ok_or(rejected("relay critical passphrase not enrolled"))?;
-        if input.is_empty() || !verify_phc(input, hash)? {
-            return Err(rejected("relay critical passphrase rejected"));
-        }
-        Ok(())
+        verify_approval_passphrase(input, hash)
     }
 }
 
@@ -412,11 +416,7 @@ impl Vault {
         let stored = self.relay_critical_hash()?;
         match (&stored, current) {
             (None, None) => {}
-            (Some(hash), Some(current)) => {
-                if !verify_phc(current, hash)? {
-                    return Err(rejected("relay critical passphrase rejected"));
-                }
-            }
+            (Some(hash), Some(current)) => verify_approval_passphrase(current, hash)?,
             (Some(_), None) => {
                 return Err(rejected(
                     "relay critical passphrase change needs current phrase",
@@ -627,15 +627,15 @@ impl Vault {
         if expired(opened, now) {
             return Err(rejected("relay request expired"));
         }
-        // Do the expensive checks before reserving a writer.
-        let verified = match resolution {
-            Resolution::Critical(input) | Resolution::CriticalOperation(input) => {
-                Some(self.relay_verify_confirmation(opened, input)?)
-            }
-            Resolution::Once | Resolution::Deny => None,
-        };
         let context = opened.context();
         let digest = request_digest(opened);
+        // Do the expensive checks before reserving a writer.
+        let verified = match resolution {
+            Resolution::Critical(input) | Resolution::CriticalOperation(input) => Some(
+                self.relay_verify_confirmation_for(&context.client_request_id, &digest, input)?,
+            ),
+            Resolution::Once | Resolution::Deny => None,
+        };
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let session = if let Some(proof) = verified {
             let pin = self.pin_loaded_session()?;
@@ -890,9 +890,7 @@ impl Vault {
         let stored = self
             .approval_passphrase_hash()?
             .ok_or(rejected("relay critical passphrase not enrolled"))?;
-        if !verify_phc(passphrase, &stored)? {
-            return Err(rejected("relay critical passphrase rejected"));
-        }
+        verify_approval_passphrase(passphrase, &stored)?;
         Ok(stored)
     }
 
@@ -915,18 +913,6 @@ impl Vault {
             digest,
             enrollment: self.approval_enrollment()?,
         })
-    }
-
-    pub(super) fn relay_verify_confirmation(
-        &self,
-        opened: &OpenedRelayRequest,
-        confirmation: CriticalConfirmation<'_>,
-    ) -> Result<VerifiedOwner> {
-        self.relay_verify_confirmation_for(
-            &opened.context().client_request_id,
-            &request_digest(opened),
-            confirmation,
-        )
     }
 
     pub(crate) fn relay_verify_confirmation_for(

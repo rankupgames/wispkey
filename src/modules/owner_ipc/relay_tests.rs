@@ -2,7 +2,9 @@ use super::*;
 use crate::cloud::relay::{RelayRequest as CloudRequest, RequestState};
 use crate::core::AddCredentialRequest;
 use crate::core::CredentialType;
-use crate::core::relay::{RelayDevicePublic, RelayPairOutcome, RelayRequest, RequesterKeys};
+use crate::core::relay::{
+    CriticalConfirmation, RelayDevicePublic, RelayPairOutcome, RelayRequest, RequesterKeys,
+};
 
 const ACCOUNT: &str = "acct_synthetic";
 const MASTER: &str = "synthetic-owner-master";

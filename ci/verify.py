@@ -21,6 +21,8 @@ def suites(root=ROOT, *, debug=False):
     tray_build = [(tray, ["npm", "ci"]), (tray, ["npm", "test"]), (tray, ["npm", "run", "build"])]
     tray_checks = [
         (root, ["cargo", "clippy", "--locked", "-p", "wispkey-tray", "--all-targets", "--", "-D", "warnings"]),
+        (root, ["cargo", "clippy", "--locked", "-p", "wispkey-tray", "--all-targets",
+                "--features", "trusted-devices", "--", "-D", "warnings"]),
         (root, ["cargo", "test", "--locked", "-p", "wispkey-tray"]),
     ]
     return {
@@ -31,6 +33,8 @@ def suites(root=ROOT, *, debug=False):
             # Default and all-features exercise different transport branches.
             (root, ["cargo", "test", "--locked"]),
             (root, ["cargo", "test", "--locked", "--all-features"]),
+            (root, ["cargo", "test", "--locked", "--no-default-features", "--test", "cloud_sync",
+                    "watch_and_automatic_sync_are_unavailable_without_experimental_feature"]),
         ],
         "browser": [
             (browser, ["npm", "ci"]),

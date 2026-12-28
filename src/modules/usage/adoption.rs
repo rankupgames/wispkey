@@ -1,24 +1,26 @@
+use super::{ANALYTICS_DAY_FILE as DAY, ANALYTICS_ID_FILE as CONSENT};
 use crate::core::{Result, Vault, VaultError};
 use crate::secure_files;
 use std::{env, fs, io::ErrorKind, path::Path, time::Duration};
 use uuid::Uuid;
 
-const CONSENT: &str = "analytics-id";
-const DAY: &str = "analytics-day";
+const ID_BYTES: usize = 36;
+const DAY_BYTES: u64 = 10;
 
 pub(crate) fn enabled_for_build() -> bool {
-    !crate::IS_DEV
-        && !cfg!(test)
-        && ![
-            "CI",
-            "SSH_CONNECTION",
-            "WISPKEY_VAULT_PATH",
-            "WISPKEY_INTERNAL",
-        ]
-        .iter()
-        .any(|k| env::var_os(k).is_some())
-        && !env::var_os("DO_NOT_TRACK").is_some_and(|v| !v.is_empty() && v != "0")
-        && option_env!("PUBLIC_POSTHOG_PROJECT_TOKEN").is_some_and(valid_token)
+    project_token().is_some()
+}
+
+fn project_token() -> Option<&'static str> {
+    if crate::IS_DEV
+        || cfg!(test)
+        || super::suppressed()
+        || env::var_os("WISPKEY_VAULT_PATH").is_some()
+        || env::var_os("WISPKEY_INTERNAL").is_some()
+    {
+        return None;
+    }
+    option_env!("PUBLIC_POSTHOG_PROJECT_TOKEN").filter(|token| valid_token(token))
 }
 
 fn valid_token(token: &str) -> bool {
@@ -30,7 +32,7 @@ fn valid_token(token: &str) -> bool {
 }
 
 fn identity(dir: &Path) -> Result<Option<Uuid>> {
-    let value = match secure_files::read_private_string(&dir.join(CONSENT), 36) {
+    let value = match secure_files::read_private_string(&dir.join(CONSENT), ID_BYTES as u64) {
         Ok(value) => value,
         Err(VaultError::Io(e)) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -52,8 +54,21 @@ pub(crate) fn configure(dir: &Path, change: Option<bool>) -> Result<bool> {
             )?;
         }
         Some(false) => {
-            for file in [CONSENT, DAY] {
-                if let Err(e) = fs::remove_file(dir.join(file))
+            // An older CLI could write a backup at either path. Remove the
+            // installation ID first so a bad day marker cannot keep sharing on.
+            for (name, limit) in [(CONSENT, ID_BYTES as u64), (DAY, DAY_BYTES)] {
+                let path = dir.join(name);
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_file() && meta.len() <= limit => {}
+                    Ok(_) => {
+                        return Err(VaultError::AuthRejected(
+                            "unexpected file at analytics path",
+                        ));
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                }
+                if let Err(e) = fs::remove_file(path)
                     && e.kind() != ErrorKind::NotFound
                 {
                     return Err(e.into());
@@ -83,10 +98,7 @@ fn payload(token: &str, id: Uuid, event: Event) -> serde_json::Value {
 }
 
 pub(crate) async fn record(event: Event) {
-    if !enabled_for_build() {
-        return;
-    }
-    let Some(token) = option_env!("PUBLIC_POSTHOG_PROJECT_TOKEN") else {
+    let Some(token) = project_token() else {
         return;
     };
     deliver(
@@ -98,6 +110,15 @@ pub(crate) async fn record(event: Event) {
     .await;
 }
 
+// Never replace an unreadable file or an unrelated archive with a date.
+fn daily_report_due(marker: &Path, today: &str) -> bool {
+    match secure_files::read_private_string(marker, DAY_BYTES) {
+        Ok(value) => value != today && value.parse::<chrono::NaiveDate>().is_ok(),
+        Err(VaultError::Io(e)) => e.kind() == ErrorKind::NotFound,
+        Err(_) => false,
+    }
+}
+
 async fn deliver(dir: &Path, token: &str, event: Event, endpoint: &str) {
     let Ok(Some(id)) = identity(dir) else { return };
     // The lock prevents concurrent CLI and proxy sends. Never wait on another command.
@@ -106,7 +127,7 @@ async fn deliver(dir: &Path, token: &str, event: Event, endpoint: &str) {
     };
     // Windows requires reading a locked file through the same handle.
     use std::io::Read;
-    let mut bytes = [0; 36];
+    let mut bytes = [0; ID_BYTES];
     if file.try_lock().is_err()
         || file.read_exact(&mut bytes).is_err()
         || bytes != id.to_string().as_bytes()
@@ -117,12 +138,7 @@ async fn deliver(dir: &Path, token: &str, event: Event, endpoint: &str) {
     let day = chrono::Utc::now().date_naive().to_string();
     let marker = dir.join(DAY);
     let daily = matches!(event, Event::CredentialUsed);
-    if daily
-        && secure_files::read_private_string(&marker, 10)
-            .as_deref()
-            .ok()
-            == Some(&day)
-    {
+    if daily && !daily_report_due(&marker, &day) {
         return;
     }
     let Ok(client) = reqwest::Client::builder()
@@ -139,7 +155,7 @@ async fn deliver(dir: &Path, token: &str, event: Event, endpoint: &str) {
         .send()
         .await
         .is_ok_and(|r| r.status().is_success());
-    if sent && daily && dir.join(CONSENT).is_file() {
+    if sent && daily && dir.join(CONSENT).is_file() && daily_report_due(&marker, &day) {
         let _ = secure_files::replace_private_in_existing_directory(&marker, day.as_bytes());
     }
 }
@@ -212,6 +228,11 @@ mod tests {
         configure(path, Some(true)).unwrap();
         send().await;
         assert!(!path.join(DAY).exists());
+        let unrelated = b"unrelated content at the marker path";
+        secure_files::write_private(&path.join(DAY), unrelated).unwrap();
+        send().await;
+        assert!(fs::read(path.join(DAY)).unwrap() == unrelated);
+        fs::remove_file(path.join(DAY)).unwrap();
         send().await;
         assert!(path.join(DAY).exists());
         send().await;

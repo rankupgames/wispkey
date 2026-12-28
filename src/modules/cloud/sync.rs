@@ -12,6 +12,7 @@ pub(crate) mod devices;
 
 const MAGIC: &[u8; 4] = b"WKCS";
 const MAX_BYTES: usize = 6 * 1024 * 1024;
+const SYNC_BUSY: &str = "sync_already_running";
 
 #[derive(Clone, Copy)]
 pub enum SyncMode {
@@ -47,6 +48,20 @@ impl PartitionState {
     /// A pending first upload needs a retry. An error alone never enables sync.
     pub(super) fn is_tracked(&self) -> bool {
         self.revision.is_some() || self.pending.is_some()
+    }
+
+    /// Only a complete manual acknowledgement can start a watcher or a new pair.
+    #[cfg(feature = "experimental-sync")]
+    fn acknowledged_revision(&self) -> Option<&str> {
+        let revision = self.revision.as_deref()?;
+        (valid_revision(revision)
+            && self.pending.is_none()
+            && self.conflict_revision.is_none()
+            && BASE64
+                .decode(self.local_hash.as_deref()?)
+                .is_ok_and(|bytes| bytes.len() == 32)
+            && chrono::DateTime::parse_from_rfc3339(self.last_success.as_deref()?).is_ok())
+        .then_some(revision)
     }
 
     #[cfg(feature = "experimental-sync")]
@@ -182,6 +197,13 @@ fn invalid(code: &str) -> CloudError {
     CloudError::ApiError(code.to_owned())
 }
 
+impl CloudError {
+    fn is_sync_conflict(&self) -> bool {
+        matches!(self, Self::SyncConflict(_, _))
+            || matches!(self, Self::ApiError(code) if matches!(code.as_str(), "peer_conflict" | "device_conflict"))
+    }
+}
+
 fn network_error(error: reqwest::Error, interrupted: &str) -> CloudError {
     CloudError::Network(
         if error.is_timeout() {
@@ -215,7 +237,7 @@ impl SyncLock {
             .write(true)
             .open(path)
             .map_err(|_| invalid("sync_lock_unavailable"))?;
-        fs2::FileExt::try_lock_exclusive(&file).map_err(|_| invalid("sync_already_running"))?;
+        fs2::FileExt::try_lock_exclusive(&file).map_err(|_| invalid(SYNC_BUSY))?;
         Ok(Self {
             file,
             _lifecycle_lease: lifecycle,
@@ -531,18 +553,10 @@ impl CloudClient {
         project: &str,
         partition: &str,
     ) -> CloudResult<bool> {
-        let state = self.load_state(vault, project, partition)?;
-        Ok(state.revision.as_deref().is_some_and(valid_revision)
-            && state
-                .local_hash
-                .as_deref()
-                .is_some_and(|hash| BASE64.decode(hash).is_ok_and(|bytes| bytes.len() == 32))
-            && state
-                .last_success
-                .as_deref()
-                .is_some_and(|time| chrono::DateTime::parse_from_rfc3339(time).is_ok())
-            && state.pending.is_none()
-            && state.conflict_revision.is_none())
+        Ok(self
+            .load_state(vault, project, partition)?
+            .acknowledged_revision()
+            .is_some())
     }
 
     fn save_state(
@@ -951,7 +965,7 @@ impl CloudClient {
                     {
                         "protocol_rejected"
                     }
-                    CloudError::SyncConflict(_, _) => "conflict",
+                    error if error.is_sync_conflict() => "conflict",
                     _ => "sync_failed",
                 }
                 .into(),

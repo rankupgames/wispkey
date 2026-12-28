@@ -249,7 +249,7 @@ enum Commands {
 
     /// Lock the current session and optionally forget a remembered unlock
     Lock {
-        /// Also delete the OS or file protector so later unlocks require the master password
+        /// Also remove the remembered unlock, Touch ID and approval-passphrase unlock
         #[arg(long)]
         forget: bool,
     },
@@ -1401,7 +1401,7 @@ enum CloudCommands {
         #[command(subcommand)]
         command: cli::DeviceCommand,
     },
-    /// Manage automatic sync for one explicitly approved pair of owner vaults
+    /// Manage the automatic sync preview for one approved pair of owner vaults
     #[cfg(feature = "experimental-sync")]
     Auto {
         #[command(subcommand)]

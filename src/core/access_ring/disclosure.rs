@@ -99,7 +99,7 @@ impl TraySecretRequest {
             None,
             None,
             denied,
-            denied.then_some("owner confirmation failed"),
+            denied.then_some("credential disclosure denied"),
             Some(&self.review.project),
         )?;
         Ok(())

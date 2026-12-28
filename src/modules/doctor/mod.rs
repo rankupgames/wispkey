@@ -263,6 +263,10 @@ fn check_vault_permissions() -> Check {
         "session-protector",
         "touch-id",
         "approval-unlock",
+        crate::cloud::AUTO_CONSENT_FILE,
+        crate::cloud::AUTO_CHECKPOINT_FILE,
+        crate::usage::ANALYTICS_ID_FILE,
+        crate::usage::ANALYTICS_DAY_FILE,
         "proxy.json",
     ] {
         let path = vault_dir.join(relative);

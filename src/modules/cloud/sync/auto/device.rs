@@ -12,13 +12,13 @@ pub(crate) struct Device {
 }
 
 impl Device {
-    pub(super) fn new(permit: &Permit, choice: Option<(&str, &str)>) -> CloudResult<Self> {
+    pub(super) fn new(permit: &Permit, choice: Option<&str>) -> CloudResult<Self> {
         Ok(Self {
             key: Ed25519KeyPair::from_seed_unchecked(&permit.seed)
                 .map_err(|_| invalid("sync_device_key_unavailable"))?,
             id: permit.remote_id.clone(),
             last_ms: AtomicI64::new(0),
-            choice: choice.map(|(side, _)| side.to_string()),
+            choice: choice.map(str::to_owned),
         })
     }
 
@@ -122,7 +122,6 @@ impl Device {
         if let Some(conflict) = response.headers().get("x-wispkey-sync-conflict")
             && (conflict != "local" || self.choice.is_none())
             && response.url().path() == root
-            && response.status().is_success()
         {
             return Err(invalid(if conflict == "peer" {
                 "peer_conflict"

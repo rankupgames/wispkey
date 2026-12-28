@@ -153,6 +153,10 @@ impl Decision {
         &self.binding.id
     }
 
+    pub(crate) fn deadline(&self) -> i64 {
+        self.deadline
+    }
+
     pub(crate) fn owner_executes(&self) -> bool {
         self.source.ring == AccessRing::Critical
     }

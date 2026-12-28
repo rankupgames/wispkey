@@ -1,7 +1,8 @@
 //! Desktop management only. A renderer cannot supply verification flags,
 //! receive secrets or start a background responder. Reviews die on lock.
 use super::protocol::{
-    confirmation_required, error_body, manual_confirmation, required_string, vault_error,
+    confirmation_required, error_body, manual_confirmation, require_confirmation, required_string,
+    vault_error,
 };
 use super::relay::{TouchIdScan, prompt_text, touch_id_scan};
 use crate::cli::{
@@ -12,10 +13,7 @@ use crate::cloud::{
     CloudError,
     devices::{Approval, Confirm},
 };
-use crate::core::{
-    Vault,
-    relay::{CriticalConfirmation, RelayTouchIdApproval},
-};
+use crate::core::{Vault, relay::RelayTouchIdApproval};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -166,9 +164,7 @@ async fn manage(params: &Value, scanned: Option<&RelayTouchIdApproval>) -> Resul
         if !review.current() {
             return Err(denied());
         }
-        let confirmation = manual_confirmation(params)?
-            .or_else(|| scanned.map(CriticalConfirmation::TouchId))
-            .ok_or_else(confirmation_required)?;
+        let confirmation = require_confirmation(manual_confirmation(params)?, scanned)?;
         return finish(review, Confirm::Desktop(confirmation))
             .await
             .map_err(failure);

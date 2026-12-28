@@ -3,7 +3,7 @@
 use super::*;
 use crate::core::relay::trusted::{
     Decision, FRESH, GrantSpec, Owner, Peer, Released, Remote, Review, Scope, Signer, State, Use,
-    audit_device, now,
+    audit_device, grant_action, now,
 };
 use crate::core::{
     WebsiteLoginPayload, browser,
@@ -59,7 +59,7 @@ pub(crate) struct Approval {
 impl Approval {
     pub(crate) fn audit_context(&self) -> (&str, &'static str) {
         match &self.plan {
-            Plan::Grant(review) => (review.id(), "approve"),
+            Plan::Grant(review) => review.audit_context(),
             Plan::Respond(request) => (request.id(), "respond"),
         }
     }
@@ -72,10 +72,11 @@ impl Approval {
     }
 
     pub(crate) fn current(&self) -> bool {
-        self.started.elapsed() < Duration::from_secs(120)
-            && self.summary()["expires"]
-                .as_i64()
-                .is_some_and(|t| t > now())
+        let deadline = match &self.plan {
+            Plan::Grant(review) => review.deadline(),
+            Plan::Respond(request) => request.deadline(),
+        };
+        self.started.elapsed() < Duration::from_secs(120) && now() < deadline
     }
 }
 
@@ -267,7 +268,6 @@ impl<'a> Session<'a> {
     }
 
     async fn rows(&self) -> CloudResult<Vec<Remote>> {
-        self.owner.local(self.vault)?;
         self.post(Signer::Owner, "inventory", json!({}))
             .await?
             .devices
@@ -385,23 +385,19 @@ impl<'a> Session<'a> {
     pub(crate) async fn resume(&self, id: &str) -> CloudResult<Value> {
         let row = self.read(Signer::Owner, id).await?;
         let b = row.binding(&self.owner, &self.endpoint)?;
-        self.change(
-            Signer::Owner,
-            if row.revision == 0 {
-                "approve"
-            } else {
-                "rotate"
-            },
-            |v| row.resume(v, &b),
-        )
+        self.change(Signer::Owner, grant_action(row.revision), |v| {
+            row.resume(v, &b)
+        })
         .await
     }
 
     pub(crate) async fn cancel(&self, id: Option<&str>) -> CloudResult<Value> {
         if let Some(id) = id {
-            self.owner.local(self.vault)?;
-            self.change(Signer::Owner, "cancel", |_| Ok(json!({"id":id})))
-                .await
+            let receipt = self
+                .change(Signer::Owner, "cancel", |_| Ok(json!({"id":id})))
+                .await?;
+            self.guarded(|v| self.owner.discard_cancelled_grant(v, &self.endpoint, id))?;
+            Ok(receipt)
         } else {
             let p = self.peer()?;
             self.change(Signer::Device(&p), "cancel", |_| {
@@ -412,7 +408,6 @@ impl<'a> Session<'a> {
     }
 
     pub(crate) async fn revoke(&self, id: &str) -> CloudResult<Value> {
-        self.owner.local(self.vault)?;
         let row = self.read(Signer::Owner, id).await?;
         self.change(Signer::Owner, "revoke", |v| {
             audit_device(v, id, row.revision, "revoke", None, None)?;
@@ -540,10 +535,18 @@ impl<'a> Session<'a> {
                 if tokio::time::Instant::now() >= until {
                     break;
                 }
-                tokio::time::timeout_at(until, self.send_answer(decision, &row, None))
+                match tokio::time::timeout_at(until, self.send_answer(decision, &row, None))
                     .await
-                    .map_err(|_| invalid("device_delivery_unconfirmed"))??;
-                count += 1;
+                    .map_err(|_| invalid("device_delivery_unconfirmed"))?
+                {
+                    Ok(_) => count += 1,
+                    // Another owner decision won this row. Check our session
+                    // before moving on. A lost response is still fatal.
+                    Err(CloudError::ApiError(code)) if code == "device_state_changed" => {
+                        self.check()?
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(json!({"served":count}))

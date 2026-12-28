@@ -21,6 +21,7 @@ LIB_TESTS = (
     "cross_origin_discovery_redirects_and_wrong_verified_bindings_fail",
     "valid_provider_denial_ends_attempt_and_closes_listener",
     "persistence_logout_and_concurrent_changes_use_isolated_storage",
+    "relay_refresh_rotates_sealed_token_and_fails_closed",
     "freshness_denies_at_the_exact_deadline_and_on_clock_rollback",
     "changing_the_vault_key_preserves_the_device_but_requires_fresh_consent",
     "paired_sync_keeps_generic_host_and_archive_restrictions",
@@ -28,6 +29,9 @@ LIB_TESTS = (
     "agent_session_is_bound_to_runner_bundle_and_current_authority",
     "desktop_reviews_are_local_single_use_and_fail_closed",
     "tray_open_sends_its_code_and_reports_a_refusal",
+    "consent_is_explicit_stable_and_revocable",
+    "daily_delivery_retries_failures_and_stops_on_withdrawal",
+    "only_fixed_fields_leave_the_client",
 )
 
 
@@ -290,6 +294,8 @@ class Suite:
                         "a_change_during_the_scan_stops_the_update")
         self.run("passphrase unlock and one-use confirmations", binaries[0], *unlock_tests, tests=unlock_tests)
         rotation_tests = ("rotation_preserves_records_and_invalidates_old_unlock_paths",
+                          "rotation_preserves_deleted_project_sync_metadata",
+                          "old_session_key_is_rejected_after_rotation",
                           "protector_failure_keeps_the_old_passphrase_unlock",
                           "critical_passphrase_is_checked_each_time_and_survives_rotation")
         self.run("password changes with isolated file protectors", binaries[0], *rotation_tests, tests=rotation_tests)
@@ -299,11 +305,12 @@ class Suite:
             names = ("tray_unlock_lifecycle", "malformed_envelope_fails_before_any_biometric_prompt",
                      "rejects_caller_supplied_touch_id_verification_and_keys_before_opening_vault",
                      "critical_disclosure_is_not_an_owner_socket_method",
-                     "only_setup_and_approvals_without_a_passphrase_leave_the_ipc_loop")
+                     "only_touch_id_setup_and_scan_candidates_leave_the_ipc_loop")
             self.run("Touch ID and tray-only disclosure", binaries[0], *names, tests=names)
         self.run("device policy and native review", binaries[0], "relay::trusted::tests", "owner_ipc::trusted_devices::tests",
                  "access_ring::disclosure::tests",
                  tests=("enrollment_binds_account_scope_both_keys_and_approval",
+                        "cancelled_enrollment_discards_only_its_interrupted_grant",
                         "independent_permissions_unknown_policy_and_local_collisions",
                         "critical_use_spends_one_approval_and_returns_only_owner_status",
                         "native_request_accepts_no_password_value_or_verification_flag",
@@ -368,15 +375,26 @@ class Suite:
         if sys.platform == "darwin":
             ssh_tests += ("reviewed_owner_ring_change_rejects_invalid_approval_and_scope",
                           "replaced_or_concurrently_updated_credential_requires_new_review")
+        sync_tests = (
+            "busy_sync_preserves_the_existing_checkpoint",
+            "paired_conflicts_are_consistent_in_status_and_journal",
+            "revoke_stops_local_sync_before_rejecting_a_changed_project",
+            "backup_cannot_claim_device_files_before_opt_in",
+            "opting_out_preserves_an_existing_archive_at_an_analytics_path",
+        )
         if os.name == "posix":
             ssh_tests += ("isolated_agent", "vault_identity_opens_the_set_until_the_key_changes")
+            sync_tests += ("doctor_reports_exposed_device_files",)
         groups = [
             ("OAuth, authority and usage", ["--lib"], LIB_TESTS),
             ("access rings and loopback SSH", ["--lib"], ssh_tests),
+            ("paired sync and local device files", ["--test", "cloud_sync"], sync_tests),
+            ("expired owner session", ["--test", "owner_ipc"], ("first_credential_list_after_session_expiry_reports_locked",)),
             ("CLI, proxy and usage", ["--test", "tools"], (
                 "agent_session_survives_cli_restart_without_reissuing_the_capability",
                 "critical_keys_do_not_offer_local_token_substitution",
                 "proxy_substitutes_only_at_the_loopback_destination",
+                "proxy_rejects_an_incomplete_upstream_response",
                 "local_usage_counts_only_opted_in_feature_groups",
             )),
             ("owner and relay MCP tools", ["--test", "tools"], (
@@ -395,7 +413,10 @@ class Suite:
                 "approved_ssh_command_runs_once_through_the_instance_proxy",
                 "ring_changes_control_the_next_exec_and_survive_reopening",
             )))
-            groups.append(("owner isolation", ["--test", "dev_isolation"], ("local_status_cannot_open_or_migrate_the_owner_vault",)))
+            groups.append(("owner isolation", ["--test", "dev_isolation"], (
+                "local_status_cannot_open_or_migrate_the_owner_vault",
+                "forget_attempts_every_unlock_method_after_a_local_removal_error",
+            )))
         for label, target, names in groups:
             self.run(label, "cargo", "test", "--locked", *target, "--", "--test-threads=1", *names, tests=names)
         for label, directory in [("embedded browser", ROOT / "extensions/browser-extension"), ("extension", extension)]:

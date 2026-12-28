@@ -32,6 +32,11 @@
     duration = 3600;
     grants = item.grants?.map(g => ({name:g.credential, target:g.target, permissions:{...g.permissions}})) ?? [blank()];
   }
+  function closeEdit() {
+    edit = null;
+    comparison = "";
+    grants = [];
+  }
   async function propose(event) {
     event.preventDefault();
     if (!ready || busy) return;
@@ -39,7 +44,7 @@
     const command = edit.state === "pending"
       ? { action:"approve", id:edit.id, compare:code, grant, seconds:duration }
       : { action:"rotate", id:edit.id, grant };
-    if (await panel.act(command)) { edit = null; comparison = ""; grants = []; }
+    if (await panel.act(command)) closeEdit();
   }
   function confirm(event) {
     event.preventDefault();
@@ -138,7 +143,7 @@
       {/each}
       {#if grants.length < 16}<button type="button" class="text-button" disabled={busy} onclick={() => grants.push(blank())}>Add credential</button>{/if}
       <div class="actions">
-        <button type="button" disabled={busy} onclick={() => { edit = null; comparison = ""; grants = []; }}>Back</button>
+        <button type="button" disabled={busy} onclick={closeEdit}>Back</button>
         <button class="primary" disabled={busy || !ready || (edit.state === "pending" && code.length !== 16) || clock >= edit.expires}>Review</button>
       </div>
     </form>

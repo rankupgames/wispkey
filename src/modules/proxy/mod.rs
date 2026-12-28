@@ -623,99 +623,14 @@ async fn handle_request(
             .map_err(Into::into)
     };
 
-    match response {
-        Ok(resp) => {
-            let response_status = resp.status().as_u16();
-            crate::audit::tools::step("ToolUpstreamReplied", Some(response_status));
-            let (resp_parts, resp_body) = resp.into_parts();
-
-            let resp_bytes = match resp_body.collect().await {
-                Ok(collected) => {
-                    if resp_parts.status.is_success()
-                        && used_credentials.iter().any(|c| c.vault_id.is_some())
-                    {
-                        tokio::spawn(crate::usage::record(crate::usage::Event::CredentialUsed));
-                    }
-                    collected.to_bytes()
-                }
-                Err(_) => {
-                    crate::audit::tools::step("ToolBodyReadFailed", None);
-                    Bytes::new()
-                }
-            };
-
-            for UsedCredential {
-                name: cred_name,
-                token,
-                ..
-            } in &used_credentials
-            {
-                if let Some(vault) = &vault {
-                    audit::log_event(
-                        vault.db(),
-                        "CredentialUsed",
-                        Some(cred_name),
-                        Some(token),
-                        Some(&target_host),
-                        Some(parts.uri.path()),
-                        Some(parts.method.as_str()),
-                        Some(response_status),
-                        false,
-                        instance
-                            .as_ref()
-                            .map(|instance| format!("instance={}", instance.name))
-                            .as_deref(),
-                        None,
-                    );
-                }
-            }
-
-            let mut response = Response::builder().status(resp_parts.status);
-            for (name, value) in resp_parts.headers.iter() {
-                response = response.header(name, value);
-            }
-
-            Ok(response
-                .body(Full::new(resp_bytes))
-                .expect("response builder with valid parts"))
-        }
-        Err(e) => {
-            for UsedCredential {
-                name: cred_name,
-                token,
-                ..
-            } in &used_credentials
-            {
-                if let Some(vault) = &vault {
-                    audit::log_event(
-                        vault.db(),
-                        "CredentialUsed",
-                        Some(cred_name),
-                        Some(token),
-                        Some(&target_host),
-                        Some(parts.uri.path()),
-                        Some(parts.method.as_str()),
-                        None,
-                        false,
-                        Some(
-                            &instance
-                                .as_ref()
-                                .map(|instance| {
-                                    format!("instance={} upstream error: {}", instance.name, e)
-                                })
-                                .unwrap_or_else(|| e.to_string()),
-                        ),
-                        None,
-                    );
-                }
-            }
-
-            Ok(error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("Upstream error: {}", e),
-            ))
-        }
-    }
+    Ok(upstream_response(
+        response,
+        vault,
+        &context,
+        &used_credentials,
+        "Upstream error",
+    )
+    .await)
 }
 
 /// Reverse proxy mode for HTTPS targets. Agent sends to the proxy with `X-Target-Url` header
@@ -874,96 +789,75 @@ async fn handle_reverse_proxy(
         crate::audit::tools::step("ToolForwarding", None);
         https_client.request(forward_req).await
     };
-    match response {
-        Ok(resp) => {
-            let response_status = resp.status().as_u16();
-            crate::audit::tools::step("ToolUpstreamReplied", Some(response_status));
-            let (resp_parts, resp_body) = resp.into_parts();
-            let resp_bytes = match resp_body.collect().await {
+    upstream_response(
+        response,
+        vault,
+        &context,
+        &used_credentials,
+        "HTTPS upstream error",
+    )
+    .await
+}
+
+/// Both proxy modes audit each substitution, but count at most one successful
+/// vault-backed use after the complete upstream response arrives.
+async fn upstream_response(
+    response: Result<Response<Incoming>, upstream::UpstreamError>,
+    vault: Option<Vault>,
+    context: &TokenRequestContext<'_>,
+    used: &[UsedCredential],
+    error_label: &str,
+) -> Response<Full<Bytes>> {
+    let instance = context.instance.map(|i| format!("instance={}", i.name));
+    let failure = |error: String| {
+        let reply = error_response(StatusCode::BAD_GATEWAY, &format!("{error_label}: {error}"));
+        let detail = match &instance {
+            Some(instance) => format!("{instance} upstream error: {error}"),
+            None => error,
+        };
+        (reply, None, Some(detail))
+    };
+    let (reply, status, detail) = match response {
+        Ok(response) => {
+            let (parts, body) = response.into_parts();
+            let status = parts.status.as_u16();
+            crate::audit::tools::step("ToolUpstreamReplied", Some(status));
+            match body.collect().await {
                 Ok(collected) => {
-                    if resp_parts.status.is_success()
-                        && used_credentials.iter().any(|c| c.vault_id.is_some())
-                    {
+                    if parts.status.is_success() && used.iter().any(|c| c.vault_id.is_some()) {
                         tokio::spawn(crate::usage::record(crate::usage::Event::CredentialUsed));
                     }
-                    collected.to_bytes()
+                    let mut reply = Response::new(Full::new(collected.to_bytes()));
+                    *reply.status_mut() = parts.status;
+                    *reply.headers_mut() = parts.headers;
+                    (reply, Some(status), instance)
                 }
                 Err(_) => {
                     crate::audit::tools::step("ToolBodyReadFailed", None);
-                    Bytes::new()
-                }
-            };
-
-            for UsedCredential {
-                name: cred_name,
-                token,
-                ..
-            } in &used_credentials
-            {
-                if let Some(vault) = &vault {
-                    audit::log_event(
-                        vault.db(),
-                        "CredentialUsed",
-                        Some(cred_name),
-                        Some(token),
-                        Some(&target_host),
-                        Some(target_uri.path()),
-                        Some(parts.method.as_str()),
-                        Some(response_status),
-                        false,
-                        instance
-                            .as_ref()
-                            .map(|instance| format!("instance={}", instance.name))
-                            .as_deref(),
-                        None,
-                    );
+                    failure("incomplete response body".into())
                 }
             }
-
-            let mut response = Response::builder().status(resp_parts.status);
-            for (name, value) in resp_parts.headers.iter() {
-                response = response.header(name, value);
-            }
-            response
-                .body(Full::new(resp_bytes))
-                .expect("response builder with valid parts")
         }
-        Err(e) => {
-            for UsedCredential {
-                name: cred_name,
-                token,
-                ..
-            } in &used_credentials
-            {
-                if let Some(vault) = &vault {
-                    audit::log_event(
-                        vault.db(),
-                        "CredentialUsed",
-                        Some(cred_name),
-                        Some(token),
-                        Some(&target_host),
-                        Some(target_uri.path()),
-                        Some(parts.method.as_str()),
-                        None,
-                        false,
-                        Some(
-                            &instance
-                                .as_ref()
-                                .map(|instance| {
-                                    format!("instance={} upstream error: {}", instance.name, e)
-                                })
-                                .unwrap_or_else(|| e.to_string()),
-                        ),
-                        None,
-                    );
-                }
-            }
-            error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("HTTPS upstream error: {}", e),
-            )
+        Err(error) => failure(error.to_string()),
+    };
+    if let Some(vault) = vault {
+        for credential in used {
+            audit::log_event(
+                vault.db(),
+                "CredentialUsed",
+                Some(&credential.name),
+                Some(&credential.token),
+                Some(context.target_host),
+                Some(context.target_path),
+                Some(context.http_method),
+                status,
+                false,
+                detail.as_deref(),
+                None,
+            );
         }
     }
+    reply
 }
 
 /// Handles CONNECT tunneling for HTTPS forward proxy. Establishes a TCP connection

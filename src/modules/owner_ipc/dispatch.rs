@@ -21,6 +21,15 @@ use zeroize::Zeroizing;
 
 const TRAY_SESSION_MINUTES: i64 = 24 * 60;
 
+/// A lock, expiry or replacement session ends every pending owner review.
+fn clear_pending_work() {
+    #[cfg(feature = "trusted-devices")]
+    super::trusted_devices::clear();
+    agent_runs::clear();
+    imports::clear_imports();
+    relay::clear_relay();
+}
+
 pub(super) fn handle_request(mut request: Value) -> Value {
     let started = std::time::Instant::now();
     let id = request
@@ -50,11 +59,7 @@ pub(super) fn handle_request(mut request: Value) -> Value {
             touch_id_response(&method, params)
         }
         "lock" => {
-            #[cfg(feature = "trusted-devices")]
-            super::trusted_devices::clear();
-            agent_runs::clear();
-            imports::clear_imports();
-            relay::clear_relay();
+            clear_pending_work();
             lock_response()
         }
         "change_master_password" => change_master_password_response(params),
@@ -119,7 +124,7 @@ pub(super) fn handle_request(mut request: Value) -> Value {
 fn status_response() -> Result<Value, Value> {
     imports::expire_imports();
     if !Vault::exists() {
-        agent_runs::clear();
+        clear_pending_work();
         return Ok(json!({
             "initialized": false,
             "session_active": false,
@@ -139,9 +144,7 @@ fn status_response() -> Result<Value, Value> {
     let unlocked_vault = Vault::open_with_session().ok();
     let session_active = unlocked_vault.is_some();
     if !session_active {
-        agent_runs::clear();
-        imports::clear_imports();
-        relay::clear_relay();
+        clear_pending_work();
     }
     let relay_attention_id = if session_active {
         relay::approval_attention()?
@@ -232,7 +235,9 @@ fn change_master_password_response(params: &Value) -> Result<Value, Value> {
     let keys = &change.relay_seal_keys;
     #[cfg(feature = "experimental-sync")]
     if crate::cloud::auto::reseal(&keys.previous, &keys.next).is_err() {
-        tracing::warn!("Cloud automatic sync needs a new device approval");
+        tracing::warn!(
+            "Cloud automatic sync could not preserve the device after the password change"
+        );
     }
     if crate::cloud::reseal_sync_refresh(&keys.previous, &keys.next).is_err() {
         tracing::warn!("Cloud sync renewal ended after the master password change");
@@ -240,8 +245,7 @@ fn change_master_password_response(params: &Value) -> Result<Value, Value> {
     if let Err(error) = crate::cloud::reseal_owner_relay_refresh(&keys.previous, &keys.next) {
         tracing::warn!(%error, "Cloud Relay renewal ended after the master password change");
     }
-    imports::clear_imports();
-    relay::clear_relay();
+    clear_pending_work();
     Ok(json!({ "session_active": change.session_active, "protector_cleared": true }))
 }
 

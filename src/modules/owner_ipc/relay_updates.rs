@@ -5,9 +5,9 @@
 //! authorization also needs fresh owner confirmation.
 
 use super::{
-    CriticalConfirmation, Job, OwnerBinding, RelayError, TouchIdScan, Value, Vault, VaultError,
-    current_binding, enqueue, error_body, json, network_code, now_ms, prompt_text, relay_error,
-    required_string, stage, touch_id_scan, vault_error, verified_owner,
+    Job, OwnerBinding, RelayError, TouchIdScan, Value, Vault, VaultError, current_binding, enqueue,
+    error_body, json, network_code, now_ms, prompt_text, relay_error, required_string, stage,
+    touch_id_scan, vault_error, verified_owner,
 };
 use crate::cloud::machine::{REPORT_INTERVAL, ReportScope, Reporter};
 use crate::cloud::relay::RequestedUpdate;
@@ -81,9 +81,7 @@ pub(super) fn decide_update_with(
             }
             _ => None,
         };
-        let confirmation = manual
-            .or_else(|| touch_id.as_ref().map(CriticalConfirmation::TouchId))
-            .ok_or_else(super::super::protocol::confirmation_required)?;
+        let confirmation = super::super::protocol::require_confirmation(manual, touch_id.as_ref())?;
         let signer = super::VaultOwnerSigner::load().map_err(relay_error)?;
         Some(
             vault

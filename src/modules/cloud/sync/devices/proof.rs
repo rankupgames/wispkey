@@ -71,6 +71,13 @@ fn step(vault: &Vault, input: &Value) -> Result<Value, Value> {
             };
             let confirmation = json!({"review_id":id,"approval_passphrase":phrase});
             let result = synthetic_device_request(&confirmation, None);
+            if input["command"]["action"] == "rotate" && result.is_err() {
+                let last: String = vault.db().query_row(
+                    "SELECT target_path FROM audit_log WHERE event_type='DeviceAccess' AND denied=1 ORDER BY id DESC LIMIT 1",
+                    [], |row| row.get(0),
+                ).unwrap();
+                assert!(last.ends_with("/rotate"));
+            }
             assert!(synthetic_device_request(&confirmation, None).is_err());
             result
         }

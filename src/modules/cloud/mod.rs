@@ -48,6 +48,11 @@ pub(crate) use requester::{
 };
 pub use sync::{PartitionState, SyncMode, recover_partition};
 
+// Backups and permission checks protect device-local state even in builds
+// without automatic sync.
+pub(crate) const AUTO_CONSENT_FILE: &str = "cloud-auto.json";
+pub(crate) const AUTO_CHECKPOINT_FILE: &str = "cloud-auto-checkpoint.json";
+
 /// Result alias for cloud operations.
 pub type CloudResult<T> = std::result::Result<T, CloudError>;
 

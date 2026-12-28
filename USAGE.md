@@ -274,7 +274,7 @@ On a Mac, select **Enable Touch ID** in the locked tray, enter the master passwo
 
 When a local credential command or MCP tool finds the default vault locked, it opens the tray and waits up to 45 seconds. After unlock, the CLI continues. An MCP tool that changes or issues something asks the agent to send the request again in case the agent cancelled it. After an unfinished unlock, commands wait five minutes before opening the tray again. Status, listing, CI, SSH and relay requests never open it.
 
-Use **Settings → Cloud Sync** to check your account, sign in or sign out. Signing in opens your browser. **View account** opens your Cloud account page there. Sync runs when you start it. Your Cloud Relay session is separate.
+Use **Settings → Cloud Sync** to check your account, sign in or sign out. Signing in opens your browser. **View account** opens your Cloud account page there. Manual sync runs only when you start it. Your Cloud Relay session is separate.
 
 On macOS, the first `wispkey tray` start from an installed desktop release with the default vault adds `~/Applications/WispKey.app` and enables **Settings → Startup → Start at login**. Turn this off to start manually. The setting takes effect at the next login. If macOS blocks startup, check **System Settings → General → Login Items & Extensions**.
 
@@ -313,7 +313,7 @@ When both sides change, bidirectional sync can acknowledge identical snapshots a
 
 ### Automatic sync for two test vaults
 
-Automatic sync is off by default. Use a source build with `experimental-sync`, a local Worker with device pairing enabled and two disposable owner vaults. Select one project and partition per vault. Every credential in that partition must have the routine ring. Keep signup profiles, restricted and critical credentials elsewhere. This preview has no production enrollment or replacement-device flow.
+Automatic sync is off by default. The default build includes the `experimental-sync` feature. To test this preview, use a local Worker with device pairing enabled and two disposable owner vaults. Select one project and partition per vault. Every credential in that partition must have the routine ring. Keep signup profiles, restricted and critical credentials elsewhere. This preview has no production enrollment or replacement-device flow.
 
 1. Complete the manual push and pull above. Check that both clients have acknowledged the same revision. Pause edits during pairing.
 2. On each client, run `wispkey cloud auto prepare PARTITION --project PROJECT`. Give both signed public requests to the local Worker operator. They expire after five minutes. A request alone does not start sync.

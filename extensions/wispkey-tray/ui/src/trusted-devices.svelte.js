@@ -59,12 +59,15 @@ export function createDevices({ request, session, confirmItem }) {
     if (review) void request("trusted_devices", {review_id: review.review_id, cancel: true});
     review = null;
   }
+  function clearItems() {
+    devices = [];
+    needsEnrollment = false;
+  }
   function clear() {
     current = false;
-    devices = [];
+    clearItems();
     cancelReview();
     message = notice = "";
-    needsEnrollment = false;
   }
 
   async function send(params, text = "", submit = () => request("trusted_devices", params)) {
@@ -76,8 +79,7 @@ export function createDevices({ request, session, confirmItem }) {
     const loading = action === "list" || action === "status";
     if (loading) {
       owner = action === "list";
-      devices = [];
-      needsEnrollment = false;
+      clearItems();
     }
     message = notice = "";
     let reply;
@@ -99,8 +101,7 @@ export function createDevices({ request, session, confirmItem }) {
     }
     if (held && reply === null) return false;
     if (reply?.ok !== true) {
-      devices = [];
-      needsEnrollment = false;
+      clearItems();
       if (action === "status" && reply?.error?.code === "device enrollment required") {
         needsEnrollment = true;
         return true;
@@ -126,8 +127,7 @@ export function createDevices({ request, session, confirmItem }) {
     } else if (!loading && (result?.ok === true || result?.local === "removed")) {
       return load(owner, text);
     } else {
-      devices = [];
-      needsEnrollment = false;
+      clearItems();
       message = "Device status unavailable. Refresh to check access.";
       return false;
     }

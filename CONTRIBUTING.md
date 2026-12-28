@@ -140,6 +140,7 @@ cargo test --locked -p wispkey-tray
 ```
 
 On macOS and Windows, run the same commands without the Linux package install.
+For the optional trusted-device build, use `cargo build --locked -p wispkey-tray --features trusted-devices`.
 The tray test harness runs without opening windows. The CLI test suite
 includes `cargo test --locked --test owner_ipc`, including concurrent clients,
 bounded log-pressure capture, authentication, and redaction with temporary

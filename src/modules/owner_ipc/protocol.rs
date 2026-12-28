@@ -1,6 +1,9 @@
 //! Private wire helpers shared by owner command adapters and framing.
 
-use crate::core::{VaultError, relay::CriticalConfirmation};
+use crate::core::{
+    VaultError,
+    relay::{CriticalConfirmation, RelayTouchIdApproval},
+};
 use serde_json::{Value, json};
 
 pub(super) const PROTOCOL_VERSION: u8 = 1;
@@ -42,6 +45,16 @@ pub(super) fn confirmation_required() -> Value {
     error_body("invalid_input", "Confirm this action in the owner tray.")
 }
 
+/// A native proof can come only from the scan for this review.
+pub(super) fn require_confirmation<'a>(
+    manual: Option<CriticalConfirmation<'a>>,
+    scanned: Option<&'a RelayTouchIdApproval>,
+) -> Result<CriticalConfirmation<'a>, Value> {
+    manual
+        .or_else(|| scanned.map(CriticalConfirmation::TouchId))
+        .ok_or_else(confirmation_required)
+}
+
 pub(super) fn require_destination_confirmation(params: &Value) -> Result<(), Value> {
     if params.get("destination_confirmed").and_then(Value::as_bool) == Some(true) {
         Ok(())
@@ -76,7 +89,7 @@ pub(super) fn vault_error(error: VaultError) -> Value {
         #[cfg(target_os = "macos")]
         VaultError::AuthRejected(crate::core::touch_id::SCAN_DECLINED) => "touch_id_declined",
         VaultError::NotFound => "not_initialized",
-        VaultError::Locked | VaultError::SessionInvalid => "locked",
+        VaultError::Locked | VaultError::SessionInvalid | VaultError::SessionExpired => "locked",
         VaultError::InvalidPassword => "unauthorized",
         VaultError::DuplicateCredential(_) => "duplicate",
         VaultError::EmptyCredentialName | VaultError::EmptyCredentialValue => "invalid_input",

@@ -164,13 +164,16 @@ impl Vault {
 
     /// Deletes remembered unlock methods without changing the active session.
     pub fn forget_protector() -> Result<()> {
-        {
+        // Try every method and report the first error. A damaged record must
+        // not prevent removal of an independent unlock method.
+        let desktop = {
             let _guard = session_store().lock()?;
-            super::approval_unlock::remove()?;
+            let result = super::approval_unlock::remove();
             #[cfg(target_os = "macos")]
-            super::touch_id::remove()?;
-        }
-        protector::clear_protector()
+            let result = result.and(super::touch_id::remove());
+            result
+        };
+        desktop.and(protector::clear_protector())
     }
 
     /// Whether the derived master key is currently loaded in memory.

@@ -38,6 +38,11 @@ pub(crate) fn now() -> i64 {
     Utc::now().timestamp_millis()
 }
 
+/// The reviewed revision is the one being replaced, before the upload.
+pub(crate) fn grant_action(revision: u64) -> &'static str {
+    if revision == 0 { "approve" } else { "rotate" }
+}
+
 fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Zeroizing<Vec<u8>>> {
     serde_json::to_vec(value)
         .map(Zeroizing::new)

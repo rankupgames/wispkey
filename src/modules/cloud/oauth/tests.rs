@@ -1594,7 +1594,7 @@ async fn relay_refresh_rotates_sealed_token_and_fails_closed() {
     let sealed = fixture.fresh_relay(Some(&key)).await;
     drop(vault);
     const NEW_MASTER: &str = "synthetic-owner-password-next";
-    let change = Vault::change_master_password(MASTER, NEW_MASTER, NEW_MASTER).unwrap();
+    let change = Vault::change_fixture_password(MASTER, NEW_MASTER).unwrap();
     assert!(change.session_active);
     let keys = &change.relay_seal_keys;
     crate::cloud::reseal_owner_relay_refresh(&keys.previous, &keys.next).unwrap();

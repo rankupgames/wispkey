@@ -192,8 +192,7 @@ fn unlock_with(
         publish(&envelope)?;
         key
     } else {
-        let envelope =
-            secure_files::read_private_string(&path(), MAX_ENVELOPE as u64).map_err(|_| FAILURE)?;
+        let envelope = approval_envelope()?;
         open_key(envelope.as_bytes(), &binding)?
     };
     if let Err(error) = store.save_locked(&key, chrono::Utc::now(), minutes) {

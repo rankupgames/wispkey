@@ -247,6 +247,27 @@ fn check_output(released: Released) {
 }
 
 #[test]
+fn cancelled_enrollment_discards_only_its_interrupted_grant() {
+    if !isolated("cancelled_enrollment_discards_only_its_interrupted_grant") {
+        return;
+    }
+    let v = vault();
+    let owner = authority(&v);
+    add(&v, "selected", Some(AccessRing::Routine));
+    let device = Device::new(&owner, "Pending", ALL);
+    let id = &device.row.id;
+    let review = device.review(&v, &[spec("selected", ALL)]).unwrap();
+    assert_eq!(review.audit_context(), (id.as_str(), "approve"));
+    let upload = write(&v, || review.issue(&v, &approval(&v))).unwrap();
+    let discard = |endpoint| write(&v, || owner.discard_cancelled_grant(&v, endpoint, id));
+    assert!(discard("https://other.example.test").is_err());
+    assert!(device.row.resume(&v, &device.peer.binding).unwrap() == upload);
+    discard(ENDPOINT).unwrap();
+    assert!(device.row.resume(&v, &device.peer.binding).is_err());
+    discard(ENDPOINT).unwrap();
+}
+
+#[test]
 fn enrollment_binds_account_scope_both_keys_and_approval() {
     if !isolated("enrollment_binds_account_scope_both_keys_and_approval") {
         return;
@@ -662,7 +683,13 @@ fn stale_ring_auth_revocation_rotations_and_one_use_keys() {
     let in_flight = a.start(id, false);
     let decision = a.open(&v).unwrap();
     let rotation = a.review(&v, spec).unwrap();
+    assert_eq!(rotation.audit_context(), (a.row.id.as_str(), "rotate"));
     let upload = write(&v, || rotation.issue(&v, &approval(&v))).unwrap();
+    assert!(
+        write(&v, || owner
+            .discard_cancelled_grant(&v, ENDPOINT, &a.row.id))
+        .is_err()
+    );
     assert!(write(&v, || decision.release(&v, &a.row, None)).is_err());
     assert!(a.open(&v).is_err());
     assert!(upload == a.row.resume(&v, &a.peer.binding).unwrap());

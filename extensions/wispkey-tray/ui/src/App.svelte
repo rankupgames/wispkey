@@ -335,10 +335,16 @@
 
   async function lockVault() {
     clearPrivateState();
+    const epoch = session.generation;
     const owner = session.begin();
     const response = await request("lock");
     session.finish(owner);
-    if (!response.ok) { failure(response); return; }
+    if (!response.ok) {
+      // The previous view may require private data we already discarded.
+      if (epoch === session.generation) navigation.view = privateView();
+      failure(response);
+      return;
+    }
     vault = { ...vault, session_active: false };
     navigation.view = "unlock";
     feedback.message = "";

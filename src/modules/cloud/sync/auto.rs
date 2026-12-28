@@ -21,10 +21,10 @@ fn now() -> i64 {
     Utc::now().timestamp_millis()
 }
 fn permit_path() -> PathBuf {
-    Vault::vault_dir().join("cloud-auto.json")
+    Vault::vault_dir().join(AUTO_CONSENT_FILE)
 }
 fn progress_path() -> PathBuf {
-    Vault::vault_dir().join("cloud-auto-checkpoint.json")
+    Vault::vault_dir().join(AUTO_CHECKPOINT_FILE)
 }
 fn stale() -> VaultError {
     VaultError::AuthRejected("automatic sync policy is stale")
@@ -153,7 +153,7 @@ impl Permit {
         Ok(())
     }
 
-    fn client(&self, choice: Option<(&str, &str)>) -> CloudResult<CloudClient> {
+    fn client(&self, choice: Option<&str>) -> CloudResult<CloudClient> {
         let mut client = CloudClient::new(load_config()?);
         client.ensure_authenticated()?;
         client.check_tier_limit("auto")?;
@@ -251,11 +251,8 @@ pub fn prepare(project: &str, partition: &str) -> CloudResult<serde_json::Value>
         .as_ref()
         .ok_or(CloudError::NotAuthenticated)?;
     let state = client.load_state(&vault, project, partition)?;
-    if !client.watch_has_acknowledgement(&vault, project, partition)? {
-        return Err(invalid("manual_pairing_required"));
-    }
     let revision = state
-        .revision
+        .acknowledged_revision()
         .ok_or_else(|| invalid("manual_pairing_required"))?;
     let mut permit = if permit_path()
         .try_exists()
@@ -314,7 +311,7 @@ pub fn prepare(project: &str, partition: &str) -> CloudResult<serde_json::Value>
         &permit,
     )?;
     Ok(
-        json!({"project":project,"partition":partition,"state":"prepared","request":device.approval_request(&revision)}),
+        json!({"project":project,"partition":partition,"state":"prepared","request":device.approval_request(revision)}),
     )
 }
 
@@ -352,7 +349,7 @@ pub async fn enable(
     // The other owner may have advanced the approved head while this
     // device was asleep. Leave that difference for normal reconciliation.
     if permit.generation.is_empty()
-        && (!client.watch_has_acknowledgement(&vault, project, partition)?
+        && (state.acknowledged_revision().is_none()
             || (state.revision.as_ref() == Some(&remote.revision)
                 && state.local_hash.as_ref() != Some(&vault.cloud_snapshot_hash(&snapshot)?)))
     {
@@ -378,12 +375,12 @@ pub fn disable() -> CloudResult<serde_json::Value> {
 pub async fn revoke() -> CloudResult<serde_json::Value> {
     let vault = Vault::open_with_session()?;
     let mut permit = Permit::load(&vault)?;
-    permit.identity(&vault)?;
     // Always stop scheduling locally first. Never claim a remote outcome on a lost response.
     if permit.password.is_some() {
         permit.password.zeroize();
         permit.save(&vault, None)?;
     }
+    permit.identity(&vault)?;
     let client = permit.client(None)?;
     client.manual_sync_guard(&vault, &permit.binding.project)?()?;
     client.control("revoke", None).await?;

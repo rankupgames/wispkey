@@ -164,6 +164,16 @@ fn critical_tray_confirmation_binds_action_revision_and_session() {
         )
         .unwrap();
     assert!(stale.authorize(&v, never).is_err());
+    let reason: String = v
+        .db()
+        .query_row(
+            "SELECT deny_reason FROM audit_log WHERE event_type='CredentialReveal'
+             AND denied=1 ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reason, "credential disclosure denied");
     let previous = bind(&v, Action::Copy);
     v.unlock_with_timeout(MASTER, Some(30)).unwrap();
     assert!(!disclosure_session_current(

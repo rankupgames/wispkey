@@ -13,9 +13,9 @@ use crate::cloud::relay::{
 use crate::cloud::{CloudClient, CloudError, refresh_owner_relay_session};
 use crate::core::access_ring::AccessRing;
 use crate::core::relay::{
-    CriticalConfirmation, OpenedRelayPairIntent, OpenedRelayRequest, OpenedRelayTransferIntent,
-    RelayContext, RelayDeliveryLedger, RelayOutcome, RelayPairOutcome, RelayRequestStatus,
-    RelayResolution, RelayTouchIdApproval, RelayUpdate,
+    OpenedRelayPairIntent, OpenedRelayRequest, OpenedRelayTransferIntent, RelayContext,
+    RelayDeliveryLedger, RelayOutcome, RelayPairOutcome, RelayRequestStatus, RelayResolution,
+    RelayTouchIdApproval, RelayUpdate,
 };
 use crate::core::{Vault, VaultError};
 use crate::operations::{relay as operation_relay, ssh::SshOutcome};
@@ -76,6 +76,14 @@ struct Staged {
 }
 
 impl Staged {
+    fn needs_confirmation(&self) -> bool {
+        self.ring == AccessRing::Critical
+            || self
+                .operation
+                .as_ref()
+                .is_some_and(|op| op.needs_passphrase())
+    }
+
     fn destination(&self) -> String {
         let target = &self.opened.request().target;
         self.operation.as_ref().map_or_else(
@@ -454,12 +462,12 @@ pub(super) fn list_approvals() -> Result<Value, Value> {
             }
             json!({
                 "id": id,
-                "tier": match &staged.operation {
-                    Some(operation) if operation.needs_passphrase() => "critical_operation",
-                    Some(_) => "operation",
-                    None if staged.ring != AccessRing::Critical => "operation",
-                    None if request.is_api() => "critical_operation",
-                    None => "critical",
+                "tier": if !staged.needs_confirmation() {
+                    "operation"
+                } else if staged.operation.is_some() || request.is_api() {
+                    "critical_operation"
+                } else {
+                    "critical"
                 },
                 "credential": request.credential,
                 "agent": staged.agent,
@@ -631,11 +639,7 @@ fn decide_approval_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Val
         return Err(error_body("busy", "relay release queue is full"));
     }
     let now = Utc::now();
-    let require_confirmation = || {
-        manual
-            .or_else(|| touch_id.as_ref().map(CriticalConfirmation::TouchId))
-            .ok_or_else(super::protocol::confirmation_required)
-    };
+    let require_confirmation = || super::protocol::require_confirmation(manual, touch_id.as_ref());
     if let Some(operation) = &staged.operation {
         match decision.as_str() {
             "allow" => operation
@@ -657,12 +661,7 @@ fn decide_approval_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Val
                 .map_err(relay_error)?;
             true
         }
-        "allow"
-            if staged
-                .operation
-                .as_ref()
-                .is_some_and(|op| op.needs_passphrase()) =>
-        {
+        "allow" if staged.needs_confirmation() => {
             vault
                 .relay_resolve_critical_operation(&staged.opened, require_confirmation()?, now)
                 .map_err(relay_error)?;
@@ -719,12 +718,11 @@ fn touch_id_approval(
         let Some(staged) = stage.approvals.get(id) else {
             return Ok(None);
         };
-        let critical = match (decision, &staged.operation) {
-            ("allow", Some(operation)) => operation.needs_passphrase(),
-            ("allow", None) => staged.ring == AccessRing::Critical,
-            _ => false,
-        };
-        if !critical || stage.releases_fenced() || stage.releases.len() >= MAX_STAGED {
+        if decision != "allow"
+            || !staged.needs_confirmation()
+            || stage.releases_fenced()
+            || stage.releases.len() >= MAX_STAGED
+        {
             return Ok(None);
         }
         let request = vault

@@ -348,8 +348,12 @@ impl Review {
             "grants":self.sources.iter().map(Source::summary).collect::<Vec<_>>()})
     }
 
-    pub(crate) fn id(&self) -> &str {
-        &self.binding.id
+    pub(crate) fn audit_context(&self) -> (&str, &'static str) {
+        (&self.binding.id, grant_action(self.revision))
+    }
+
+    pub(crate) fn deadline(&self) -> i64 {
+        self.deadline
     }
 
     pub(crate) fn operation(
@@ -368,10 +372,11 @@ impl Review {
             return Err(STALE);
         }
         match (row.state, row.revision) {
-            (State::Pending, 0) if row.deadline > now() => Ok("approve"),
-            (State::Approved, _) if row.active()? == self.valid_until => Ok("rotate"),
-            _ => Err(STALE),
+            (State::Pending, 0) if row.deadline > now() => {}
+            (State::Approved, _) if row.active()? == self.valid_until => {}
+            _ => return Err(STALE),
         }
+        Ok(grant_action(self.revision))
     }
 
     /// Requires the writer and session pin after confirming the owner.
@@ -462,6 +467,33 @@ impl Issued {
     fn upload(&self) -> Value {
         json!({"id":self.binding.id,"device":self.binding.device,"revision":self.revision-1,
             "valid_until":self.valid_until, "package":self.package})
+    }
+}
+
+impl Owner {
+    /// A confirmed cancellation can retire an interrupted first upload.
+    /// Never discard a different account's record or a later rotation.
+    pub(crate) fn discard_cancelled_grant(
+        &self,
+        vault: &Vault,
+        endpoint: &str,
+        id: &str,
+    ) -> Result<()> {
+        self.local(vault)?;
+        if !canonical_uuid_v4(id) {
+            return Err(INVALID);
+        }
+        let Some(issued) = vault.device_record::<Issued>(id)? else {
+            return Ok(());
+        };
+        if issued.binding.id != id
+            || issued.binding.owner != *self
+            || issued.binding.endpoint != endpoint
+            || issued.revision != 1
+        {
+            return Err(STALE);
+        }
+        vault.remove_device_record(id)
     }
 }
 
@@ -557,12 +589,7 @@ impl Peer {
     pub(crate) fn synchronize(&mut self, vault: &Vault, row: &Remote) -> Result<Value> {
         self.matches(row)?;
         let saved = Peer::load(vault, &self.binding.owner, &self.binding.endpoint)?;
-        if saved.binding != self.binding
-            || saved.revision > row.revision
-            || saved.last_sequence > row.sequence
-        {
-            return Err(STALE);
-        }
+        saved.matches(row)?;
         let mut view = json!({"id":row.id,"state":row.state,"revision":row.revision,
             "scope":self.scope,"expires":row.valid_until.unwrap_or(row.deadline)});
         if row.state == State::Approved {
