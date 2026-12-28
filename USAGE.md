@@ -285,6 +285,25 @@ Run `wispkey cloud watch personal work --bundle-passphrase-file PATH` to sync on
 
 When both sides change, bidirectional sync can acknowledge identical snapshots after verifying the encrypted remote copy and rechecking local state. Different contents still require explicit conflict resolution.
 
+### Local availability adapter
+
+The optional Rust feature `experimental-local-executor` exports `core::relay::local`. It adds no listener or CLI command. Personal use needs no account. Enable only in an isolated embedding with an approved target. Live enrollment and live provider use require a separate decision.
+
+1. The owner pins the active relay device, one existing pairing, the shared delivery ledger and policy engine, and an exact `Scope`. Its entry digest covers the reviewed registry entry. Use the actual relay device ID for `executorId` and credential UUID, UTC revision, ring, policy revision, client, tenant, resource and canonical HTTPS URL for the remaining fields. Reprovision on a change. The policy file must exist, validate and match the loaded rules.
+2. Accept only `StatusCall` v1 for `availability`. The paired requester signs and encrypts one `http.get` relay request for the reviewed project, credential name and URL. Set the client request ID from `request_id()` and the expiry to the grant deadline in milliseconds, at most five minutes away. No query, request body, arbitrary headers or redirects are supported. The owner reviews each request through the existing relay, including the separate confirmation for Critical credentials.
+3. Call `LocalExecutor::execute` with the opened request and a fresh watch channel from the authenticated authority. Publish the exact current grant on the channel. Withdraw it on revocation, cancellation, stale state or disconnect. Keep one ledger per vault for the whole process. The owner checks the live pairing, policy, credential lifecycle, host restriction, revision, ring and unlocked session before use. Offline or uncertain authority grants no permission.
+
+The request ID is `local1-` plus the unpadded base64url SHA-256 of a compact UTF-8 JSON array in this order.
+
+```text
+["wispkey-local-call-v1", jobId, expiresAt, grantDigest, entryDigest, tenant,
+ client, executorId, resource, target, credential, credentialRevision, ring, policyRevision]
+```
+
+Use Unix seconds for `expiresAt` and lowercase SHA-256 hex for both digests. The owner returns only `jobId`, `status` and a base64url Ed25519 signature over the compact JSON array `["wispkey-local-result-v1", requestId, status]`. Verify the exact request ID, pinned device key and job before trusting a receipt. A 2xx response yields `succeeded`. Other HTTP responses yield `failed`. The owner discards headers and bodies.
+
+Withdrawal before dispatch yields `cancelled`. Interruption after dispatch yields `outcome-unknown`. Treat lost or unverifiable receipts as unknown. Reconcile the same job before any new approval. Never retry automatically. To disable, withdraw the channel and remove the embedding. Revoke the pairing or credential independently. Previously sent requests cannot be recalled.
+
 ## Paired remote requests
 
 The MCP server queues up to 64 input lines while a tool runs. If the queue fills, the server finishes accepted requests, reports an error and closes the connection. Reconnect and check the results before retrying any changes.

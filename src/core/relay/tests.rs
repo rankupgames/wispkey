@@ -1027,6 +1027,8 @@ fn critical_enrollment_works_in_no_expiry_session() {
 }
 
 mod http {
+    #[cfg(feature = "experimental-local-executor")]
+    mod local;
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1053,6 +1055,10 @@ mod http {
 
     impl Upstream {
         fn start() -> Self {
+            Self::respond(b"HTTP/1.1 200 X\r\ncontent-length: 30\r\nconnection: close\r\n\r\n{\"a/b~c.d\":true,\"private\":123}", std::time::Duration::ZERO)
+        }
+
+        fn respond(response: &'static [u8], delay: std::time::Duration) -> Self {
             use rustls::pki_types::PrivatePkcs8KeyDer;
             let _ = rustls::crypto::ring::default_provider().install_default();
             let cert = rcgen::generate_simple_self_signed(vec![HOST.into()]).unwrap();
@@ -1114,9 +1120,10 @@ mod http {
                     log.lock()
                         .unwrap()
                         .push(String::from_utf8_lossy(&head).to_ascii_lowercase());
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 200 X\r\ncontent-length: 30\r\nconnection: close\r\n\r\n{\"a/b~c.d\":true,\"private\":123}",
-                    );
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    let _ = stream.write_all(response);
                     stream.conn.send_close_notify();
                     let _ = stream.flush();
                 }

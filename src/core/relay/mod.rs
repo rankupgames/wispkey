@@ -30,6 +30,8 @@ mod device;
 mod envelope;
 mod execute;
 mod import;
+#[cfg(feature = "experimental-local-executor")]
+pub mod local;
 pub(crate) use import::{IMPORTED, NO_HTTP_HOST, RelayImport};
 mod pairing;
 mod references;

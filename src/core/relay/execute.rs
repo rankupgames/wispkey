@@ -132,7 +132,7 @@ impl RelayDeliveryLedger {
         }
     }
 
-    fn claim(
+    pub(super) fn claim(
         &self,
         pairing_id: &str,
         client_request_id: &str,
