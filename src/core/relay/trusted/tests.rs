@@ -298,6 +298,13 @@ fn enrollment_binds_account_scope_both_keys_and_approval() {
     wrong.device = b.peer.binding.device.clone();
     assert!(a.row.scope(&v, &wrong).is_err());
     let original = a.row.intent.clone();
+    let mut intent = super::super::decode_b64url(&original, MAX_INTENT).unwrap();
+    assert_eq!(&intent[..2], &[1, 11]);
+    for kind in [7, 8, KIND_GRANTS] {
+        intent[1] = kind;
+        a.row.intent = encode_b64url(&intent);
+        assert!(a.review(&v, selection).is_err());
+    }
     a.row.intent = b.row.intent.clone();
     assert!(a.review(&v, selection).is_err());
     a.row.intent = original;
