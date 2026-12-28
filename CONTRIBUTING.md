@@ -93,6 +93,10 @@ and `cargo test --locked --test exec_shell` for `exec` inside a Bash script.
 Installed browser, native approval, and real destination checks need
 separate acceptance. [Feature coverage and acceptance procedures](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/testing.md)
 
+Run `python3 ci/checks/verify_paired_sync.py` with cached dependencies to build two development CLIs with different feature sets. The test uses fresh processes and synthetic vaults against the authenticated loopback fixture. It reports both binary digests, fixture and schema source digests and host platform. It does not sign in to a service or certify an installed release.
+
+For release acceptance, record both installed candidate versions and digests, supported OS builds, authenticated service revision and schema, and the reviewed account and partition. Verify both directions, scoped use, revocation, conflict recovery and restart against that exact combination. Keep that check open until a separate live trial is approved and passes.
+
 1. Fork the repo and create a feature branch from `main`
 2. Make your changes
 3. Run the full check suite:
