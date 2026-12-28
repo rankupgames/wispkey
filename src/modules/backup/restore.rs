@@ -1525,10 +1525,20 @@ fn open_merge_planning_db(path: &Path) -> Result<Connection> {
 }
 
 fn validate_replace_target(target: &Path, payload: &VaultBackupPayload) -> Result<()> {
+    // A database restored over an earlier copy of the same vault could
+    // otherwise match a still-live device key, consent and receipt.
+    for name in ["cloud-auto.json", "cloud-auto-checkpoint.json"] {
+        if path_entry_exists(&target.join(name))? {
+            return Err(VaultError::Backup(
+                "restore into a separate directory to preserve the existing sync device".into(),
+            ));
+        }
+    }
     for name in [
         "session",
         "session-protector",
         "touch-id",
+        "approval-unlock",
         "vault.db-wal",
         "vault.db-shm",
         "vault.db-journal",
@@ -1756,6 +1766,25 @@ fn meta_values_equal(left: &Map<String, Value>, right: &Map<String, Value>) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_sync_cannot_reuse_device_consent_on_replace() {
+        let payload = super::super::tests::auth_payload();
+        for file in ["cloud-auto.json", "cloud-auto-checkpoint.json"] {
+            let target = tempfile::tempdir().unwrap();
+            validate_replace_target(target.path(), &payload).unwrap();
+            fs::write(target.path().join(file), "synthetic").unwrap();
+            assert!(validate_replace_target(target.path(), &payload).is_err());
+        }
+    }
+
+    #[test]
+    fn passphrase_unlock_record_blocks_replace() {
+        let payload = super::super::tests::auth_payload();
+        let target = tempfile::tempdir().unwrap();
+        fs::write(target.path().join("approval-unlock"), "synthetic").unwrap();
+        assert!(validate_replace_target(target.path(), &payload).is_err());
+    }
 
     // Independent schema15 DDL, with existing ciphertext/IDs/tokens, registry,
     // profile, audit and browser metadata. No current schema builder is called.

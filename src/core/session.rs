@@ -162,11 +162,12 @@ impl Vault {
         session_store().clear()
     }
 
-    /// Deletes any remembered OS or file protector.
+    /// Deletes remembered unlock methods without changing the active session.
     pub fn forget_protector() -> Result<()> {
-        #[cfg(target_os = "macos")]
         {
             let _guard = session_store().lock()?;
+            super::approval_unlock::remove()?;
+            #[cfg(target_os = "macos")]
             super::touch_id::remove()?;
         }
         protector::clear_protector()

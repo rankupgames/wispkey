@@ -41,7 +41,7 @@ fn sync_state(config: &CloudConfig) -> &'static str {
     }
 }
 
-fn sync_status() -> Value {
+fn sync_account_status() -> Value {
     let Ok(mut action) = SYNC_ACTION.lock() else {
         return json!({"state":"unavailable"});
     };
@@ -70,6 +70,20 @@ fn sync_status() -> Value {
     } else if let Ok(mut cache) = ACCOUNT_NAME.lock() {
         *cache = None;
     }
+    status
+}
+
+fn sync_status() -> Value {
+    let status = sync_account_status();
+    #[cfg(feature = "experimental-sync")]
+    let status = {
+        let mut status = status;
+        let automatic = cloud::auto::status();
+        if automatic["state"] != "disabled" {
+            status["automatic"] = automatic;
+        }
+        status
+    };
     status
 }
 
@@ -290,11 +304,21 @@ pub(super) fn get_settings_response(check_owner: bool) -> Result<Value, Value> {
         "start_at_login":!crate::IS_DEV && start_at_login,
         "start_at_login_supported":!crate::IS_DEV && supported,
         "cloud_sync":sync_status(),
+        "trusted_devices": cfg!(feature = "trusted-devices"),
         "relay":routing(&prefs, check_owner).unwrap_or_else(|_| json!({"role":"unavailable"})),
     }))
 }
 
 pub(super) fn set_settings_response(params: &Value) -> Result<Value, Value> {
+    #[cfg(feature = "experimental-sync")]
+    if params == &json!({"automatic_sync":false}) {
+        // Enabling requires local decryption in the CLI. Stop takes its own
+        // session and config pins, so it must run before the preferences lock.
+        require_unlocked_if_initialized()?;
+        cloud::auto::disable()
+            .map_err(|_| error_body("unavailable", "Cannot stop automatic sync"))?;
+        return get_settings_response(false);
+    }
     // Share the existing private Cloud lock across the whole read-modify-write.
     let _guard = cloud::ConfigLock::acquire()
         .map_err(|_| error_body("busy", "Settings are being updated. Try again."))?;
@@ -447,6 +471,12 @@ mod tests {
         let switch = |enabled: bool| set_settings_response(&json!({"relay_enabled":enabled}));
         assert_eq!(read()["relay"]["role"], "unpaired");
         assert_eq!(read()["cloud_sync"]["state"], "signed_out");
+        assert!(read()["cloud_sync"].get("automatic").is_none());
+        assert!(set_settings_response(&json!({"automatic_sync":true})).is_err());
+        assert!(
+            set_settings_response(&json!({"automatic_sync":false,"relay_enabled":true})).is_err()
+        );
+        assert!(set_settings_response(&json!({"automatic_sync":false})).is_err());
         assert_eq!(switch(true).unwrap_err()["code"], "unpaired");
         assert!(change_session(false).is_err());
         let (cancel, mut cancelled) = tokio::sync::oneshot::channel();

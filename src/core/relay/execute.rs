@@ -242,7 +242,7 @@ pub(super) fn credential_header(credential_type: &CredentialType) -> Result<Stri
     }
 }
 
-fn header_value(credential_type: &CredentialType, secret: &str) -> Zeroizing<String> {
+pub(super) fn header_value(credential_type: &CredentialType, secret: &str) -> Zeroizing<String> {
     use base64::Engine;
     Zeroizing::new(match credential_type {
         CredentialType::BearerToken => format!("Bearer {secret}"),
@@ -613,7 +613,7 @@ impl Vault {
 
     /// Decrypts a credential whose release rules were checked in the caller's
     /// transaction.
-    fn relay_decrypt_credential(
+    pub(super) fn relay_decrypt_credential(
         &self,
         project_id: &str,
         credential_id: &str,
@@ -725,17 +725,6 @@ impl Vault {
         session.validate(self)?;
         tx.commit()?;
         Ok(plaintext)
-    }
-
-    /// Owner confirmation of an operation that uses a critical credential. The
-    /// ring stays critical; this only checks the owner's confirmation.
-    pub(crate) fn relay_confirm_critical_operation(
-        &self,
-        opened: &OpenedRelayRequest,
-        confirmation: super::CriticalConfirmation<'_>,
-    ) -> Result<()> {
-        self.relay_verify_confirmation(opened, confirmation)
-            .map(|_| ())
     }
 
     /// The active pairing and its stored Allowed decision for exactly this

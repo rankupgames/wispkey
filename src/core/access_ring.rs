@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{Result, Vault, VaultError};
 
+#[cfg(all(feature = "trusted-devices", any(target_os = "macos", test)))]
+mod disclosure;
+#[cfg(all(feature = "trusted-devices", target_os = "macos"))]
+pub use disclosure::TraySecretRequest;
+
 pub(crate) const ACCESS_RING_POLICY_KEY: &str = "access_ring_policy";
 pub(crate) const ACCESS_RING_POLICY_VERSION: &str = "1";
 pub(crate) const STALE_RING_REVIEW: &str = "access ring review is stale";

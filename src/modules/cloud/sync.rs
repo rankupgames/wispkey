@@ -5,6 +5,11 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 
+#[cfg(feature = "experimental-sync")]
+pub mod auto;
+#[cfg(feature = "trusted-devices")]
+pub(crate) mod devices;
+
 const MAGIC: &[u8; 4] = b"WKCS";
 const MAX_BYTES: usize = 6 * 1024 * 1024;
 
@@ -27,12 +32,63 @@ pub struct PartitionState {
     pub conflict_revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending: Option<PendingUpload>,
+    // An interrupted choice must retain the original encrypted recovery copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolution_copy: Option<ResolutionCopy>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ResolutionCopy {
+    id: String,
+    sha256: String,
 }
 
 impl PartitionState {
     /// A pending first upload needs a retry. An error alone never enables sync.
     pub(super) fn is_tracked(&self) -> bool {
         self.revision.is_some() || self.pending.is_some()
+    }
+
+    #[cfg(feature = "experimental-sync")]
+    fn interrupted_choice(
+        &self,
+        keep: &str,
+        expected: &str,
+        current_hash: Option<&str>,
+    ) -> CloudResult<Option<PathBuf>> {
+        use std::io::Read;
+        let Some(copy) = &self.resolution_copy else {
+            return Ok(None);
+        };
+        let same_choice = match (&self.pending, keep) {
+            (Some(upload), "local") => {
+                upload.expected_revision.as_deref() == Some(expected)
+                    && Some(upload.local_hash.as_str()) == current_hash
+            }
+            (None, "remote") => {
+                self.revision.as_deref() == Some(expected)
+                    && self.local_hash.as_deref() == current_hash
+            }
+            _ => false,
+        };
+        if !same_choice || self.conflict_revision.as_deref() != Some(expected) {
+            return Ok(None);
+        }
+        let id = uuid::Uuid::parse_str(&copy.id).map_err(|_| invalid("invalid_sync_state"))?;
+        let path = Vault::vault_dir().join(format!("cloud-recovery-{id}.wkcs"));
+        let file =
+            std::fs::symlink_metadata(&path).map_err(|_| invalid("recovery_file_unavailable"))?;
+        if !file.is_file() || file.len() == 0 || file.len() > MAX_BYTES as u64 {
+            return Err(invalid("invalid_recovery_file"));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)
+            .and_then(|f| f.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|_| invalid("recovery_file_unavailable"))?;
+        if bytes.len() > MAX_BYTES || digest(&bytes) != copy.sha256 {
+            return Err(invalid("invalid_recovery_file"));
+        }
+        Ok(Some(path))
     }
 }
 
@@ -41,6 +97,48 @@ struct PendingUpload {
     expected_revision: Option<String>,
     local_hash: String,
     body: Upload,
+}
+
+#[cfg(feature = "experimental-sync")]
+impl PendingUpload {
+    /// Authenticate a persisted upload before signing it as a paired device.
+    /// New requests were just encrypted in this process and need no extra KDF.
+    fn verify_retry(
+        &self,
+        vault: &Vault,
+        state: &PartitionState,
+        password: &str,
+    ) -> CloudResult<()> {
+        let rejected = || invalid("invalid_pending_upload");
+        let body = &self.body;
+        if !self
+            .expected_revision
+            .as_deref()
+            .is_some_and(valid_revision)
+            || !body.encrypted_metadata.is_empty()
+            || uuid::Uuid::parse_str(&body.mutation_id).is_err()
+            || body.encrypted_payload_base64.len() > MAX_BYTES.div_ceil(3) * 4
+        {
+            return Err(rejected());
+        }
+        let bytes = BASE64
+            .decode(&body.encrypted_payload_base64)
+            .map_err(|_| rejected())?;
+        if digest(&bytes) != body.content_hash {
+            return Err(rejected());
+        }
+        let snapshot: Snapshot =
+            crate::bundle::decrypt_payload_bytes(MAGIC, &bytes, password, MAX_BYTES as u64)
+                .map_err(|_| rejected())?;
+        snapshot.require_routine()?;
+        if snapshot.project != state.project
+            || snapshot.partition != state.partition
+            || vault.cloud_snapshot_hash(&snapshot)? != self.local_hash
+        {
+            return Err(rejected());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -421,6 +519,7 @@ impl CloudClient {
                 last_error: None,
                 conflict_revision: None,
                 pending: None,
+                resolution_copy: None,
             }),
         }
     }
@@ -517,12 +616,24 @@ impl CloudClient {
         }
     }
 
-    async fn remote(&self, id: &str) -> CloudResult<Option<RemotePartition>> {
-        let response = self
-            .request(reqwest::Method::GET, &format!("/api/v1/partitions/{id}"))?
+    async fn transfer_request(
+        &self,
+        builder: reqwest::RequestBuilder,
+        interrupted: &str,
+    ) -> CloudResult<reqwest::Response> {
+        #[cfg(feature = "experimental-sync")]
+        if let Some(device) = &self.device {
+            return device.send(self, builder, interrupted).await;
+        }
+        builder
             .send()
             .await
-            .map_err(|error| network_error(error, "request_failed"))?;
+            .map_err(|error| network_error(error, interrupted))
+    }
+
+    async fn remote(&self, id: &str) -> CloudResult<Option<RemotePartition>> {
+        let request = self.request(reqwest::Method::GET, &format!("/api/v1/partitions/{id}"))?;
+        let response = self.transfer_request(request, "request_failed").await?;
         if response.status() == 404 {
             return Ok(None);
         }
@@ -559,12 +670,27 @@ impl CloudClient {
         {
             return Err(invalid("bundle_scope_mismatch"));
         }
+        #[cfg(feature = "experimental-sync")]
+        if self.device.is_some() {
+            snapshot.require_routine()?;
+            // The fetch, KDF and decryption can outlive a revocation. Re-read
+            // the guarded head before making this snapshot eligible for commit.
+            guard()?;
+            let current = self
+                .remote(&remote.id)
+                .await?
+                .ok_or_else(|| invalid("remote_partition_missing"))?;
+            if current.revision != remote.revision || current.content_hash != remote.content_hash {
+                return Err(invalid("revision_conflict"));
+            }
+            guard()?;
+        }
         Ok((snapshot, bytes))
     }
 
     /// Conditional payload fetch bound to the metadata revision, hash and size.
     async fn fetch_ciphertext(&self, remote: &RemotePartition) -> CloudResult<Vec<u8>> {
-        let response = self
+        let request = self
             .request(
                 reqwest::Method::GET,
                 &format!("/api/v1/partitions/{}/payload", remote.id),
@@ -572,10 +698,8 @@ impl CloudClient {
             .header(
                 reqwest::header::IF_MATCH,
                 format!("\"{}\"", remote.revision),
-            )
-            .send()
-            .await
-            .map_err(|error| network_error(error, "request_failed"))?;
+            );
+        let response = self.transfer_request(request, "request_failed").await?;
         Self::check_response(&response)?;
         if response
             .headers()
@@ -644,6 +768,7 @@ impl CloudClient {
         vault: &Vault,
         state: &mut PartitionState,
         guard: &dyn Fn() -> crate::core::Result<()>,
+        explicit_resolution: bool,
     ) -> CloudResult<()> {
         guard()?;
         let pending = state
@@ -660,21 +785,44 @@ impl CloudClient {
             Some(revision) => request.header(reqwest::header::IF_MATCH, format!("\"{revision}\"")),
             None => request.header(reqwest::header::IF_NONE_MATCH, "*"),
         };
+        // A saved request can predate a local revocation, deletion or stricter
+        // access ring. Only retry unchanged content. Otherwise recover a lost
+        // receipt from authenticated metadata without resending the old bytes.
+        let current_hash = vault
+            .cloud_snapshot(&state.project, &state.partition)?
+            .as_ref()
+            .map(|snapshot| vault.cloud_snapshot_hash(snapshot))
+            .transpose()?;
+        // A background poll may recover a lost conflict receipt. Only the
+        // owner's explicit choice may repeat a write that resolves a conflict.
+        let may_send = current_hash.as_ref() == Some(&pending.local_hash)
+            && (state.resolution_copy.is_none() || explicit_resolution);
         guard()?;
-        let response = request
-            .send()
-            .await
-            .map_err(|error| network_error(error, "upload_interrupted; retry the same command"))?;
-        Self::check_response(&response)?;
-        let receipt: Envelope<RemotePartition> =
-            serde_json::from_slice(&Self::response_bytes(response, 32768).await?)
-                .map_err(|_| invalid("invalid_upload_receipt"))?;
-        if receipt.data.id != state.remote_id
-            || receipt.data.content_hash.as_deref() != Some(&pending.body.content_hash)
-            || receipt.data.last_mutation_id.as_deref() != Some(&pending.body.mutation_id)
-            || !valid_revision(&receipt.data.revision)
+        let receipt = if may_send {
+            let response = self
+                .transfer_request(request, "upload_interrupted; retry the same command")
+                .await?;
+            Self::check_response(&response)?;
+            serde_json::from_slice::<Envelope<RemotePartition>>(
+                &Self::response_bytes(response, 32768).await?,
+            )
+            .map_err(|_| invalid("invalid_upload_receipt"))?
+            .data
+        } else {
+            self.remote(&state.remote_id)
+                .await?
+                .ok_or_else(|| invalid("revision_conflict"))?
+        };
+        if receipt.id != state.remote_id
+            || receipt.content_hash.as_deref() != Some(&pending.body.content_hash)
+            || receipt.last_mutation_id.as_deref() != Some(&pending.body.mutation_id)
+            || !valid_revision(&receipt.revision)
         {
-            return Err(invalid("invalid_upload_receipt"));
+            return Err(invalid(if may_send {
+                "invalid_upload_receipt"
+            } else {
+                "revision_conflict"
+            }));
         }
         // Leave the original pending mutation intact until the receipt commits.
         let confirmed = PartitionState {
@@ -682,8 +830,9 @@ impl CloudClient {
             partition: state.partition.clone(),
             remote_id: state.remote_id.clone(),
             local_hash: Some(pending.local_hash.clone()),
-            revision: Some(receipt.data.revision),
+            revision: Some(receipt.revision),
             pending: None,
+            resolution_copy: None,
             last_error: None,
             conflict_revision: None,
             last_success: Some(chrono::Utc::now().to_rfc3339()),
@@ -715,6 +864,12 @@ impl CloudClient {
         resolution: Option<(&str, &str)>,
     ) -> CloudResult<SyncManifest> {
         let project = resolve_active_project();
+        #[cfg(feature = "experimental-sync")]
+        if let Some(choice) = resolution
+            && vault.cloud_sync_paired(&project, partition)?
+        {
+            return auto::resolve(vault, &project, partition, choice, password).await;
+        }
         let guard = self.manual_sync_guard(vault, &project)?;
         self.synchronize_scoped(
             vault, &project, partition, password, mode, resolution, &guard,
@@ -742,6 +897,13 @@ impl CloudClient {
             ));
         }
         let _lock = SyncLock::acquire()?;
+        #[cfg(feature = "experimental-sync")]
+        let automatic = self.device.is_some();
+        #[cfg(not(feature = "experimental-sync"))]
+        let automatic = false;
+        if !automatic && vault.cloud_sync_paired(project, partition)? {
+            return Err(invalid("paired_partition_requires_automatic_sync"));
+        }
         let mut state = self.load_state(vault, project, partition)?;
         // Keep the network/import state machine off the CLI's bounded native
         // stack (Windows debug builds otherwise overflow even on other commands).
@@ -749,7 +911,13 @@ impl CloudClient {
             Box::pin(self.sync_locked(vault, &mut state, password, mode, resolution, guard)).await;
         let result = match result {
             Err(CloudError::ApiError(code)) if code == "revision_conflict" => {
-                state.conflict_revision = Some("refresh_required".into());
+                // The legacy list intentionally omits device-protected heads.
+                // Obtain the actual revision for an explicit conflict choice.
+                state.conflict_revision = if automatic && guard().is_ok() {
+                    self.remote(&state.remote_id).await?.map(|r| r.revision)
+                } else {
+                    Some("refresh_required".into())
+                };
                 Err(CloudError::SyncConflict(
                     partition.to_owned(),
                     "remote revision changed during transfer; inspect status again".into(),
@@ -805,14 +973,30 @@ impl CloudClient {
     ) -> CloudResult<SyncManifest> {
         guard()?;
         let local = vault.cloud_snapshot(&state.project, &state.partition)?;
+        #[cfg(feature = "experimental-sync")]
+        if self.device.is_some() {
+            local
+                .as_ref()
+                .ok_or_else(|| invalid("local_partition_missing"))?
+                .require_routine()?;
+        }
         let local_hash = local
             .as_ref()
             .map(|value| vault.cloud_snapshot_hash(value))
             .transpose()?;
         let mut outcome = "unchanged";
         let mut recovery_path = None;
+        #[cfg(feature = "experimental-sync")]
+        let mut resolution_copy = None;
         if state.pending.is_some() && resolution.is_none() {
-            self.send_pending(vault, state, guard).await?;
+            #[cfg(feature = "experimental-sync")]
+            if self.device.is_some()
+                && let Some(pending) = &state.pending
+                && local_hash.as_ref() == Some(&pending.local_hash)
+            {
+                pending.verify_retry(vault, state, password)?;
+            }
+            self.send_pending(vault, state, guard, false).await?;
             outcome = "uploaded";
         } else {
             guard()?;
@@ -860,22 +1044,34 @@ impl CloudClient {
                     return Err(invalid("resolution_revision_changed; inspect status again"));
                 }
                 action = if keep == "local" { "push" } else { "pull" };
+                #[cfg(feature = "experimental-sync")]
+                if self.device.is_some()
+                    && let Some(path) =
+                        state.interrupted_choice(keep, expected, local_hash.as_deref())?
+                {
+                    recovery_path = Some(path.to_string_lossy().into_owned());
+                    // The remote choice already committed locally. Retry only
+                    // the authenticated confirmation for the pinned revision.
+                    acknowledged = keep == "remote";
+                }
                 let recovery = if keep == "local" {
                     if let Some(remote) = &remote {
-                        Some(
-                            self.download(
-                                remote,
-                                password,
-                                &state.project,
-                                &state.partition,
-                                guard,
-                            )
-                            .await?
-                            .1,
-                        )
+                        let (_prior, bytes) = self
+                            .download(remote, password, &state.project, &state.partition, guard)
+                            .await?;
+                        #[cfg(feature = "experimental-sync")]
+                        if self.device.is_some() {
+                            local
+                                .as_ref()
+                                .ok_or_else(|| invalid("local_partition_missing"))?
+                                .preserve_authority(&_prior)?;
+                        }
+                        Some(bytes)
                     } else {
                         None
                     }
+                } else if acknowledged {
+                    None
                 } else {
                     local
                         .as_ref()
@@ -890,14 +1086,36 @@ impl CloudClient {
                         .transpose()
                         .map_err(|_| invalid("recovery_encryption_failed"))?
                 };
-                if let Some(bytes) = recovery {
+                if let Some(bytes) = recovery
+                    && recovery_path.is_none()
+                {
                     let _pins = pin_sync_commit(vault, guard)?;
-                    let path = Vault::vault_dir()
-                        .join(format!("cloud-recovery-{}.wkcs", uuid::Uuid::new_v4()));
+                    let id = uuid::Uuid::new_v4();
+                    let path = Vault::vault_dir().join(format!("cloud-recovery-{id}.wkcs"));
                     if !secure_files::create_private(&path, &bytes)? {
                         return Err(invalid("recovery_file_exists"));
                     }
+                    #[cfg(feature = "experimental-sync")]
+                    if self.device.is_some() {
+                        resolution_copy = Some(ResolutionCopy {
+                            id: id.to_string(),
+                            sha256: digest(&bytes),
+                        });
+                    }
                     recovery_path = Some(path.to_string_lossy().into_owned());
+                }
+                #[cfg(feature = "experimental-sync")]
+                if self.device.is_some() && keep == "local" && resolution_copy.is_none() {
+                    // A fresh owner choice and the checks above authorize this
+                    // retry. Never mint a second mutation for the same choice.
+                    state
+                        .pending
+                        .as_ref()
+                        .ok_or_else(|| invalid("missing_pending_upload"))?
+                        .verify_retry(vault, state, password)?;
+                    self.send_pending(vault, state, guard, true).await?;
+                    outcome = "uploaded";
+                    acknowledged = true;
                 }
                 // A failed explicit resolution must not erase an uncertain prior upload.
             } else if conflict {
@@ -933,6 +1151,16 @@ impl CloudClient {
                     .as_ref()
                     .ok_or_else(|| invalid("local_partition_missing"))?;
                 if local_changed || remote.is_none() || resolution.is_some() {
+                    #[cfg(feature = "experimental-sync")]
+                    if self.device.is_some() && resolution.is_none() {
+                        let prior = remote
+                            .as_ref()
+                            .ok_or_else(|| invalid("remote_partition_missing"))?;
+                        let (snapshot, _) = self
+                            .download(prior, password, &state.project, &state.partition, guard)
+                            .await?;
+                        local.preserve_authority(&snapshot)?;
+                    }
                     let bytes = crate::bundle::encrypted_payload_bytes(
                         MAGIC,
                         local,
@@ -955,8 +1183,14 @@ impl CloudClient {
                     };
                     guard()?;
                     state.pending = Some(pending);
+                    #[cfg(feature = "experimental-sync")]
+                    if self.device.is_some() {
+                        state.resolution_copy = resolution_copy;
+                        state.conflict_revision = resolution.map(|(_, r)| r.to_owned());
+                    }
                     self.save_state(vault, state, guard)?;
-                    self.send_pending(vault, state, guard).await?;
+                    self.send_pending(vault, state, guard, resolution.is_some())
+                        .await?;
                     outcome = "uploaded";
                 }
             } else if !acknowledged {
@@ -965,11 +1199,18 @@ impl CloudClient {
                     let (snapshot, _) = self
                         .download(&remote, password, &state.project, &state.partition, guard)
                         .await?;
+
                     let mut committed = state.clone();
                     committed.revision = Some(remote.revision);
                     committed.last_success = Some(chrono::Utc::now().to_rfc3339());
                     committed.last_error = None;
                     committed.conflict_revision = None;
+                    committed.resolution_copy = None;
+                    #[cfg(feature = "experimental-sync")]
+                    if self.device.is_some() {
+                        committed.resolution_copy = resolution_copy;
+                        committed.conflict_revision = resolution.map(|(_, r)| r.to_owned());
+                    }
                     committed.pending = None;
                     let hash = vault
                         .cloud_apply_guarded(
@@ -991,6 +1232,19 @@ impl CloudClient {
                     outcome = "downloaded";
                 }
             }
+            #[cfg(feature = "experimental-sync")]
+            if self.device.is_some()
+                && let Some(("remote", expected)) = resolution
+            {
+                // Keep the local conflict visible across a lost request, a
+                // process restart or a lost response after the atomic import.
+                guard()?;
+                self.control("resolve", Some(expected)).await?;
+                state.conflict_revision = None;
+                state.resolution_copy = None;
+                state.last_error = None;
+                self.save_state(vault, state, guard)?;
+            }
         }
         guard()?;
         let current = vault.cloud_snapshot(&state.project, &state.partition)?;
@@ -999,6 +1253,7 @@ impl CloudClient {
         {
             state.last_error = None;
             state.conflict_revision = None;
+            state.resolution_copy = None;
             self.save_state(vault, state, guard)?;
         }
         let current_hash = current
@@ -1052,6 +1307,7 @@ impl CloudClient {
             committed.last_success = Some(chrono::Utc::now().to_rfc3339());
             committed.last_error = None;
             committed.conflict_revision = None;
+            committed.resolution_copy = None;
             committed.pending = None;
             vault.cloud_acknowledge_guarded(
                 &state.project,
@@ -1102,7 +1358,9 @@ impl CloudClient {
             } else {
                 None
             };
-            let remote_revision = if remote {
+            let paired = vault.cloud_sync_paired(&state.project, &state.partition)?;
+            let compare_remote = remote && !paired;
+            let remote_revision = if compare_remote {
                 remote_rows
                     .iter()
                     .find(|row| row.id == state.remote_id)
@@ -1112,9 +1370,15 @@ impl CloudClient {
             };
             let remote_changed = remote_revision != state.revision;
             partitions.push(json!({"project":state.project,"partition":state.partition,"last_success":state.last_success,
-                "last_error":state.last_error,"local_changes_pending":local_changed,"remote_changes_pending":if remote { Some(remote_changed) } else { None },
+                "last_error":state.last_error,"local_changes_pending":local_changed,"remote_changes_pending":if compare_remote { Some(remote_changed) } else { None },
                 "upload_pending":state.pending.is_some(),"conflict":state.conflict_revision.is_some() || local_changed == Some(true) && remote_changed,
-                "remote_revision":remote_revision.unwrap_or_else(|| "absent".into()),"acknowledged_revision":state.revision}));
+                "remote_revision":if paired { None } else { Some(remote_revision.unwrap_or_else(|| "absent".into())) },
+                "acknowledged_revision":state.revision}));
+            if paired && let Some(row) = partitions.last_mut() {
+                row["device_paired"] = json!(true);
+                row["remote_verified"] = json!(false);
+                row["conflict_revision"] = json!(state.conflict_revision);
+            }
         }
         Ok(
             json!({"authenticated": self.ensure_authenticated().is_ok(),"source":if remote { "remote" } else { "local" },

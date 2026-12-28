@@ -11,6 +11,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::Zeroize;
 
+#[cfg(feature = "trusted-devices")]
+pub(crate) mod recovery;
+
 use crate::bundle;
 use crate::core::access_ring::AccessRing;
 use crate::core::auth::AuthPartitionData;
@@ -364,6 +367,28 @@ pub fn import_credential(
     project_override: Option<&str>,
     partition_override: Option<&str>,
 ) -> crate::core::Result<ImportResults> {
+    let (payload, registered) = read_credential(bundle_path, passphrase)?;
+    let project_name = project_override.unwrap_or(&payload.project);
+    let partition_name = partition_override.unwrap_or(&payload.partition);
+    if payload.auth_data.is_some()
+        && (project_name != payload.project || partition_name != payload.partition)
+    {
+        return Err(VaultError::InvalidBundle(
+            "registered auth scope cannot be overridden".into(),
+        ));
+    }
+    let import = || insert_credential(vault, &payload, registered, project_name, partition_name);
+    if registered {
+        vault.with_transport_transaction(import)
+    } else {
+        import()
+    }
+}
+
+fn read_credential(
+    bundle_path: &str,
+    passphrase: &str,
+) -> crate::core::Result<(CredentialBundlePayload, bool)> {
     let (payload, registered): (CredentialBundlePayload, _) =
         read_transport_payload(CREDENTIAL_BUNDLE_MAGIC, bundle_path, passphrase)?;
     validate_transport_format(
@@ -374,15 +399,6 @@ pub fn import_credential(
         std::slice::from_ref(&payload.credential),
         payload.auth_data.as_ref(),
     )?;
-    let project_name = project_override.unwrap_or(&payload.project);
-    let partition_name = partition_override.unwrap_or(&payload.partition);
-    if payload.auth_data.is_some()
-        && (project_name != payload.project || partition_name != payload.partition)
-    {
-        return Err(VaultError::InvalidBundle(
-            "registered auth scope cannot be overridden".into(),
-        ));
-    }
     if payload
         .auth_data
         .as_ref()
@@ -392,29 +408,32 @@ pub fn import_credential(
             "single credential auth metadata is invalid".into(),
         ));
     }
-    let import = || {
-        ensure_project(vault, project_name, "")?;
-        ensure_partition(vault, project_name, partition_name, "")?;
-        let mut results = ImportResults::default();
-        let credentials = std::slice::from_ref(&payload.credential);
-        import_bundle_credentials(
-            vault,
-            project_name,
-            partition_name,
-            credentials,
-            registered,
-            &mut results,
-        )?;
-        if let Some(auth_data) = &payload.auth_data {
-            merge_auth_data(vault, project_name, partition_name, credentials, auth_data)?;
-        }
-        Ok(results)
-    };
-    if registered {
-        vault.with_transport_transaction(import)
-    } else {
-        import()
+    Ok((payload, registered))
+}
+
+fn insert_credential(
+    vault: &Vault,
+    payload: &CredentialBundlePayload,
+    registered: bool,
+    project_name: &str,
+    partition_name: &str,
+) -> crate::core::Result<ImportResults> {
+    ensure_project(vault, project_name, "")?;
+    ensure_partition(vault, project_name, partition_name, "")?;
+    let mut results = ImportResults::default();
+    let credentials = std::slice::from_ref(&payload.credential);
+    import_bundle_credentials(
+        vault,
+        project_name,
+        partition_name,
+        credentials,
+        registered,
+        &mut results,
+    )?;
+    if let Some(auth_data) = &payload.auth_data {
+        merge_auth_data(vault, project_name, partition_name, credentials, auth_data)?;
     }
+    Ok(results)
 }
 
 pub(crate) fn validate_transport_format(

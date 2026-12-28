@@ -630,7 +630,14 @@ async fn handle_request(
             let (resp_parts, resp_body) = resp.into_parts();
 
             let resp_bytes = match resp_body.collect().await {
-                Ok(collected) => collected.to_bytes(),
+                Ok(collected) => {
+                    if resp_parts.status.is_success()
+                        && used_credentials.iter().any(|c| c.vault_id.is_some())
+                    {
+                        tokio::spawn(crate::usage::record(crate::usage::Event::CredentialUsed));
+                    }
+                    collected.to_bytes()
+                }
                 Err(_) => {
                     crate::audit::tools::step("ToolBodyReadFailed", None);
                     Bytes::new()
@@ -873,7 +880,14 @@ async fn handle_reverse_proxy(
             crate::audit::tools::step("ToolUpstreamReplied", Some(response_status));
             let (resp_parts, resp_body) = resp.into_parts();
             let resp_bytes = match resp_body.collect().await {
-                Ok(collected) => collected.to_bytes(),
+                Ok(collected) => {
+                    if resp_parts.status.is_success()
+                        && used_credentials.iter().any(|c| c.vault_id.is_some())
+                    {
+                        tokio::spawn(crate::usage::record(crate::usage::Event::CredentialUsed));
+                    }
+                    collected.to_bytes()
+                }
                 Err(_) => {
                     crate::audit::tools::step("ToolBodyReadFailed", None);
                     Bytes::new()

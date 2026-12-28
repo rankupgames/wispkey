@@ -8,9 +8,7 @@ const MAX_ENVELOPE: usize = 8192;
 const FAILURE: VaultError = VaultError::AuthRejected(
     "Touch ID was cancelled or is unavailable. Try again or use your master password.",
 );
-const APPROVAL_FAILURE: VaultError = VaultError::AuthRejected(
-    "Touch ID was cancelled or is unavailable. Try again or use the approval passphrase.",
-);
+pub(crate) const SCAN_DECLINED: &str = "Touch ID was cancelled or is unavailable.";
 
 unsafe extern "C" {
     fn wispkey_touch_id_available() -> bool;
@@ -26,7 +24,7 @@ unsafe extern "C" {
         binding: *const u8,
         reason: *const std::ffi::c_char,
         key: *mut u8,
-    ) -> bool;
+    ) -> i32;
 }
 
 fn path() -> std::path::PathBuf {
@@ -93,7 +91,7 @@ fn open(input: &[u8], binding: &[u8; 32], reason: &str) -> Result<Zeroizing<[u8;
     let mut key = Zeroizing::new([0; 32]);
     // SAFETY: Swift reads the bounded envelope, digest and reason synchronously and
     // writes exactly 32 bytes only after authentication and AES-GCM verification.
-    if unsafe {
+    match unsafe {
         wispkey_touch_id_open(
             input.as_ptr(),
             input.len(),
@@ -102,9 +100,9 @@ fn open(input: &[u8], binding: &[u8; 32], reason: &str) -> Result<Zeroizing<[u8;
             key.as_mut_ptr(),
         )
     } {
-        Ok(key)
-    } else {
-        Err(FAILURE)
+        1 => Ok(key),
+        0 => Err(VaultError::AuthRejected(SCAN_DECLINED)),
+        _ => Err(FAILURE),
     }
 }
 
@@ -151,21 +149,27 @@ pub(crate) fn approve(vault: &Vault, reason: &str) -> Result<()> {
     approve_with(vault, |input, binding| open(input, binding, reason))
 }
 
+/// Pin the exact enrollment, including across a disable and re-enroll.
+pub(super) fn approval_envelope() -> Result<String> {
+    secure_files::read_private_string(&path(), MAX_ENVELOPE as u64).map_err(|_| FAILURE)
+}
+
 fn approve_with(
     vault: &Vault,
     open_key: impl FnOnce(&[u8], &[u8; 32]) -> Result<Zeroizing<[u8; 32]>>,
 ) -> Result<()> {
     let issued_at = vault.pin_current_session()?.issued_at();
     let identity = binding(vault)?;
-    let envelope = secure_files::read_private_string(&path(), MAX_ENVELOPE as u64)
-        .map_err(|_| APPROVAL_FAILURE)?;
-    let key = open_key(envelope.as_bytes(), &identity).map_err(|_| APPROVAL_FAILURE)?;
+    let envelope = approval_envelope()?;
+    let key = open_key(envelope.as_bytes(), &identity);
     let session = vault.pin_current_session()?;
     if session.issued_at() != issued_at
         || binding(vault)? != identity
-        || *key != *vault.ensure_unlocked()?
-        || !enrolled()
+        || approval_envelope()? != envelope
     {
+        return Err(VaultError::SessionInvalid);
+    }
+    if *key? != *vault.ensure_unlocked()? {
         return Err(VaultError::SessionInvalid);
     }
     Ok(())
@@ -207,7 +211,8 @@ mod tests {
 
     #[test]
     fn malformed_envelope_fails_before_any_biometric_prompt() {
-        assert!(open(b"{}", &[0; 32], "synthetic").is_err());
+        let error = open(b"{}", &[0; 32], "synthetic").unwrap_err();
+        assert!(!matches!(error, VaultError::AuthRejected(SCAN_DECLINED)));
     }
 
     #[test]
@@ -215,7 +220,7 @@ mod tests {
         const CHILD: &str = "WISPKEY_TOUCH_ID_TEST_DIR";
         if std::env::var_os(CHILD).is_none() {
             let dir = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "core::touch_id::tests::tray_unlock_lifecycle",
@@ -224,9 +229,12 @@ mod tests {
                 .env(CHILD, dir.path())
                 .env("WISPKEY_VAULT_PATH", dir.path())
                 .env("WISPKEY_PROTECTOR", "file")
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success());
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed")
+            );
             assert!(dir.path().join("vault.db").is_file());
             return;
         }
@@ -282,8 +290,25 @@ mod tests {
             Ok(expected.clone())
         })
         .unwrap();
-        assert!(approve_with(&unlocked, denied).is_err());
+        assert!(matches!(
+            approve_with(&unlocked, |_, _| Err(VaultError::AuthRejected(
+                SCAN_DECLINED
+            ))),
+            Err(VaultError::AuthRejected(SCAN_DECLINED))
+        ));
+        assert!(!matches!(
+            approve_with(&unlocked, denied),
+            Err(VaultError::AuthRejected(SCAN_DECLINED))
+        ));
         assert!(approve_with(&unlocked, |_, _| Ok(Zeroizing::new([7; 32]))).is_err());
+        assert!(
+            approve_with(&unlocked, |_, _| {
+                disable(&unlocked)?;
+                publish(b"replacement synthetic enrollment")?;
+                Ok(expected.clone())
+            })
+            .is_err()
+        );
         assert_eq!(Vault::session_metadata().unwrap(), session);
         disable(&unlocked).unwrap();
         assert!(approve_with(&unlocked, |_, _| panic!("absent envelope")).is_err());

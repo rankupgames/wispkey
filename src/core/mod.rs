@@ -20,11 +20,13 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub mod access_ring;
+pub(crate) mod approval_unlock;
 pub(crate) mod audit;
 pub mod auth;
 pub(crate) mod cloud_sync;
 mod crypto;
 pub(crate) mod desktop;
+pub(crate) mod device_store;
 pub(crate) use crypto::CloudRelaySealKey;
 pub mod agent_session;
 mod existing_login;
@@ -846,6 +848,11 @@ impl Vault {
         }
 
         let partition: Partition = self.get_partition_in_project(project_name, name)?;
+        if self.cloud_sync_paired(project_name, name)? {
+            return Err(VaultError::AuthRejected(
+                "cannot move a paired partition into personal",
+            ));
+        }
         if !self
             .export_auth_partition(project_name, name)?
             .records
@@ -913,6 +920,14 @@ impl Vault {
             .unwrap_or_else(resolve_active_project);
         let partition_id =
             self.resolve_partition_id_for_insert(Some(partition_name), Some(&project_name))?;
+        if let Some(source) = credential.partition_id.as_deref()
+            && source != partition_id
+            && self.cloud_sync_paired(&project_name, &self.get_partition_by_id(source)?.name)?
+        {
+            return Err(VaultError::AuthRejected(
+                "cannot move a credential out of a paired partition",
+            ));
+        }
         self.db.execute(
             "UPDATE credentials SET partition_id = ?1, updated_at = ?2 WHERE id = ?3",
             params![partition_id, Utc::now().to_rfc3339(), credential.id],
@@ -983,7 +998,7 @@ impl Vault {
             .map_err(|_| VaultError::CredentialNotFound(name.to_string()))
     }
 
-    /// Decrypts and returns the stored secret for a credential by name.
+    /// Returns a noncritical credential. Critical material has no plaintext getter.
     #[allow(dead_code)]
     pub fn decrypt_credential_value(&self, name: &str) -> Result<String> {
         let active = resolve_active_project();
@@ -995,6 +1010,17 @@ impl Vault {
         project_name: &str,
         name: &str,
     ) -> Result<String> {
+        self.decrypt_credential_for_owner_egress(project_name, name)
+    }
+
+    /// Local inventory comparisons, risk checks and reviewed maintenance only.
+    /// This result must never be sent to a command, renderer or requester.
+    pub(crate) fn read_credential_for_maintenance(
+        &self,
+        project_name: &str,
+        name: &str,
+    ) -> Result<String> {
+        self.ensure_access_ring_policy()?;
         self.decrypt_credential_for_use(project_name, name, false, false)
     }
 
@@ -1265,6 +1291,11 @@ impl Vault {
             return Err(VaultError::AuthRejected("project contains registered auth"));
         }
         for partition in self.list_partitions_in_project(name)? {
+            if self.cloud_sync_paired(name, &partition.name)? {
+                return Err(VaultError::AuthRejected(
+                    "project contains a paired partition",
+                ));
+            }
             if !self.list_signup_profiles(name, &partition.name)?.is_empty() {
                 return Err(VaultError::AuthRejected("project contains signup profiles"));
             }

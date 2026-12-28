@@ -138,8 +138,29 @@ impl Popout {
     ) -> Result<Option<serde_json::Value>, serde_json::Value> {
         self.returning_from_native_dialog = true;
         let result = change.confirm(id);
-        self.focus();
+        self.return_from_prompt();
         result
+    }
+
+    #[cfg(all(target_os = "macos", feature = "trusted-devices"))]
+    pub(super) fn present_critical(
+        &mut self,
+        request: wispkey::core::access_ring::TraySecretRequest,
+    ) -> wispkey::core::Result<bool> {
+        self.returning_from_native_dialog = true;
+        let result = request.present();
+        self.return_from_prompt();
+        result
+    }
+
+    #[cfg(target_os = "macos")]
+    fn return_from_prompt(&mut self) {
+        self.focus();
+        // A stale request can finish before any modal opens. In that case
+        // there is no focus event to reset the flag for the next real blur.
+        if self.window.is_focused() {
+            self.returning_from_native_dialog = false;
+        }
     }
 
     pub(super) fn focus_changed(&mut self, focused: bool, owner: &OwnerClient) -> bool {

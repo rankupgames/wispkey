@@ -33,7 +33,9 @@ to its port. Each invocation of `doctor`, `env list`, `integrate` or
 `project list/current/create/delete/use` sends one fixed byte to `127.0.0.1`,
 even if the command fails. Opening the tray from its icon or menu also counts.
 Use a port from 1024 to 65535. Set `DO_NOT_TRACK=1` to stop counting.
-Distribution builds and sessions with `CI` or `SSH_CONNECTION` set send nothing.
+Distribution builds and sessions with `CI` or `SSH_CONNECTION` set skip these development counters.
+
+For [optional product analytics](USAGE.md#optional-product-analytics), configure the release repository variable `PUBLIC_POSTHOG_PROJECT_TOKEN` with the public project token. Never use a personal key. Distribution builds without a valid public token keep reporting disabled.
 
 ### Local verification
 
@@ -52,7 +54,8 @@ to their absolute paths. The first run can download locked packages and
 Playwright Chromium. It requires no Clerk, Cloud or PostHog account.
 
 Add `--debug` for stage times, source revision, development version, test
-counts and encryption checks. Child logs and environment values stay private.
+counts and encryption checks. Failed Node tests report their number and
+known test file locations. Child logs and environment values stay private.
 The suite reuses Cargo's build directory. Each run installs Cloud and UI dependencies
 in its own temporary directory and removes its vaults, browser profile, local
 databases and signing material on exit. It leaves peer checkouts untouched.
@@ -68,7 +71,25 @@ and the next `exec` after a ring change in a private terminal. Two synthetic CLI
 exercise encrypted sync and recovery against a local Worker. The suite tests
 the CLI archive with an ephemeral key and signs a temporary CLI copy ad hoc
 on macOS. Keep installed-client, live sign-in and signed distribution checks
-in release acceptance. This command never starts the desktop tray.
+in release acceptance.
+
+On macOS and Linux, the local suite connects the bundled tray page in
+offline Chromium to a disposable Dev CLI running `tray --ipc-only`. The
+page and real MCP tools share a fresh vault for each test. They check
+credential changes, critical access, run approval and revocation, stale
+reviews and unlock methods. On a Mac the suite checks that only the
+`trusted-devices` build offers Reveal and Copy for a critical secret.
+It never opens a native tray window or copies a secret to the clipboard.
+Use `python3 ci/verify.py --suite browser`
+for the separate Chromium and Firefox tests with simulated owner replies.
+
+The suite builds a separate CLI with `--features trusted-devices` after the
+default build. A Rust test executable supplies synthetic owner and browser
+confirmations. Only the test executable accepts those fixtures. The local
+Worker exercises signed device requests, approval races, selective revocation,
+rotation, interrupted replies and offline recovery. The fixture checks
+credential canaries and the 30-second revocation limit. Physical devices,
+OS prompts and a production rollout require separate acceptance.
 
 ### Prerequisites
 

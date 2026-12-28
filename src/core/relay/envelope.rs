@@ -35,6 +35,14 @@ pub(super) const KIND_PAIR: u8 = 3;
 pub(super) const KIND_PAIR_RESULT: u8 = 4;
 pub(super) const KIND_TRANSFER: u8 = 5;
 pub(super) const KIND_TRANSFER_RESULT: u8 = 6;
+#[cfg(feature = "trusted-devices")]
+pub(super) const KIND_ENROLL: u8 = 7;
+#[cfg(feature = "trusted-devices")]
+pub(super) const KIND_GRANTS: u8 = 8;
+#[cfg(feature = "trusted-devices")]
+pub(super) const KIND_USE: u8 = 9;
+#[cfg(feature = "trusted-devices")]
+pub(super) const KIND_RELEASE: u8 = 10;
 const ENC_LEN: usize = 32;
 const HEADER_LEN: usize = 2 + ENC_LEN;
 const SIGNATURE_LEN: usize = 64;
@@ -240,6 +248,14 @@ fn info(kind: u8) -> &'static [u8] {
         KIND_PAIR_RESULT => b"wispkey-relay-v1\0pair-result",
         KIND_TRANSFER => b"wispkey-relay-v1\0transfer",
         KIND_TRANSFER_RESULT => b"wispkey-relay-v1\0transfer-result",
+        #[cfg(feature = "trusted-devices")]
+        KIND_ENROLL => b"wispkey-devices-v1\0enrollment",
+        #[cfg(feature = "trusted-devices")]
+        KIND_GRANTS => b"wispkey-devices-v1\0grants",
+        #[cfg(feature = "trusted-devices")]
+        KIND_USE => b"wispkey-devices-v1\0operation",
+        #[cfg(feature = "trusted-devices")]
+        KIND_RELEASE => b"wispkey-devices-v1\0release",
         _ => b"wispkey-relay-v1\0result",
     }
 }
@@ -251,6 +267,8 @@ pub(super) fn signed_message(kind: u8, aad: &[u8], json: &[u8]) -> Vec<u8> {
         KIND_PAIR_RESULT => b"wispkey-relay-pair-result-v1\0",
         KIND_TRANSFER => b"wispkey-relay-transfer-v1\0",
         KIND_TRANSFER_RESULT => b"wispkey-relay-transfer-result-v1\0",
+        #[cfg(feature = "trusted-devices")]
+        KIND_ENROLL | KIND_GRANTS | KIND_USE | KIND_RELEASE => info(kind),
         _ => b"wispkey-relay-result-v1\0",
     };
     [prefix, aad, b"\0", json].concat()

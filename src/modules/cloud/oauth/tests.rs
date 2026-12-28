@@ -790,13 +790,13 @@ impl Fixture {
         }
     }
     fn client(&self) -> CloudClient {
-        CloudClient {
-            config: CloudConfig {
+        CloudClient::with_http(
+            CloudConfig {
                 api_url: self.api.clone(),
                 ..CloudConfig::default()
             },
-            http_client: self.client.clone(),
-        }
+            self.client.clone(),
+        )
     }
     async fn login(&self) -> CloudResult<CloudConfig> {
         self.client()
@@ -946,14 +946,8 @@ async fn persistence_logout_and_concurrent_changes_use_isolated_storage() {
     for mode in ["ok", "revoke_fail", "unused_tokens"] {
         let fixture = Fixture::new(mode);
         let candidate = fixture.login().await.unwrap();
-        let mut stale = CloudClient {
-            config: load_config().unwrap(),
-            http_client: fixture.client.clone(),
-        };
-        let mut client = CloudClient {
-            config: load_config().unwrap(),
-            http_client: fixture.client.clone(),
-        };
+        let mut stale = CloudClient::with_http(load_config().unwrap(), fixture.client.clone());
+        let mut client = CloudClient::with_http(load_config().unwrap(), fixture.client.clone());
         client
             .persist_login(StoredSync {
                 config: candidate.clone(),

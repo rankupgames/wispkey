@@ -4,10 +4,13 @@
   import brandIcon from "../../../../branding/wispkey-icon.svg?inline";
   import brandLogo from "../../../../branding/wispkey-logo.svg?inline";
   import Unlock from "./Unlock.svelte";
+  import Confirmation from "./Confirmation.svelte";
+  import { createConfirmation } from "./confirmation.svelte.js";
   import AddCredential from "./AddCredential.svelte";
   import Credentials from "./Credentials.svelte";
   import Intake from "./Intake.svelte";
   import Settings from "./Settings.svelte";
+  import TrustedDevices from "./TrustedDevices.svelte";
   import ChangePassword from "./ChangePassword.svelte";
   import Relay from "./Relay.svelte";
   import AgentRuns from "./AgentRuns.svelte";
@@ -25,15 +28,17 @@
   const initialView = ({ list: "credentials", add: "add", login: "add", unlock: "unlock", settings: "settings" })[requestedView] || "intake";
   const navigation = $state({ view: initialView });
   const feedback = $state({ message: "", notice: "", mutationNotice: "" });
-  const fields = $state({ password: "", confirmation: "", revealPassword: false, remember: false, touchId: false });
+  const fields = $state({ password: "", approval: "", confirmation: "", revealPassword: false, remember: false, touchId: false });
   const passwordChange = $state({ current: "", next: "", confirmation: "" });
+  let vault = $state(null);
   const session = createSession({ request, cancelPending });
+  const confirmation = createConfirmation({ session, request, vault: () => vault });
+  const { confirmItem } = confirmation;
   const entry = createCredentialEntry({ session, request, feedback, fail: failure, loadProjects, requestedView });
   const inventory = createInventory({ session, request, feedback, fail: failure, isUnlocked: () => unlocked });
   const intake = createIntake({ session, request, feedback, fail: failure, isUnlocked: () => unlocked, navigation });
-  const relay = createRelay({ session, request, feedback, fail: failure, isAvailable: () => relayAvailable, isTouchIdReady: () => touchIdReady, onAllDecided: closeToHome });
-  const runs = createAgentRuns({ session, request, feedback, fail: failure, isTouchIdReady: () => touchIdReady });
-  let vault = $state(null);
+  const relay = createRelay({ session, request, feedback, fail: failure, isAvailable: () => relayAvailable, confirmItem, onAllDecided: closeToHome });
+  const runs = createAgentRuns({ session, request, feedback, fail: failure, confirmItem });
   let dragging = $state(false);
   let projects = $state([]);
   let settings = $state(null);
@@ -58,9 +63,8 @@
   const relaySupported = $derived(Array.isArray(vault?.capabilities) && vault.capabilities.includes("relay"));
   const relayAvailable = $derived(unlocked && relaySupported);
   const runsAvailable = $derived(unlocked && Array.isArray(vault.capabilities) && vault.capabilities.includes("agent_runs"));
-  const touchIdReady = $derived(vault?.touch_id_enabled === true && vault?.touch_id_supported === true);
-  const panelHeight = $derived(view !== "runs" || !runs.selected ? 370
-    : runs.selected.state !== "pending" ? 383 : runs.touchId ? 411 : touchIdReady ? 465 : 453);
+  const preferredUnlock = $derived(confirmation.preferredUnlock);
+  const panelHeight = $derived(view === "runs" && runs.selected ? 383 : 370);
   let appliedHeight = 370;
   $effect(() => {
     if (panelHeight === appliedHeight) return;
@@ -75,6 +79,7 @@
 
   function clearSecrets() {
     fields.password = "";
+    fields.approval = "";
     fields.confirmation = "";
     fields.revealPassword = false;
     fields.touchId = false;
@@ -85,7 +90,7 @@
     entry.clearSecrets();
     intake.clearSecrets();
     relay.clearSecrets();
-    runs.clearSecrets();
+    confirmation.clear();
   }
 
   function clearPrivateState() {
@@ -135,6 +140,8 @@
     }
     const wasUnlocked = unlocked;
     vault = next;
+    // A local expiry or session change must not wait for another IPC reply.
+    confirmation.check();
     if (!next.initialized || !next.session_active) {
       if (wasUnlocked) clearPrivateState();
       if (view !== "settings" && view !== "update" && view !== "relay") navigation.view = "unlock";
@@ -178,11 +185,15 @@
       await navigate("runs", pendingRun);
       return;
     }
-    if (view === "runs" && runsAvailable && !busy) await runs.load();
     if (view === "settings") await loadSettings();
-    if (view === "relay" && relayAvailable && !busy) {
-      openedRelayAttention = attention;
-      await relay.load();
+    // While the owner types, dismiss a review if its request changes or disappears.
+    if (!busy || confirmation.awaitingInput) {
+      if (view === "runs" && runsAvailable) await runs.load();
+      if (view === "relay" && relayAvailable) {
+        openedRelayAttention = attention;
+        await relay.load();
+      }
+      confirmation.check();
     }
   }
 
@@ -200,6 +211,7 @@
   }
 
   async function navigate(next, runId) {
+    if (confirmation.screen) return;
     session.invalidate();
     feedback.message = "";
     feedback.notice = "";
@@ -213,6 +225,7 @@
     intake.outcome = null;
     content?.scrollTo(0, 0);
     navigation.view = next;
+    if (next === "unlock" && preferredUnlock && !busy) await submitUnlock("preferred");
     if (next === "credentials") await inventory.loadCredentials();
     if (next === "add") await entry.loadPartitions(entry.form.project);
     if (next === "settings") await loadSettings();
@@ -253,9 +266,17 @@
     if (busy) return;
     feedback.message = "";
     const owner = session.begin();
+    const epoch = session.generation;
     clearSecrets();
-    const response = await request(method, params);
-    session.finish(owner);
+    let response;
+    try {
+      if (method === "preferred") response = await confirmation.unlock();
+      else if (method === "enroll_touch_id" || method === "enable_touch_id") response = await confirmation.setupTouchId(method, params);
+      else response = await request(method, params);
+    } finally {
+      session.finish(owner);
+    }
+    if (epoch !== session.generation || response === null) return;
     if (method === "enroll_touch_id") touchFailed = !response.ok;
     if (!response.ok) { failure(response); return; }
     await refreshStatus();
@@ -272,8 +293,7 @@
     handledUnlockRequest = requested;
     if (busy || unlocked) return;
     if (view !== "unlock" && view !== "relay") await navigate("unlock");
-    if (!vault.initialized || !vault.touch_id_enabled || !vault.touch_id_available || fields.password) return;
-    await submitUnlock("unlock_touch_id");
+    else if (vault.initialized && preferredUnlock && !fields.password) await submitUnlock("preferred");
     if (unlocked && view === "intake") closeToHome();
   }
 
@@ -290,6 +310,27 @@
     session.finish(owner);
     if (!response.ok) { failure(response); return; }
     await refreshStatus();
+  }
+
+  async function setPassphraseUnlock(enable) {
+    if (busy || !unlocked) return;
+    const owner = session.begin();
+    const epoch = session.generation;
+    feedback.message = "";
+    const params = enable ? { master_password: fields.password, approval_passphrase: fields.approval } : {};
+    clearSecrets();
+    try {
+      const response = await request(enable ? "enable_passphrase_unlock" : "disable_passphrase_unlock", params);
+      if (epoch !== session.generation) return;
+      if (!response.ok) { failure(response); return; }
+      await refreshStatus();
+      if (epoch !== session.generation) return;
+      if (response.result.passphrase_unlock_enabled !== enable || vault?.passphrase_unlock_enabled !== enable) {
+        feedback.message = "Check the passphrase unlock setting before trying again.";
+      } else if (enable) await navigate("settings");
+    } finally {
+      session.finish(owner);
+    }
   }
 
   async function lockVault() {
@@ -403,7 +444,8 @@
     if (!response.ok) { failure(response); return; }
     if ((method !== "set_settings" && response.result.accepted !== true) ||
         ("start_at_login" in params && settings?.start_at_login !== params.start_at_login) ||
-        ("relay_enabled" in params && settings?.relay?.enabled !== params.relay_enabled)) {
+        ("relay_enabled" in params && settings?.relay?.enabled !== params.relay_enabled) ||
+        (params.automatic_sync === false && (!settings?.cloud_sync || settings.cloud_sync.automatic != null))) {
       feedback.message = "Could not confirm the setting";
     }
   }
@@ -426,6 +468,11 @@
 
   function escape(event) {
     if (event.key !== "Escape") return;
+    if (confirmation.screen) {
+      event.preventDefault();
+      confirmation.cancel();
+      return;
+    }
     if (!inventory.dismissReview() && !busy) {
       if (intake.plan || view === "clipboard_name") void navigate("intake");
       else closeToHome();
@@ -437,7 +484,8 @@
     start: async (isAlive) => {
       await refreshStatus();
       if (!isAlive()) return;
-      await unlockOnRequest();
+      if (window.__wispkeyUnlockRequest) await unlockOnRequest();
+      else if (preferredUnlock && (view === "unlock" || view === "relay")) await submitUnlock("preferred");
       if (!isAlive() || !unlocked) return;
       if (view === "intake" && requestedView === "intake" && relayAvailable &&
         (vault.relay_pending === true || vault.relay_session_expired === true)) {
@@ -467,7 +515,7 @@
 
 <svelte:window onwispkey-unlock={requestUnlock} onkeydown={(event) => { escape(event); session.activity(); }} onpointerdown={session.activity} />
 <main style:height={`min(${panelHeight}px, 100vh)`}>
-  <header>
+  <header inert={!!confirmation.screen}>
     <button type="button" class="logo icon-button" aria-label={unlocked ? "Intake" : "Vault"} title={unlocked ? "Intake" : "Vault"} aria-current={view === "intake" || view === "unlock" ? "page" : undefined} onclick={() => navigate(unlocked ? "intake" : "unlock")}>
       {#if unlocked}<img src={brandIcon} alt="" width="24" />{:else}<img src={brandLogo} alt="" width="85" />{/if}
     </button>
@@ -484,7 +532,8 @@
     {/if}
     <button type="button" class="icon-button" aria-label="Settings" title="Settings" aria-current={view === "settings" || view === "runs" ? "page" : undefined} onclick={() => navigate("settings")}><Icon name="settings" /></button>
   </header>
-  <section bind:this={content} class="content" aria-busy={busy}>
+  {#if confirmation.screen}<Confirmation {confirmation} />{/if}
+  <section bind:this={content} class="content" hidden={!!confirmation.screen} inert={!!confirmation.screen} aria-busy={busy}>
     <div class="content-body" class:grouped={view === "settings"}>
       {#if view === "settings"}
         <div class="title-row">
@@ -516,21 +565,38 @@
         <Settings {vault} {unlocked} {settings} {busy} {navigate} {relaySupported} {signInOwner} {viewAccount} {pauseFailed} {touchFailed}
           saving={settingsWritePending} save={(params) => updateSettings("set_settings", params)}
           syncAction={(action) => updateSettings("cloud_sync_" + action)}
-          toggleTouch={(on) => on ? navigate("touch_setup") : disableTouchId()} />
+          toggleTouch={(on) => on ? navigate("touch_setup") : disableTouchId()}
+          togglePassphrase={(on) => on ? navigate("passphrase_setup") : setPassphraseUnlock(false)} />
+      {:else if view === "devices" && unlocked && settings?.trusted_devices === true}
+        <TrustedDevices {session} {request} {confirmItem} {navigate} {busy} project={vault.active_project}
+          owner={settings.relay?.role === "owner"} />
       {:else if view === "runs" && runsAvailable}
-        <AgentRuns {runs} {busy} {navigate} {touchIdReady} />
+        <AgentRuns {runs} {busy} {navigate} />
+      {:else if view === "passphrase_setup" && unlocked}
+        <form onsubmit={(event) => { event.preventDefault(); void setPassphraseUnlock(true); }}>
+          <h1>Unlock with approval passphrase</h1>
+          <p>This passphrase will open the entire vault on this device.</p>
+          <label for="enable-master">Master password</label>
+          <input id="enable-master" type="password" bind:value={fields.password} autocomplete="off" disabled={busy} required />
+          <label for="enable-phrase">Approval passphrase</label>
+          <input id="enable-phrase" type="password" bind:value={fields.approval} autocomplete="off" disabled={busy} required />
+          <div class="actions">
+            <button type="button" disabled={busy} onclick={() => navigate("settings")}>Cancel</button>
+            <button type="submit" class="primary" disabled={busy}>Enable unlock</button>
+          </div>
+        </form>
       {:else if view === "touch_setup" && unlocked}
         <h1>Set up Touch ID</h1>
-        <Unlock {vault} {fields} message="" {busy} {unlockVault} {submitUnlock} cancelSetup={() => navigate("settings")} />
+        <Unlock {vault} {fields} {preferredUnlock} message="" {busy} {unlockVault} {submitUnlock} cancelSetup={() => navigate("settings")} />
       {:else if view === "relay" && relaySupported}
         {#if unlocked}
-          <Relay {relay} {busy} {navigate} {projects} {touchIdReady} />
+          <Relay {relay} {busy} {navigate} {projects} />
         {:else}
           <h1>Unlock for Cloud Relay</h1>
-          <Unlock {vault} {fields} {message} {busy} {unlockVault} {submitUnlock} />
+          <Unlock {vault} {fields} {preferredUnlock} {message} {busy} {unlockVault} {submitUnlock} />
         {/if}
       {:else if !unlocked || view === "unlock"}
-        <Unlock {vault} {fields} {message} {busy} {unlockVault} {submitUnlock} />
+        <Unlock {vault} {fields} {preferredUnlock} {message} {busy} {unlockVault} {submitUnlock} />
       {:else if view === "password"}
         <ChangePassword {passwordChange} {busy} {changePassword} {navigate} />
       {:else if view === "add"}

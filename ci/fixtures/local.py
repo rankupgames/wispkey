@@ -21,6 +21,10 @@ LIB_TESTS = (
     "cross_origin_discovery_redirects_and_wrong_verified_bindings_fail",
     "valid_provider_denial_ends_attempt_and_closes_listener",
     "persistence_logout_and_concurrent_changes_use_isolated_storage",
+    "freshness_denies_at_the_exact_deadline_and_on_clock_rollback",
+    "changing_the_vault_key_preserves_the_device_but_requires_fresh_consent",
+    "paired_sync_keeps_generic_host_and_archive_restrictions",
+    "paired_sync_only_accepts_same_or_narrower_authority",
     "agent_session_is_bound_to_runner_bundle_and_current_authority",
     "desktop_reviews_are_local_single_use_and_fail_closed",
     "tray_open_sends_its_code_and_reports_a_refusal",
@@ -80,10 +84,12 @@ def prepare_cloud(source, dest):
         "package.json", "package-lock.json", "tsconfig.json", "tsconfig.browser.json", "wrangler.toml",
         "public/.well-known/security.txt", "plugins/wispkey-cloud/skills/wispkey-cloud-sync-status/SKILL.md",
         "scripts/build-static-landing.mjs", "scripts/build-workspace.mjs", "scripts/check-static-landing.mjs",
-        "migrations/0001_partition_revisions.sql", "scripts/local-usage.sql", "scripts/verify-ciphertext.mjs",
+        "tests/owner-relay.test.ts",
+        "scripts/approve-sync-pair.mjs", "scripts/local-usage.sql", "scripts/verify-ciphertext.mjs",
         "tests/fixtures/clerk-hosted-worker.ts",
         "tests/browser/legal-pages.test.mjs", "tests/usage.test.ts", *[f"tests/{name}.test.ts" for name in CLOUD_TESTS],
     ]
+    files.extend(p.relative_to(source) for p in (source / "migrations").glob("*.sql"))
     files.extend(p.relative_to(source) for p in (source / "src").rglob("*")
                  if p.suffix in {".ts", ".js", ".mjs", ".sql", ".css", ".webp", ".woff2", ".svg", ".txt"})
     copy_inputs(source, dest, files)
@@ -170,6 +176,14 @@ class Suite:
             if tests == "node":
                 for number in re.findall(r"^not ok (\d{1,5})\b", result.stdout, re.M):
                     self.detail(f"failed test number {number}")
+                # Use file names from the test invocation, never a path or message from the child.
+                for arg in args:
+                    name = Path(arg).name
+                    if not re.fullmatch(r"[\w.-]+\.test\.(?:mjs|ts)", name) or not (cwd / arg).is_file():
+                        continue
+                    lines = re.findall(rf"[/\\]{re.escape(name)}:(\d{{1,6}}):\d+\b", result.stdout)
+                    for line in dict.fromkeys(lines):
+                        self.detail(f"  {name}:{line}")
             if isinstance(tests, tuple):
                 for name in tests:
                     if f"{name} ... FAILED" in result.stdout:
@@ -182,13 +196,9 @@ class Suite:
         self.detail(f"{summary} in {time.monotonic() - start:.2f}s")
         return result.stdout.strip()
 
-    def package(self, revision):
-        host = self.run("Rust target", "rustc", "-vV")
-        target = re.search(r"^host: ([\w.-]+)$", host, re.M)
-        if not target or not re.fullmatch("[0-9a-f]{40}", revision):
-            raise LocalError("invalid host or revision")
-        self.run("build development CLI", "cargo", "build", "--locked", "--bin", "wispkey")
-        cli = self.scratch / ("wispkey.exe" if os.name == "nt" else "wispkey")
+    def stage_cli(self, directory):
+        directory.mkdir(exist_ok=True)
+        cli = directory / ("wispkey.exe" if os.name == "nt" else "wispkey")
         shutil.copy2(ROOT / "target/debug" / cli.name, cli)
         if sys.platform == "darwin":
             self.run("ad hoc sign disposable CLI", "codesign", "--force", "--sign", "-", "--timestamp=none",
@@ -198,17 +208,26 @@ class Suite:
         version = re.fullmatch(r"wispkey (\d+\.\d+\.\d+-dev)", identity)
         if not version:
             raise LocalError("refusing a non-development CLI")
-        self.detail(f"{identity} on {target[1]} from {revision[:12]} plus working tree")
+        return cli, version[1]
+
+    def package(self, revision):
+        host = self.run("Rust target", "rustc", "-vV")
+        target = re.search(r"^host: ([\w.-]+)$", host, re.M)
+        if not target or not re.fullmatch("[0-9a-f]{40}", revision):
+            raise LocalError("invalid host or revision")
+        self.run("build development CLI", "cargo", "build", "--locked", "--bin", "wispkey")
+        cli, version = self.stage_cli(self.scratch)
+        self.detail(f"wispkey {version} on {target[1]} from {revision[:12]} plus working tree")
         dist = self.scratch / "dist"
         bash = Path(shutil.which("git")).parent.parent / "bin/bash.exe" if os.name == "nt" else "bash"
         self.run("package CLI", bash, "ci/release/package-release-asset.sh", "--target", target[1],
-                 "--binary", cli, "--version", version[1], "--commit", revision,
+                 "--binary", cli, "--version", version, "--commit", revision,
                  "--license", "LICENSE", "--readme", "README.md", "--out-dir", dist)
         manifest = dist / "SHA256SUMS.txt"
         self.run("checksum archive", bash, "ci/release/sha256sums.sh", "--dir", dist, "--out", manifest)
         archive = dist / f"wispkey-{target[1]}.{'zip' if os.name == 'nt' else 'tar.gz'}"
         self.run("test signing and tamper rejection", "node", "ci/fixtures/local-signature.mjs", archive, manifest)
-        check_package(archive, cli, version[1], revision)
+        check_package(archive, cli, version, revision)
         self.detail("archive matches the tested CLI, version and commit")
         return cli
 
@@ -217,16 +236,98 @@ class Suite:
                  "--prefer-offline", "--no-audit", "--no-fund", cwd=directory)
 
     def check_controllers(self):
-        # Load state modules in Node only. No native IPC, windows or tray automation.
+        # Compile controllers and render confirmation markup in Node without native IPC or windows.
         ui = Path("extensions/wispkey-tray/ui")
-        tests = ("tests/relay.test.mjs", "tests/inventory.test.mjs")
+        tests = ("tests/relay.test.mjs", "tests/inventory.test.mjs", "tests/automatic-sync.test.mjs",
+                 "tests/trusted-devices.test.mjs", "tests/agent-runs.test.mjs", "tests/confirmation.test.mjs")
         files = ("package.json", "package-lock.json", "svelte.config.js", "vite.config.js",
                  "src/relay.svelte.js", "src/session.svelte.js", "src/inventory.svelte.js",
+                 "src/automatic-sync.js", "src/trusted-devices.svelte.js", "src/confirmation.svelte.js",
+                 "src/agent-runs.svelte.js", "src/Confirmation.svelte", "src/Icon.svelte",
                  "tests/controllers.mjs", *tests)
         copy_inputs(ROOT / ui, self.scratch / ui, files)
         self.install("desktop UI", self.scratch / ui)
-        self.run("approval and access ring state", "node", "--test", "--test-reporter=tap", *tests,
+        # The controller fixtures populate the same Vite SSR cache on first load.
+        self.run("approval, access rings and sync state", "node", "--test", "--test-reporter=tap", "--test-concurrency=1", *tests,
                  cwd=self.scratch / ui, tests="node")
+
+    def check_tray_agent(self, cloud, cli):
+        # Reuse the pinned Playwright install and the CLI we just packaged.
+        # The page drives a private Unix socket, never the installed tray.
+        tray = cloud / "tray"
+        copy_inputs(ROOT / "ci/fixtures", tray, ["tray-agent.test.mjs"])
+        copy_inputs(ROOT / "extensions/wispkey-tray/ui-dist", tray, ["index.html"])
+        self.run("tray and agent credential changes, run approvals and locking",
+                 "node", "--test", "--test-reporter=tap", "tray-agent.test.mjs",
+                 cwd=tray, tests="node", WISPKEY_PROOF_CLI=str(cli))
+
+    def check_devices(self, cloud):
+        self.run("device enrollment and D1 migrations", "node", "--import", "tsx", "--test",
+                 "--test-reporter=tap", "--test-name-pattern=trusted device|relay migrations",
+                 "tests/owner-relay.test.ts", cwd=cloud, tests="node")
+        # Keep the shipping CLI checks above on their default feature set. This
+        # second build is development-only and contains no testing entry points.
+        flags = ("--locked", "--features", "trusted-devices")
+        self.run("build opt-in CLI", "cargo", "build", *flags, "--bin", "wispkey")
+        cli, _ = self.stage_cli(self.scratch / "devices")
+        if sys.platform == "darwin":
+            self.run("critical credential controls in the Mac device build",
+                     "node", "--test", "--test-reporter=tap", "--test-name-pattern=critical reference",
+                     "tray-agent.test.mjs", cwd=cloud / "tray", tests="node", WISPKEY_PROOF_CLI=str(cli))
+        build = self.run("build synthetic native confirmation fixture", "cargo", "test", *flags,
+                         "--lib", "--no-run", "--message-format=json")
+        artifacts = [json.loads(line) for line in build.splitlines()]
+        binaries = [row["executable"] for row in artifacts if row.get("reason") == "compiler-artifact"
+                    and row.get("executable") and row["target"]["name"] == "wispkey" and row["profile"]["test"]]
+        if len(binaries) != 1 or not Path(binaries[0]).is_file():
+            raise LocalError("missing native device test executable")
+        unlock_tests = ("redact_json_strips_secret_fields", "record_opens_only_with_its_passphrase_and_binding",
+                        "owner_enables_unlocks_and_disables",
+                        "session_change_stops_enrollment", "revoked_changed_or_damaged_record_never_unlocks",
+                        "passphrase_unlock_record_blocks_replace", "tray_passphrase_unlock_requires_local_enrollment",
+                        "touch_id_approves_a_critical_request_without_a_passphrase",
+                        "a_change_during_the_touch_id_scan_stops_the_approval",
+                        "a_change_during_the_scan_stops_the_update")
+        self.run("passphrase unlock and one-use confirmations", binaries[0], *unlock_tests, tests=unlock_tests)
+        rotation_tests = ("rotation_preserves_records_and_invalidates_old_unlock_paths",
+                          "protector_failure_keeps_the_old_passphrase_unlock",
+                          "critical_passphrase_is_checked_each_time_and_survives_rotation")
+        self.run("password changes with isolated file protectors", binaries[0], *rotation_tests, tests=rotation_tests)
+        if sys.platform == "darwin":
+            # The lifecycle test supplies synthetic enrollment and scan callbacks.
+            # No running tray, biometric prompt or physical device is required.
+            names = ("tray_unlock_lifecycle", "malformed_envelope_fails_before_any_biometric_prompt",
+                     "rejects_caller_supplied_touch_id_verification_and_keys_before_opening_vault",
+                     "critical_disclosure_is_not_an_owner_socket_method",
+                     "only_setup_and_approvals_without_a_passphrase_leave_the_ipc_loop")
+            self.run("Touch ID and tray-only disclosure", binaries[0], *names, tests=names)
+        self.run("device policy and native review", binaries[0], "relay::trusted::tests", "owner_ipc::trusted_devices::tests",
+                 "access_ring::disclosure::tests",
+                 tests=("enrollment_binds_account_scope_both_keys_and_approval",
+                        "independent_permissions_unknown_policy_and_local_collisions",
+                        "critical_use_spends_one_approval_and_returns_only_owner_status",
+                        "native_request_accepts_no_password_value_or_verification_flag",
+                        "critical_tray_confirmation_binds_action_revision_and_session",
+                        "custody_rewrap_requires_the_new_key_and_rejects_lost_writes",
+                        "data_recovery_pins_selection_and_never_restores_authority",
+                        "both_sides_recheck_policy_at_release",
+                        "stale_ring_auth_revocation_rotations_and_one_use_keys",
+                        "restricted_browser_delivery_binds_exact_origin_and_fresh_confirmation",
+                        "renderer_cannot_execute_or_verify_itself"))
+        result = self.run("two devices, revocation and recovery", "node", "--import", "tsx", "--test",
+                          "--test-reporter=tap", "--test-name-pattern=trusted devices with native",
+                          "tests/cli-auth.test.ts", cwd=cloud, tests="node",
+                          WISPKEY_PROOF_CLI=str(cli), WISPKEY_DEVICE_TEST_BIN=binaries[0])
+        match = re.search(r"^# trusted_device_proof=(.+)$", result, re.M)
+        if not match:
+            raise LocalError("missing trusted-device proof")
+        report = json.loads(match[1])
+        duration = report.get("revocation_ms")
+        if (type(duration) is not int or not 0 < duration < 30_000 or report.get("devices") != 2
+                or type(report.get("plaintext_matches")) is not int or report["plaintext_matches"] != 0
+                or any(type(report.get(key)) is not int or report[key] <= 0 for key in ("tables", "requests"))):
+            raise LocalError("incomplete trusted-device proof")
+        self.detail(f"two devices, rejection in {duration} ms, 0 plaintext matches")
 
     def check(self):
         common = Path(self.run("resolve peers", "git", "rev-parse", "--path-format=absolute", "--git-common-dir"))
@@ -246,6 +347,8 @@ class Suite:
             self.run("install headless Chromium", *browser, cwd=cloud, timeout=300)
         self.check_controllers()
         cli = self.package(self.run("source revision", "git", "rev-parse", "HEAD"))
+        if os.name == "posix":
+            self.check_tray_agent(cloud, cli)
         self.run("automation and release packaging", sys.executable, "-B", "-m", "unittest", "ci.tests.test_verify",
                  "ci.tests.test_local", "ci.tests.test_release_candidate.VersionTests", "ci.tests.test_desktop_release_assets",
                  "ci.tests.test_package_release_asset", tests="python")
@@ -273,9 +376,17 @@ class Suite:
             ("CLI, proxy and usage", ["--test", "tools"], (
                 "agent_session_survives_cli_restart_without_reissuing_the_capability",
                 "critical_keys_do_not_offer_local_token_substitution",
-                "relay_tools_require_a_paired_requester_and_never_use_a_local_vault",
                 "proxy_substitutes_only_at_the_loopback_destination",
                 "local_usage_counts_only_opted_in_feature_groups",
+            )),
+            ("owner and relay MCP tools", ["--test", "tools"], (
+                "owner_tools_use_the_same_vault_as_the_cli",
+                "owner_tools_never_act_for_a_request_from_before_the_unlock",
+                "owner_browser_tools_queue_the_login_and_return_metadata",
+                "owner_certificate_tool_signs_with_the_vault_ca",
+                "relay_tools_require_a_paired_requester_and_never_use_a_local_vault",
+                "relay_api_tools_use_only_the_relay_proxy_and_keep_terminal_replies",
+                "local_tool_audit_tracks_results_without_caller_text",
             )),
         ]
         if os.name == "posix":
@@ -303,6 +414,7 @@ class Suite:
         report = self.run("paired CLI sync, conflict and recovery", "node", "scripts/verify-ciphertext.mjs",
                           cwd=cloud, WISPKEY_PROOF_CLI=str(cli))
         self.detail(check_ciphertext(report))
+        self.check_devices(cloud)
         print(f"[local] {self.total + 1} tests passed including the ciphertext proof", flush=True)
 
 

@@ -1,8 +1,7 @@
 //! Experimental scheduling only: hints never authorize sync, decryption, or release.
 //!
-//! The bounded foreground watch uses the existing manually paired owner model.
-//! An enrolled-device/background adapter must still authenticate its feed, verify
-//! enrollment and policy, and obtain owner-approved local key access.
+//! Both the foreground watch and the paired-owner poller recheck their own
+//! admission policy. Checkpoints do not confer authority.
 use serde::{Deserialize, Serialize};
 
 const MAX_CURSOR_BYTES: usize = 256;
@@ -199,11 +198,24 @@ impl Coordinator {
 }
 
 impl Attempt<'_> {
+    /// Polling supplies the actual authenticated head after reconciliation.
+    pub(super) fn acknowledge_revision(
+        self,
+        now: u64,
+        revision: &str,
+    ) -> Result<Checkpoint, Error> {
+        if !valid_cursor(revision) {
+            return Err(Error::InvalidCursor);
+        }
+        self.coordinator.pending_cursor = Some(revision.to_owned());
+        self.acknowledge(now, Admission::Ready, Reconciliation::Complete)
+    }
+
     /// Use Complete only after full authenticated current-revision reconciliation,
     /// not merely a successful upload retry or a result with local changes pending.
     /// Call only after the existing authenticated sync transaction succeeds and
     /// admission is rechecked. Persist the returned checkpoint atomically through
-    /// the future adapter; a failed save safely causes reconciliation on restart.
+    /// the adapter. A failed save safely causes reconciliation on restart.
     pub fn acknowledge(
         self,
         now: u64,

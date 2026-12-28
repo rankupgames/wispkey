@@ -1,4 +1,6 @@
-//! Opt-in usage counts for local development. Distribution builds send nothing.
+//! Development counters and separately consented distribution analytics.
+mod adoption;
+pub(crate) use adoption::{Event, configure, enabled_for_build, record};
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};

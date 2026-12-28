@@ -525,7 +525,7 @@ pub(super) fn owner_sign_in() -> Result<Value, Value> {
 /// Runs one native scan that shows the given reason.
 pub(super) type TouchIdScan = fn(&Vault, &str) -> crate::core::Result<()>;
 
-/// A critical approval without a passphrase uses Touch ID when the owner has
+/// A critical approval without manual input uses Touch ID when the owner has
 /// enabled it. The scan runs here, so a client cannot supply its result.
 pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
     decide_approval_with(params, touch_id_scan())
@@ -543,10 +543,9 @@ fn decide_approval_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Val
     let id = required_string(params, "id")?;
     let decision = required_string(params, "decision")?;
     let vault = Vault::open_with_session().map_err(vault_error)?;
+    let manual = super::protocol::manual_confirmation(params)?;
     let touch_id = match scan {
-        Some(scan) if params.get("approval_passphrase").is_none() => {
-            touch_id_approval(&vault, &id, &decision, scan)?
-        }
+        Some(scan) if manual.is_none() => touch_id_approval(&vault, &id, &decision, scan)?,
         _ => None,
     };
     let mut stage = stage()?;
@@ -633,15 +632,9 @@ fn decide_approval_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Val
     }
     let now = Utc::now();
     let require_confirmation = || {
-        if let Some(approval) = &touch_id {
-            return Ok(CriticalConfirmation::TouchId(approval));
-        }
-        params
-            .get("approval_passphrase")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(CriticalConfirmation::Passphrase)
-            .ok_or_else(|| error_body("invalid_input", "approval_passphrase is required"))
+        manual
+            .or_else(|| touch_id.as_ref().map(CriticalConfirmation::TouchId))
+            .ok_or_else(super::protocol::confirmation_required)
     };
     if let Some(operation) = &staged.operation {
         match decision.as_str() {
@@ -657,32 +650,37 @@ fn decide_approval_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Val
             }
         }
     }
-    let mut critical_confirmed = false;
-    if decision == "allow" && staged.ring == AccessRing::Critical {
-        vault
-            .relay_resolve_critical(&staged.opened, require_confirmation()?, now)
-            .map_err(relay_error)?;
-        critical_confirmed = true;
-    } else {
-        let resolution = match (decision.as_str(), &staged.operation) {
-            ("deny", _) => RelayResolution::Deny,
-            ("allow", None) => RelayResolution::AllowOnce,
-            ("allow", Some(operation)) => {
-                // Only a secondary credential or the SSH key can require it here.
-                if operation.needs_passphrase() {
-                    vault
-                        .relay_confirm_critical_operation(&staged.opened, require_confirmation()?)
-                        .map_err(relay_error)?;
-                    critical_confirmed = true;
-                }
+    let critical_confirmed = match decision.as_str() {
+        "allow" if staged.ring == AccessRing::Critical => {
+            vault
+                .relay_resolve_critical(&staged.opened, require_confirmation()?, now)
+                .map_err(relay_error)?;
+            true
+        }
+        "allow"
+            if staged
+                .operation
+                .as_ref()
+                .is_some_and(|op| op.needs_passphrase()) =>
+        {
+            vault
+                .relay_resolve_critical_operation(&staged.opened, require_confirmation()?, now)
+                .map_err(relay_error)?;
+            true
+        }
+        "deny" | "allow" => {
+            let resolution = if decision == "deny" {
+                RelayResolution::Deny
+            } else {
                 RelayResolution::AllowOnce
-            }
-            _ => return Err(error_body("invalid_input", "decision is not supported")),
-        };
-        vault
-            .relay_resolve(&staged.opened, resolution, now)
-            .map_err(relay_error)?;
-    }
+            };
+            vault
+                .relay_resolve(&staged.opened, resolution, now)
+                .map_err(relay_error)?;
+            false
+        }
+        _ => return Err(error_body("invalid_input", "decision is not supported")),
+    };
     if decision == "deny" {
         let completion = denied_completion(&vault, staged, now)?;
         if let Some(operation) = &staged.operation {
@@ -1900,6 +1898,8 @@ fn stage_delivered(
 
 fn relay_error(error: VaultError) -> Value {
     match error {
+        #[cfg(target_os = "macos")]
+        VaultError::AuthRejected(crate::core::touch_id::SCAN_DECLINED) => vault_error(error),
         VaultError::AuthRejected(reason) => error_body("rejected", reason),
         error => vault_error(error),
     }

@@ -10,10 +10,12 @@ use ring::digest::{Digest, SHA256, digest};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::protocol::{error_body, required_string, vault_error};
+use super::protocol::{
+    confirmation_required, error_body, manual_confirmation, required_string, vault_error,
+};
 use super::relay::{TouchIdScan, prompt_text, touch_id_scan};
 use crate::core::agent_session::{AgentSession, RunRequest};
-use crate::core::relay::CriticalConfirmation;
+use crate::core::relay::{CriticalConfirmation, VerifiedOwner};
 use crate::core::{self, Vault, VaultError};
 
 const REVIEW_TIME: Duration = Duration::from_secs(120);
@@ -26,7 +28,7 @@ struct Review {
     session: DateTime<Utc>,
     deadline: Instant,
     receipt: Digest,
-    confirmed: Option<Zeroizing<String>>,
+    confirmed: Option<VerifiedOwner>,
 }
 
 fn pending(vault: &Vault) -> Result<MutexGuard<'static, Vec<Review>>, Value> {
@@ -66,12 +68,6 @@ pub(super) fn request(params: &Value) -> Result<Value, Value> {
     let request: RunRequest = serde_json::from_value(params.clone())
         .map_err(|_| error_body("invalid_input", "Invalid agent run request"))?;
     let vault = Vault::open_with_session().map_err(vault_error)?;
-    if !vault.relay_critical_passphrase_set().map_err(vault_error)? {
-        return Err(error_body(
-            "setup_required",
-            "Set an approval passphrase in Owner approvals first",
-        ));
-    }
     let (runner, scope, seconds) = request.resolve(&vault).map_err(vault_error)?;
     let (run, runner) = vault
         .prepare_run(&runner, scope, seconds)
@@ -183,7 +179,7 @@ fn decide_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Value, Value
     // Never hold the queue mutex during a scan or password verification.
     let binding = serde_json::to_string(&run).map_err(|_| stale())?;
     let proof;
-    let confirmation = match (params.get("approval_passphrase"), scan) {
+    let confirmation = match (manual_confirmation(params)?, scan) {
         (None, Some(scan)) => {
             let reason = format!(
                 "Allow {} to use {} / {} for {} on {}",
@@ -199,22 +195,15 @@ fn decide_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Value, Value
                 .map_err(vault_error)?;
             CriticalConfirmation::TouchId(&proof)
         }
-        (Some(Value::String(passphrase)), _) if !passphrase.is_empty() => {
-            CriticalConfirmation::Passphrase(passphrase)
-        }
-        _ => {
-            return Err(error_body(
-                "invalid_input",
-                "An approval passphrase is required",
-            ));
-        }
+        (Some(input), _) => input,
+        (None, None) => return Err(confirmation_required()),
     };
     let confirmed = vault
         .relay_verify_confirmation_for(&id, &binding, confirmation)
         .map_err(|_| {
             error_body(
                 "rejected",
-                "Approval failed. Check the passphrase or try again.",
+                "Approval failed. Check your entry and try again.",
             )
         })?;
     // A scan can outlive lock and unlock. An old handle must never invalidate
@@ -229,7 +218,7 @@ fn decide_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Value, Value
         .iter_mut()
         .find(|r| r.run.id == id && r.confirmed.is_none())
         .ok_or_else(stale)?;
-    review.confirmed = Some(Zeroizing::new(confirmed));
+    review.confirmed = Some(confirmed);
     Ok(json!({"id":id,"state":"starting"}))
 }
 
@@ -249,9 +238,6 @@ pub(crate) async fn request_approval(request: RunRequest) -> core::Result<Value>
         if response["ok"] != true {
             return Err(VaultError::AuthRejected(
                 match response["error"]["code"].as_str() {
-                    Some("setup_required") => {
-                        "set an approval passphrase in Settings > Owner approvals first"
-                    }
                     Some("locked") => "unlock the owner vault first",
                     Some("busy") => "agent review queue is full",
                     Some("not_found") => "agent run denied, expired or no longer pending",

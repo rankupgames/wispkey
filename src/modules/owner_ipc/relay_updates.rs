@@ -2,7 +2,7 @@
 //!
 //! Cloud names an update; only the owner can authorize it. A decision must
 //! repeat the exact machine, versions, platform, digest and expiry shown. An
-//! authorization also needs Touch ID or the approval passphrase.
+//! authorization also needs fresh owner confirmation.
 
 use super::{
     CriticalConfirmation, Job, OwnerBinding, RelayError, TouchIdScan, Value, Vault, VaultError,
@@ -63,8 +63,8 @@ pub(super) fn decide_update_with(
     let vault = Vault::open_with_session().map_err(vault_error)?;
     let (epoch, binding, update) = decidable(params)?;
     let authorization = if allow {
-        let passphrase = params.get("approval_passphrase").and_then(Value::as_str);
-        let touch_id = match (passphrase, scan) {
+        let manual = super::super::protocol::manual_confirmation(params)?;
+        let touch_id = match (manual, scan) {
             (None, Some(scan)) => {
                 let reason = format!(
                     "Update {} from {} to {}",
@@ -81,16 +81,9 @@ pub(super) fn decide_update_with(
             }
             _ => None,
         };
-        let confirmation = match (&touch_id, passphrase.filter(|value| !value.is_empty())) {
-            (Some(approval), _) => CriticalConfirmation::TouchId(approval),
-            (None, Some(passphrase)) => CriticalConfirmation::Passphrase(passphrase),
-            (None, None) => {
-                return Err(error_body(
-                    "invalid_input",
-                    "approval_passphrase is required",
-                ));
-            }
-        };
+        let confirmation = manual
+            .or_else(|| touch_id.as_ref().map(CriticalConfirmation::TouchId))
+            .ok_or_else(super::super::protocol::confirmation_required)?;
         let signer = super::VaultOwnerSigner::load().map_err(relay_error)?;
         Some(
             vault

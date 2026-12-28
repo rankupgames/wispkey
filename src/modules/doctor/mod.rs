@@ -262,6 +262,7 @@ fn check_vault_permissions() -> Check {
         "session",
         "session-protector",
         "touch-id",
+        "approval-unlock",
         "proxy.json",
     ] {
         let path = vault_dir.join(relative);

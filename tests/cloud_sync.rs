@@ -632,19 +632,90 @@ fn manual_upload_keeps_pending_mutation_when_the_session_changes_before_receipt(
     assert!(state.uploads[0] == state.uploads[1]);
 }
 
+#[test]
+fn changed_ring_never_replays_an_uncertain_upload_with_the_old_policy() {
+    for committed in [true, false] {
+        let server = Server::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        init_vault(path);
+        server.configure(path);
+        add(path, "base-key", SECRET, "personal");
+        server.state.lock().unwrap().upload_failure = Some(0);
+        assert!(
+            !run_wispkey_bundle(path, &["cloud", "push", "personal"])
+                .status
+                .success()
+        );
+        let pending = journal(path)["pending"].clone();
+        assert!(pending.is_object());
+        if !committed {
+            // Simulate an interrupted first write with no remote revision.
+            server.state.lock().unwrap().records.clear();
+        }
+        run_wispkey_json(
+            path,
+            &[
+                "--format",
+                "json",
+                "ring",
+                "base-key",
+                "--set",
+                "restricted",
+            ],
+        );
+        let retry = run_wispkey_bundle(path, &["--format", "json", "cloud", "sync"]);
+        assert_eq!(
+            server.state.lock().unwrap().uploads.len(),
+            1,
+            "sent the old ring again"
+        );
+        if committed {
+            let result = output_json(&["cloud", "sync"], retry);
+            assert_eq!(result["partitions"][0]["local_changes_pending"], true);
+            assert!(journal(path)["pending"].is_null());
+        } else {
+            assert!(!retry.status.success());
+            assert_eq!(status(path)["partitions"][0]["conflict"], true);
+            assert!(journal(path)["pending"] == pending);
+            run_wispkey_bundle_json(
+                path,
+                &[
+                    "--format",
+                    "json",
+                    "cloud",
+                    "resolve",
+                    "personal",
+                    "--keep",
+                    "local",
+                    "--remote-revision",
+                    "absent",
+                ],
+            );
+            assert!(journal(path)["pending"].is_null());
+            let state = server.state.lock().unwrap();
+            assert_eq!(state.uploads.len(), 2);
+            assert!(state.uploads[0]["mutationId"] != state.uploads[1]["mutationId"]);
+        }
+    }
+}
+
 #[cfg(not(feature = "experimental-sync"))]
 #[test]
-fn foreground_watch_is_unavailable_without_experimental_feature() {
+fn watch_and_automatic_sync_are_unavailable_without_experimental_feature() {
     let dir = tempfile::tempdir().unwrap();
-    let output = run_wispkey(
-        dir.path(),
-        &["cloud", "watch", "personal", "--for-seconds", "1"],
-    );
-    assert!(!output.status.success());
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        diagnostic.contains("unrecognized subcommand") || diagnostic.contains("experimental-sync")
-    );
+    for args in [
+        &["cloud", "watch", "personal", "--for-seconds", "1"][..],
+        &["cloud", "auto", "status"],
+    ] {
+        let output = run_wispkey(dir.path(), args);
+        assert!(!output.status.success());
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            diagnostic.contains("unrecognized subcommand")
+                || diagnostic.contains("experimental-sync")
+        );
+    }
     assert!(!dir.path().join("vault.db").exists());
 }
 
