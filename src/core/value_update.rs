@@ -72,7 +72,7 @@ impl Vault {
 
 impl PreparedValueUpdate<'_> {
     /// Replaces the entire opaque value, never a guessed password/JSON field.
-    /// Only ciphertext and updated_at change; audit failure rolls both back.
+    /// The encrypted revision, new ciphertext, timestamp and audit commit together.
     pub fn commit(self, value: &str) -> Result<()> {
         validate_value(&self.credential.credential_type, value)?;
         let vault = self.vault;
@@ -93,6 +93,11 @@ impl PreparedValueUpdate<'_> {
             ));
         }
         vault.ensure_auth_usable(&self.credential.id, false, None)?;
+        vault.capture_revision(
+            &self.project,
+            &self.credential,
+            super::history::Action::Edit,
+        )?;
         let key = vault.ensure_unlocked()?;
         let ciphertext = vault.encrypt_bytes(key, value.as_bytes())?;
         let prefix = if vault.auth_metadata_for_id(&self.credential.id)?.is_some() {

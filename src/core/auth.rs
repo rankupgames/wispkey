@@ -346,7 +346,11 @@ impl Vault {
         .transpose()
     }
 
-    fn write_auth_metadata(&self, credential_id: &str, metadata: &AuthMetadata) -> Result<()> {
+    pub(super) fn write_auth_metadata(
+        &self,
+        credential_id: &str,
+        metadata: &AuthMetadata,
+    ) -> Result<()> {
         let json =
             serde_json::to_string(metadata).map_err(|_| rejected("invalid auth metadata"))?;
         self.db.execute("INSERT INTO auth_registry(credential_id,auth_id,metadata_json) VALUES(?1,?2,?3) ON CONFLICT(credential_id) DO UPDATE SET auth_id=excluded.auth_id,metadata_json=excluded.metadata_json", params![credential_id,metadata.id,json])?;

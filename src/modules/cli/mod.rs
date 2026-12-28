@@ -26,6 +26,8 @@ mod egress;
 mod env;
 mod exec;
 mod guard;
+mod history;
+pub use history::{HistoryCommand, handle_history};
 mod risk;
 pub use risk::{RiskCommand, handle_risk};
 mod inject;

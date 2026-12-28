@@ -28,6 +28,7 @@ pub(crate) mod desktop;
 pub(crate) use crypto::CloudRelaySealKey;
 pub mod agent_session;
 mod existing_login;
+pub mod history;
 mod instances;
 pub(crate) mod local_import;
 pub(crate) mod operation_grants;
@@ -80,7 +81,7 @@ pub const DEFAULT_PARTITION_NAME: &str = "personal";
 /// Default project name for new vaults and implicit project context (`default`).
 pub const DEFAULT_PROJECT_NAME: &str = "default";
 /// Current on-disk SQLite schema version written to `vault_meta`.
-pub const CURRENT_SCHEMA_VERSION: &str = "19";
+pub const CURRENT_SCHEMA_VERSION: &str = "20";
 
 pub mod browser;
 pub mod browser_receiver;
@@ -846,6 +847,15 @@ impl Vault {
         }
 
         let partition: Partition = self.get_partition_in_project(project_name, name)?;
+        if self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM item_revisions WHERE partition_id=?1)",
+            [&partition.id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(VaultError::AuthRejected(
+                "purge local history in this partition before deleting it",
+            ));
+        }
         if !self
             .export_auth_partition(project_name, name)?
             .records
@@ -1044,7 +1054,7 @@ impl Vault {
         Ok(value)
     }
 
-    /// Recovery-only primitive: used exclusively by authenticated encrypted transfer.
+    /// Recovery-only primitive for authenticated encrypted transfer and local history.
     /// No CLI/MCP/plaintext-egress caller may use this bypass.
     pub(crate) fn decrypt_credential_for_transfer(
         &self,
@@ -1064,38 +1074,52 @@ impl Vault {
             .map_err(|_| VaultError::AuthRejected("credential plaintext invalid"))
     }
 
-    /// Deletes a credential row by name.
+    /// Remove the live identity and keep an encrypted local recovery revision.
     pub fn remove_credential(&self, name: &str) -> Result<()> {
         let active = resolve_active_project();
         self.remove_credential_in_project(&active, name)
     }
 
     pub fn remove_credential_in_project(&self, project_name: &str, name: &str) -> Result<()> {
-        let _ = self.ensure_unlocked()?;
-        let transaction = if self.db.is_autocommit() {
-            Some(rusqlite::Transaction::new_unchecked(
-                &self.db,
-                rusqlite::TransactionBehavior::Immediate,
-            )?)
-        } else {
-            None
-        };
-        let project_id = self.resolve_project_id(project_name)?;
+        self.ensure_unlocked()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        // Only in-memory fixtures lack a vault lifecycle lease.
+        let pin = self
+            ._lifecycle_lease
+            .as_ref()
+            .map(|_| self.pin_loaded_session())
+            .transpose()?;
         let credential = self.get_credential_in_project(project_name, name)?;
-        self.ensure_auth_unreferenced(project_name, &credential)?;
+        self.capture_revision(project_name, &credential, history::Action::Trash)?;
+        self.delete_live_credential(project_name, &credential)?;
+        self.audit_history("CredentialRemoved", project_name, name)?;
+        if let Some(pin) = pin.as_ref() {
+            pin.validate(self)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // A transport deletion has no local owner recovery intent. Only the
+    // existing sync reconciliation transaction may bypass creating trash.
+    fn delete_live_credential(&self, project_name: &str, credential: &Credential) -> Result<()> {
+        if self.db.is_autocommit() {
+            return Err(VaultError::AuthRejected("deletion requires a transaction"));
+        }
+        self.ensure_auth_unreferenced(project_name, credential)?;
         self.db.execute(
             "DELETE FROM auth_registry WHERE credential_id=?1",
             [&credential.id],
         )?;
-        let affected = self.db.execute(
-            "DELETE FROM credentials WHERE name = ?1 AND partition_id IN (SELECT id FROM partitions WHERE project_id = ?2)",
-            params![name, project_id],
-        )?;
-        if affected == 0 {
-            return Err(VaultError::CredentialNotFound(name.to_string()));
-        }
-        if let Some(transaction) = transaction {
-            transaction.commit()?;
+        if self
+            .db
+            .execute("DELETE FROM credentials WHERE id=?1", [&credential.id])?
+            != 1
+        {
+            return Err(VaultError::CredentialNotFound(credential.name.clone()));
         }
         Ok(())
     }
@@ -1248,6 +1272,15 @@ impl Vault {
         }
 
         let project = self.get_project(name)?;
+        if self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM item_revisions WHERE project_id=?1)",
+            [&project.id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(VaultError::AuthRejected(
+                "purge local history in this project before deleting it",
+            ));
+        }
         if self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM ssh_signing_keys WHERE project_id=?1)",
             [&project.id],

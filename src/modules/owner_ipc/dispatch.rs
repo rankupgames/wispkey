@@ -64,6 +64,9 @@ pub(super) fn handle_request(mut request: Value) -> Value {
         "initialize" => initialize(params),
         "create_project" => create_project_response(params),
         "create_partition" => create_partition_response(params),
+        "history_list" | "history_trash" | "history_restore" | "history_purge" => {
+            history_action(&method, params)
+        }
         "get_token" | "rotate_credential" | "remove_credential" => {
             credential_action(&method, params)
         }
@@ -675,6 +678,41 @@ fn create_partition_response(params: &Value) -> Result<Value, Value> {
     Ok(json!({"name": partition.name, "project": project}))
 }
 
+fn history_action(method: &str, params: &Value) -> Result<Value, Value> {
+    let vault = Vault::open_with_session().map_err(vault_error)?;
+    let project = required_string(params, "project")?;
+    match method {
+        "history_list" | "history_trash" => {
+            let name = if method == "history_list" {
+                Some(required_string(params, "name")?)
+            } else {
+                None
+            };
+            let rows = vault
+                .item_history(&project, name.as_deref(), method == "history_trash")
+                .map_err(vault_error)?;
+            Ok(json!({"items": rows}))
+        }
+        "history_restore" | "history_purge" => {
+            require_destination_confirmation(params)?;
+            let item = required_string(params, "item")?;
+            let review = required_string(params, "review")?;
+            if method == "history_restore" {
+                let revision = required_string(params, "revision")?;
+                vault
+                    .restore_item(&project, &item, &review, &revision)
+                    .map_err(vault_error)?;
+            } else {
+                vault
+                    .purge_item_history(&project, &item, &review)
+                    .map_err(vault_error)?;
+            }
+            Ok(json!({"ok":true}))
+        }
+        _ => Err(json!({"message":"Unknown history action"})),
+    }
+}
+
 fn credential_action(method: &str, params: &Value) -> Result<Value, Value> {
     let vault = Vault::open_with_session().map_err(vault_error)?;
     let name = required_string(params, "name")?;
@@ -687,30 +725,28 @@ fn credential_action(method: &str, params: &Value) -> Result<Value, Value> {
         return Ok(json!({"token": credential.wisp_token}));
     }
     require_destination_confirmation(params)?;
-    let action = if method == "rotate_credential" {
+    if method == "rotate_credential" {
         vault
             .rotate_wisp_token_in_project(&project, &name)
             .map_err(vault_error)?;
-        "CredentialRotated"
+        audit::log_event(
+            vault.db(),
+            "CredentialRotated",
+            Some(&name),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(&project),
+        );
     } else {
         vault
             .remove_credential_in_project(&project, &name)
             .map_err(vault_error)?;
-        "CredentialRemoved"
-    };
-    audit::log_event(
-        vault.db(),
-        action,
-        Some(&name),
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-        None,
-        Some(&project),
-    );
+    }
     Ok(json!({"credential": credential_metadata(&credential), "project": project}))
 }
 

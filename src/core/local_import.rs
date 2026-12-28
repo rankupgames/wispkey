@@ -98,6 +98,7 @@ impl Vault {
                 }
                 let credential = if write.replace {
                     let credential = self.get_credential_in_project(project, write.name)?;
+                    self.capture_revision(project, &credential, history::Action::Edit)?;
                     let partition = self.get_partition_in_project(project, write.environment)?;
                     if credential.partition_id.as_deref() != Some(partition.id.as_str())
                         || credential.lifecycle_state != LIFECYCLE_ACTIVE

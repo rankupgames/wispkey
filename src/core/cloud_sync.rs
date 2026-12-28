@@ -453,7 +453,9 @@ impl Vault {
         if let Some(current) = current {
             for credential in &current.credentials {
                 if !names.contains(&credential.name) {
-                    self.remove_credential_in_project(&snapshot.project, &credential.name)?;
+                    let live =
+                        self.get_credential_in_project(&snapshot.project, &credential.name)?;
+                    self.delete_live_credential(&snapshot.project, &live)?;
                 }
             }
         }

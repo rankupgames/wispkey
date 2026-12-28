@@ -261,6 +261,10 @@ enum Commands {
     /// Replace an existing whole value, preserving identity and metadata
     ReplaceValue(ReplaceValueArgs),
 
+    /// Review, restore or purge encrypted local item history
+    #[command(subcommand)]
+    History(cli::HistoryCommand),
+
     /// List all credentials (names only, never values)
     List {
         /// Filter by partition
@@ -1673,6 +1677,7 @@ async fn dispatch(command: Commands) {
         }) => {
             cli::handle_replace_value(&name, &project, &partition, stdin);
         }
+        Commands::History(command) => cli::handle_history(command),
         Commands::List {
             partition,
             project,

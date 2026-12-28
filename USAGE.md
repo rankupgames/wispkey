@@ -49,6 +49,23 @@ Use `wispkey unlock` for a bounded local session. On a trusted headless host, `w
 
 Use `wispkey replace-value` with the explicit project and partition to replace one credential without changing its identity. Use the tray's master password change to re-encrypt the vault. Verify that you can recover the vault before starting. [Replace a value](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/replace-value.md) · [Change the master password](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/master-password-change.md)
 
+### Local history and trash
+
+Whole-value replacements, login edits and reviewed replacements keep the prior value as an encrypted local revision. In **Credentials**, open an item's history to review dates and actions. **Trash** lists removed items by project. Only the local owner can review, restore or purge. No value, token or field diff is shown.
+
+```sh
+wispkey history list --project demo --name build-key
+wispkey history trash --project demo
+wispkey history restore --project demo --item ITEM --review REVIEW --revision REVISION
+wispkey history purge --project demo --item ITEM --review REVIEW --confirm
+```
+
+Copy the identifiers from a fresh listing in the same unlock session. A restore records the current value before replacing it. Moving an item or changing its identity, access ring or registered authority can prevent restore. A removed item must first be recovered from its newest trash entry, with the original name free. It gets a new credential ID and token. No instance permissions or execution grants are restored. Revoked and expired provider records stay unusable.
+
+Revisions stay on this device until you purge the item's whole history. Purge keeps a live credential and permanently discards a removed item. Purge local history before deleting its project or partition. Purge does not erase external copies, existing backups or hosted recovery data. It does not revoke a value at its provider.
+
+Schema 20 keeps these revisions outside Cloud sync and sharing bundles. Encrypted vault backups that include credentials also include history and trash. Backups with history use format 4. Restore to a new vault if the two histories differ. Merge rejects different histories, even when skipping conflicts.
+
 ### Offline recovery
 
 Run `wispkey backup create --output vault.wkbackup`, then `wispkey backup verify vault.wkbackup`. Keep the encrypted archive and a verified WispKey installer on offline media. Store the backup passphrase and the master password from the backup date separately from each other and from the archive. Both are required. Keep passwords and keys out of printed instructions, PDFs and agent prompts.
