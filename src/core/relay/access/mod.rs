@@ -1,5 +1,11 @@
 //! Owner-approved, account-bound device access. An authenticated embedding
 //! supplies the live session pin. This library does not start a transport.
+#[cfg(feature = "experimental-background-sync")]
+mod background;
+#[cfg(feature = "experimental-background-sync")]
+pub(crate) use background::Phase;
+#[cfg(feature = "experimental-background-sync")]
+pub use background::SyncTicket;
 mod policy;
 mod replica;
 pub use replica::{Packet, Revision};

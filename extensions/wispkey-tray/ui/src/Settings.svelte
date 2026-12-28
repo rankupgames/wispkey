@@ -2,6 +2,13 @@
   import Icon from "./Icon.svelte";
   let { vault, unlocked, settings, busy, saving, navigate, save, syncAction, toggleTouch, relaySupported, signInOwner, viewAccount, pauseFailed, touchFailed } = $props();
   const sync = $derived(settings?.cloud_sync);
+  const worker = $derived(sync?.state === "signed_in" ? sync.background : null);
+  const partitions = $derived(unlocked && worker?.state === "enabled" && Array.isArray(worker.partitions) ? worker.partitions : []);
+  const phase = {
+    pending: "Pending changes", offline: "Offline", locked: "Locked",
+    conflict: "Resolve conflict", stale_policy: "Review access",
+    reconciliation_required: "Upload unconfirmed", acknowledged: "Confirmed",
+  };
   const relay = $derived(settings?.relay);
   const owner = $derived(relay?.role === "owner" || relay?.role === "owner_setup");
   const requester = $derived(relay?.role === "requester" && typeof relay.enabled === "boolean");
@@ -23,7 +30,9 @@
     const [label, detail, tone] = syncCopy[sync?.state] ?? (settings ? ["Status unavailable", "Check your Cloud Sync settings."] : ["Checking sign-in…", ""]);
     if (sync?.error === "failed") return [label, sync.state === "signed_in" ? "Could not change sign-in. Try again." : "Sign-in did not finish. Try again.", "error-text"];
     if (sync?.error === "revocation_unconfirmed") return [label, "Signed out locally. Cloud revocation is unconfirmed."];
-    return [label, detail, tone];
+    if (worker?.state === "unavailable" || worker?.state === "stale_policy") return [label, "Check sync access.", "warning-text"];
+    if (worker?.state === "locked") return [label, "Sync pauses while locked."];
+    return [label, partitions.length ? "" : detail, tone];
   });
   const routeTone = $derived(pauseFailed && requester && relay.enabled ? "error-text" : requester && relay.enabled && relay.project && ["expired", "offline"].includes(relay.presence) ? "warning-text" : "muted");
   const routeText = $derived.by(() => {
@@ -72,6 +81,22 @@
         <button aria-label="Sign in to Cloud Sync" disabled={busy || saving} onclick={() => syncAction("sign_in")}>Sign in</button>
       {/if}
     </div>
+    {#each partitions as row (row.partition)}
+      <div class="row compact">
+        <div class="caption">
+          <span class="name" title={row.partition}>{row.partition}</span>
+          {#if row.acknowledged_revision}
+            <details>
+              <summary>Last confirmed {row.acknowledged_revision.slice(0, 8)}</summary>
+              <code>{row.acknowledged_revision}</code>
+            </details>
+          {/if}
+        </div>
+        <span class={["acknowledged", "pending"].includes(row.state) ? "muted" : "warning-text"}>
+          {Object.hasOwn(phase, row.state) ? phase[row.state] : "Status unavailable"}
+        </span>
+      </div>
+    {/each}
   </section>
   {#if relaySupported || requester || pairing || relay?.role === "unpaired"}
     <section aria-label="Relay">
@@ -103,7 +128,7 @@
   <h2>Vault</h2>
   {#if !unlocked}
     <div class="row">
-      {@render caption(locked ? "Locked" : "No local vault", locked ? "Unlock to change sync, relay and vault settings." : "")}
+      {@render caption(locked ? "Locked" : "No local vault", locked ? (worker ? "Sync pauses while locked." : "Unlock to change sync, relay and vault settings.") : "")}
       <button onclick={() => navigate("unlock")}>{locked ? "Unlock" : "Create vault"}</button>
     </div>
   {:else}
@@ -132,6 +157,10 @@
   h2 { margin: 0; color: var(--muted); font-size: 12px; line-height: 16px; font-weight: 600; }
   .row { display: flex; align-items: center; justify-content: space-between; min-height: 48px; gap: 16px; color: var(--ink); font-size: 13px; font-weight: 400; line-height: 18px; }
   .compact { min-height: 40px; }
+  details { color: var(--muted); font-size: 12px; }
+  summary { width: fit-content; cursor: pointer; }
+  summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+  code { user-select: text; overflow-wrap: anywhere; }
   .caption { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 2px; }
   .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .account-actions { position: relative; left: 8px; display: flex; align-items: center; flex-shrink: 0; gap: 4px; }

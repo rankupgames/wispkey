@@ -5,6 +5,108 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 
+#[cfg(feature = "experimental-background-sync")]
+pub mod background;
+
+#[derive(Clone, Copy)]
+struct Transfer<'a> {
+    guard: &'a dyn Fn() -> crate::core::Result<()>,
+    #[cfg(feature = "experimental-background-sync")]
+    automatic: Option<background::Automatic<'a>>,
+}
+
+impl<'a> Transfer<'a> {
+    fn manual(guard: &'a dyn Fn() -> crate::core::Result<()>) -> Self {
+        Self {
+            guard,
+            #[cfg(feature = "experimental-background-sync")]
+            automatic: None,
+        }
+    }
+    fn generation(self) -> Option<&'a str> {
+        #[cfg(feature = "experimental-background-sync")]
+        if let Some(automatic) = self.automatic {
+            return Some(automatic.generation());
+        }
+        None
+    }
+    fn review(self, _snapshot: &Snapshot) -> CloudResult<()> {
+        #[cfg(feature = "experimental-background-sync")]
+        if self.automatic.is_some() {
+            _snapshot
+                .validate_background()
+                .map_err(|_| invalid("policy_review_required"))?;
+        }
+        Ok(())
+    }
+    async fn confirm(self, _client: &CloudClient) -> CloudResult<()> {
+        #[cfg(feature = "experimental-background-sync")]
+        if let Some(a) = self.automatic {
+            (self.guard)()?;
+            a.confirm(_client, self.guard).await?;
+        }
+        (self.guard)()?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PartitionRequest<'a> {
+    Metadata(&'a str),
+    Payload(&'a RemotePartition),
+    Upload(&'a str, &'a PendingUpload),
+}
+
+impl CloudClient {
+    async fn partition_request(
+        &self,
+        operation: PartitionRequest<'_>,
+        transfer: Transfer<'_>,
+    ) -> CloudResult<reqwest::Response> {
+        (transfer.guard)()?;
+        if let PartitionRequest::Upload(_, p) = operation
+            && !p.body.eligible(transfer)
+        {
+            return Err(invalid("upload_authority_changed"));
+        }
+        #[cfg(feature = "experimental-background-sync")]
+        if let Some(a) = transfer.automatic {
+            return a.send(self, operation, transfer.guard).await;
+        }
+        let request = match operation {
+            PartitionRequest::Metadata(id) => {
+                self.request(reqwest::Method::GET, &format!("/api/v1/partitions/{id}"))?
+            }
+            PartitionRequest::Payload(r) => self
+                .request(
+                    reqwest::Method::GET,
+                    &format!("/api/v1/partitions/{}/payload", r.id),
+                )?
+                .header(reqwest::header::IF_MATCH, format!("\"{}\"", r.revision)),
+            PartitionRequest::Upload(id, pending) => {
+                let put = self
+                    .request(reqwest::Method::PUT, &format!("/api/v1/partitions/{id}"))?
+                    .json(pending.body.upload());
+                match &pending.expected_revision {
+                    Some(revision) => {
+                        put.header(reqwest::header::IF_MATCH, format!("\"{revision}\""))
+                    }
+                    None => put.header(reqwest::header::IF_NONE_MATCH, "*"),
+                }
+            }
+        };
+        (transfer.guard)()?;
+        let interrupted = match operation {
+            PartitionRequest::Upload(..) => "upload_interrupted; retry the same command",
+            _ => "request_failed",
+        };
+        request
+            .send()
+            .await
+            .map_err(|e| network_error(e, interrupted))
+    }
+}
+
 const MAGIC: &[u8; 4] = b"WKCS";
 const MAX_BYTES: usize = 6 * 1024 * 1024;
 
@@ -40,17 +142,75 @@ impl PartitionState {
 struct PendingUpload {
     expected_revision: Option<String>,
     local_hash: String,
-    body: Upload,
+    body: PendingBody,
+}
+
+// Preserve the manual journal exactly. A private upload has a different
+// required shape, so an older or manual-only reader cannot replay it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum PendingBody {
+    Scheduled {
+        owner_sync_v1: String,
+        upload: Upload,
+    },
+    Manual(Upload),
+}
+
+impl PendingBody {
+    fn new(transfer: Transfer<'_>, upload: Upload) -> Self {
+        if let Some(generation) = transfer.generation() {
+            Self::Scheduled {
+                owner_sync_v1: generation.into(),
+                upload,
+            }
+        } else {
+            Self::Manual(upload)
+        }
+    }
+    fn upload(&self) -> &Upload {
+        match self {
+            Self::Manual(u) | Self::Scheduled { upload: u, .. } => u,
+        }
+    }
+    fn eligible(&self, transfer: Transfer<'_>) -> bool {
+        match (self, transfer.generation()) {
+            (Self::Scheduled { owner_sync_v1, .. }, Some(generation)) => {
+                owner_sync_v1 == generation
+            }
+            (Self::Manual(_), None) => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Upload {
     partition_name: String,
     encrypted_metadata: String,
     encrypted_payload_base64: String,
     content_hash: String,
     mutation_id: String,
+}
+
+#[test]
+fn scheduled_journal_cannot_be_replayed_as_a_manual_upload() {
+    let manual = json!({"partitionName":"personal","encryptedMetadata":"","encryptedPayloadBase64":"AQ==","contentHash":"test","mutationId":"test"});
+    let guarded = json!({"owner_sync_v1":uuid::Uuid::new_v4().to_string(),"upload":manual});
+    let transfer = Transfer::manual(&|| Ok(()));
+    let parsed: PendingBody = serde_json::from_value(manual.clone()).unwrap();
+    assert!(parsed.eligible(transfer));
+    assert_eq!(serde_json::to_value(parsed).unwrap(), manual);
+    let private: PendingBody = serde_json::from_value(guarded.clone()).unwrap();
+    assert!(!private.eligible(transfer));
+    assert!(serde_json::from_value::<Upload>(guarded.clone()).is_err());
+    let mut mixed = manual;
+    mixed
+        .as_object_mut()
+        .unwrap()
+        .extend(guarded.as_object().unwrap().clone());
+    assert!(serde_json::from_value::<PendingBody>(mixed).is_err());
 }
 
 #[derive(Deserialize)]
@@ -369,7 +529,7 @@ impl CloudClient {
             || state
                 .pending
                 .as_ref()
-                .is_some_and(|p| p.body.partition_name != state.partition)
+                .is_some_and(|p| p.body.upload().partition_name != state.partition)
         {
             return Err(invalid("invalid_sync_state"));
         }
@@ -517,12 +677,14 @@ impl CloudClient {
         }
     }
 
-    async fn remote(&self, id: &str) -> CloudResult<Option<RemotePartition>> {
+    async fn remote(
+        &self,
+        id: &str,
+        transfer: Transfer<'_>,
+    ) -> CloudResult<Option<RemotePartition>> {
         let response = self
-            .request(reqwest::Method::GET, &format!("/api/v1/partitions/{id}"))?
-            .send()
-            .await
-            .map_err(|error| network_error(error, "request_failed"))?;
+            .partition_request(PartitionRequest::Metadata(id), transfer)
+            .await?;
         if response.status() == 404 {
             return Ok(None);
         }
@@ -545,10 +707,11 @@ impl CloudClient {
         password: &str,
         project: &str,
         partition: &str,
-        guard: &dyn Fn() -> crate::core::Result<()>,
+        transfer: Transfer<'_>,
     ) -> CloudResult<(Snapshot, Vec<u8>)> {
+        let guard = transfer.guard;
         guard()?;
-        let bytes = self.fetch_ciphertext(remote).await?;
+        let bytes = self.fetch_ciphertext(remote, transfer).await?;
         guard()?;
         let snapshot: Snapshot =
             crate::bundle::decrypt_payload_bytes(MAGIC, &bytes, password, MAX_BYTES as u64)
@@ -563,19 +726,14 @@ impl CloudClient {
     }
 
     /// Conditional payload fetch bound to the metadata revision, hash and size.
-    async fn fetch_ciphertext(&self, remote: &RemotePartition) -> CloudResult<Vec<u8>> {
+    async fn fetch_ciphertext(
+        &self,
+        remote: &RemotePartition,
+        transfer: Transfer<'_>,
+    ) -> CloudResult<Vec<u8>> {
         let response = self
-            .request(
-                reqwest::Method::GET,
-                &format!("/api/v1/partitions/{}/payload", remote.id),
-            )?
-            .header(
-                reqwest::header::IF_MATCH,
-                format!("\"{}\"", remote.revision),
-            )
-            .send()
-            .await
-            .map_err(|error| network_error(error, "request_failed"))?;
+            .partition_request(PartitionRequest::Payload(remote), transfer)
+            .await?;
         Self::check_response(&response)?;
         if response
             .headers()
@@ -610,15 +768,17 @@ impl CloudClient {
         check_cloud_session(&start)?;
         self.check_tier_limit("pull")?;
         let id = self.remote_partition_id(project, partition)?;
+        let guard = || check_cloud_session(&start);
+        let transfer = Transfer::manual(&guard);
         let remote = self
-            .remote(&id)
+            .remote(&id, transfer)
             .await?
             .ok_or_else(|| invalid("remote_partition_missing"))?;
         if expected_revision.is_some_and(|revision| revision != remote.revision) {
             return Err(invalid("revision_mismatch"));
         }
         check_cloud_session(&start)?;
-        let bytes = self.fetch_ciphertext(&remote).await?;
+        let bytes = self.fetch_ciphertext(&remote, transfer).await?;
         crate::bundle::validate_encrypted_payload_frame(MAGIC, &bytes, MAX_BYTES as u64)
             .map_err(|_| invalid("invalid_ciphertext_frame"))?;
         let _auth = ConfigLock::acquire()?;
@@ -643,36 +803,41 @@ impl CloudClient {
         &self,
         vault: &Vault,
         state: &mut PartitionState,
-        guard: &dyn Fn() -> crate::core::Result<()>,
+        transfer: Transfer<'_>,
     ) -> CloudResult<()> {
-        guard()?;
         let pending = state
             .pending
             .as_ref()
             .ok_or_else(|| invalid("missing_pending_upload"))?;
-        let mut request = self
-            .request(
-                reqwest::Method::PUT,
-                &format!("/api/v1/partitions/{}", state.remote_id),
-            )?
-            .json(&pending.body);
-        request = match &pending.expected_revision {
-            Some(revision) => request.header(reqwest::header::IF_MATCH, format!("\"{revision}\"")),
-            None => request.header(reqwest::header::IF_NONE_MATCH, "*"),
-        };
-        guard()?;
-        let response = request
-            .send()
-            .await
-            .map_err(|error| network_error(error, "upload_interrupted; retry the same command"))?;
+        let response = self
+            .partition_request(
+                PartitionRequest::Upload(&state.remote_id, pending),
+                transfer,
+            )
+            .await?;
         Self::check_response(&response)?;
         let receipt: Envelope<RemotePartition> =
             serde_json::from_slice(&Self::response_bytes(response, 32768).await?)
                 .map_err(|_| invalid("invalid_upload_receipt"))?;
-        if receipt.data.id != state.remote_id
-            || receipt.data.content_hash.as_deref() != Some(&pending.body.content_hash)
-            || receipt.data.last_mutation_id.as_deref() != Some(&pending.body.mutation_id)
-            || !valid_revision(&receipt.data.revision)
+        transfer.confirm(self).await?;
+        self.acknowledge_upload(vault, state, receipt.data, transfer.guard)
+    }
+
+    fn acknowledge_upload(
+        &self,
+        vault: &Vault,
+        state: &mut PartitionState,
+        receipt: RemotePartition,
+        guard: &dyn Fn() -> crate::core::Result<()>,
+    ) -> CloudResult<()> {
+        let pending = state
+            .pending
+            .as_ref()
+            .ok_or_else(|| invalid("missing_pending_upload"))?;
+        if receipt.id != state.remote_id
+            || receipt.content_hash.as_deref() != Some(&pending.body.upload().content_hash)
+            || receipt.last_mutation_id.as_deref() != Some(&pending.body.upload().mutation_id)
+            || !valid_revision(&receipt.revision)
         {
             return Err(invalid("invalid_upload_receipt"));
         }
@@ -682,7 +847,7 @@ impl CloudClient {
             partition: state.partition.clone(),
             remote_id: state.remote_id.clone(),
             local_hash: Some(pending.local_hash.clone()),
-            revision: Some(receipt.data.revision),
+            revision: Some(receipt.revision),
             pending: None,
             last_error: None,
             conflict_revision: None,
@@ -733,6 +898,30 @@ impl CloudClient {
         resolution: Option<(&str, &str)>,
         guard: &dyn Fn() -> crate::core::Result<()>,
     ) -> CloudResult<SyncManifest> {
+        self.synchronize_checked(
+            vault,
+            project,
+            partition,
+            password,
+            mode,
+            resolution,
+            Transfer::manual(guard),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn synchronize_checked(
+        &self,
+        vault: &Vault,
+        project: &str,
+        partition: &str,
+        password: &str,
+        mode: SyncMode,
+        resolution: Option<(&str, &str)>,
+        transfer: Transfer<'_>,
+    ) -> CloudResult<SyncManifest> {
+        let guard = transfer.guard;
         guard()?;
         self.ensure_authenticated()?;
         self.check_tier_limit("sync")?;
@@ -743,10 +932,20 @@ impl CloudClient {
         }
         let _lock = SyncLock::acquire()?;
         let mut state = self.load_state(vault, project, partition)?;
+        #[cfg(feature = "experimental-background-sync")]
+        if transfer.automatic.is_some()
+            && (state.conflict_revision.is_some() || state.revision.is_none())
+        {
+            return Err(CloudError::SyncConflict(
+                partition.into(),
+                "manual reconciliation required".into(),
+            ));
+        }
         // Keep the network/import state machine off the CLI's bounded native
         // stack (Windows debug builds otherwise overflow even on other commands).
         let result =
-            Box::pin(self.sync_locked(vault, &mut state, password, mode, resolution, guard)).await;
+            Box::pin(self.sync_locked(vault, &mut state, password, mode, resolution, transfer))
+                .await;
         let result = match result {
             Err(CloudError::ApiError(code)) if code == "revision_conflict" => {
                 state.conflict_revision = Some("refresh_required".into());
@@ -801,22 +1000,40 @@ impl CloudClient {
         password: &str,
         mode: SyncMode,
         resolution: Option<(&str, &str)>,
-        guard: &dyn Fn() -> crate::core::Result<()>,
+        transfer: Transfer<'_>,
     ) -> CloudResult<SyncManifest> {
+        let guard = transfer.guard;
         guard()?;
         let local = vault.cloud_snapshot(&state.project, &state.partition)?;
+        if let Some(snapshot) = &local {
+            transfer.review(snapshot)?;
+        }
         let local_hash = local
             .as_ref()
             .map(|value| vault.cloud_snapshot_hash(value))
             .transpose()?;
         let mut outcome = "unchanged";
         let mut recovery_path = None;
-        if state.pending.is_some() && resolution.is_none() {
-            self.send_pending(vault, state, guard).await?;
+        if let Some(pending) = state.pending.as_ref()
+            && resolution.is_none()
+        {
+            if !pending.body.eligible(transfer) {
+                return Err(invalid(
+                    "pending upload belongs to a different sync approval. Reconcile the original request or resolve the observed revision explicitly",
+                ));
+            }
+            #[cfg(feature = "experimental-background-sync")]
+            if transfer.automatic.is_some() {
+                self.reconcile_automatic(vault, state, password, local_hash.as_deref(), transfer)
+                    .await?;
+            }
+            if state.pending.is_some() {
+                self.send_pending(vault, state, transfer).await?;
+            }
             outcome = "uploaded";
         } else {
             guard()?;
-            let remote = self.remote(&state.remote_id).await?;
+            let remote = self.remote(&state.remote_id, transfer).await?;
             guard()?;
             if state.revision.is_none()
                 && self.config.tier == CloudTier::Cloud
@@ -868,7 +1085,7 @@ impl CloudClient {
                                 password,
                                 &state.project,
                                 &state.partition,
-                                guard,
+                                transfer,
                             )
                             .await?
                             .1,
@@ -913,7 +1130,7 @@ impl CloudClient {
                             remote.as_ref(),
                             local_hash.as_deref(),
                             password,
-                            guard,
+                            transfer,
                         )
                         .await
                 {
@@ -945,26 +1162,37 @@ impl CloudClient {
                         local_hash: local_hash
                             .clone()
                             .ok_or_else(|| invalid("local_partition_missing"))?,
-                        body: Upload {
-                            partition_name: state.partition.clone(),
-                            encrypted_metadata: String::new(),
-                            encrypted_payload_base64: BASE64.encode(&bytes),
-                            content_hash: digest(&bytes),
-                            mutation_id: uuid::Uuid::new_v4().to_string(),
-                        },
+                        body: PendingBody::new(
+                            transfer,
+                            Upload {
+                                partition_name: state.partition.clone(),
+                                encrypted_metadata: String::new(),
+                                encrypted_payload_base64: BASE64.encode(&bytes),
+                                content_hash: digest(&bytes),
+                                mutation_id: uuid::Uuid::new_v4().to_string(),
+                            },
+                        ),
                     };
                     guard()?;
                     state.pending = Some(pending);
                     self.save_state(vault, state, guard)?;
-                    self.send_pending(vault, state, guard).await?;
+                    self.send_pending(vault, state, transfer).await?;
                     outcome = "uploaded";
                 }
             } else if !acknowledged {
                 let remote = remote.ok_or_else(|| invalid("remote_partition_missing"))?;
                 if remote_changed || resolution.is_some() || state.last_success.is_none() {
                     let (snapshot, _) = self
-                        .download(&remote, password, &state.project, &state.partition, guard)
+                        .download(
+                            &remote,
+                            password,
+                            &state.project,
+                            &state.partition,
+                            transfer,
+                        )
                         .await?;
+                    transfer.review(&snapshot)?;
+                    transfer.confirm(self).await?;
                     let mut committed = state.clone();
                     committed.revision = Some(remote.revision);
                     committed.last_success = Some(chrono::Utc::now().to_rfc3339());
@@ -1034,15 +1262,18 @@ impl CloudClient {
         remote: Option<&RemotePartition>,
         local_hash: Option<&str>,
         password: &str,
-        guard: &dyn Fn() -> crate::core::Result<()>,
+        transfer: Transfer<'_>,
     ) -> bool {
+        let guard = transfer.guard;
         let (Some(remote), Some(local_hash)) = (remote, local_hash) else {
             return false;
         };
         let attempt = async {
             let (snapshot, _) = self
-                .download(remote, password, &state.project, &state.partition, guard)
+                .download(remote, password, &state.project, &state.partition, transfer)
                 .await?;
+            transfer.review(&snapshot)?;
+            transfer.confirm(self).await?;
             if vault.cloud_snapshot_hash(&snapshot)? != local_hash {
                 return Ok(None);
             }

@@ -154,6 +154,23 @@ impl Snapshot {
         Ok(names)
     }
 
+    // Existing owners may propagate a revocation or a deletion. This is
+    // distinct from releasing active credentials to a selective replica.
+    #[cfg(feature = "experimental-background-sync")]
+    pub(crate) fn validate_background(&self) -> Result<()> {
+        self.validate()?;
+        if self.signup_profiles.is_some()
+            || self.credentials.iter().any(|c| {
+                c.access_ring != Some(access_ring::AccessRing::Routine) || c.hosts.is_empty()
+            })
+        {
+            return Err(VaultError::AuthRejected(
+                "owner partition requires policy review",
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "experimental-device-access")]
     pub(crate) fn validate_replica(&self) -> Result<()> {
         self.validate()?;

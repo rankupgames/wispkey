@@ -35,6 +35,13 @@ pub async fn handle_cloud_status(remote: bool) {
                 let client = CloudClient::new(config.clone());
                 match client.sync_status(&vault, remote).await {
                     Ok(status) => {
+                        #[cfg(feature = "experimental-background-sync")]
+                        let status = {
+                            let mut status = status;
+                            status["background"] = cloud::background::summary(&config)
+                                .unwrap_or_else(|_| serde_json::json!({"state":"unavailable"}));
+                            status
+                        };
                         if json_output() {
                             print_json(status);
                         } else {
@@ -70,6 +77,11 @@ pub async fn handle_cloud_status(remote: bool) {
     if json_output() {
         let mut output = serde_json::to_value(&status).expect("cloud status is serializable");
         output["source"] = serde_json::json!("local");
+        #[cfg(feature = "experimental-background-sync")]
+        {
+            output["background"] = cloud::background::summary(&config)
+                .unwrap_or_else(|_| serde_json::json!({"state":"unavailable"}));
+        }
         output["remote_verified"] = serde_json::json!(false);
         output["sync_available"] = serde_json::json!(true);
         output["pending_changes"] = serde_json::json!("unknown_until_unlocked");
@@ -667,6 +679,100 @@ fn print_cloud_error(error: &CloudError) {
     match error {
         CloudError::Vault(vault_error) => eprintln!("Error: {}", vault_error),
         other => eprintln!("Error: {}", other),
+    }
+}
+
+#[cfg(feature = "experimental-background-sync")]
+#[derive(clap::Subcommand)]
+pub enum BackgroundCommand {
+    /// Enable one manually paired partition with a native owner approval
+    Enable {
+        partition: String,
+        /// Owner-only file containing a signed device ticket
+        #[arg(long)]
+        approval: std::path::PathBuf,
+    },
+    /// Forget this partition's local schedule and sealed passphrase
+    Disable { partition: String },
+    /// Show local worker state without contacting Cloud
+    Status,
+    /// Run the scheduler on a device without owner IPC, until interrupted
+    Run,
+}
+
+#[cfg(feature = "experimental-background-sync")]
+async fn background_command(command: BackgroundCommand) -> cloud::CloudResult<serde_json::Value> {
+    use cloud::background;
+    if matches!(command, BackgroundCommand::Run) {
+        tokio::select! {
+            _=background::run_worker()=>return Err(CloudError::ApiError("scheduler_stopped".into())),
+            result=tokio::signal::ctrl_c()=>return result.map(|_|serde_json::json!({"state":"stopped"}))
+                .map_err(|_|CloudError::ApiError("interrupt_unavailable".into())),
+        }
+    }
+    let config = cloud::load_config()?;
+    if matches!(command, BackgroundCommand::Status) {
+        return background::summary(&config);
+    }
+    let vault = Vault::open_with_session()?;
+    let mut client = CloudClient::new(config);
+    match command {
+        BackgroundCommand::Enable {
+            partition,
+            approval,
+        } => {
+            use std::io::IsTerminal;
+            let fail = || CloudError::ApiError("owner_approval_required".into());
+            let raw =
+                crate::secure_files::read_private_string(&approval, 32768).map_err(|_| fail())?;
+            let ticket = serde_json::from_str(&raw).map_err(|_| fail())?;
+            if !std::io::stdin().is_terminal() {
+                return Err(fail());
+            }
+            let passphrase = zeroize::Zeroizing::new(
+                rpassword::prompt_password("Partition passphrase for automatic sync: ")
+                    .map_err(|_| fail())?,
+            );
+            client
+                .enable_background(&vault, &partition, ticket, &passphrase)
+                .await?;
+            Ok(serde_json::json!({"state":"pending","partition":partition}))
+        }
+        BackgroundCommand::Disable { partition } => {
+            client.disable_background(&vault, &partition)?;
+            Ok(serde_json::json!({"state":"disabled","partition":partition}))
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(feature = "experimental-background-sync")]
+pub async fn handle_cloud_background(command: BackgroundCommand) {
+    match background_command(command).await {
+        Ok(result) => print_json(result),
+        Err(error) => {
+            let reason = match error {
+                CloudError::NotAuthenticated => "Sign in to Cloud.",
+                CloudError::Network(_) => "Cloud is offline. No approval was confirmed.",
+                CloudError::Vault(
+                    crate::core::VaultError::Locked | crate::core::VaultError::SessionExpired,
+                ) => "Unlock the local vault.",
+                CloudError::ApiError(ref s) if s == "already_enabled" => {
+                    "Disable this partition before replacing the approval."
+                }
+                CloudError::ApiError(ref s) if s == "not_enabled" => {
+                    "This partition has no local schedule."
+                }
+                CloudError::ApiError(ref s) if s == "manual_pairing_required" => {
+                    "Sync this partition manually before enabling it."
+                }
+                _ => {
+                    "Cannot confirm automatic sync. Check the current account, partition, enrollment and owner approval."
+                }
+            };
+            eprintln!("{reason}");
+            crate::cli::exit(1)
+        }
     }
 }
 

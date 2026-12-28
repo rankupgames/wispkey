@@ -1389,6 +1389,12 @@ enum CloudRelayCommands {
 
 #[derive(Subcommand)]
 enum CloudCommands {
+    /// Schedule owner-approved encrypted reconciliation
+    #[cfg(feature = "experimental-background-sync")]
+    Background {
+        #[command(subcommand)]
+        command: cli::BackgroundCommand,
+    },
     /// Automatically sync explicitly selected, already paired partitions while signed in
     #[cfg(feature = "experimental-sync")]
     Watch {
@@ -2400,6 +2406,10 @@ async fn dispatch(command: Commands) {
 
 async fn dispatch_cloud(command: CloudCommands) {
     match command {
+        #[cfg(feature = "experimental-background-sync")]
+        CloudCommands::Background { command } => {
+            Box::pin(cli::handle_cloud_background(command)).await
+        }
         #[cfg(feature = "experimental-sync")]
         CloudCommands::Watch {
             partitions,

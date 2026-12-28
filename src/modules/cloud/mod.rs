@@ -22,6 +22,8 @@ mod oauth;
 pub(crate) mod relay;
 mod requester;
 mod sync;
+#[cfg(feature = "experimental-background-sync")]
+pub use sync::background;
 #[cfg(feature = "experimental-sync")]
 pub mod watch;
 pub use machine::{MachineReportSetting, machine_report_setting, set_machine_reports};

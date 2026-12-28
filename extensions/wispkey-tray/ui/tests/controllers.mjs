@@ -11,4 +11,6 @@ const vite = await createServer({
 });
 after(() => vite.close());
 export const { createSession } = await vite.ssrLoadModule("/src/session.svelte.js");
+export const loadView = async name => (await vite.ssrLoadModule(`/src/${name}.svelte`)).default;
+export const { render } = await vite.ssrLoadModule("svelte/server");
 export const loadController = (name) => vite.ssrLoadModule(`/src/${name}.svelte.js`);

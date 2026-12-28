@@ -162,7 +162,12 @@ pub async fn serve_at(path: &Path) -> Result<(), OwnerIpcError> {
             }
         }
     };
+    #[cfg(feature = "experimental-background-sync")]
+    let background = crate::cloud::background::run_worker();
+    #[cfg(not(feature = "experimental-background-sync"))]
+    let background = std::future::pending::<()>();
     let result = tokio::select! {
+        () = background => unreachable!("automatic sync runs until the server stops"),
         () = sync_renewal => unreachable!("sync renewal runs until the server stops"),
         result = serve_platform(path) => result,
         () = expiry => unreachable!("import expiry runs until the server stops"),
