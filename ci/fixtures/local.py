@@ -86,7 +86,7 @@ def prepare_cloud(source, dest):
         "scripts/build-static-landing.mjs", "scripts/build-workspace.mjs", "scripts/check-static-landing.mjs",
         "tests/owner-relay.test.ts",
         "scripts/approve-sync-pair.mjs", "scripts/local-usage.sql", "scripts/verify-ciphertext.mjs",
-        "tests/fixtures/clerk-hosted-worker.ts",
+        "tests/fixtures/clerk-hosted-worker.ts", "tests/fixtures/local-sync.json",
         "tests/browser/legal-pages.test.mjs", "tests/usage.test.ts", *[f"tests/{name}.test.ts" for name in CLOUD_TESTS],
     ]
     files.extend(p.relative_to(source) for p in (source / "migrations").glob("*.sql"))
@@ -255,7 +255,7 @@ class Suite:
         # Reuse the pinned Playwright install and the CLI we just packaged.
         # The page drives a private Unix socket, never the installed tray.
         tray = cloud / "tray"
-        copy_inputs(ROOT / "ci/fixtures", tray, ["tray-agent.test.mjs"])
+        copy_inputs(ROOT / "ci/fixtures", tray, ["tray-agent.test.mjs", "local-vault.json"])
         copy_inputs(ROOT / "extensions/wispkey-tray/ui-dist", tray, ["index.html"])
         self.run("tray and agent credential changes, run approvals and locking",
                  "node", "--test", "--test-reporter=tap", "tray-agent.test.mjs",

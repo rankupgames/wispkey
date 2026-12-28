@@ -140,7 +140,11 @@ class LocalTests(unittest.TestCase):
             with patch.object(suite, "run") as run:
                 suite.check_tray_agent(cloud, cli)
             tray = cloud / "tray"
-            self.assertEqual({path.name for path in tray.iterdir()}, {"index.html", "tray-agent.test.mjs"})
+            self.assertEqual({path.name for path in tray.iterdir()}, {"index.html", "tray-agent.test.mjs", "local-vault.json"})
+            data = json.loads((tray / "local-vault.json").read_text())
+            self.assertEqual(set(data), {"host", "owner", "agent", "critical", "run"})
+            self.assertTrue(data["host"].endswith(".test"))
+            self.assertEqual(len({data["owner"], data["agent"], data["critical"], data["run"]["credential"]}), 4)
             self.assertEqual((tray / "index.html").read_bytes(),
                              (ROOT / "extensions/wispkey-tray/ui-dist/index.html").read_bytes())
             self.assertEqual(run.call_args.args[1:], ("node", "--test", "--test-reporter=tap", "tray-agent.test.mjs"))

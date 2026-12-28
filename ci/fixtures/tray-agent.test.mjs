@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright";
+import fixture from "./local-vault.json" with { type: "json" };
 
 const root = realpathSync(process.env.HOME);
 const cli = realpathSync(process.env.WISPKEY_PROOF_CLI);
@@ -148,10 +149,10 @@ async function desktop(t) {
 
 test("a saved credential gives the agent only a reference that follows rotation and removal", async (t) => {
   const { agent, button, field, message, page, value } = await desktop(t);
-  const name = "owner-fixture";
+  const name = fixture.owner;
   await button("Add credential").click();
   await field("Name").fill(name);
-  await field("Allowed hosts").fill("api.example.test");
+  await field("Allowed hosts").fill(fixture.host);
   await field("Secret").fill(value);
   await page.getByRole("checkbox", { name: /^Save to/ }).check();
   await button("Save").click();
@@ -180,40 +181,41 @@ test("a saved credential gives the agent only a reference that follows rotation 
 test("the owner sees an agent-created item and the agent cannot obtain a critical reference", async (t) => {
   const { agent, button, page, run, value } = await desktop(t);
   const created = JSON.parse(agent("wispkey_set", {
-    name: "agent-fixture", type: "api_key", value, hosts: "api.example.test",
+    name: fixture.agent, type: "api_key", value, hosts: fixture.host,
   }));
   assert.ok(created.action === "created" && created.wisp_token.startsWith("wk_"));
-  run(["add", "owner-only", "--ring", "critical", "--type", "api_key", "--value-file", "-"], value);
-  assert.ok(agent("wispkey_get_token", { name: "owner-only" }, true).includes("critical"));
+  run(["add", fixture.critical, "--ring", "critical", "--type", "api_key", "--value-file", "-"], value);
+  assert.ok(agent("wispkey_get_token", { name: fixture.critical }, true).includes("critical"));
   await button("Credentials").click();
-  await button("Copy token for agent-fixture").waitFor();
-  await button("Remove owner-only").waitFor();
+  await button("Copy token for " + fixture.agent).waitFor();
+  await button("Remove " + fixture.critical).waitFor();
   const disclosure = process.platform === "darwin" && deviceBuild;
-  assert.equal(await button("Reveal secret for owner-only").count(), disclosure ? 1 : 0);
-  assert.equal(await button("Copy secret for owner-only").count(), disclosure ? 1 : 0);
-  assert.equal(await button("Copy token for owner-only").count(), disclosure ? 0 : 1);
+  assert.equal(await button("Reveal secret for " + fixture.critical).count(), disclosure ? 1 : 0);
+  assert.equal(await button("Copy secret for " + fixture.critical).count(), disclosure ? 1 : 0);
+  assert.equal(await button("Copy token for " + fixture.critical).count(), disclosure ? 0 : 1);
   const content = await page.content();
   assert.ok(!content.includes(value) && !content.includes(created.wisp_token));
 });
 
 function enrolledRunner(t, { env, markers, run, value, vault }) {
-  const origin = "https://api.example.test";
+  const { credential, account, bundle, alternative, worker } = fixture.run;
+  const origin = "https://" + fixture.host;
   const json = (...args) => JSON.parse(run(["--format", "json", ...args]));
-  run(["add", "docs-key", "--ring", "routine", "--hosts", "api.example.test", "--value-file", "-"], value);
-  const { auth } = json("auth", "register", "docs-key", "--project", "default", "--origin", origin,
-    "--provider", "fixture", "--account", "test", "--provider-expiry", "unknown",
+  run(["add", credential, "--ring", "routine", "--hosts", fixture.host, "--value-file", "-"], value);
+  const { auth } = json("auth", "register", credential, "--project", "default", "--origin", origin,
+    "--provider", "fixture", "--account", account, "--provider-expiry", "unknown",
     "--use-until", new Date(Date.now() + 3600000).toISOString());
   writeFileSync(join(vault, "bundle.json"), JSON.stringify({
-    name: "Docs", project: "default", partition: "personal", account: "test",
-    alternatives: [{ name: "read", members: [{ auth_id: auth.id, revision: auth.revision, role: "token" }] }],
+    name: bundle, project: "default", partition: "personal", account,
+    alternatives: [{ name: alternative, members: [{ auth_id: auth.id, revision: auth.revision, role: "token" }] }],
   }), { mode: 0o600, flag: "wx" });
   run(["auth", "bundle", "set", "--file", "bundle.json"]);
-  const runner = json("instance", "enroll", "worker", "--session-only", "--credential", "docs-key");
+  const runner = json("instance", "enroll", worker, "--session-only", "--credential", credential);
   assert.ok(runner.id && runner.secret);
   markers.push(runner.secret);
   const request = () => new Promise((resolve) => {
-    const child = execFile(cli, ["--format", "json", "instance", "session", "start", "worker",
-      "--project", "default", "--partition", "personal", "--bundle", "Docs", "--alternative", "read",
+    const child = execFile(cli, ["--format", "json", "instance", "session", "start", worker,
+      "--project", "default", "--partition", "personal", "--bundle", bundle, "--alternative", alternative,
       "--origin", origin, "--method", "GET", "--ttl-seconds", "600", "--request-approval"],
       { cwd: vault, env, timeout: 60000 }, (error, output, stderr) => {
         resolve({ error: !!error, denied: stderr.includes("agent run denied"),
@@ -242,7 +244,7 @@ test("the agent receives only the reviewed run and the tray can revoke it", asyn
   let finished = false;
   const approved = request().finally(() => { finished = true; });
   await button("Open agent runs").click();
-  await page.getByRole("button", { name: /Docs.*Review/ }).click();
+  await page.getByRole("button", { name: /Review/ }).filter({ hasText: fixture.run.bundle }).click();
   await message(origin);
   await button("Allow this run").click();
   await field("Master password").fill(master);

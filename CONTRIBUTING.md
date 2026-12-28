@@ -60,6 +60,11 @@ The suite reuses Cargo's build directory. Each run installs Cloud and UI depende
 in its own temporary directory and removes its vaults, browser profile, local
 databases and signing material on exit. It leaves peer checkouts untouched.
 
+Reuse the names, host and agent run in [local-vault.json](ci/fixtures/local-vault.json).
+The Cloud checkout supplies the sync accounts, partition and test markers in
+`tests/fixtures/local-sync.json`. Keep only synthetic data in these files.
+The suite creates fresh vaults and sessions each time.
+
 The suite checks loopback OAuth, signed Clerk fixtures, scoped sessions,
 browser handoff, consent and local feature counts. Node tests check approval
 and inventory state, including a ring change that reports success while
