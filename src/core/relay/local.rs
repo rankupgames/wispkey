@@ -217,8 +217,21 @@ impl<'a> LocalExecutor<'a> {
         vault: &Vault,
         opened: &OpenedRelayRequest,
         call: &StatusCall,
-        mut authority: watch::Receiver<Option<StatusCall>>,
+        authority: watch::Receiver<Option<StatusCall>>,
     ) -> Result<Receipt> {
+        self.execute_guarded(vault, opened, call, authority, || Ok(()))
+            .await
+    }
+
+    pub(super) async fn execute_guarded(
+        &self,
+        vault: &Vault,
+        opened: &OpenedRelayRequest,
+        call: &StatusCall,
+        mut authority: watch::Receiver<Option<StatusCall>>,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Receipt> {
+        check()?;
         let id = call.request_id().map_err(|_| unavailable())?;
         let now = Utc::now();
         let context = opened.context();
@@ -261,7 +274,8 @@ impl<'a> LocalExecutor<'a> {
                 opened,
                 self.ledger,
                 |destination| {
-                    if !live(&authority) || self.current(vault, opened).is_err() {
+                    if !live(&authority) || self.current(vault, opened).is_err() || check().is_err()
+                    {
                         return Err("local operation unavailable");
                     }
                     check_relay_destination(self.policy, destination)
@@ -270,7 +284,7 @@ impl<'a> LocalExecutor<'a> {
             )
             .map_err(|_| unavailable())?;
         let ms = (call.expires_at * 1000 - Utc::now().timestamp_millis()).min(10_000);
-        if ms <= 0 || !live(&authority) {
+        if ms <= 0 || !live(&authority) || check().is_err() {
             return self.receipt(vault, call, &id, Outcome::Cancelled);
         }
         let limit = std::time::Duration::from_millis(ms as u64);
@@ -283,7 +297,7 @@ impl<'a> LocalExecutor<'a> {
                 _ => Outcome::OutcomeUnknown,
             }
         };
-        let result = if live(&authority) && self.current(vault, opened).is_ok() {
+        let result = if live(&authority) && self.current(vault, opened).is_ok() && check().is_ok() {
             status
         } else {
             Outcome::OutcomeUnknown

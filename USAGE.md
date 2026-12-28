@@ -79,6 +79,44 @@ Use `wispkey policy check` to test host, path, method, identity, time, and rate 
 
 Use `wispkey audit export` for JSON or JSONL, or `audit tail --follow` for a local stream. For old fallback logs, `audit remediate-fallback` sanitizes an offline snapshot into a new owner-only file. Rotate affected capabilities separately. [Legacy audit remediation](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/audit-remediation.md)
 
+### Device permissions
+
+`experimental-device-access` is a default-off library. It adds no Cloud route,
+automatic unlock, plugin registration or background service. The embedding pins
+the signed-in account, API resource, issuer, CLI client, trusted owner key,
+vault, project, partition, epoch and policy revision. Withdraw the live channel
+on any change. A session expires after 30 seconds even if the channel stays open.
+
+On the enrolling device, generate separate signing and recipient keys. Compare
+the full request fingerprint on both devices through an independent channel.
+Review the device label, requested rights and partition. The owner signs a
+challenge and verifies both key proofs. Approval requires the separate owner
+approval passphrase. Complete the exchange within five minutes.
+
+| Permission | Owner limit |
+| --- | --- |
+| Discover | Show capability flags, effective ring, policy revision and deadline |
+| Replicate | Wrap only selected active routine records for the recipient |
+| Request | Ask to use this credential at its reviewed destination |
+| Use | Check one approved HTTPS status operation. Restricted use also needs fresh owner confirmation |
+
+Each permission needs its own signed proof. A separate plugin consent pins its
+public key, client and resource and permits only discovery and requests.
+Unclassified records stay restricted. Critical credentials cannot be replicated
+or used under a device grant. Local owner recovery and export keep their own
+rules. The proxy, browser, CLI and MCP credential lookups cannot read replicas.
+
+Recipient keys and replicas are sealed inside the local vault, outside ordinary
+credentials, sharing and backups. This gives no hardware key guarantee.
+Restore, lost keys or master-key replacement require new enrollment. Revoke a
+lost device before provisioning a replacement. Withdrawal stops new deliveries
+and use at the next live check. It cannot erase previously copied data or keys.
+The desktop, live identity adapter and platform custody review remain activation
+requirements.
+
+For synthetic verification, run `cargo test --locked --features experimental-device-access --lib core::relay::tests::access`.
+The isolated recipient helper runs only as a child of the round-trip test.
+
 ### Review tool use locally
 
 Run this on the device that handled the call. Use the same `WISPKEY_VAULT_PATH` as the CLI, MCP server or proxy. The existing private JSONL audit file stores local events with source `local-tools`. Each path contains a surface (`cli`, `mcp`, `relay` or `proxy`), a registered command or route, and a new call UUID. Unknown MCP tools share the label `unknown`. These events exclude arguments, caller IDs, URLs, credentials, headers, returned content and raw errors.

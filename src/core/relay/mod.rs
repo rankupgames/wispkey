@@ -23,6 +23,8 @@ pub(crate) fn valid_operation_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
+#[cfg(feature = "experimental-device-access")]
+pub mod access;
 mod api;
 pub(crate) use api::{ApiTarget, numbers_are_exact, valid_pointer};
 mod approval;

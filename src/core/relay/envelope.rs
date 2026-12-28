@@ -35,6 +35,10 @@ pub(super) const KIND_PAIR: u8 = 3;
 pub(super) const KIND_PAIR_RESULT: u8 = 4;
 pub(super) const KIND_TRANSFER: u8 = 5;
 pub(super) const KIND_TRANSFER_RESULT: u8 = 6;
+#[cfg(feature = "experimental-device-access")]
+pub(super) const KIND_DEVICE_CHALLENGE: u8 = 7;
+#[cfg(feature = "experimental-device-access")]
+pub(super) const KIND_DEVICE_REVISION: u8 = 8;
 const ENC_LEN: usize = 32;
 const HEADER_LEN: usize = 2 + ENC_LEN;
 const SIGNATURE_LEN: usize = 64;
@@ -240,6 +244,10 @@ fn info(kind: u8) -> &'static [u8] {
         KIND_PAIR_RESULT => b"wispkey-relay-v1\0pair-result",
         KIND_TRANSFER => b"wispkey-relay-v1\0transfer",
         KIND_TRANSFER_RESULT => b"wispkey-relay-v1\0transfer-result",
+        #[cfg(feature = "experimental-device-access")]
+        KIND_DEVICE_CHALLENGE => b"wispkey-device-v1\0challenge",
+        #[cfg(feature = "experimental-device-access")]
+        KIND_DEVICE_REVISION => b"wispkey-device-v1\0revision",
         _ => b"wispkey-relay-v1\0result",
     }
 }
