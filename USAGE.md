@@ -248,6 +248,23 @@ Webhook verification uses a noncritical credential in the owner vault. The calli
 
 ## Desktop and browser handoff
 
+### Review a password manager export
+
+Choose one UTF-8 CSV or [1PUX v3](https://support.1password.com/1pux-format/) file in the desktop import screen.
+Review the project and partition, then select the logins to save. No login is selected by default.
+The review shows names, record numbers and HTTPS origins. Usernames, passwords, notes and tags stay out of the preview.
+New logins need activation. The source file stays unchanged and may still contain plaintext.
+
+- CSV requires `Title` (or `Name`), `URL` (or `Website`), `Username` and `Password`. Headers ignore case. Use semicolons between optional `Tags`. The optional `Type` must be blank or `login`. Archived rows are skipped.
+- 1PUX supports active Login items, the designated username and password or the dedicated password, primary HTTPS origin and simple tags. The origin excludes the URL path, query and fragment. A tag containing a comma cannot be stored exactly and causes that login to be skipped.
+- Review the counts for skipped records and omitted fields. WispKey skips attachments, extra URLs, passkeys, one-time passwords, notes, password history and custom fields. No archive entry is extracted to disk.
+- Select one record per name. Keep, replace or skip a conflicting login. Replacing changes only its username and password. A different type, origin, tag set, archived state or partition requires skipping the row or changing the destination.
+- The import accepts at most 256 records from a file up to 1 MiB. Archives allow 64 entries and 8 MiB expanded. The review lasts up to five minutes. A changed source, session or vault invalidates the review. A failed commit saves no rows. To retry, scan again and keep matching logins.
+
+For provider environment exports, use the existing `.env` or flat JSON string-map import. These create generic credentials. Only eligible HTTP values in environment files can be replaced with tokens.
+
+### Owner desktop
+
 Start owner IPC with `wispkey tray`. Use the native tray for credential entry, local imports, and approval prompts. The CLI remains the vault owner. Password unlock in the tray opens a 24-hour session. Locking the vault ends the session. [Tray setup and diagnostics](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/tray.md)
 
 On a Mac with Touch ID, select **Enable Touch ID** on the locked tray, enter the vault master password there and scan your finger. Next time, select **Unlock with Touch ID**. Cancelling leaves the vault locked. When a local credential command or MCP tool finds your default vault locked, WispKey opens the tray and starts Touch ID if you already enabled it. If Touch ID is off or you cancel it, enter the master password there. The command waits up to 45 seconds. If you unlock during that time, a CLI command continues. An MCP tool that changes or issues something does nothing and asks the agent to send the request again, because the agent can have cancelled it. After an unlock that did not finish, commands do not open the tray again for five minutes. Status, listing, CI, SSH and relay requests never open it. Use the master password if Touch ID is unavailable. To enroll again after a fingerprint change, unlock with the password, turn **Settings → Vault → Touch ID** off and set it up again. When Touch ID is on, critical relay approvals use it too. Select **Use approval passphrase** on a request to type the passphrase instead. Use **Settings → Cloud Sync** to check your account, sign in or sign out. Signing in opens your browser. **View account** opens your Cloud account page there. Sync runs when you start it. Your Cloud Relay session is separate.

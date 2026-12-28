@@ -20,6 +20,9 @@ use vault::{default_signals, wait_for_exit, wait_for_pid};
 const ORIGIN: &str = "https://account.example.test";
 const IDENTITY: &str = "fixture-owner@example.test";
 
+#[path = "tools/login_import.rs"]
+mod login_import;
+
 impl VaultFixture {
     fn tool_events(&self, path: &str) -> Vec<Value> {
         let events = self.cli(&["audit", "export", "--encoding", "json"], b"");
