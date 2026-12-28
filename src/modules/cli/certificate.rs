@@ -21,6 +21,17 @@ pub enum CertificateCommand {
         #[arg(long)]
         fingerprint: String,
     },
+    /// Replace a current leaf with a fresh CSR from stdin and revoke the original.
+    Rotate {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        partition: String,
+        #[arg(long)]
+        ca_credential: String,
+        #[arg(long)]
+        owner_id: String,
+    },
     /// Check one public leaf PEM from stdin against the local issuer and owner.
     Check {
         #[arg(long)]
@@ -39,6 +50,19 @@ pub fn handle_certificate(command: CertificateCommand) {
         eprintln!("Certificate unavailable: {error}");
         crate::cli::exit(1);
     }
+}
+
+fn read_request(limit: u64) -> Result<String> {
+    let mut value = String::new();
+    std::io::stdin()
+        .lock()
+        .take(limit + 1)
+        .read_to_string(&mut value)
+        .map_err(|_| VaultError::AuthRejected("cannot read certificate input"))?;
+    if value.len() as u64 > limit {
+        return Err(VaultError::AuthRejected("certificate input too large"));
+    }
+    Ok(value)
 }
 
 fn run(command: CertificateCommand) -> Result<()> {
@@ -71,21 +95,37 @@ fn run(command: CertificateCommand) -> Result<()> {
                 println!("Revoked {fingerprint} at {at} (Unix seconds).");
             }
         }
+        CertificateCommand::Rotate {
+            project,
+            partition,
+            ca_credential,
+            owner_id,
+        } => {
+            let input = read_request(256 * 1024)?;
+            let request: crate::core::certificates::Rotation = serde_json::from_str(&input)
+                .map_err(|_| VaultError::AuthRejected("expected a rotation request on stdin"))?;
+            let replacement = vault.rotate_leaf(
+                LeafScope {
+                    project: &project,
+                    partition: &partition,
+                    ca_credential: &ca_credential,
+                },
+                &owner_id,
+                request,
+            )?;
+            if json_output() {
+                print_json(serde_json::json!(replacement));
+            } else {
+                print!("{}", replacement.certificate_pem);
+            }
+        }
         CertificateCommand::Check {
             project,
             partition,
             ca_credential,
             owner_id,
         } => {
-            let mut pem = String::new();
-            std::io::stdin()
-                .lock()
-                .take(65537)
-                .read_to_string(&mut pem)
-                .map_err(|_| VaultError::AuthRejected("cannot read public leaf PEM"))?;
-            if pem.len() > 65536 {
-                return Err(VaultError::AuthRejected("public leaf PEM exceeds 64 KiB"));
-            }
+            let pem = read_request(64 * 1024)?;
             let leaf = vault.check_issued_leaf(
                 LeafScope {
                     project: &project,
