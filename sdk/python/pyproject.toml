@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wispkey-sdk"
+version = "1.0.0"
+description = "Read WispKey status and request owner-approved HTTPS probes"
+requires-python = ">=3.11,<3.14"
+
+[tool.setuptools]
+py-modules = ["wispkey_sdk"]
