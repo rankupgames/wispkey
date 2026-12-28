@@ -124,7 +124,7 @@ fn leaf_inventory_binds_owner_context_and_der_across_processes() {
     assert_eq!(row["request_id"], input["request_id"]);
     assert_eq!(row["project_id"], "default");
     assert_eq!(row["partition_id"], "personal");
-    assert_eq!(row["state"], "issued");
+    assert_eq!(row["state"], "active");
     let issuer: String = db(&v)
         .query_row("SELECT id FROM credentials WHERE name=?1", [NAME], |r| {
             r.get(0)
@@ -205,6 +205,8 @@ fn leaf_inventory_survives_owner_password_rotation() {
     }
     let v = setup();
     let leaf = issue(&v, request());
+    let retired = issue(&v, request());
+    revoke(&v, &retired, true);
     let before = inventory(&v);
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     v.isolate(&mut child);
@@ -220,7 +222,98 @@ fn leaf_inventory_survives_owner_password_rotation() {
             .success()
     );
     assert_eq!(before, inventory(&v));
+    assert!(!check(&v, &retired, "personal", owner(&retired)));
     assert!(check(&v, &leaf, "personal", owner(&leaf)));
     v.cli(&["rotate", NAME], b"");
     assert!(!check(&v, &leaf, "personal", owner(&leaf)));
+}
+
+fn revoke(v: &VaultFixture, leaf: &Value, expected: bool) -> Value {
+    let result = v.command(
+        &[
+            "--format",
+            "json",
+            "certificate",
+            "revoke",
+            "--project",
+            "default",
+            "--owner-id",
+            owner(leaf),
+            "--fingerprint",
+            leaf["fingerprint"].as_str().unwrap(),
+        ],
+        b"",
+    );
+    public(&result.stdout);
+    public(&result.stderr);
+    assert_eq!(result.status.success(), expected);
+    if expected {
+        serde_json::from_slice(&result.stdout).unwrap()
+    } else {
+        Value::Null
+    }
+}
+
+#[test]
+fn leaf_revocation_is_immediate_across_processes_and_idempotent() {
+    let v = setup();
+    let leaf = issue(&v, request());
+    assert!(check(&v, &leaf, "personal", owner(&leaf)));
+    let mut wrong = leaf.clone();
+    wrong["owner_id"] = json!(Uuid::new_v4().to_string());
+    revoke(&v, &wrong, false);
+    let sql = db(&v);
+    sql.execute_batch("CREATE TRIGGER fail_revocation BEFORE INSERT ON audit_log WHEN NEW.event_type='CertificateRevoked' BEGIN SELECT RAISE(ABORT,'blocked'); END;").unwrap();
+    revoke(&v, &leaf, false);
+    assert!(check(&v, &leaf, "personal", owner(&leaf)));
+    sql.execute_batch("DROP TRIGGER fail_revocation;").unwrap();
+    let before = revoke(&v, &leaf, true);
+    assert!(!check(&v, &leaf, "personal", owner(&leaf)));
+    assert_eq!(inventory(&v)[0]["state"], "revoked");
+    assert_eq!(before, revoke(&v, &leaf, true));
+    assert_eq!(audit_count(&v, "CertificateRevoked"), 1);
+    assert_eq!(audit_count(&v, "CertificateRevocationConfirmed"), 1);
+    let reason:String=sql.query_row("SELECT deny_reason FROM audit_log WHERE event_type='CertificateDenied' ORDER BY id DESC LIMIT 1",[],|r|r.get(0)).unwrap();
+    assert_eq!(reason, "leaf certificate revoked");
+    // A stale pointer does not make a previously revoked leaf current.
+    sql.execute("UPDATE leaf_status_heads SET revision=1", [])
+        .unwrap();
+    assert!(!check(&v, &leaf, "personal", owner(&leaf)));
+    assert_eq!(inventory(&v)[0]["state"], "unavailable");
+    revoke(&v, &leaf, false);
+}
+
+#[test]
+fn leaf_status_missing_invalid_or_unreadable_never_becomes_active() {
+    let v = setup();
+    let sql = db(&v);
+    let legacy = issue(&v, request());
+    sql.execute_batch("DROP TABLE leaf_status_events; DROP TABLE leaf_status_heads; UPDATE vault_meta SET value='21' WHERE key='version';").unwrap();
+    assert!(!check(&v, &legacy, "personal", owner(&legacy)));
+    assert_eq!(inventory(&v)[0]["state"], "unavailable");
+    let missing = issue(&v, request());
+    sql.execute("DELETE FROM leaf_status_heads", []).unwrap();
+    assert!(!check(&v, &missing, "personal", owner(&missing)));
+    let broken = issue(&v, request());
+    sql.execute("UPDATE leaf_status_events SET seal='unavailable'", [])
+        .unwrap();
+    assert!(!check(&v, &broken, "personal", owner(&broken)));
+    let offline = issue(&v, request());
+    assert!(check(&v, &offline, "personal", owner(&offline)));
+    sql.execute_batch("DROP TABLE leaf_status_events").unwrap();
+    assert!(!check(&v, &offline, "personal", owner(&offline)));
+    public(
+        v.tool(false, "wispkey_issue_cert", request(), true)
+            .as_bytes(),
+    );
+    assert_eq!(audit_count(&v, "CertificateIssued"), 4);
+}
+
+#[test]
+fn leaf_can_be_revoked_after_the_issuer_is_removed() {
+    let v = setup();
+    let leaf = issue(&v, request());
+    v.cli(&["remove", NAME], b"");
+    assert_eq!(revoke(&v, &leaf, true)["state"], "revoked");
+    assert_eq!(inventory(&v)[0]["state"], "revoked");
 }

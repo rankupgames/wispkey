@@ -252,6 +252,7 @@ impl Vault {
         super::device_store::rewrap(&self.db, old_key, new_key)?;
         super::history::rewrap(&self.db, old_key, new_key)?;
         super::certificates::rewrap(&self.db, old_key, new_key)?;
+        super::certificates::revocation::rewrap(&self.db, old_key, new_key)?;
         if super::relay::schema_present(&self.db)? {
             self.rewrap_table("relay_device_keys", false, old_key, new_key)?;
         }
