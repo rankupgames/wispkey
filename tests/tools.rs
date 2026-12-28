@@ -1,4 +1,6 @@
 mod common;
+#[path = "tools/env_paths.rs"]
+mod env_paths;
 use common::start_proxy;
 #[path = "common/vault.rs"]
 mod vault;

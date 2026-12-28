@@ -203,6 +203,40 @@ Bind a Git repository with `wispkey env bind --project P --environment developme
 
 On Unix, `wispkey exec` stays running until its child ends and records the child exit status. A terminate or hangup sent to `exec`, including a terminal hangup, goes to the child, which is killed if it is still running after 5 seconds. This includes a child that is not reading a `--stdin` secret. A terminal Ctrl-C or quit reaches the child directly. An interrupt or quit that another process sends to `exec`, such as `kill` or `timeout --foreground`, goes to the child. On macOS a terminal key and `kill` report the same sender, so while `exec` is in the terminal foreground it forwards an interrupt or quit only from a process in its own terminal session, or from a sender that has already ended. A process signal to the whole group, such as `kill -INT -PGID`, reaches the child twice. A signal that `exec` inherits as ignored, for example under `nohup`, stays ignored for `exec` and the child. A signal that `exec` receives before its last check before launch stops it without starting the child. A signal after that check is handled as one for the running child. When `exec` receives an interrupt, terminate or hangup and the child ends by a signal or is stopped by `exec`, `exec` records the outcome and then ends by the latest signal it received, so a calling script stops as well. When the latest signal is a quit, `exec` exits with the recorded status instead, such as 131, so it cannot write a core dump that holds the secret. A forced kill of `exec` cannot record an outcome and leaves the child running. Windows does not have this signal handling.
 
+### Nested environment paths
+
+Add `[paths]` to opt in. Select the project and the exact destination partition.
+Each item has a slash-separated path. Its parts concatenate in order.
+
+```toml
+[env]
+SERVICE_URL = "path:apps/web/url"
+
+[paths]
+project = "demo"
+environment = "dev"
+
+[paths.imports]
+shared = "demo/shared/service-host"
+
+[paths.items]
+"apps/web/url" = ["text:https://", "import:shared", "path:apps/web/suffix"]
+"apps/web/suffix" = ["text:/api/", "cred:version"]
+
+[paths.overrides]
+"apps/web/suffix" = ["text:/preview/", "cred:version"]
+```
+
+Run `wispkey --format json env inspect --project demo --manifest wispkey.toml` to list the selected dependencies without decrypting them.
+Use `wispkey run --project demo --manifest wispkey.toml -- <command>` to resolve current values for the child.
+The child receives plaintext. Inspection cannot confirm the size or contents of encrypted values.
+
+- An override replaces one existing item in that environment. Worktree overrides can only change declared literal settings. A binding cannot import from another partition or project.
+- Use letters, digits, underscores, periods and hyphens in each path component. Empty components, `.` and `..` are invalid. Paths and references are case-sensitive.
+- `cred:` selects a routine, active, non-login credential in the selected partition. `import:` requires an explicit `project/environment/name`. Only an explicit manifest can use a cross-project import. Grant it for one command with `--allow-import SOURCE_PROJECT/ENV/NAME@CREDENTIAL_ID`. Read the ID with `wispkey --format json get NAME` in the source project. Repeat for each source. Recreating the credential invalidates that grant.
+- Resolution stops before launch on a missing, cyclic, unauthorized, expired or revoked dependency. Limits are 16 path components, 16 nested references, 4,096 expanded parts, 1 MiB of dependency names and 64 KiB of total value bytes.
+- Without `[paths]`, `path:` remains literal. Existing flat `cred:` references retain the owner release rules.
+
 ### GitHub HTTPS on the owner
 
 For a trusted checkout, verify the HTTPS destination and use a routine or restricted GitHub token. This example limits injection to the GitHub CLI credential helper. Git and its hooks do not inherit the injected environment variable. Replace the project, credential and repository names. Keep tracing off.

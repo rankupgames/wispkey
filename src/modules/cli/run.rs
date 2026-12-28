@@ -14,6 +14,10 @@ pub struct RunArgs<'a> {
 }
 
 pub async fn handle_run(args: RunArgs<'_>) {
+    handle_run_with_imports(args, &[]).await;
+}
+
+pub async fn handle_run_with_imports(args: RunArgs<'_>, imports: &[String]) {
     if args.command.is_empty() {
         eprintln!("Error: missing child command after --");
         crate::cli::exit(1);
@@ -44,24 +48,26 @@ pub async fn handle_run(args: RunArgs<'_>) {
         }
     };
     let project = selection.project;
-    let (env_vars, credential_names) = resolve_manifest_env(
+    let resolved = super::env_paths::resolve(
         &vault,
         &project,
         &selection.manifest,
         selection.partition_id.as_deref(),
-    );
-
-    if transaction.commit().is_err() {
-        eprintln!("Error: cannot finish vault snapshot");
-        crate::cli::exit(1);
-    }
-
+        imports,
+        false,
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("Error: {error}");
+        crate::cli::exit(1)
+    });
+    let credential_names = resolved.names(selection.manifest.paths.is_some());
     let mut command = Command::new(&args.command[0]);
     command.args(&args.command[1..]);
-    for (name, value) in env_vars {
-        command.env(name, value);
+    for (name, value) in &resolved.values {
+        command.env(name, value.as_str());
     }
 
+    // Upgrading this snapshot to a writer fails if a dependency changed.
     super::egress::require_attempt(
         &vault,
         "CredentialRunAttempted",
@@ -71,7 +77,17 @@ pub async fn handle_run(args: RunArgs<'_>) {
         "run",
         &project,
     );
-
+    let pin = vault.pin_loaded_session().unwrap_or_else(|_| {
+        eprintln!("Error: owner session changed before launch");
+        crate::cli::exit(1)
+    });
+    if resolved.recheck(&vault).is_err()
+        || transaction.commit().is_err()
+        || pin.validate(&vault).is_err()
+    {
+        eprintln!("Error: cannot confirm environment authority before launch");
+        crate::cli::exit(1);
+    }
     super::command_step("ToolChildStarting");
     let mut child = match command.spawn() {
         Ok(child) => {
@@ -84,6 +100,9 @@ pub async fn handle_run(args: RunArgs<'_>) {
         }
     };
 
+    drop(pin);
+    drop(command);
+    drop(resolved);
     let status = match child.wait() {
         Ok(status) => status,
         Err(e) => {
@@ -100,55 +119,6 @@ pub async fn handle_run(args: RunArgs<'_>) {
         &project,
     );
     crate::cli::exit(code);
-}
-
-fn resolve_manifest_env(
-    vault: &Vault,
-    project: &str,
-    manifest: &super::worktree::Manifest,
-    partition_id: Option<&str>,
-) -> (Vec<(String, String)>, Vec<String>) {
-    let env = &manifest.env;
-    let mut env_vars = Vec::with_capacity(env.len());
-    let mut credential_names = Vec::new();
-    for (env_name, value) in env {
-        let raw_value = value.as_str();
-        if let Some(credential_name) = raw_value.strip_prefix("cred:") {
-            if credential_name.is_empty() {
-                eprintln!(
-                    "Error: [env].{} has an empty credential reference",
-                    env_name
-                );
-                crate::cli::exit(1);
-            }
-            if let Some(partition) = partition_id {
-                let in_scope = vault
-                    .get_credential_in_project(project, credential_name)
-                    .is_ok_and(|credential| credential.partition_id.as_deref() == Some(partition));
-                if !in_scope {
-                    eprintln!("Error: credential is outside the bound development environment");
-                    crate::cli::exit(1);
-                }
-            }
-            let secret = match vault.decrypt_credential_for_owner_egress(project, credential_name) {
-                Ok(value) => value,
-                Err(_) => {
-                    eprintln!("Error: referenced credential is unavailable for use");
-                    crate::cli::exit(1);
-                }
-            };
-            if secret.contains('\0') {
-                eprintln!("Error: credential cannot be used as an environment value");
-                crate::cli::exit(1);
-            }
-            env_vars.push((env_name.clone(), secret));
-            credential_names.push(credential_name.to_string());
-        } else {
-            env_vars.push((env_name.clone(), raw_value.to_string()));
-        }
-    }
-
-    (env_vars, credential_names)
 }
 
 fn audit_credential_run(
