@@ -8,6 +8,8 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
   let rotateTarget = $state(null);
   let ringTarget = $state(null);
   let inventoryRead = 0;
+  let history = $state(null);
+  let historyRead = 0;
   const filteredCredentials = $derived.by(() => {
     const rows = credentials.filter((item) => item.name.toLowerCase().includes(search.toLowerCase()));
     if (filter !== "recent") return rows;
@@ -86,13 +88,67 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
     if (!isRingChange && method !== "copy_token" && epoch === session.generation) await loadCredentials();
   }
 
+  async function openHistory(credential) {
+    if (session.busy || !isUnlocked()) return;
+    dismissReview();
+    const selected = credential?.project || project;
+    if (!selected) return;
+    feedback.message = "";
+    feedback.notice = "";
+    const read = ++historyRead;
+    const epoch = session.generation;
+    const response = await request(credential ? "history_list" : "history_trash",
+      credential ? { project: selected, name: credential.name } : { project: selected });
+    if (epoch !== session.generation || read !== historyRead || !isUnlocked()) return;
+    if (!response.ok) { fail(response); return; }
+    const rows = response.result?.items;
+    if (!Array.isArray(rows) || !rows.every((row) =>
+      row.project === selected && row.trashed === !credential && (!credential || row.name === credential.name) &&
+      typeof row.partition === "string" && typeof row.name === "string" && typeof row.item_id === "string" &&
+      typeof row.review === "string" && typeof row.can_restore === "boolean" &&
+      Array.isArray(row.revisions) && row.revisions.length && row.revisions.every((revision) =>
+        typeof revision.id === "string" && Number.isInteger(revision.position) &&
+        Number.isFinite(Date.parse(revision.recorded_at)) && ["edit", "restore", "recover", "trash"].includes(revision.action)))) {
+      feedback.message = "Invalid history response";
+      return;
+    }
+    history = { project: selected, name: credential?.name, items: rows };
+  }
+
+  async function applyHistory(item, revision) {
+    if (session.busy || !isUnlocked() || !history?.items.includes(item)) return;
+    if (revision && (!item.can_restore || !item.revisions.includes(revision) ||
+      (item.trashed && item.revisions[0] !== revision))) return;
+    const owner = session.begin();
+    const epoch = session.generation;
+    const review = history;
+    feedback.message = feedback.mutationNotice = feedback.notice = "";
+    try {
+      const response = await request(revision ? "history_restore" : "history_purge", {
+        project: item.project, item: item.item_id, review: item.review, destination_confirmed: true,
+        ...(revision ? { revision: revision.id } : {}),
+      });
+      if (epoch !== session.generation || history !== review) return;
+      dismissReview();
+      if (!response.ok) { fail(response); return; }
+      if (response.result?.ok !== true) { feedback.message = "Check the item before trying again."; return; }
+      feedback.mutationNotice = feedback.notice = revision ? "Revision restored" : "Local history purged";
+      await loadCredentials();
+    } finally {
+      session.finish(owner);
+    }
+  }
+
   function clearPrivate() {
+    ++inventoryRead;
     credentials = [];
     dismissReview();
   }
 
   function dismissReview() {
-    if (!removeTarget && !rotateTarget && !ringTarget) return false;
+    ++historyRead;
+    if (!removeTarget && !rotateTarget && !ringTarget && !history) return false;
+    history = null;
     removeTarget = null;
     rotateTarget = null;
     ringTarget = null;
@@ -100,14 +156,15 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
   }
 
   return {
-    get project() { return project; }, set project(value) { project = value; },
+    get project() { return project; }, set project(value) { if (value !== project) dismissReview(); project = value; },
     get credentials() { return credentials; },
-    get filter() { return filter; }, set filter(value) { filter = value; },
+    get filter() { return filter; }, set filter(value) { dismissReview(); filter = value; },
     get search() { return search; }, set search(value) { search = value; },
     get removeTarget() { return removeTarget; }, set removeTarget(value) { removeTarget = value; },
     get rotateTarget() { return rotateTarget; }, set rotateTarget(value) { rotateTarget = value; },
     get ringTarget() { return ringTarget; }, set ringTarget(value) { ringTarget = value; },
     get filteredCredentials() { return filteredCredentials; },
+    get history() { return history; }, openHistory, applyHistory,
     loadCredentials, credentialAction, clearPrivate, dismissReview,
   };
 }

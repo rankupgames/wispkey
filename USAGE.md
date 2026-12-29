@@ -49,6 +49,23 @@ Use `wispkey unlock` for a bounded local session. On a trusted headless host, `w
 
 Use `wispkey replace-value` with the explicit project and partition to replace one credential without changing its identity. Use the tray's master password change to re-encrypt the vault. Verify that you can recover the vault before starting. [Replace a value](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/replace-value.md) · [Change the master password](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/master-password-change.md)
 
+### Local history and trash
+
+Whole-value replacements, login edits and reviewed replacements keep the prior value as an encrypted local revision. In **Credentials**, open an item's history to review dates and actions. **Trash** lists removed items by project. Only the local owner can review, restore or purge. No value, token or field diff is shown.
+
+```sh
+wispkey history list --project demo --name build-key
+wispkey history trash --project demo
+wispkey history restore --project demo --item ITEM --review REVIEW --revision REVISION
+wispkey history purge --project demo --item ITEM --review REVIEW --confirm
+```
+
+Copy the identifiers from a fresh listing in the same unlock session. A restore records the current value before replacing it. Moving an item or changing its identity, access ring or registered authority can prevent restore. A removed item must first be recovered from its newest trash entry, with the original name free. It gets a new credential ID and token. No instance permissions or execution grants are restored. Revoked and expired provider records stay unusable.
+
+Revisions stay on this device until you purge the item's whole history. Purge keeps a live credential and permanently discards a removed item. Purge local history before deleting its project or partition. Purge does not erase external copies, existing backups or hosted recovery data. It does not revoke a value at its provider.
+
+Schema 20 keeps these revisions outside Cloud sync and sharing bundles. Encrypted vault backups that include credentials also include history and trash. Backups with history use format 4. Restore to a new vault if the two histories differ. Merge rejects different histories, even when skipping conflicts.
+
 ### Offline recovery
 
 Run `wispkey backup create --output vault.wkbackup`, then `wispkey backup verify vault.wkbackup`. Keep the encrypted archive and a verified WispKey installer on offline media. Store the backup passphrase and the master password from the backup date separately from each other and from the archive. Both are required. Keep passwords and keys out of printed instructions, PDFs and agent prompts.
@@ -207,6 +224,48 @@ wispkey audit export --encoding jsonl | jq -n '
      reason: .[0].deny_reason, requests: (unique_by(.target_path) | length)}'
 ```
 
+## Issued certificates
+
+The owner vault assigns each leaf a fingerprint, request ID and owner ID. `wispkey_issue_cert` accepts an optional nonzero `request_id` UUID. Persist it before sending if a retry is possible. A duplicate is rejected without returning a key. Check the inventory after a lost reply. A generated key cannot be retrieved a second time.
+
+```sh
+wispkey --format json certificate list --project demo
+wispkey certificate check --project demo --partition personal --ca-credential signing-ca --owner-id OWNER_ID < leaf.pem
+```
+
+Use the expected owner ID from issuance and one public PEM leaf. The check compares the signed DER fingerprint, serial, scope and live CA revision. A missing owner, moved or replaced CA, unavailable audit or changed registration prevents acceptance. Match the fingerprint with `CertificateIssued`, `CertificateChecked` and `CertificateDenied` events. An inventory entry alone grants no use.
+
+The schema 21 inventory belongs to this owner vault. It survives restarts and master password changes. Sync and backup restore do not transfer certificate authority. A new or restored vault cannot validate the previous owner's leaves. Reissue with the intended owner and reconfigure relying services.
+
+### Validity checks
+
+The issuer backdates the signed start by one minute. The local check uses the signed UTC seconds without another clock allowance. It accepts the exact start and rejects the exact end. An inventory entry or an earlier successful check cannot extend the window. An early or expired leaf produces a `CertificateDenied` event with a fixed reason. Check the owner's UTC clock and the signed dates. Wait until the recorded start or request a replacement after expiry. Do not change the clock to extend validity.
+
+### Revoke a leaf
+
+Use the issuing owner vault, project, owner ID and exact fingerprint from the inventory.
+
+```sh
+wispkey certificate revoke --project demo --owner-id OWNER_ID --fingerprint SHA256
+```
+
+The local decision changes when the transaction commits. Every subsequent check reads the owner's current revision and authenticated events. A repeated request returns the original time and records a confirmation. Removal of the CA does not prevent revocation. Revocation is permanent. Issue a new leaf if the owner still needs access.
+
+A missing, stale or inconsistent status, including an older leaf without a status at issuance, blocks use. Reconcile the inventory against the owner's audit log. Keep use disabled and issue a replacement if the original state cannot be established. There is no cached approval, external revocation service or automatic update to relying systems. Apply their revocation controls separately.
+
+### Rotate a leaf
+
+Before expiry, generate a fresh key and a signed CSR on the machine that will keep the key. Keep the subject, alternative names, key algorithm and usage profile unchanged. On the owner, send one JSON object of at most 256 KiB to the following command.
+
+```sh
+wispkey --format json certificate rotate --project demo --partition personal \
+  --owner-id OWNER_ID --ca-credential ca < rotation.json
+```
+
+Supply a new nonzero UUID in `request_id`, the current public leaf in `certificate_pem`, the PEM signing request in `csr` and a positive `validity_days` within the issuer's lifetime. Add `ca_cert` if the issuer credential holds only the key. Never supply a private key. The response contains the predecessor fingerprint, new public PEM and inventory metadata.
+
+A single local transaction records the new leaf, revokes the old one and logs both fingerprints in `CertificateRotated`. There is no overlap. Plan the service cutover before issuing the command. Install the new leaf and enforce revocation at the relying service. If the result is lost, check the request ID in `certificate list` before retrying. The vault cannot recover a lost PEM. Revoke an undelivered replacement and issue again. A rejected, expired or revoked predecessor requires a fresh issuance.
+
 ## Local SSH and Git signing
 
 On macOS and Linux, use a dedicated Ed25519 key in the active project. Schema 18 stores signing keys in a separate encrypted table. These device-local keys do not enter the credential list, token proxy, Cloud sync, exports or vault backups. Keep an independent recovery method for your accounts. Existing credentials, including critical keys, are never imported automatically.
@@ -328,6 +387,23 @@ One-use operations require an owner-reviewed catalog, a finite session, and a fr
 Webhook verification uses a noncritical credential in the owner vault. The calling receiver owns delivery deduplication. [Webhook verification](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/webhook-verification.md)
 
 ## Desktop and browser handoff
+
+### Review a password manager export
+
+Choose one UTF-8 CSV or [1PUX v3](https://support.1password.com/1pux-format/) file in the desktop import screen.
+Review the project and partition, then select the logins to save. No login is selected by default.
+The review shows names, record numbers and HTTPS origins. Usernames, passwords, notes and tags stay out of the preview.
+New logins need activation. The source file stays unchanged and may still contain plaintext.
+
+- CSV requires `Title` (or `Name`), `URL` (or `Website`), `Username` and `Password`. Headers ignore case. Use semicolons between optional `Tags`. The optional `Type` must be blank or `login`. Archived rows are skipped.
+- 1PUX supports active Login items, the designated username and password or the dedicated password, primary HTTPS origin and simple tags. The origin excludes the URL path, query and fragment. A tag containing a comma cannot be stored exactly and causes that login to be skipped.
+- Review the counts for skipped records and omitted fields. WispKey skips attachments, extra URLs, passkeys, one-time passwords, notes, password history and custom fields. No archive entry is extracted to disk.
+- Select one record per name. Keep, replace or skip a conflicting login. Replacing changes only its username and password. A different type, origin, tag set, archived state or partition requires skipping the row or changing the destination.
+- The import accepts at most 256 records from a file up to 1 MiB. Archives allow 64 entries and 8 MiB expanded. The review lasts up to five minutes. A changed source, session or vault invalidates the review. A failed commit saves no rows. To retry, scan again and keep matching logins.
+
+For provider environment exports, use the existing `.env` or flat JSON string-map import. These create generic credentials. Only eligible HTTP values in environment files can be replaced with tokens.
+
+### Owner desktop
 
 Start owner IPC with `wispkey tray`. Use the native tray for credential entry, local imports, and approval prompts. The CLI remains the vault owner. Password unlock in the tray opens a 24-hour session. Locking the vault ends the session. [Tray setup and diagnostics](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/tray.md)
 

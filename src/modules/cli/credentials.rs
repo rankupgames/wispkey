@@ -281,19 +281,6 @@ pub async fn handle_remove(name: &str) {
 
     match vault.remove_credential(name) {
         Ok(()) => {
-            audit::log_event(
-                vault.db(),
-                "CredentialRemoved",
-                Some(name),
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
-                None,
-            );
             if json_output() {
                 print_json(serde_json::json!({
                     "ok": true,

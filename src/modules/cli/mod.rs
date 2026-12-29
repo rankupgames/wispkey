@@ -16,6 +16,8 @@ pub use analytics::{AnalyticsAction, handle_analytics};
 mod audit;
 mod auth;
 mod backup;
+mod certificate;
+pub use certificate::{CertificateCommand, handle_certificate};
 mod cloud;
 #[cfg(feature = "trusted-devices")]
 pub(crate) mod devices;
@@ -34,6 +36,8 @@ mod env_paths;
 pub use env_paths::handle_env_inspect;
 mod exec;
 mod guard;
+mod history;
+pub use history::{HistoryCommand, handle_history};
 mod risk;
 pub use risk::{RiskCommand, handle_risk};
 mod inject;

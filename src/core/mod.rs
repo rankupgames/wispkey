@@ -23,6 +23,7 @@ pub mod access_ring;
 pub(crate) mod approval_unlock;
 pub(crate) mod audit;
 pub mod auth;
+pub mod certificates;
 pub(crate) mod cloud_sync;
 mod crypto;
 pub(crate) mod desktop;
@@ -30,6 +31,7 @@ pub(crate) mod device_store;
 pub(crate) use crypto::CloudRelaySealKey;
 pub mod agent_session;
 mod existing_login;
+pub mod history;
 mod instances;
 pub(crate) mod local_import;
 pub(crate) mod operation_grants;
@@ -82,7 +84,7 @@ pub const DEFAULT_PARTITION_NAME: &str = "personal";
 /// Default project name for new vaults and implicit project context (`default`).
 pub const DEFAULT_PROJECT_NAME: &str = "default";
 /// Current on-disk SQLite schema version written to `vault_meta`.
-pub const CURRENT_SCHEMA_VERSION: &str = "19";
+pub const CURRENT_SCHEMA_VERSION: &str = "22";
 
 pub mod browser;
 pub mod browser_receiver;
@@ -675,73 +677,41 @@ impl Vault {
         )?;
         let active = resolve_active_project();
         let project_name = request.project.unwrap_or(&active);
-        let project_id = self.resolve_project_id(project_name)?;
-
-        let (cred_id, partition_id, created_at_str, wisp_token, origin, lifecycle_state, review_at_str): (
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-        ) = self
-            .db
-            .query_row(
-                "SELECT c.id, c.partition_id, c.created_at, c.wisp_token, c.origin, c.lifecycle_state, c.review_at FROM credentials c JOIN partitions p ON c.partition_id = p.id WHERE p.project_id = ?1 AND c.name = ?2",
-                params![project_id, request.name],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ))
-                },
-            )
-            .map_err(|_| VaultError::CredentialNotFound(request.name.to_string()))?;
-
-        if self.auth_metadata_for_id(&cred_id)?.is_some() {
+        let pin = self.pin_loaded_session()?;
+        let credential = self.get_credential_in_project(project_name, request.name)?;
+        if self.auth_metadata_for_id(&credential.id)?.is_some() {
             return Err(VaultError::AuthRejected(
                 "registered auth cannot be overwritten; create a new credential",
             ));
         }
+        self.capture_revision(project_name, &credential, history::Action::Edit)?;
         let encrypted_value = self.encrypt_bytes(key, request.value.as_bytes())?;
         let type_json = serde_json::to_string(&request.credential_type)
             .expect("CredentialType serializes to json");
-        let desc = request.description.unwrap_or("");
-        let hosts_csv = request.hosts.unwrap_or("");
-        let tags_csv = request.tags.unwrap_or("");
-        let now = Utc::now().to_rfc3339();
-
-        self.db.execute(
+        if self.db.execute(
             "UPDATE credentials SET credential_type = ?1, encrypted_value = ?2, description = ?3, hosts = ?4, tags = ?5, updated_at = ?6 WHERE id = ?7",
-            params![type_json, BASE64.encode(&encrypted_value), desc, hosts_csv, tags_csv, now, cred_id],
+            params![type_json, BASE64.encode(&encrypted_value), request.description.unwrap_or(""),
+                request.hosts.unwrap_or(""),request.tags.unwrap_or(""),Utc::now().to_rfc3339(),credential.id],
+        )? != 1 {
+            return Err(VaultError::AuthRejected("credential changed during overwrite"));
+        }
+        let updated = self.get_credential_in_project(project_name, request.name)?;
+        audit::try_log_event(
+            &self.db,
+            "CredentialUpdated",
+            Some(request.name),
+            Some(&credential.wisp_token),
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(project_name),
         )?;
-
-        let created_at =
-            rows::parse_datetime_column(0, &created_at_str).unwrap_or_else(|_| Utc::now());
-
+        pin.validate(self)?;
         tx.commit()?;
-        Ok(Credential {
-            id: cred_id,
-            name: request.name.to_string(),
-            description: desc.to_string(),
-            credential_type: request.credential_type,
-            wisp_token,
-            hosts: parse_csv(hosts_csv),
-            tags: parse_csv(tags_csv),
-            created_at,
-            updated_at: Utc::now(),
-            last_used_at: None,
-            partition_id: Some(partition_id),
-            origin,
-            lifecycle_state,
-            review_at: review_at_str.and_then(|value| parse_optional_review_at(&value)),
-        })
+        Ok(updated)
     }
 
     /// Creates a partition; uses `project` or the active project when unset.
@@ -851,6 +821,15 @@ impl Vault {
         if self.cloud_sync_paired(project_name, name)? {
             return Err(VaultError::AuthRejected(
                 "cannot move a paired partition into personal",
+            ));
+        }
+        if self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM item_revisions WHERE partition_id=?1)",
+            [&partition.id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(VaultError::AuthRejected(
+                "purge local history in this partition before deleting it",
             ));
         }
         if !self
@@ -1070,7 +1049,7 @@ impl Vault {
         Ok(value)
     }
 
-    /// Recovery-only primitive: used exclusively by authenticated encrypted transfer.
+    /// Recovery-only primitive for authenticated encrypted transfer and local history.
     /// No CLI/MCP/plaintext-egress caller may use this bypass.
     pub(crate) fn decrypt_credential_for_transfer(
         &self,
@@ -1090,38 +1069,52 @@ impl Vault {
             .map_err(|_| VaultError::AuthRejected("credential plaintext invalid"))
     }
 
-    /// Deletes a credential row by name.
+    /// Remove the live identity and keep an encrypted local recovery revision.
     pub fn remove_credential(&self, name: &str) -> Result<()> {
         let active = resolve_active_project();
         self.remove_credential_in_project(&active, name)
     }
 
     pub fn remove_credential_in_project(&self, project_name: &str, name: &str) -> Result<()> {
-        let _ = self.ensure_unlocked()?;
-        let transaction = if self.db.is_autocommit() {
-            Some(rusqlite::Transaction::new_unchecked(
-                &self.db,
-                rusqlite::TransactionBehavior::Immediate,
-            )?)
-        } else {
-            None
-        };
-        let project_id = self.resolve_project_id(project_name)?;
+        self.ensure_unlocked()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        // Only in-memory fixtures lack a vault lifecycle lease.
+        let pin = self
+            ._lifecycle_lease
+            .as_ref()
+            .map(|_| self.pin_loaded_session())
+            .transpose()?;
         let credential = self.get_credential_in_project(project_name, name)?;
-        self.ensure_auth_unreferenced(project_name, &credential)?;
+        self.capture_revision(project_name, &credential, history::Action::Trash)?;
+        self.delete_live_credential(project_name, &credential)?;
+        self.audit_history("CredentialRemoved", project_name, name)?;
+        if let Some(pin) = pin.as_ref() {
+            pin.validate(self)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // A transport deletion has no local owner recovery intent. Only the
+    // existing sync reconciliation transaction may bypass creating trash.
+    fn delete_live_credential(&self, project_name: &str, credential: &Credential) -> Result<()> {
+        if self.db.is_autocommit() {
+            return Err(VaultError::AuthRejected("deletion requires a transaction"));
+        }
+        self.ensure_auth_unreferenced(project_name, credential)?;
         self.db.execute(
             "DELETE FROM auth_registry WHERE credential_id=?1",
             [&credential.id],
         )?;
-        let affected = self.db.execute(
-            "DELETE FROM credentials WHERE name = ?1 AND partition_id IN (SELECT id FROM partitions WHERE project_id = ?2)",
-            params![name, project_id],
-        )?;
-        if affected == 0 {
-            return Err(VaultError::CredentialNotFound(name.to_string()));
-        }
-        if let Some(transaction) = transaction {
-            transaction.commit()?;
+        if self
+            .db
+            .execute("DELETE FROM credentials WHERE id=?1", [&credential.id])?
+            != 1
+        {
+            return Err(VaultError::CredentialNotFound(credential.name.clone()));
         }
         Ok(())
     }
@@ -1274,6 +1267,15 @@ impl Vault {
         }
 
         let project = self.get_project(name)?;
+        if self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM item_revisions WHERE project_id=?1)",
+            [&project.id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(VaultError::AuthRejected(
+                "purge local history in this project before deleting it",
+            ));
+        }
         if self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM ssh_signing_keys WHERE project_id=?1)",
             [&project.id],
