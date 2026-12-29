@@ -24,10 +24,16 @@ path = "src/lib.rs"
 
 [features]
 default = ["experimental-sync"]
-# Includes owner-started foreground encrypted sync. No device/key enrollment.
+# Includes the foreground watch and the default-off paired-owner sync controls.
 experimental-sync = []
+# Opt-in local custody. The Worker also has to enable the signed device routes.
+trusted-devices = ["experimental-sync"]
 # Local bridge only; no shipping ingress, device enrollment or transport activation.
 experimental-browser-receiver = []
+# Owner-side library only. No ingress, pairing or runtime activation.
+experimental-local-executor = []
+experimental-device-access = ["experimental-local-executor"]
+experimental-background-sync = ["experimental-sync", "experimental-device-access"]
 vsock = ["dep:tokio-vsock"]
 
 [dependencies]
@@ -56,6 +62,8 @@ rusqlite = { version = "0.41", features = ["backup", "bundled", "fallible_uint"]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 toml = "0.8"
+csv = "1.4"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Cloud sync (API client)
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

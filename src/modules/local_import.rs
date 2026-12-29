@@ -13,8 +13,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::core::local_import::{ImportWrite, normalize_name};
+use crate::core::local_import::{ImportWrite, LoginScope, normalize_name};
 use crate::core::{Credential, Vault, VaultError};
+
+mod login;
+pub use login::LoginReport;
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 8 * MAX_FILE_BYTES;
@@ -103,6 +106,8 @@ pub struct PreviewRequest {
 
 #[derive(Clone, Serialize)]
 pub struct ImportPreview {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logins: Option<LoginReport>,
     pub plan_id: String,
     pub expires_at: DateTime<Utc>,
     pub project: String,
@@ -185,10 +190,11 @@ pub struct SourceOutcome {
 struct SourceSnapshot {
     path: Option<PathBuf>,
     label: String,
-    content: Zeroizing<String>,
+    content: Zeroizing<Vec<u8>>,
 }
 
 struct PlannedItem {
+    login: Option<LoginScope>,
     metadata: ImportItem,
     value: Zeroizing<String>,
     source: usize,
@@ -196,6 +202,7 @@ struct PlannedItem {
 }
 
 struct Plan {
+    logins: Option<LoginReport>,
     id: String,
     project: String,
     created: Instant,
@@ -256,16 +263,41 @@ impl ImportSession {
             .map_err(|_| ImportError::SaveFailed)?;
         let mut sources = Vec::new();
         let mut items = Vec::new();
+        let mut logins = None;
         match request.source {
             ImportSource::Files { paths } => {
                 if paths.is_empty() || paths.len() > MAX_FILES {
                     return Err(ImportError::LimitExceeded);
                 }
+                let single = paths.len() == 1;
                 let mut seen = HashSet::new();
                 for path in paths {
                     let path = checked_path(&path)?;
                     if !seen.insert(path.clone()) {
                         return Err(ImportError::InvalidInput);
+                    }
+                    let extension = path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if matches!(extension.as_str(), "csv" | "1pux") {
+                        if !single {
+                            return Err(ImportError::InvalidInput);
+                        }
+                        let content = read_bytes(&path)?;
+                        logins = Some(login::parse(
+                            &content,
+                            extension == "1pux",
+                            request.environment.as_deref().unwrap_or("personal"),
+                            &mut items,
+                        )?);
+                        sources.push(SourceSnapshot {
+                            path: Some(path),
+                            label: "Login export".into(),
+                            content,
+                        });
+                        continue;
                     }
                     push_file(
                         &mut sources,
@@ -325,34 +357,36 @@ impl ImportSession {
                 sources.push(SourceSnapshot {
                     path: None,
                     label: "Clipboard".into(),
-                    content,
+                    content: Zeroizing::new(content.as_bytes().to_vec()),
                 });
             }
         }
-        if items.is_empty() {
+        if items.is_empty() && logins.is_none() {
             return Err(ImportError::InvalidInput);
         }
         let mut names = HashSet::new();
         for item in &mut items {
-            if !names.insert(item.metadata.name.clone()) {
+            if logins.is_none() && !names.insert(item.metadata.name.clone()) {
                 return Err(ImportError::Conflict);
             }
             item.metadata.conflict =
                 match vault.get_credential_in_project(&request.project, &item.metadata.name) {
                     Ok(existing) => {
-                        item.metadata.hosts = existing.hosts.clone();
+                        if item.login.is_none() {
+                            item.metadata.hosts = existing.hosts.clone();
+                        }
                         item.metadata.tokenizable &= valid_hosts(&existing.hosts);
                         let matching_scope = vault
                             .get_partition_in_project(&request.project, &item.metadata.environment)
                             .is_ok_and(|partition| {
                                 existing.partition_id.as_deref() == Some(partition.id.as_str())
                             });
-                        if !matching_scope {
+                        if !matching_scope || !LoginScope::matches(item.login.as_ref(), &existing) {
                             "scope_conflict"
                         } else {
                             let existing_value = Zeroizing::new(
                                 vault
-                                    .decrypt_credential_value_in_project(
+                                    .read_credential_for_maintenance(
                                         &request.project,
                                         &item.metadata.name,
                                     )
@@ -385,6 +419,7 @@ impl ImportSession {
             Utc::now() + chrono::Duration::seconds(300),
         );
         let plan = Plan {
+            logins,
             id: Uuid::new_v4().to_string(),
             project: request.project,
             created: Instant::now(),
@@ -425,6 +460,7 @@ impl ImportSession {
             .ok_or(ImportError::PlanUnavailable)?;
         plan.validate(vault)?;
         if request.project != plan.project
+            || (plan.logins.is_some() && request.items.len() != plan.items.len())
             || request.items.is_empty()
             || request.items.len() > MAX_ITEMS
         {
@@ -433,7 +469,9 @@ impl ImportSession {
         let mut seen = HashSet::new();
         let mut selected = Vec::new();
         let mut reused = Vec::new();
-        let mut skipped = plan.items.len();
+        let mut skipped =
+            plan.items.len() + plan.logins.as_ref().map_or(0, |report| report.skipped);
+        let mut names = HashSet::new();
         let mut hosts = Vec::new();
         for selection in &request.items {
             if !seen.insert(selection.id.as_str()) {
@@ -450,6 +488,15 @@ impl ImportSession {
             }
             if !selection.selected || matches!(selection.conflict_action, ConflictAction::Skip) {
                 continue;
+            }
+            if !names.insert(item.metadata.name.as_str())
+                || item.metadata.conflict == "scope_conflict"
+            {
+                return Err(ImportError::Conflict);
+            }
+            if item.login.is_some() && (request.replace_http_values || !selection.hosts.is_empty())
+            {
+                return Err(ImportError::InvalidSelection);
             }
             let environment = selection.environment.as_str();
             let existing = match vault.get_credential_in_project(&plan.project, &item.metadata.name)
@@ -472,10 +519,7 @@ impl ImportSession {
                     ConflictAction::Keep => {
                         let current = Zeroizing::new(
                             vault
-                                .decrypt_credential_value_in_project(
-                                    &plan.project,
-                                    &item.metadata.name,
-                                )
+                                .read_credential_for_maintenance(&plan.project, &item.metadata.name)
                                 .map_err(|_| ImportError::Conflict)?,
                         );
                         if request.replace_http_values && *current != *item.value {
@@ -524,6 +568,7 @@ impl ImportSession {
             .iter()
             .enumerate()
             .map(|(index, (item, replace))| ImportWrite {
+                login: item.login.as_ref(),
                 name: &item.metadata.name,
                 value: &item.value,
                 environment: &item.metadata.environment,
@@ -576,11 +621,16 @@ impl ImportSession {
             let mut updated = 0;
             if request.replace_http_values && !replacements.is_empty() {
                 replacements.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
-                let mut rendered = Zeroizing::new(source.content.to_string());
+                // Only previously validated text files have replacement ranges.
+                let mut rendered = Zeroizing::new(
+                    std::str::from_utf8(&source.content)
+                        .map_err(|_| ImportError::InvalidSelection)?
+                        .to_owned(),
+                );
                 for (range, token) in &replacements {
                     rendered.replace_range(range.clone(), token);
                 }
-                if rendered.as_str() == source.content.as_str() {
+                if rendered.as_bytes() == source.content.as_slice() {
                     outcomes.push(SourceOutcome {
                         source: source.label.clone(),
                         status,
@@ -595,15 +645,11 @@ impl ImportSession {
                     .and_then(|path| {
                         let _lock = crate::migrate::try_lock_env_file(path)
                             .map_err(|_| ImportError::SourceChanged)?;
-                        if read_source(path)?.as_str() != source.content.as_str() {
+                        if read_bytes(path)?.as_slice() != source.content.as_slice() {
                             return Err(ImportError::SourceChanged);
                         }
-                        crate::migrate::replace_env_file(
-                            path,
-                            source.content.as_bytes(),
-                            rendered.as_bytes(),
-                        )
-                        .map_err(|_| ImportError::SourceChanged)
+                        crate::migrate::replace_env_file(path, &source.content, rendered.as_bytes())
+                            .map_err(|_| ImportError::SourceChanged)
                     });
                 if result.is_ok() {
                     status = "tokens_written";
@@ -633,6 +679,7 @@ impl ImportSession {
 impl Plan {
     fn metadata(&self) -> ImportPreview {
         ImportPreview {
+            logins: self.logins.clone(),
             plan_id: self.id.clone(),
             expires_at: self.expires_at,
             project: self.project.clone(),
@@ -668,7 +715,7 @@ impl Plan {
     fn validate_sources(&self) -> Result<()> {
         for source in &self.sources {
             if let Some(path) = source.path.as_ref()
-                && read_source(path)?.as_str() != source.content.as_str()
+                && read_bytes(path)?.as_slice() != source.content.as_slice()
             {
                 return Err(ImportError::SourceChanged);
             }
@@ -731,6 +778,13 @@ pub(crate) fn read_relay_import(
 }
 
 fn read_source(path: &Path) -> Result<Zeroizing<String>> {
+    let bytes = read_bytes(path)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| ImportError::InvalidInput)?;
+    check_content(text)?;
+    Ok(Zeroizing::new(text.to_owned()))
+}
+
+fn read_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let metadata = fs::symlink_metadata(path).map_err(|_| ImportError::SourceChanged)?;
     if metadata.file_type().is_symlink()
         || !metadata.is_file()
@@ -775,9 +829,7 @@ fn read_source(path: &Path) -> Result<Zeroizing<String>> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(ImportError::LimitExceeded);
     }
-    let text = std::str::from_utf8(&bytes).map_err(|_| ImportError::InvalidInput)?;
-    check_content(text)?;
-    Ok(Zeroizing::new(text.to_owned()))
+    Ok(bytes)
 }
 
 fn check_content(content: &str) -> Result<()> {
@@ -839,7 +891,7 @@ fn push_file(
     sources.push(SourceSnapshot {
         path: Some(path),
         label,
-        content,
+        content: Zeroizing::new(content.as_bytes().to_vec()),
     });
     Ok(())
 }
@@ -891,6 +943,7 @@ fn parse_source(
         }
         let tokenizable = !matches!(format, InputFormat::Secret) && http_value(&key, &value);
         items.push(PlannedItem {
+            login: None,
             metadata: ImportItem {
                 id: Uuid::new_v4().to_string(),
                 key,

@@ -1,0 +1,9 @@
+{
+  "version": "v1",
+  "provider": "inventory",
+  "project": "demo",
+  "credential": "inventory-read",
+  "host": "inventory.example.test",
+  "method": "HEAD",
+  "path": "/health"
+}

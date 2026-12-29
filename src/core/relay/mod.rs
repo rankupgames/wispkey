@@ -23,6 +23,8 @@ pub(crate) fn valid_operation_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
+#[cfg(feature = "experimental-device-access")]
+pub mod access;
 mod api;
 pub(crate) use api::{ApiTarget, numbers_are_exact, valid_pointer};
 mod approval;
@@ -30,6 +32,8 @@ mod device;
 mod envelope;
 mod execute;
 mod import;
+#[cfg(feature = "experimental-local-executor")]
+pub mod local;
 pub(crate) use import::{IMPORTED, NO_HTTP_HOST, RelayImport};
 mod pairing;
 mod references;
@@ -37,6 +41,8 @@ pub(crate) use references::{BoundOperation, References, reference_revision};
 #[cfg(test)]
 mod tests;
 mod transfer;
+#[cfg(feature = "trusted-devices")]
+pub(crate) mod trusted;
 mod update;
 pub(crate) use update::{RelayUpdate, UpdateMachine};
 pub use update::{lowercase_hex, stable_version};
@@ -46,7 +52,9 @@ pub(crate) use upload::{
     UploadMeta, UploadSource, seal_chunks,
 };
 
-pub(crate) use approval::{CriticalConfirmation, RelayTouchIdApproval};
+#[cfg(all(feature = "trusted-devices", any(target_os = "macos", test)))]
+pub(crate) use approval::ApprovalEnrollment;
+pub(crate) use approval::{CriticalConfirmation, RelayTouchIdApproval, VerifiedOwner};
 pub use approval::{
     RelayApprovalView, RelayDecision, RelayPairing, RelayRequestStatus, RelayResolution,
 };

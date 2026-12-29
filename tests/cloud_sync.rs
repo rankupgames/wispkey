@@ -1,4 +1,6 @@
 mod common;
+#[path = "cloud_sync/paired.rs"]
+mod paired;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use common::*;
 use serde_json::{Value, json};
@@ -40,6 +42,7 @@ struct ServerState {
     uploads: Vec<Value>,
     requests: Vec<(String, String)>,
     upload_failure: Option<u16>,
+    paired_conflict: Option<&'static str>,
     expired: bool,
     corrupt: bool,
     before_download: Option<Box<dyn FnOnce() + Send>>,
@@ -258,7 +261,7 @@ async fn handle(
             None,
         )
     } else if let Some(record) = state.records.get(&id) {
-        if path.ends_with("/payload") {
+        let mut response = if path.ends_with("/payload") {
             let revision = format!("\"{}\"", record.metadata["revision"].as_str().unwrap());
             if headers.get("if-match") != Some(&revision) {
                 return reply(409, b"conflict", None);
@@ -268,14 +271,22 @@ async fn handle(
                 let last = bytes.len() - 1;
                 bytes[last] ^= 1;
             }
-            reply(200, &bytes, Some(&revision))
+            reply(200, &bytes, Some(&revision))?
         } else {
             reply(
                 200,
                 &json!({"data":record.metadata}).to_string().into_bytes(),
                 None,
-            )
+            )?
+        };
+        if let Some(stamp) = headers.get("x-wispkey-sync-time") {
+            let headers = response.headers_mut();
+            headers.insert("x-wispkey-sync-time", stamp.parse().unwrap());
+            if let Some(conflict) = state.paired_conflict {
+                headers.insert("x-wispkey-sync-conflict", conflict.parse().unwrap());
+            }
         }
+        Ok(response)
     } else {
         reply(404, b"missing", None)
     }
@@ -632,19 +643,383 @@ fn manual_upload_keeps_pending_mutation_when_the_session_changes_before_receipt(
     assert!(state.uploads[0] == state.uploads[1]);
 }
 
+#[test]
+fn changed_ring_never_replays_an_uncertain_upload_with_the_old_policy() {
+    for committed in [true, false] {
+        let server = Server::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        init_vault(path);
+        server.configure(path);
+        add(path, "base-key", SECRET, "personal");
+        server.state.lock().unwrap().upload_failure = Some(0);
+        assert!(
+            !run_wispkey_bundle(path, &["cloud", "push", "personal"])
+                .status
+                .success()
+        );
+        let pending = journal(path)["pending"].clone();
+        assert!(pending.is_object());
+        if !committed {
+            // Simulate an interrupted first write with no remote revision.
+            server.state.lock().unwrap().records.clear();
+        }
+        run_wispkey_json(
+            path,
+            &[
+                "--format",
+                "json",
+                "ring",
+                "base-key",
+                "--set",
+                "restricted",
+            ],
+        );
+        let retry = run_wispkey_bundle(path, &["--format", "json", "cloud", "sync"]);
+        assert_eq!(
+            server.state.lock().unwrap().uploads.len(),
+            1,
+            "sent the old ring again"
+        );
+        if committed {
+            let result = output_json(&["cloud", "sync"], retry);
+            assert_eq!(result["partitions"][0]["local_changes_pending"], true);
+            assert!(journal(path)["pending"].is_null());
+        } else {
+            assert!(!retry.status.success());
+            assert_eq!(status(path)["partitions"][0]["conflict"], true);
+            assert!(journal(path)["pending"] == pending);
+            run_wispkey_bundle_json(
+                path,
+                &[
+                    "--format",
+                    "json",
+                    "cloud",
+                    "resolve",
+                    "personal",
+                    "--keep",
+                    "local",
+                    "--remote-revision",
+                    "absent",
+                ],
+            );
+            assert!(journal(path)["pending"].is_null());
+            let state = server.state.lock().unwrap();
+            assert_eq!(state.uploads.len(), 2);
+            assert!(state.uploads[0]["mutationId"] != state.uploads[1]["mutationId"]);
+        }
+    }
+}
+
+const DEVICE_FILES: [&str; 4] = [
+    "cloud-auto.json",
+    "cloud-auto-checkpoint.json",
+    "analytics-id",
+    "analytics-day",
+];
+
+#[test]
+fn backup_cannot_claim_device_files_before_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    init_vault(dir.path());
+    for file in DEVICE_FILES
+        .into_iter()
+        .chain(["CLOUD-AUTO.JSON", "Analytics-ID"])
+    {
+        let output = dir.path().join(file);
+        let result = run_wispkey_bundle(
+            dir.path(),
+            &["backup", "create", "--output", output.to_str().unwrap()],
+        );
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("protected active-vault file"));
+        assert!(!output.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_reports_exposed_device_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    init_vault(dir.path());
+    for file in DEVICE_FILES {
+        let path = dir.path().join(file);
+        std::fs::write(&path, b"synthetic").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let result = run_wispkey(dir.path(), &["--format", "json", "doctor"]);
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "vault.permissions")
+        .unwrap();
+    assert_eq!(check["status"], "fail");
+    let message = check["message"].as_str().unwrap();
+    assert!(DEVICE_FILES.iter().all(|name| message.contains(name)));
+}
+
+#[test]
+fn opting_out_preserves_an_existing_archive_at_an_analytics_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    init_vault(path);
+    let file = path.join("fixture.wkbackup");
+    assert!(
+        run_wispkey_bundle(
+            path,
+            &["backup", "create", "--output", file.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+    let archive = std::fs::read(&file).unwrap();
+    let id = path.join("analytics-id");
+    write_private_test_file(&id, &uuid::Uuid::new_v4().to_string());
+    for name in ["analytics-day", "analytics-id"] {
+        let target = path.join(name);
+        std::fs::rename(&file, &target).unwrap();
+        let result = run_wispkey(path, &["analytics", "off"]);
+        assert!(!result.status.success());
+        assert!(std::fs::read(&target).unwrap() == archive);
+        std::fs::rename(&target, &file).unwrap();
+        assert!(!id.exists());
+    }
+}
+
+#[cfg(feature = "experimental-sync")]
+mod automatic {
+    use super::*;
+    use std::io::Write;
+    use std::process::Stdio;
+
+    fn prepared() -> (Server, tempfile::TempDir, String) {
+        let server = Server::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        init_vault(path);
+        server.configure(path);
+        add(path, "base-key", SECRET, "personal");
+        transfer(path, "push");
+        let key = prepare_key(path, "personal");
+        (server, dir, key)
+    }
+
+    fn prepare_args(partition: &str) -> [&str; 6] {
+        [
+            "cloud",
+            "auto",
+            "prepare",
+            partition,
+            "--project",
+            "default",
+        ]
+    }
+
+    fn prepare_key(path: &Path, partition: &str) -> String {
+        let args = [&["--format", "json"][..], &prepare_args(partition)].concat();
+        let response = run_wispkey_json(path, &args);
+        assert_eq!(response["state"], "prepared");
+        response["request"]
+            .as_str()
+            .unwrap()
+            .split('.')
+            .nth(4)
+            .unwrap()
+            .to_owned()
+    }
+
+    // The loopback fixture echoes the paired request timestamp. The local Worker
+    // suite separately exercises operator approval and signed requests.
+    fn enable(path: &Path) {
+        let mut child = wispkey_bin()
+            .env("WISPKEY_VAULT_PATH", path)
+            .env("WISPKEY_PROTECTOR", "file")
+            .args(["cloud", "auto", "on"])
+            .args(["personal", "--project", "default"])
+            .arg("--bundle-passphrase-stdin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(TEST_BUNDLE_PASSPHRASE.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    fn enabled() -> (Server, tempfile::TempDir) {
+        let (server, dir, _) = prepared();
+        enable(dir.path());
+        server.state.lock().unwrap().requests.clear();
+        (server, dir)
+    }
+
+    #[test]
+    fn cancel_prepared_sync_and_choose_another_partition_after_restart() {
+        let (server, dir, original) = prepared();
+        let path = dir.path();
+        assert!(
+            run_wispkey(path, &["partition", "create", "other"])
+                .status
+                .success()
+        );
+        add(path, "second", SECRET, "other");
+        run_wispkey_bundle_json(path, &["--format", "json", "cloud", "push", "other"]);
+        server.state.lock().unwrap().requests.clear();
+        let status = || run_wispkey_json(path, &["--format", "json", "cloud", "auto", "status"]);
+        let off = || run_wispkey_json(path, &["--format", "json", "cloud", "auto", "off"]);
+        let switch = || run_wispkey(path, &prepare_args("other"));
+        assert!(!switch().status.success());
+        let lock = std::fs::File::open(path.join("cloud-sync.lock")).unwrap();
+        lock.try_lock().unwrap();
+        assert!(
+            !run_wispkey(path, &["cloud", "auto", "off"])
+                .status
+                .success()
+        );
+        drop(lock);
+        assert_eq!(status()["partition"], "personal");
+        assert_eq!(status()["enabled"], false);
+        assert_eq!(off(), json!({"state":"disabled"}));
+        assert_eq!(status(), json!({"state":"disabled"}));
+        assert_eq!(off(), json!({"state":"disabled"}));
+        assert!(!path.join("cloud-auto-checkpoint.json").exists());
+        assert!(
+            !run_wispkey(path, &["cloud", "auto", "once"])
+                .status
+                .success()
+        );
+        assert_eq!(prepare_key(path, "other"), original);
+        assert_eq!(status()["partition"], "other");
+        off();
+        assert_eq!(prepare_key(path, "personal"), original);
+        assert!(server.state.lock().unwrap().requests.is_empty());
+
+        enable(path);
+        // Once paired, even a repeated stop must preserve the binding.
+        assert_eq!(off()["enabled"], false);
+        assert_eq!(off()["partition"], "personal");
+        assert!(!switch().status.success());
+        enable(path);
+        assert_eq!(status()["enabled"], true);
+    }
+
+    #[test]
+    fn cancelled_setup_keeps_the_key_bound_to_the_account_and_deployment() {
+        let (server, dir, original) = prepared();
+        let path = dir.path();
+        run_wispkey_json(path, &["--format", "json", "cloud", "auto", "off"]);
+        let other = Server::new();
+        for (deployment, account, session) in [
+            (&server, "second-account", SECOND_SESSION),
+            (&other, "fixture-account", SESSION),
+        ] {
+            deployment.configure_account(path, account, session);
+            transfer(path, "push");
+            let attempt = run_wispkey(path, &prepare_args("personal"));
+            assert!(!attempt.status.success());
+            assert!(
+                String::from_utf8_lossy(&attempt.stderr).contains("automatic sync policy is stale")
+            );
+        }
+        server.configure(path);
+        assert_eq!(prepare_key(path, "personal"), original);
+    }
+
+    #[test]
+    fn cancellation_cannot_overwrite_an_unexpected_checkpoint() {
+        let (server, dir, _) = prepared();
+        let path = dir.path();
+        let checkpoint = path.join("cloud-auto-checkpoint.json");
+        write_private_test_file(&checkpoint, "interrupted");
+        let before = std::fs::read(path.join("cloud-auto.json")).unwrap();
+        server.state.lock().unwrap().requests.clear();
+        let attempt = run_wispkey(path, &["cloud", "auto", "off"]);
+        assert!(!attempt.status.success());
+        assert!(before == std::fs::read(path.join("cloud-auto.json")).unwrap());
+        assert_eq!(std::fs::read_to_string(checkpoint).unwrap(), "interrupted");
+        assert!(server.state.lock().unwrap().requests.is_empty());
+    }
+
+    #[test]
+    fn busy_sync_preserves_the_existing_checkpoint() {
+        let (server, dir) = enabled();
+        let path = dir.path();
+        let checkpoint = || std::fs::read(path.join("cloud-auto-checkpoint.json")).unwrap();
+        let before = checkpoint();
+        let lock = std::fs::File::open(path.join("cloud-sync.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let attempt = run_wispkey(path, &["cloud", "auto", "once"]);
+        assert!(!attempt.status.success());
+        assert!(String::from_utf8_lossy(&attempt.stderr).contains("sync_already_running"));
+        assert!(server.state.lock().unwrap().requests.is_empty());
+        assert!(checkpoint() == before, "a busy lock changed the checkpoint");
+    }
+
+    #[test]
+    fn paired_conflicts_are_consistent_in_status_and_journal() {
+        let (server, dir) = enabled();
+        for side in ["peer", "local"] {
+            server.state.lock().unwrap().paired_conflict = Some(side);
+            let attempt = run_wispkey(dir.path(), &["--format", "json", "cloud", "auto", "once"]);
+            assert!(!attempt.status.success());
+            let reply: Value = serde_json::from_slice(&attempt.stdout).unwrap();
+            assert_eq!(reply["status"]["state"], "conflict");
+            assert_eq!(reply["status"]["peer_conflict"], side == "peer");
+            assert_eq!(journal(dir.path())["last_error"], "conflict");
+        }
+    }
+
+    #[test]
+    fn revoke_stops_local_sync_before_rejecting_a_changed_project() {
+        let (server, dir) = enabled();
+        let path = dir.path();
+        for action in ["create", "use"] {
+            assert!(
+                run_wispkey(path, &["project", action, "other"])
+                    .status
+                    .success()
+            );
+        }
+        assert!(
+            !run_wispkey(path, &["cloud", "auto", "revoke"])
+                .status
+                .success()
+        );
+        assert!(server.state.lock().unwrap().requests.is_empty());
+        assert!(
+            run_wispkey(path, &["project", "use", "default"])
+                .status
+                .success()
+        );
+        let status = run_wispkey_json(path, &["--format", "json", "cloud", "auto", "status"]);
+        assert_eq!(status["state"], "disabled");
+        assert_eq!(status["enabled"], false);
+    }
+}
+
 #[cfg(not(feature = "experimental-sync"))]
 #[test]
-fn foreground_watch_is_unavailable_without_experimental_feature() {
+fn watch_and_automatic_sync_are_unavailable_without_experimental_feature() {
     let dir = tempfile::tempdir().unwrap();
-    let output = run_wispkey(
-        dir.path(),
-        &["cloud", "watch", "personal", "--for-seconds", "1"],
-    );
-    assert!(!output.status.success());
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        diagnostic.contains("unrecognized subcommand") || diagnostic.contains("experimental-sync")
-    );
+    for args in [
+        &["cloud", "watch", "personal", "--for-seconds", "1"][..],
+        &["cloud", "auto", "status"],
+    ] {
+        let output = run_wispkey(dir.path(), args);
+        assert!(!output.status.success());
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            diagnostic.contains("unrecognized subcommand")
+                || diagnostic.contains("experimental-sync")
+        );
+    }
     assert!(!dir.path().join("vault.db").exists());
 }
 

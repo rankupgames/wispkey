@@ -1,5 +1,6 @@
 // The Secure Enclave key is device-bound and invalidated when fingerprints change.
 // Only the encrypted key representation, a public point and ciphertext go to disk.
+import AppKit
 import CryptoKit
 import Foundation
 import LocalAuthentication
@@ -22,6 +23,21 @@ public func available() -> Bool {
 private final class Approval: @unchecked Sendable {
     let done = DispatchSemaphore(value: 0)
     var approved = false
+
+    func waitForScan() -> Bool {
+        let deadline = DispatchTime.now() + 20
+        if Thread.isMainThread && NSApp != nil {
+            // A second scan must not extend the previous copy's lifetime.
+            // Service the tray's modal timers without dispatching webview input.
+            while DispatchTime.now() < deadline {
+                if done.wait(timeout: .now()) == .success { return approved }
+                if !RunLoop.current.run(mode: .modalPanel, before: Date(timeIntervalSinceNow: 0.05)) {
+                    break
+                }
+            }
+        }
+        return done.wait(timeout: deadline) == .success && DispatchTime.now() < deadline && approved
+    }
 }
 
 private func authenticate(_ context: LAContext, reason: String) -> Bool {
@@ -36,9 +52,9 @@ private func authenticate(_ context: LAContext, reason: String) -> Bool {
         result.done.signal()
     }
     // Stay inside the desktop request deadline. No second prompt or password fallback.
-    guard result.done.wait(timeout: .now() + 20) == .success else { return false }
+    guard result.waitForScan() else { return false }
     context.interactionNotAllowed = true
-    return result.approved
+    return true
 }
 
 private typealias EnclaveKey = SecureEnclave.P256.KeyAgreement.PrivateKey
@@ -72,9 +88,11 @@ public func seal(_ input: UnsafePointer<UInt8>, _ binding: UnsafePointer<UInt8>,
     } catch { return 0 }
 }
 
+// Only an unconfirmed scan may offer another method. An invalid envelope
+// or a key failure must terminate the original action.
 @_cdecl("wispkey_touch_id_open")
 public func openVault(_ input: UnsafePointer<UInt8>, _ length: Int, _ binding: UnsafePointer<UInt8>,
-               _ reason: UnsafePointer<CChar>, _ output: UnsafeMutablePointer<UInt8>) -> Bool {
+               _ reason: UnsafePointer<CChar>, _ output: UnsafeMutablePointer<UInt8>) -> Int32 {
     let context = LAContext()
     defer { context.invalidate() }
     do {
@@ -82,11 +100,11 @@ public func openVault(_ input: UnsafePointer<UInt8>, _ length: Int, _ binding: U
         let box = try AES.GCM.SealedBox(combined: envelope.sealed)
         let peer = try P256.KeyAgreement.PublicKey(x963Representation: envelope.peer)
         let key = try EnclaveKey(dataRepresentation: envelope.enclave, authenticationContext: context)
-        guard authenticate(context, reason: String(cString: reason)) else { return false }
+        guard authenticate(context, reason: String(cString: reason)) else { return 0 }
         var plaintext = try AES.GCM.open(box, using: wrappingKey(key, peer, binding))
         defer { plaintext.resetBytes(in: 0..<plaintext.count) }
-        guard plaintext.count == 32 else { return false }
+        guard plaintext.count == 32 else { return -1 }
         plaintext.copyBytes(to: output, count: 32)
-        return true
-    } catch { return false }
+        return 1
+    } catch { return -1 }
 }

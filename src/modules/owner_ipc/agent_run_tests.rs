@@ -96,8 +96,22 @@ async fn desktop_reviews_are_local_single_use_and_fail_closed() {
         return;
     }
     let (mut vault, runner_secret) = setup();
-    assert_eq!(request(&selectors()).unwrap_err()["code"], "setup_required");
+    let unconfigured = request(&selectors()).unwrap();
+    let mut manual = json!({"id":unconfigured["id"],"decision":"allow","master_password":MASTER});
+    let unexpected: TouchIdScan = |_, _| panic!("explicit input cannot start a scan");
+    let session = Vault::session_metadata().unwrap();
+    for wrong in [json!(null), json!(""), json!("wrong"), json!(true)] {
+        manual["master_password"] = wrong;
+        assert!(decide_with(&manual, Some(unexpected)).is_err());
+    }
+    manual["master_password"] = json!(MASTER);
+    decide_with(&manual, Some(unexpected)).unwrap();
+    assert_eq!(Vault::session_metadata().unwrap(), session);
     vault.relay_set_critical_passphrase(None, PHRASE).unwrap();
+    assert!(
+        collect(&unconfigured).is_err(),
+        "enrollment changed before issue"
+    );
     for (field, invalid) in [
         ("ttl_seconds", json!(0)),
         ("method", json!("TRACE")),
@@ -182,6 +196,14 @@ async fn desktop_reviews_are_local_single_use_and_fail_closed() {
     assert_eq!(collect(&scanned).unwrap()["pending"], true);
     decide_with(&confirm, Some(scan)).unwrap();
     assert!(collect(&scanned).unwrap()["capability"].is_string());
+
+    let manual = request(&selectors()).unwrap();
+    let mut input = json!({"id":manual["id"],"decision":"allow","master_password":MASTER,"approval_passphrase":PHRASE});
+    assert!(decide_with(&input, Some(unexpected)).is_err());
+    input.as_object_mut().unwrap().remove("approval_passphrase");
+    decide_with(&input, Some(unexpected)).unwrap();
+    assert!(collect(&manual).unwrap()["capability"].is_string());
+    assert!(collect(&manual).is_err());
 
     let locked = request(&selectors()).unwrap();
     decide(&allow(&locked)).unwrap();

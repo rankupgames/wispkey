@@ -195,6 +195,9 @@ struct ReplaceValueArgs {
 
 #[derive(Args)]
 struct RunArgs {
+    /// Allow one declared cross-project import for this launch (PROJECT/ENV/NAME@CREDENTIAL_ID)
+    #[arg(long = "allow-import", requires = "manifest")]
+    imports: Vec<String>,
     /// Override a declared worktree setting (NAME=VALUE); repeat as needed
     #[arg(long = "env")]
     overrides: Vec<String>,
@@ -235,6 +238,12 @@ struct InjectArgs {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Share a random installation ID, vault creation and daily credential use with PostHog
+    Analytics {
+        #[arg(value_enum)]
+        action: cli::AnalyticsAction,
+    },
+
     /// Create a new vault with a master password
     Init,
 
@@ -243,7 +252,7 @@ enum Commands {
 
     /// Lock the current session and optionally forget a remembered unlock
     Lock {
-        /// Also delete the OS or file protector so later unlocks require the master password
+        /// Also remove the remembered unlock, Touch ID and approval-passphrase unlock
         #[arg(long)]
         forget: bool,
     },
@@ -598,6 +607,16 @@ enum OperationCommands {
 
 #[derive(Subcommand)]
 enum EnvCommands {
+    /// Check a path manifest and list its dependencies without reading secret values
+    Inspect {
+        #[arg(long)]
+        manifest: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        /// Explicit cross-project grant (PROJECT/ENV/NAME@CREDENTIAL_ID)
+        #[arg(long = "allow-import", requires = "manifest")]
+        imports: Vec<String>,
+    },
     /// Bind this Git repository and all registered worktrees to a development environment
     Bind {
         #[arg(long)]
@@ -1393,6 +1412,24 @@ enum CloudRelayCommands {
 
 #[derive(Subcommand)]
 enum CloudCommands {
+    /// Schedule owner-approved encrypted reconciliation
+    #[cfg(feature = "experimental-background-sync")]
+    Background {
+        #[command(subcommand)]
+        command: cli::BackgroundCommand,
+    },
+    /// Review device enrollment and per-credential permissions
+    #[cfg(feature = "trusted-devices")]
+    Devices {
+        #[command(subcommand)]
+        command: cli::DeviceCommand,
+    },
+    /// Manage the automatic sync preview for one approved pair of owner vaults
+    #[cfg(feature = "experimental-sync")]
+    Auto {
+        #[command(subcommand)]
+        command: cli::AutoCommand,
+    },
     /// Automatically sync explicitly selected, already paired partitions while signed in
     #[cfg(feature = "experimental-sync")]
     Watch {
@@ -1592,6 +1629,7 @@ fn count_usage(command: &Commands) {
 
 async fn dispatch(command: Commands) {
     match command {
+        Commands::Analytics { action } => cli::handle_analytics(action),
         Commands::Init => {
             cli::handle_init().await;
         }
@@ -1829,19 +1867,23 @@ async fn dispatch(command: Commands) {
             }
         },
         Commands::Run(RunArgs {
+            imports,
             overrides,
             credentials,
             manifest,
             project,
             command,
         }) => {
-            cli::handle_run(cli::RunArgs {
-                overrides: &overrides,
-                credentials: &credentials,
-                manifest: manifest.as_deref(),
-                project: project.as_deref(),
-                command: &command,
-            })
+            cli::handle_run_with_imports(
+                cli::RunArgs {
+                    overrides: &overrides,
+                    credentials: &credentials,
+                    manifest: manifest.as_deref(),
+                    project: project.as_deref(),
+                    command: &command,
+                },
+                &imports,
+            )
             .await;
         }
         Commands::Inject(InjectArgs {
@@ -1901,6 +1943,13 @@ async fn dispatch(command: Commands) {
             .await;
         }
         Commands::Env { command } => match command {
+            EnvCommands::Inspect {
+                manifest,
+                project,
+                imports,
+            } => {
+                cli::handle_env_inspect(manifest.as_deref(), project.as_deref(), &imports);
+            }
             EnvCommands::Bind {
                 project,
                 environment,
@@ -2405,6 +2454,14 @@ async fn dispatch(command: Commands) {
 
 async fn dispatch_cloud(command: CloudCommands) {
     match command {
+        #[cfg(feature = "experimental-background-sync")]
+        CloudCommands::Background { command } => {
+            Box::pin(cli::handle_cloud_background(command)).await
+        }
+        #[cfg(feature = "trusted-devices")]
+        CloudCommands::Devices { command } => Box::pin(cli::handle_devices(command)).await,
+        #[cfg(feature = "experimental-sync")]
+        CloudCommands::Auto { command } => Box::pin(cli::handle_cloud_auto(command)).await,
         #[cfg(feature = "experimental-sync")]
         CloudCommands::Watch {
             partitions,

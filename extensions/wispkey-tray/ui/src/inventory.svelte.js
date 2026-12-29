@@ -30,8 +30,11 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
     return credentials;
   }
 
-  async function credentialAction(method, credential, ring) {
+  async function credentialAction(method, credential, choice) {
     if (session.busy) return;
+    const disclosure = method === "critical_secret";
+    if (disclosure && (!isUnlocked() || credential.native_disclosure !== true ||
+        credential.access_ring !== "critical" || !["reveal", "copy"].includes(choice))) return;
     feedback.message = "";
     feedback.notice = "";
     feedback.mutationNotice = "";
@@ -40,8 +43,9 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
     const isRingChange = method === "change_access_ring";
     const { id, name, project_id, updated_at, access_ring } = credential;
     const scope = { name, project: credential.project || project };
-    const params = isRingChange
-      ? { review: { ...scope, id, project_id, updated_at, access_ring }, ring }
+    const params = isRingChange || disclosure
+      ? { review: { ...scope, id, project_id, updated_at, access_ring },
+          ...(isRingChange ? { ring: choice } : { action: choice }) }
       : { ...scope, ...(["remove_credential", "rotate_credential"].includes(method) ? { destination_confirmed: true } : {}) };
     const response = await request(method, params);
     if (epoch === session.generation) dismissReview();
@@ -49,6 +53,7 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
     const refreshed = isRingChange && response.ok && !response.result.cancelled && epoch === session.generation
       ? await loadCredentials() : undefined;
     session.finish(owner);
+    if (disclosure && (epoch !== session.generation || !isUnlocked())) return;
     if (!response.ok) {
       if (epoch === session.generation) {
         fail(response);
@@ -58,11 +63,20 @@ export function createInventory({ session, request, feedback, fail, isUnlocked }
       }
       return;
     }
+    if (disclosure) {
+      if (response.result.cancelled === true) return;
+      if (response.result.cancelled !== false || Object.keys(response.result).length !== 1) {
+        feedback.message = "Could not confirm the credential action.";
+      } else if (choice === "copy") {
+        feedback.notice = "Copied for 20 seconds";
+      }
+      return;
+    }
     if (isRingChange) {
       if (response.result.cancelled === true) return;
-      if (response.result.access_ring !== ring || epoch !== session.generation || !refreshed?.some((item) =>
+      if (response.result.access_ring !== choice || epoch !== session.generation || !refreshed?.some((item) =>
         item.id === id && item.project_id === project_id && item.name === name &&
-        item.project === scope.project && item.access_ring === ring)) {
+        item.project === scope.project && item.access_ring === choice)) {
         feedback.message ||= "Could not confirm the access ring change. Check the credential before retrying.";
         return;
       }

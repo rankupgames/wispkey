@@ -35,6 +35,7 @@ fn main() {
         cc::Build::new()
             .file("src/extensions/tray/macos_ring_prompt.m")
             .flag("-fobjc-arc")
+            .flag("-fblocks")
             .warnings_into_errors(true)
             .compile("wispkey_tray_ring_prompt");
         println!("cargo:rustc-link-lib=framework=AppKit");
