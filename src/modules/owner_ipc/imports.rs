@@ -125,7 +125,7 @@ pub(super) fn cancel(params: &Value) -> Result<Value, Value> {
 
 fn preview_json(preview: ImportPreview) -> Result<Value, Value> {
     Ok(
-        json!({"plan_id": preview.plan_id, "project": preview.project, "expires_at": preview.expires_at,
+        json!({"plan_id": preview.plan_id, "project": preview.project, "expires_at": preview.expires_at, "logins": preview.logins,
         "items": preview.items.iter().map(|item| json!({"id": item.id, "key": item.key, "name": item.name,
             "type": item.credential_type, "source": item.source, "environment": item.environment,
             "conflict": matches!(item.conflict, "different" | "scope_conflict"), "conflict_status": item.conflict,
