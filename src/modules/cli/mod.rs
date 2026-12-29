@@ -30,6 +30,8 @@ pub use value_update::handle_replace_value;
 mod doctor;
 mod egress;
 mod env;
+mod env_paths;
+pub use env_paths::handle_env_inspect;
 mod exec;
 mod guard;
 mod risk;
@@ -123,7 +125,7 @@ pub use projects::{
 pub use proxy::{
     handle_proxy_cleanup, handle_proxy_status, handle_proxy_stop, handle_relay_serve, handle_serve,
 };
-pub use run::{RunArgs, handle_run};
+pub use run::{RunArgs, handle_run, handle_run_with_imports};
 pub use shared::set_json_output;
 pub use status::handle_status;
 pub use tray::handle_tray;

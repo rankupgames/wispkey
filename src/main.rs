@@ -195,6 +195,9 @@ struct ReplaceValueArgs {
 
 #[derive(Args)]
 struct RunArgs {
+    /// Allow one declared cross-project import for this launch (PROJECT/ENV/NAME@CREDENTIAL_ID)
+    #[arg(long = "allow-import", requires = "manifest")]
+    imports: Vec<String>,
     /// Override a declared worktree setting (NAME=VALUE); repeat as needed
     #[arg(long = "env")]
     overrides: Vec<String>,
@@ -600,6 +603,16 @@ enum OperationCommands {
 
 #[derive(Subcommand)]
 enum EnvCommands {
+    /// Check a path manifest and list its dependencies without reading secret values
+    Inspect {
+        #[arg(long)]
+        manifest: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        /// Explicit cross-project grant (PROJECT/ENV/NAME@CREDENTIAL_ID)
+        #[arg(long = "allow-import", requires = "manifest")]
+        imports: Vec<String>,
+    },
     /// Bind this Git repository and all registered worktrees to a development environment
     Bind {
         #[arg(long)]
@@ -1849,19 +1862,23 @@ async fn dispatch(command: Commands) {
             }
         },
         Commands::Run(RunArgs {
+            imports,
             overrides,
             credentials,
             manifest,
             project,
             command,
         }) => {
-            cli::handle_run(cli::RunArgs {
-                overrides: &overrides,
-                credentials: &credentials,
-                manifest: manifest.as_deref(),
-                project: project.as_deref(),
-                command: &command,
-            })
+            cli::handle_run_with_imports(
+                cli::RunArgs {
+                    overrides: &overrides,
+                    credentials: &credentials,
+                    manifest: manifest.as_deref(),
+                    project: project.as_deref(),
+                    command: &command,
+                },
+                &imports,
+            )
             .await;
         }
         Commands::Inject(InjectArgs {
@@ -1921,6 +1938,13 @@ async fn dispatch(command: Commands) {
             .await;
         }
         Commands::Env { command } => match command {
+            EnvCommands::Inspect {
+                manifest,
+                project,
+                imports,
+            } => {
+                cli::handle_env_inspect(manifest.as_deref(), project.as_deref(), &imports);
+            }
             EnvCommands::Bind {
                 project,
                 environment,
