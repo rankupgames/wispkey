@@ -247,22 +247,7 @@ pub(super) async fn handle_management_api(
             } else {
                 vault.remove_credential_in_project(&project, name)
             } {
-                Ok(()) => {
-                    audit::log_event(
-                        vault.db(),
-                        "CredentialRemoved",
-                        Some(name),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        false,
-                        None,
-                        None,
-                    );
-                    json_response(StatusCode::OK, &serde_json::json!({"deleted": name}))
-                }
+                Ok(()) => json_response(StatusCode::OK, &serde_json::json!({"deleted": name})),
                 Err(e) => json_response(
                     StatusCode::NOT_FOUND,
                     &serde_json::json!({"error": e.to_string()}),

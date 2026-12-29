@@ -36,6 +36,7 @@ const VAULT_BACKUP_MAGIC: &[u8; 4] = b"WKVB";
 const BACKUP_FORMAT_VERSION: u32 = 1;
 const AUTH_BACKUP_FORMAT_VERSION: u32 = 2;
 const SIGNUP_BACKUP_FORMAT_VERSION: u32 = 3;
+const HISTORY_BACKUP_FORMAT_VERSION: u32 = 4;
 const AUTH_SCHEMA_VERSION: u32 = 14;
 const ACCESS_RING_SCHEMA_VERSION: u32 = 17;
 const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 6;
@@ -46,6 +47,7 @@ const TABLE_PROJECTS: &str = "projects";
 const TABLE_PARTITIONS: &str = "partitions";
 const TABLE_CREDENTIALS: &str = "credentials";
 const TABLE_SIGNUP_PROFILES: &str = "signup_profiles";
+const TABLE_ITEM_REVISIONS: &str = "item_revisions";
 const TABLE_AUTH_REGISTRY: &str = "auth_registry";
 const TABLE_AUTH_BUNDLES: &str = "auth_bundles";
 const TABLE_AUDIT_LOG: &str = "audit_log";
@@ -175,6 +177,8 @@ pub struct BackupCounts {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub signup_profiles: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
+    pub item_revisions: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub auth_records: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub auth_bundles: usize,
@@ -209,6 +213,8 @@ struct BackupContents {
     auth_registry: Vec<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     signup_profiles: Vec<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    item_revisions: Vec<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     auth_bundles: Vec<Map<String, Value>>,
     #[serde(default)]
@@ -345,7 +351,9 @@ pub fn create_backup(
     let sidecars = dump_sidecars(vault_dir, scope)?;
     let warnings = backup_warnings(scope);
     let mut payload = VaultBackupPayload {
-        format_version: if !contents.signup_profiles.is_empty() {
+        format_version: if !contents.item_revisions.is_empty() {
+            HISTORY_BACKUP_FORMAT_VERSION
+        } else if !contents.signup_profiles.is_empty() {
             SIGNUP_BACKUP_FORMAT_VERSION
         } else if has_auth_data(&contents) {
             AUTH_BACKUP_FORMAT_VERSION
@@ -545,10 +553,83 @@ fn has_auth_data(contents: &BackupContents) -> bool {
     !contents.auth_registry.is_empty() || !contents.auth_bundles.is_empty()
 }
 
+fn validate_history(payload: &VaultBackupPayload) -> Result<()> {
+    let contents = &payload.contents;
+    if contents.item_revisions.is_empty() {
+        return Ok(());
+    }
+    let invalid = || VaultError::Backup("invalid local history or missing scope".into());
+    if payload.format_version < HISTORY_BACKUP_FORMAT_VERSION
+        || parse_schema_version(&payload.source_schema_version)? < 20
+        || !payload.scope.credentials
+        || !payload.scope.projects
+        || !payload.scope.partitions
+    {
+        return Err(invalid());
+    }
+    let partitions = index_by(&contents.partitions, "id");
+    let projects = index_by(&contents.projects, "id");
+    let mut ids = BTreeSet::new();
+    let mut rows: Vec<_> = contents.item_revisions.iter().collect();
+    rows.sort_by_key(|row| {
+        (
+            row.get("item_id").and_then(Value::as_str),
+            row.get("position").and_then(Value::as_u64),
+        )
+    });
+    let mut previous = None;
+    let mut position = 0;
+    let mut scope = None;
+    for row in rows {
+        let field = |key: &str| {
+            row.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)
+        };
+        let item = field("item_id")?;
+        let id = field("id")?;
+        let name = field("name")?;
+        let project = field("project_id")?;
+        let partition = field("partition_id")?;
+        if previous != Some(item) {
+            position = 0;
+            previous = Some(item);
+            scope = Some((name, project, partition));
+        }
+        position += 1;
+        if row.len() != 10
+            || scope != Some((name, project, partition))
+            || row.get("position").and_then(Value::as_u64) != Some(position)
+            || !ids.insert(id)
+            || [id, item, field("credential_id")?]
+                .iter()
+                .any(|id| uuid::Uuid::parse_str(id).is_err())
+            || !projects.contains_key(project)
+            || partitions
+                .get(partition)
+                .and_then(|p| p.get("project_id"))
+                .and_then(Value::as_str)
+                != Some(project)
+            || chrono::DateTime::parse_from_rfc3339(field("recorded_at")?).is_err()
+            || !matches!(field("action")?, "edit" | "trash" | "restore" | "recover")
+            || !BASE64
+                .decode(field("sealed")?)
+                .is_ok_and(|bytes| bytes.len() > 28)
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn validate_backup_format(payload: &VaultBackupPayload) -> Result<()> {
     if !matches!(
         payload.format_version,
-        BACKUP_FORMAT_VERSION | AUTH_BACKUP_FORMAT_VERSION | SIGNUP_BACKUP_FORMAT_VERSION
+        BACKUP_FORMAT_VERSION
+            | AUTH_BACKUP_FORMAT_VERSION
+            | SIGNUP_BACKUP_FORMAT_VERSION
+            | HISTORY_BACKUP_FORMAT_VERSION
     ) {
         return Err(VaultError::Backup(format!(
             "unsupported backup format version {}",
@@ -556,7 +637,7 @@ fn validate_backup_format(payload: &VaultBackupPayload) -> Result<()> {
         )));
     }
     if !payload.contents.signup_profiles.is_empty()
-        && (payload.format_version != SIGNUP_BACKUP_FORMAT_VERSION
+        && (payload.format_version < SIGNUP_BACKUP_FORMAT_VERSION
             || parse_schema_version(&payload.source_schema_version)? < 15)
     {
         return Err(VaultError::Backup(
@@ -571,6 +652,7 @@ fn validate_backup_format(payload: &VaultBackupPayload) -> Result<()> {
             "auth data requires backup format version 2 and schema version 14 or newer".into(),
         ));
     }
+    validate_history(payload)?;
     validate_access_rings(payload)
 }
 
@@ -807,6 +889,11 @@ fn dump_contents(db: &Connection, scope: &BackupScope) -> Result<BackupContents>
         } else {
             Vec::new()
         },
+        item_revisions: if scope.credentials {
+            dump_table(db, TABLE_ITEM_REVISIONS)?
+        } else {
+            Vec::new()
+        },
         signup_profiles: if scope.credentials {
             dump_table(db, TABLE_SIGNUP_PROFILES)?
         } else {
@@ -969,6 +1056,7 @@ fn counts_from_contents(contents: &BackupContents) -> BackupCounts {
         partitions: contents.partitions.len(),
         credentials: contents.credentials.len(),
         signup_profiles: contents.signup_profiles.len(),
+        item_revisions: contents.item_revisions.len(),
         auth_records: contents.auth_registry.len(),
         auth_bundles: contents.auth_bundles.len(),
         audits: contents.audit_log.len(),

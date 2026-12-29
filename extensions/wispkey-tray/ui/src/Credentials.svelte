@@ -1,5 +1,6 @@
 <script>
   import Icon from "./Icon.svelte";
+  import HistoryItem from "./HistoryItem.svelte";
   let { inventory, projects, busy } = $props();
   const rings = { routine: "Routine", restricted: "Restricted", critical: "Critical" };
   let nextRing = $state("");
@@ -11,8 +12,32 @@
   }
 </script>
 
+{#if inventory.history}
+  {@const history = inventory.history}
+  <div class="title-row">
+    <button disabled={busy} onclick={inventory.dismissReview}><Icon name="back" size={14} /> Credentials</button>
+    <h1>{history.name ? "History" : "Trash"}</h1>
+  </div>
+  {#if history.name}
+    <strong>{history.project} / {history.name}</strong>
+  {:else}
+    <label for="trash-project">Project</label>
+    <select id="trash-project" value={history.project} disabled={busy}
+      onchange={(event) => { inventory.project = event.currentTarget.value; void inventory.loadCredentials(); void inventory.openHistory(); }}>
+      {#each projects as item}<option value={item.name}>{item.name}</option>{/each}
+    </select>
+  {/if}
+  {#key history}
+    {#if !history.items.length}<p class="muted">{history.name ? "No revisions saved." : "Trash is empty."}</p>{/if}
+    <ul class="credential-list">
+      {#each history.items as item (item.item_id)}
+        <li><HistoryItem {inventory} {item} {busy} /></li>
+      {/each}
+    </ul>
+  {/key}
+{:else}
 <div class="title-row"><h1>Credentials</h1><span class="muted">{inventory.filteredCredentials.length} of {inventory.credentials.length}</span></div>
-<div class="filters" aria-label="Credential filters">{#each [["all", "All"], ["recent", "Recent"], ["project", "By project"]] as [value, label]}<button class:active={inventory.filter === value} aria-pressed={inventory.filter === value} onclick={() => { inventory.filter = value; void inventory.loadCredentials(); }}>{label}</button>{/each}</div>
+<div class="filters" aria-label="Credential filters">{#each [["all", "All"], ["recent", "Recent"], ["project", "By project"]] as [value, label]}<button class:active={inventory.filter === value} aria-pressed={inventory.filter === value} onclick={() => { inventory.filter = value; void inventory.loadCredentials(); }}>{label}</button>{/each}<button disabled={busy || !inventory.project} onclick={() => inventory.openHistory()}>Trash</button></div>
 <div class="field-row">{#if inventory.filter === "project"}<div><label for="list-project">Project</label><select id="list-project" bind:value={inventory.project} onchange={inventory.loadCredentials}>{#each projects as item}<option value={item.name}>{item.name}</option>{/each}</select></div>{/if}<div><label for="search-credentials">Search</label><input id="search-credentials" type="search" bind:value={inventory.search} /></div></div>
 {#if !inventory.credentials.length}<p class="muted">No credentials in this project.</p>{:else}
   <ul class="credential-list">
@@ -26,6 +51,7 @@
           {#if typeof credential.project_id === "string" && (credential.access_ring === null || Object.keys(rings).includes(credential.access_ring))}
             <button aria-label={`${rings[credential.access_ring ?? "restricted"]} access ring for ${credential.name} in ${credential.project}`} aria-expanded={inventory.ringTarget === credential} disabled={busy} onclick={() => reviewRing(credential)}>{rings[credential.access_ring ?? "restricted"]}</button>
           {/if}
+          <button class="icon-button" aria-label={`History for ${credential.name} in ${credential.project}`} disabled={busy} onclick={() => inventory.openHistory(credential)}><Icon name="history" size={14} /></button>
           {#if credential.native_disclosure === true && credential.access_ring === "critical"}
             {@const field = credential.type === "website_login" ? "password" : "secret"}
             <button class="icon-button" title={`Reveal ${field}`} aria-label={`Reveal ${field} for ${credential.name}`} disabled={busy} onclick={() => inventory.credentialAction("critical_secret", credential, "reveal")}><Icon name="eye" size={14} /></button>
@@ -57,11 +83,12 @@
           </div>
         {:else if inventory.removeTarget === credential}
           <div class="delete-review">
-            <span>Remove {credential.name} from {credential.project || inventory.project}?</span>
-            <div class="actions"><button onclick={() => (inventory.removeTarget = null)}>Cancel</button><button class="danger-button" disabled={busy} onclick={() => inventory.credentialAction("remove_credential", credential)}>Remove credential</button></div>
+            <span>Move {credential.name} in {credential.project || inventory.project} to trash? The token will stop working.</span>
+            <div class="actions"><button onclick={() => (inventory.removeTarget = null)}>Cancel</button><button class="danger-button" disabled={busy} onclick={() => inventory.credentialAction("remove_credential", credential)}>Move to trash</button></div>
           </div>
         {/if}
       </li>
     {/each}
   </ul>
+{/if}
 {/if}

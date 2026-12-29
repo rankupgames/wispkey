@@ -59,6 +59,13 @@ async function fixture(page, view = "intake", options = {}) {
       } else if (method === "list_projects") result = { projects: options.projects || [{ name: "synthetic-project", active: true }] };
       else if (method === "list_partitions") result = { partitions: [{ name: "default" }] };
       else if (method === "list_credentials") result = { credentials: (options.credentials || []).filter((credential) => request.params.all_projects || credential.project === request.params.project) };
+      else if (method === "history_list" || method === "history_trash") result = { items: [
+        { item_id: "item", project: request.params.project, partition: "default", name: "synthetic-key",
+          review: "review", can_restore: true, trashed: method === "history_trash",
+          revisions: [{ id: "revision", position: 1, recorded_at: "2026-01-02T00:00:00Z",
+            action: method === "history_trash" ? "trash" : "edit" }] },
+      ] };
+      else if (method === "history_restore" || method === "history_purge") result = { ok: true };
       else if (method === "change_access_ring" && options.ringReplies) {
         const reply = options.ringReplies.shift();
         ({ result, error } = reply);
@@ -741,10 +748,28 @@ test("credential actions use native token copy and reviewed rotation and removal
   expect((await operations(page, "rotate_credential"))[0].params).toEqual({ name: "synthetic-key", project: scope, destination_confirmed: true });
   await page.getByRole("button", { name: "Remove synthetic-key", exact: true }).click();
   expect(await operations(page, "remove_credential")).toHaveLength(0);
-  await page.getByRole("button", { name: "Remove credential", exact: true }).click();
+  await page.getByRole("button", { name: "Move to trash", exact: true }).click();
   expect((await operations(page, "remove_credential"))[0].params).toEqual({ name: "synthetic-key", project: scope, destination_confirmed: true });
 });
 
+
+test("history and trash require confirmation for the reviewed item", async ({ page }) => {
+  await fixture(page, "list", { credentials: [{ id: "key", name: "synthetic-key", project: scope, partition: "default", type: "api_key" }] });
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  await button(`History for synthetic-key in ${scope}`).click();
+  await expect(page.getByLabel("Revision", { exact: true })).toBeVisible();
+  await button("Restore").click();
+  expect(await operations(page, "history_restore")).toHaveLength(0);
+  await button("Confirm restore").click();
+  const target = { item: "item", project: scope, review: "review", destination_confirmed: true };
+  await expect.poll(async () => (await operations(page, "history_restore"))[0]?.params).toEqual({ ...target, revision: "revision" });
+  await button("Trash").click();
+  await button("Purge history").click();
+  await expect(page.getByText(/Backups and external copies remain/)).toBeVisible();
+  expect(await operations(page, "history_purge")).toHaveLength(0);
+  await button("Delete permanently").click();
+  await expect.poll(async () => (await operations(page, "history_purge"))[0]?.params).toEqual(target);
+});
 
 test("inventory project selection preserves the add and import destinations", async ({ page }) => {
   const otherProject = "synthetic-secondary-project";

@@ -790,19 +790,6 @@ fn handle_tool_set(arguments: &Value, arrived: DateTime<Utc>) -> Value {
             project: Some(&active),
         }) {
             Ok(cred) => {
-                audit::log_event(
-                    vault.db(),
-                    "CredentialUpdated",
-                    Some(name),
-                    Some(&cred.wisp_token),
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    None,
-                    Some(&active),
-                );
                 json!({
                     "content": [{
                         "type": "text",
@@ -1094,19 +1081,6 @@ fn handle_tool_delete(arguments: &Value, arrived: DateTime<Utc>) -> Value {
 
     match vault.remove_credential_in_project(&active, name) {
         Ok(()) => {
-            audit::log_event(
-                vault.db(),
-                "CredentialRemoved",
-                Some(name),
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
-                Some(&active),
-            );
             json!({
                 "content": [{
                     "type": "text",
