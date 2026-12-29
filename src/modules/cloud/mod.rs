@@ -23,6 +23,12 @@ pub(crate) mod relay;
 mod requester;
 mod sync;
 #[cfg(feature = "experimental-sync")]
+pub use sync::auto;
+#[cfg(feature = "experimental-background-sync")]
+pub use sync::background;
+#[cfg(feature = "trusted-devices")]
+pub(crate) use sync::devices;
+#[cfg(feature = "experimental-sync")]
 pub mod watch;
 pub use machine::{MachineReportSetting, machine_report_setting, set_machine_reports};
 pub(crate) use oauth::ConfigLock;
@@ -43,6 +49,11 @@ pub(crate) use requester::{
     pending_device_code, requester_settings, revoke_enrollment,
 };
 pub use sync::{PartitionState, SyncMode, recover_partition};
+
+// Backups and permission checks protect device-local state even in builds
+// without automatic sync.
+pub(crate) const AUTO_CONSENT_FILE: &str = "cloud-auto.json";
+pub(crate) const AUTO_CHECKPOINT_FILE: &str = "cloud-auto-checkpoint.json";
 
 /// Result alias for cloud operations.
 pub type CloudResult<T> = std::result::Result<T, CloudError>;
@@ -161,6 +172,8 @@ pub struct CloudStatus {
 /// HTTP client for WispKey Cloud API operations.
 pub struct CloudClient {
     config: CloudConfig,
+    #[cfg(feature = "experimental-sync")]
+    device: Option<auto::Device>,
     #[allow(dead_code)]
     http_client: reqwest::Client,
 }
@@ -174,9 +187,15 @@ impl CloudClient {
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("fixed cloud HTTP client configuration");
+        Self::with_http(config, http_client)
+    }
+
+    fn with_http(config: CloudConfig, http_client: reqwest::Client) -> Self {
         Self {
             config,
             http_client,
+            #[cfg(feature = "experimental-sync")]
+            device: None,
         }
     }
 
@@ -227,7 +246,10 @@ impl CloudClient {
         self.check_tier_limit("sync_all")?;
         let mut results = Vec::new();
         for state in self.partition_states(vault)? {
-            if state.project != project || !state.is_tracked() {
+            if state.project != project
+                || !state.is_tracked()
+                || vault.cloud_sync_paired(&project, &state.partition)?
+            {
                 continue;
             }
             results.push(

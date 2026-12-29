@@ -21,6 +21,8 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 #[serde(deny_unknown_fields)]
 pub(super) struct Manifest {
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<super::env_paths::Paths>,
     #[serde(default)]
     pub worktree: WorktreeSettings,
 }
@@ -196,6 +198,16 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
     if manifest.env.is_empty() {
         return Err("manifest must contain a non-empty [env] table");
     }
+    if manifest.paths.is_some() {
+        let mut names = std::collections::BTreeSet::new();
+        if !manifest
+            .env
+            .keys()
+            .all(|key| names.insert(key.to_ascii_uppercase()))
+        {
+            return Err("path manifests require distinct environment names ignoring case");
+        }
+    }
     for (name, value) in &manifest.env {
         if !valid_name(name) || value.contains('\0') || value == "cred:" {
             return Err("invalid environment name, value, or credential reference");
@@ -205,12 +217,16 @@ fn validate_manifest(manifest: &Manifest) -> Result<()> {
         if manifest
             .env
             .get(name)
-            .is_none_or(|value| value.starts_with("cred:"))
+            .is_none_or(|value| is_reference(manifest, value))
         {
             return Err("worktree overrides must name existing non-credential settings");
         }
     }
     Ok(())
+}
+
+fn is_reference(manifest: &Manifest, value: &str) -> bool {
+    value.starts_with("cred:") || (manifest.paths.is_some() && value.starts_with("path:"))
 }
 
 fn validate_scope(vault: &Vault, binding: &Binding) -> Result<()> {
@@ -251,7 +267,7 @@ fn apply_override(manifest: &mut Manifest, name: &str, value: &str) -> Result<()
         .overrides
         .iter()
         .any(|allowed| allowed == name)
-        || value.starts_with("cred:")
+        || is_reference(manifest, value)
         || value.contains('\0')
     {
         return Err("invalid or unauthorized worktree override");
@@ -293,6 +309,7 @@ fn validate_database(manifest: &Manifest) -> Result<()> {
 fn inline_manifest(credentials: &[String]) -> Result<Manifest> {
     let mut manifest = Manifest {
         env: BTreeMap::new(),
+        paths: None,
         worktree: WorktreeSettings::default(),
     };
     for binding in credentials {
@@ -427,13 +444,14 @@ fn bind(project: &str, environment: &str, manifest: &str, replace: bool) -> Resu
     validate_scope(&vault, &binding)?;
     validate_database(&binding.manifest)?;
     // Validate every reference before saving, without persisting resolved values.
-    for value in binding.manifest.env.values() {
-        if let Some(name) = value.strip_prefix("cred:") {
-            vault
-                .decrypt_credential_for_owner_egress(project, name)
-                .map_err(|_| "bound credential is unavailable for use")?;
-        }
-    }
+    super::env_paths::resolve(
+        &vault,
+        project,
+        &binding.manifest,
+        Some(&binding.partition_id),
+        &[],
+        false,
+    )?;
     // Establish local Git identity only after unlock and scope/reference validation.
     let repo = repository(true)?;
     binding.repository = repo.identity.clone();

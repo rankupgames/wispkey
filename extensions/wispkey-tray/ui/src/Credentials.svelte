@@ -26,7 +26,13 @@
           {#if typeof credential.project_id === "string" && (credential.access_ring === null || Object.keys(rings).includes(credential.access_ring))}
             <button aria-label={`${rings[credential.access_ring ?? "restricted"]} access ring for ${credential.name} in ${credential.project}`} aria-expanded={inventory.ringTarget === credential} disabled={busy} onclick={() => reviewRing(credential)}>{rings[credential.access_ring ?? "restricted"]}</button>
           {/if}
-          <button class="icon-button" aria-label={`Copy token for ${credential.name}`} disabled={busy} onclick={() => inventory.credentialAction("copy_token", credential)}><Icon name="copy" size={14} /></button>
+          {#if credential.native_disclosure === true && credential.access_ring === "critical"}
+            {@const field = credential.type === "website_login" ? "password" : "secret"}
+            <button class="icon-button" title={`Reveal ${field}`} aria-label={`Reveal ${field} for ${credential.name}`} disabled={busy} onclick={() => inventory.credentialAction("critical_secret", credential, "reveal")}><Icon name="eye" size={14} /></button>
+            <button class="icon-button" title={`Copy ${field}`} aria-label={`Copy ${field} for ${credential.name}`} disabled={busy} onclick={() => inventory.credentialAction("critical_secret", credential, "copy")}><Icon name="copy" size={14} /></button>
+          {:else}
+            <button class="icon-button" aria-label={`Copy token for ${credential.name}`} disabled={busy} onclick={() => inventory.credentialAction("copy_token", credential)}><Icon name="copy" size={14} /></button>
+          {/if}
           <button class="icon-button" aria-label={`Rotate token for ${credential.name}`} disabled={busy} onclick={() => { inventory.dismissReview(); inventory.rotateTarget = credential; }}><Icon name="refresh" size={14} /></button>
           <button class="icon-button danger" aria-label={`Remove ${credential.name}`} disabled={busy} onclick={() => { inventory.dismissReview(); inventory.removeTarget = credential; }}><Icon name="trash" size={14} /></button>
         </div>

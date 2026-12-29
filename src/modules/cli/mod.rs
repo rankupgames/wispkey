@@ -11,10 +11,16 @@
 mod agent;
 #[cfg(unix)]
 pub use agent::{AgentCommand, agent};
+mod analytics;
+pub use analytics::{AnalyticsAction, handle_analytics};
 mod audit;
 mod auth;
 mod backup;
 mod cloud;
+#[cfg(feature = "trusted-devices")]
+pub(crate) mod devices;
+#[cfg(feature = "trusted-devices")]
+pub use devices::{DeviceCommand, handle_devices};
 mod credential_sharing;
 mod credentials;
 mod existing_login;
@@ -24,6 +30,8 @@ pub use value_update::handle_replace_value;
 mod doctor;
 mod egress;
 mod env;
+mod env_paths;
+pub use env_paths::handle_env_inspect;
 mod exec;
 mod guard;
 mod risk;
@@ -60,7 +68,9 @@ pub use backup::{
     handle_backup_create, handle_backup_inspect, handle_backup_restore, handle_backup_verify,
 };
 #[cfg(feature = "experimental-sync")]
-pub use cloud::handle_cloud_watch;
+pub use cloud::{AutoCommand, handle_cloud_auto, handle_cloud_watch};
+#[cfg(feature = "experimental-background-sync")]
+pub use cloud::{BackgroundCommand, handle_cloud_background};
 pub use cloud::{
     RelayUploadArgs, handle_cloud_download, handle_cloud_login, handle_cloud_logout,
     handle_cloud_recover, handle_cloud_relay_api, handle_cloud_relay_enroll,
@@ -115,7 +125,7 @@ pub use projects::{
 pub use proxy::{
     handle_proxy_cleanup, handle_proxy_status, handle_proxy_stop, handle_relay_serve, handle_serve,
 };
-pub use run::{RunArgs, handle_run};
+pub use run::{RunArgs, handle_run, handle_run_with_imports};
 pub use shared::set_json_output;
 pub use status::handle_status;
 pub use tray::handle_tray;

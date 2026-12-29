@@ -39,6 +39,7 @@ The request uses a credential restricted to `api.openai.com`. Plain HTTP forward
 | Local vault | Accountless storage, project and partition isolation, encrypted exports, backup and restore |
 | Credential policy | Host, path, HTTP method, identity, time and rate rules, credential access rings, and local audit export |
 | Developer workflows | Selective `.env` attachment, Git worktree bindings, audited child-process and template injection, and a Cursor shell hook |
+| [Python SDK and shell adapters](sdk/README.md) | Local status and owner-approved HTTPS probes from Python, Bash and PowerShell |
 | Worker access | Enrolled instances, scoped bootstrap tokens, instance-secret rotation, and identity-required listeners |
 | Owner desktop | Optional tray for credential entry, imports, and owner approvals |
 | Browser handoff | Preview for owner-approved HTTPS login and signup fill with Windows Hello or macOS Touch ID. The owner submits the form. |

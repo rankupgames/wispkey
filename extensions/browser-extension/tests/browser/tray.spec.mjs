@@ -28,6 +28,8 @@ async function fixture(page, view = "intake", options = {}) {
       initialized: options.initialized !== false,
       session_active: !["unlock"].includes(view),
       active_project: "synthetic-project",
+      approval_passphrase_set: window.fixtureRelay.status?.approval_passphrase_set ?? false,
+      passphrase_unlock_enabled: false,
       ...options.status,
     };
     window.ipc = { postMessage(raw) {
@@ -37,7 +39,9 @@ async function fixture(page, view = "intake", options = {}) {
       let result = {};
       let error;
       if (method === "clipboard_import" && options.bareClipboard && !request.params.name) error = { code: "clipboard_name_required", message: "Name required" };
-      else if (method === options.failMethod) error = { code: "refused", message: "Synthetic owner refusal" };
+      else if (method === options.declineScan && !request.params.approval_passphrase && !request.params.master_password) {
+        error = { code: "touch_id_declined", message: "Synthetic scan declined" };
+      } else if (method === options.failMethod) error = { code: "refused", message: "Synthetic owner refusal" };
       else if (method === "status") result = { ...window.fixtureState };
       else if (method === "update_status") result = { ...window.fixtureUpdate };
       else if (method === "update_download") {
@@ -45,7 +49,7 @@ async function fixture(page, view = "intake", options = {}) {
         result = { started: true };
       }
       else if (method === "update_install") result = { started: true };
-      else if (["unlock", "unlock_touch_id", "initialize"].includes(method)) {
+      else if (["unlock", "unlock_touch_id", "unlock_passphrase", "initialize"].includes(method)) {
         window.fixtureState.initialized = true;
         window.fixtureState.session_active = true;
         result = { initialized: true, session_active: true };
@@ -65,6 +69,7 @@ async function fixture(page, view = "intake", options = {}) {
         }
       }
       else if (method === "get_settings") result = { ...window.fixtureSettings };
+      else if (method === "trusted_devices" && request.params.command?.action === "list") result = { devices: options.devices };
       else if (method === "set_settings") {
         if ("start_at_login" in request.params) window.fixtureSettings.start_at_login = request.params.start_at_login;
         if ("relay_enabled" in request.params) window.fixtureSettings.relay.enabled = request.params.relay_enabled;
@@ -74,6 +79,7 @@ async function fixture(page, view = "intake", options = {}) {
         result = { accepted: true };
       } else if (method === "enable_touch_id" || method === "enroll_touch_id" || method === "disable_touch_id") {
         window.fixtureState.touch_id_enabled = method !== "disable_touch_id";
+        if (method === "enable_touch_id") window.fixtureState.session_active = true;
         result = { session_active: true };
       }
       else if (method === "resize_window" && options.fitWindow) void window.fitFixtureWindow(request.params.height);
@@ -84,6 +90,7 @@ async function fixture(page, view = "intake", options = {}) {
       };
       else if (method === "import_commit") result = { imported: 1, reused: 0, skipped: 0, credentials: [], files: [{ path: ".env", status: options.sourceFailure ? "failed" : request.params.rewrite_http ? "updated" : "unchanged", ...(options.sourceFailure ? { message: "Synthetic source is read-only" } : {}) }] };
       else if (method === "copy_token") result = { copied: true };
+      else if (method === "critical_secret") result = { cancelled: true };
       else if (method === "agent_run_list") result = { runs: window.fixtureRuns };
       else if (method === "agent_run_decide" || method === "agent_run_revoke") {
         const run = window.fixtureRuns.find((item) => item.id === request.params.id);
@@ -129,6 +136,10 @@ async function operations(page, method) {
   return page.evaluate((method) => window.calls.filter((call) => call.method === method), method);
 }
 
+const confirmation = (page) => page.getByRole("region", { name: /^(Confirm request|Unlock vault)$/ });
+const phraseInput = (page) => confirmation(page).getByLabel("Approval passphrase", { exact: true });
+const approvalButton = (page) => confirmation(page).getByRole("button", { name: "Approve", exact: true });
+
 const runFixture = () => ({
   id: "14d93c3a-c265-4e19-a108-0d82fa270a1d", state: "pending", runner: "DEV-3", runner_id: "synthetic-runner",
   project: "WispKey", partition: "docs", bundle: "Docs", alternative: "read", method: "GET",
@@ -140,16 +151,18 @@ test("agent run review, active grant and revocation use only the reviewed ID", a
   await page.setViewportSize({ width: 460, height: 370 });
   await page.exposeFunction("fitFixtureWindow", (height) => page.setViewportSize({ width: 460, height }));
   await fixture(page, "intake", { fitWindow: true, runs: [run],
-    status: { capabilities: ["agent_runs"], agent_run_attention_id: run.id } });
-  const fits = () => page.locator(".content").evaluate((node) =>
+    status: { capabilities: ["agent_runs"], approval_passphrase_set: true, agent_run_attention_id: run.id } });
+  const fits = () => page.locator(".content:visible").evaluate((node) =>
     node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight);
   await expect(page.getByRole("heading", { name: "Allow agent run?" })).toBeVisible();
   for (const text of ["Docs", "read", "WispKey", "docs", "GET", "DEV-3", run.origin]) {
     await expect(page.locator(".metadata")).toContainText(text);
   }
   await expect.poll(fits).toBe(true);
-  await page.getByLabel("Approval passphrase").fill("synthetic-approval");
   await page.getByRole("button", { name: "Allow this run" }).click();
+  await phraseInput(page).fill("synthetic-approval");
+  await expect.poll(fits).toBe(true);
+  await approvalButton(page).click();
   await expect(page.getByRole("heading", { name: "Agent run active" })).toBeVisible();
   await expect.poll(fits).toBe(true);
   expect((await operations(page, "agent_run_decide")).map((entry) => entry.params))
@@ -166,16 +179,17 @@ test("agent run review, active grant and revocation use only the reviewed ID", a
   for (const method of ["agent_run_request", "agent_run_collect"]) expect(await operations(page, method)).toEqual([]);
 });
 
-test("agent run review uses native Touch ID and clears the alternative passphrase", async ({ page }) => {
+test("agent run review waits for Touch ID and sends only the reviewed ID", async ({ page }) => {
   const run = runFixture();
-  await fixture(page, "settings", { runs: [run],
-    status: { capabilities: ["agent_runs"], touch_id_enabled: true, touch_id_supported: true } });
+  await fixture(page, "settings", { runs: [run], holdMethods: ["agent_run_decide"],
+    status: { capabilities: ["agent_runs"], touch_id_enabled: true, touch_id_supported: true, touch_id_available: false } });
   await page.getByRole("button", { name: "Open agent runs" }).click();
   await page.getByRole("button", { name: /Docs.*Review/ }).click();
-  await page.getByRole("button", { name: "Use approval passphrase" }).click();
-  await page.getByLabel("Approval passphrase").fill("discard-me");
-  await page.getByRole("button", { name: "Use Touch ID" }).click();
   await page.getByRole("button", { name: "Allow this run" }).click();
+  await expect(page.getByRole("heading", { name: "Waiting for Touch ID" })).toBeFocused();
+  await expect(page.getByRole("status")).toContainText(run.origin);
+  await expect(page.locator('input[type="password"]:visible')).toHaveCount(0);
+  await page.evaluate(() => window.releaseReply("agent_run_decide"));
   await expect(page.getByRole("heading", { name: "Agent run active" })).toBeVisible();
   expect((await operations(page, "agent_run_decide")).map((entry) => entry.params))
     .toEqual([{ id: run.id, decision: "allow" }]);
@@ -184,26 +198,62 @@ test("agent run review uses native Touch ID and clears the alternative passphras
 test("a denied run sends no passphrase or grant and does not select a different run", async ({ page }) => {
   const run = runFixture();
   await fixture(page, "intake", { runs: [run, { ...run, id: "another", bundle: "Second" }],
-    status: { capabilities: ["agent_runs"], agent_run_attention_id: run.id } });
-  await page.getByLabel("Approval passphrase").fill("discard-me");
+    status: { capabilities: ["agent_runs"], approval_passphrase_set: true, agent_run_attention_id: run.id } });
+  await page.getByRole("button", { name: "Allow this run" }).click();
+  await phraseInput(page).fill("discard-me");
+  await page.keyboard.press("Escape");
+  await expect(confirmation(page)).toHaveCount(0);
   await page.getByRole("button", { name: "Deny" }).click();
   await expect(page.getByText("Agent run denied.")).toBeVisible();
   expect((await operations(page, "agent_run_decide")).map((entry) => entry.params))
     .toEqual([{ id: run.id, decision: "deny" }]);
   await page.getByRole("button", { name: /Second.*Review/ }).click();
-  await expect(page.getByLabel("Approval passphrase")).toHaveValue("");
+  await page.getByRole("button", { name: "Allow this run" }).click();
+  await expect(phraseInput(page)).toHaveValue("");
   await page.evaluate(() => window.__wispkeyBlur());
   await expect(page.getByLabel("Approval passphrase")).toHaveCount(0);
   await expect(page.getByText(run.origin)).toHaveCount(0);
 });
 
+test("a withdrawn run clears the open confirmation without approving", async ({ page }) => {
+  await page.clock.install();
+  const run = runFixture();
+  await fixture(page, "intake", { runs: [run], status: { capabilities: ["agent_runs"], agent_run_attention_id: run.id } });
+  await page.getByRole("button", { name: "Allow this run" }).click();
+  const password = confirmation(page).getByLabel("Master password");
+  await password.fill("synthetic-unsent");
+  await page.clock.runFor(2100);
+  await expect(password).toHaveValue("synthetic-unsent");
+  await page.evaluate(() => { window.fixtureRuns = []; window.fixtureState.agent_run_attention_id = null; });
+  await page.clock.runFor(2100);
+  await expect(confirmation(page)).toHaveCount(0);
+  await expect(page.getByText(run.origin)).toHaveCount(0);
+  expect(await operations(page, "agent_run_decide")).toHaveLength(0);
+});
+
+test("an expired run closes confirmation even when the next list is delayed", async ({ page }) => {
+  await page.clock.install();
+  const run = { ...runFixture(), expires: Math.floor(Date.now() / 1000) + 60 };
+  await fixture(page, "intake", { runs: [run], holdMethods: ["agent_run_list"],
+    status: { capabilities: ["agent_runs"], agent_run_attention_id: run.id } });
+  await expect.poll(async () => (await operations(page, "agent_run_list")).length).toBe(1);
+  await page.evaluate(() => window.releaseReply("agent_run_list"));
+  await page.getByRole("button", { name: "Allow this run" }).click();
+  await confirmation(page).getByLabel("Master password").fill("synthetic-unsent");
+  await page.clock.fastForward(61000);
+  await expect(confirmation(page)).toHaveCount(0);
+  expect(await operations(page, "agent_run_decide")).toHaveLength(0);
+});
+
 test("a stale decision cannot restore run details after the vault locks", async ({ page }) => {
   const run = runFixture();
   await fixture(page, "intake", { runs: [run], holdMethods: ["agent_run_decide"],
-    status: { capabilities: ["agent_runs"], agent_run_attention_id: run.id } });
-  await page.getByLabel("Approval passphrase").fill("synthetic-approval");
+    status: { capabilities: ["agent_runs"], approval_passphrase_set: true, agent_run_attention_id: run.id } });
   await page.getByRole("button", { name: "Allow this run" }).click();
-  await expect(page.getByLabel("Approval passphrase")).toHaveValue("");
+  await phraseInput(page).fill("synthetic-approval");
+  await approvalButton(page).click();
+  await expect(phraseInput(page)).toHaveCount(0);
+  await expect.poll(async () => (await operations(page, "agent_run_decide")).length).toBe(1);
   await page.evaluate(() => { window.fixtureState.session_active = false; });
   await expect(page.getByRole("button", { name: "Unlock", exact: true })).toBeVisible();
   await page.evaluate(() => window.releaseReply("agent_run_decide"));
@@ -274,6 +324,52 @@ test("the fitted tray keeps its frame across navigation", async ({ page }) => {
   await expect.poll(() => page.viewportSize().height).toBe(intakeHeight);
   await expect.poll(aligned).toEqual([0, 0]);
 });
+
+test("a refused lock clears trusted device details and returns to intake", async ({ page }) => {
+  await fixture(page, "settings", {
+    settings: { trusted_devices: true, cloud_sync: { state: "signed_in" } },
+    devices: [{ id: "test-peer", state: "pending", expires: Date.now() + 60_000,
+      scope: { label: "Synthetic peer", project: scope, partition: "default", permissions: { use: true } } }],
+    failMethod: "lock",
+  });
+  await page.getByRole("button", { name: "Manage trusted devices" }).click();
+  await page.getByRole("button", { name: "Choose access" }).click();
+  await page.getByLabel("Code shown on the requesting device").fill("0000");
+  await page.getByRole("button", { name: "Back", exact: true }).click();
+  await page.getByRole("button", { name: "Choose access" }).click();
+  await expect(page.getByLabel("Code shown on the requesting device")).toHaveValue("");
+  await expect(page.getByText("Synthetic peer")).toBeVisible();
+  await page.getByRole("button", { name: "Lock vault" }).click();
+  await expect(page.getByRole("alert")).toHaveText("Synthetic owner refusal");
+  await expect(page.getByText("Synthetic peer")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
+});
+
+for (const [state, action] of [["prepared", "Cancel setup for automatic sync"], ["pending", "Turn off automatic sync"]]) {
+  test(`${action} needs a fresh owner status and leaves Cloud signed in`, async ({ page }) => {
+    const automatic = { enabled: state === "pending", state, project: scope, partition: "default" };
+    await fixture(page, "settings", {
+      settings: { cloud_sync: { state: "signed_in", automatic } }, holdMethods: ["set_settings"],
+    });
+    const stop = page.getByRole("button", { name: action });
+    await expect(page.getByText(`${scope} / default`, { exact: true })).toBeVisible();
+    await stop.click();
+    await expect(stop).toBeDisabled();
+    await page.evaluate(() => window.releaseReply("set_settings"));
+    await expect(page.getByRole("alert")).toHaveText("Could not confirm the setting");
+    await stop.click();
+    await expect(stop).toBeDisabled();
+    await page.evaluate(() => {
+      delete window.fixtureSettings.cloud_sync.automatic;
+      window.releaseReply("set_settings");
+    });
+    await expect(stop).toHaveCount(0);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Sign out of Cloud Sync" })).toBeVisible();
+    expect((await operations(page, "set_settings")).map((call) => call.params))
+      .toEqual([{ automatic_sync: false }, { automatic_sync: false }]);
+  });
+}
 
 test("changing Start at login saves once and shows the owner setting when reopened", async ({ page }) => {
   await fixture(page, "settings", { autostartSupported: true, holdMethods: ["set_settings"] });
@@ -357,19 +453,49 @@ test("a command's unlock request starts enabled Touch ID once and closes after s
   expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
 });
 
-test("a cancelled automatic Touch ID unlock waits for the owner or a new request", async ({ page }) => {
+test("declining Touch ID offers master unlock once per command when passphrase unlock is off", async ({ page }) => {
   await page.clock.install();
-  await fixture(page, "intake", { status: touchLocked, failMethod: "unlock_touch_id" });
+  await fixture(page, "intake", { preload: true, status: { ...touchLocked, approval_passphrase_set: true }, declineScan: "unlock_touch_id" });
   await requestUnlock(page, 1);
-  await expect(page.getByRole("alert")).toHaveText("Synthetic owner refusal");
+  await page.evaluate(() => window.dispatchEvent(new Event("wispkey-open")));
+  const master = confirmation(page).getByLabel("Master password", { exact: true });
+  await expect(master).toBeFocused();
+  await expect(phraseInput(page)).toHaveCount(0);
   await requestUnlock(page, 1);
   await page.clock.runFor(10000);
   expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
+  await confirmation(page).getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByRole("button", { name: "Unlock with Touch ID" })).toBeEnabled();
   await requestUnlock(page, 2);
   await expect.poll(async () => (await operations(page, "unlock_touch_id")).length).toBe(2);
-  await page.getByLabel("Master password", { exact: true }).fill("synthetic-master-password");
-  await page.getByRole("button", { name: "Unlock", exact: true }).click();
+  await master.fill("synthetic-master-password");
+  await confirmation(page).getByRole("button", { name: "Unlock", exact: true }).click();
   await expect(page.getByRole("button", { name: "Lock vault", exact: true })).toBeVisible();
+  expect(await operations(page, "unlock_passphrase")).toHaveLength(0);
+});
+
+test("opening a locked tray offers the enrolled phrase after Touch ID and clears it on switching", async ({ page }) => {
+  await fixture(page, "intake", { status: { ...touchLocked, passphrase_unlock_enabled: true }, declineScan: "unlock_touch_id" });
+  await expect(phraseInput(page)).toBeFocused();
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
+  await phraseInput(page).fill("synthetic-discard");
+  await confirmation(page).getByRole("button", { name: "Use master password" }).click();
+  const master = confirmation(page).getByLabel("Master password");
+  await expect(master).toBeFocused();
+  await expect(master).toHaveValue("");
+  await page.keyboard.press("Escape");
+  await expect(confirmation(page)).toHaveCount(0);
+  for (const method of ["unlock_passphrase", "unlock"]) expect(await operations(page, method)).toHaveLength(0);
+});
+
+test("without Touch ID the enrolled unlock phrase is sent only to its own method", async ({ page }) => {
+  await fixture(page, "unlock", { status: { passphrase_unlock_enabled: true } });
+  await phraseInput(page).fill("synthetic-enabled-phrase");
+  await confirmation(page).getByRole("button", { name: "Unlock" }).click();
+  await expect(page.getByRole("button", { name: "Lock vault" })).toBeVisible();
+  expect((await operations(page, "unlock_passphrase")).map((call) => call.params))
+    .toEqual([{ approval_passphrase: "synthetic-enabled-phrase" }]);
+  for (const method of ["unlock", "unlock_touch_id"]) expect(await operations(page, method)).toHaveLength(0);
 });
 
 for (const [state, change] of [["is not enabled", { touch_id_enabled: false }], ["is unavailable", { touch_id_available: false }]]) {
@@ -381,7 +507,7 @@ for (const [state, change] of [["is not enabled", { touch_id_enabled: false }], 
   });
 }
 
-test("opening or locking the tray never starts Touch ID", async ({ page }) => {
+test("locking an open tray never immediately unlocks it again", async ({ page }) => {
   await page.clock.install();
   await fixture(page, "intake", { status: { ...touchLocked, session_active: true } });
   await page.getByRole("button", { name: "Lock vault", exact: true }).click();
@@ -415,6 +541,21 @@ test("unlock stays inside the masked field and clears a refused password", async
   await expect(field).toHaveValue("");
   expect((await operations(page, "unlock"))[0].params).toEqual({ password: "synthetic-master-password", remember: true });
   await expect(page.getByRole("navigation")).toHaveCount(0);
+});
+
+test("vault setup masks both passwords with the same size and spacing", async ({ page }) => {
+  await fixture(page, "unlock", { initialized: false });
+  const master = page.getByLabel("Master password", { exact: true });
+  const confirmation = page.getByLabel("Confirm password", { exact: true });
+  for (const field of [master, confirmation]) {
+    await field.fill("synthetic-password");
+    await expect(field).toHaveAttribute("type", "password");
+    await expect(field).toHaveCSS("font-size", "16px");
+    await expect(field).toHaveCSS("letter-spacing", "2.4px");
+  }
+  await page.getByRole("button", { name: "Show password" }).click();
+  await expect(master).toHaveAttribute("type", "text");
+  await expect(confirmation).toHaveAttribute("type", "password");
 });
 
 test("first vault requires matching confirmation and an explicit create action", async ({ page }) => {
@@ -569,6 +710,19 @@ test("native blur and external vault lock clear private forms without list acces
   await expect(page.getByLabel("Secret", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Credentials", exact: true })).toHaveCount(0);
   expect(await operations(page, "list_credentials")).toHaveLength(0);
+});
+
+test("critical Reveal and Copy each request a separate native review without a webview secret", async ({ page }) => {
+  const review = { id: "synthetic-id", name: "synthetic-key", project: scope, project_id: "scope-id",
+    updated_at: "2026-01-01T00:00:00Z", access_ring: "critical" };
+  await fixture(page, "list", { credentials: [{ ...review, type: "api_key", partition: "default", native_disclosure: true }] });
+  await page.getByRole("button", { name: "Reveal secret for synthetic-key" }).click();
+  await page.getByRole("button", { name: "Copy secret for synthetic-key" }).click();
+  await expect.poll(async () => (await operations(page, "critical_secret")).map((call) => call.params))
+    .toEqual([{ review, action: "reveal" }, { review, action: "copy" }]);
+  await expect(page.getByRole("button", { name: "Copy token for synthetic-key" })).toHaveCount(0);
+  await expect(page.locator('input[type="password"]')).toHaveCount(0);
+  expect(await operations(page, "copy_token")).toHaveLength(0);
 });
 
 test("credential actions use native token copy and reviewed rotation and removal", async ({ page }) => {
@@ -1258,12 +1412,13 @@ test("approval decisions send exact request IDs and clear the critical passphras
   await device.getByRole("button", { name: "Approve", exact: true }).click();
   await expect(page.getByRole("status")).toHaveText("Request allowed");
   await critical.getByRole("button", { name: "Approve", exact: true }).click();
-  await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
+  await expect(phraseInput(page)).toBeFocused();
+  await approvalButton(page).click();
   expect(await operations(page, "relay_decide_approval")).toHaveLength(1);
-  await critical.getByLabel("Approval passphrase", { exact: true }).fill("synthetic-passphrase");
-  await critical.getByRole("button", { name: "Approve", exact: true }).click();
+  await phraseInput(page).fill("synthetic-passphrase");
+  await approvalButton(page).click();
   await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(2);
-  await expect(critical.getByLabel("Approval passphrase", { exact: true })).toHaveValue("");
+  await expect(phraseInput(page)).toHaveCount(0);
   await critical.getByRole("button", { name: "Deny", exact: true }).click();
   await expect.poll(async () => (await operations(page, "relay_decide_approval")).length).toBe(3);
   expect((await operations(page, "relay_decide_approval")).map((call) => call.params)).toEqual([
@@ -1314,7 +1469,7 @@ test("an automatic unlock never decides a waiting approval", async ({ page }) =>
   expect(await operations(page, "unlock_touch_id")).toHaveLength(1);
 });
 
-test("a critical operation needs the passphrase and offers one request only", async ({ page }) => {
+test("a critical operation shows its destination and offers one confirmed request only", async ({ page }) => {
   const operation = {
     id: "synthetic-operation-request", tier: "critical_operation", credential: "synthetic-deploy-key",
     agent: "synthetic-agent", device: "synthetic-laptop", action: "operation.ssh-helper",
@@ -1329,24 +1484,25 @@ test("a critical operation needs the passphrase and offers one request only", as
   expect(await destination.evaluate((row) => row.scrollWidth <= row.clientWidth && row.scrollHeight <= row.clientHeight)).toBe(true);
   await expect(card.getByRole("button")).toHaveText(["Deny", "Approve"]);
   await card.getByRole("button", { name: "Approve", exact: true }).click();
-  await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
+  await expect(confirmation(page)).toContainText(operation.destination);
+  await expect(phraseInput(page)).toBeFocused();
   expect(await operations(page, "relay_decide_approval")).toHaveLength(0);
-  await card.getByLabel("Approval passphrase", { exact: true }).fill("synthetic-passphrase");
-  await card.getByRole("button", { name: "Approve", exact: true }).click();
+  await phraseInput(page).fill("synthetic-passphrase");
+  await approvalButton(page).click();
   await expect.poll(async () => (await operations(page, "relay_decide_approval")).map((call) => call.params)).toEqual([
     { id: operation.id, decision: "allow", approval_passphrase: "synthetic-passphrase" },
   ]);
 });
 
-test("enabled Touch ID is the default approval and the passphrase stays an explicit choice", async ({ page }) => {
+test("each critical review starts a new scan and a decline offers the enrolled phrase", async ({ page }) => {
   const touch = { ...relayCapable, touch_id_supported: true, touch_id_enabled: true };
   const critical = relayRequests.approvals[1];
   const decisions = async () => (await operations(page, "relay_decide_approval")).map((call) => call.params);
-  await fixture(page, "settings", { status: touch, relay: { status: relayReady, approvals: [critical] } });
+  await fixture(page, "settings", { status: touch, declineScan: "relay_decide_approval",
+    relay: { status: relayReady, approvals: [critical] } });
   await openApprovals(page);
   const card = page.getByRole("region", { name: "Critical request" });
-  const passphrase = card.getByLabel("Approval passphrase", { exact: true });
-  await expect(card.getByText("Touch ID", { exact: true })).toBeVisible();
+  const passphrase = phraseInput(page);
   await expect(passphrase).toHaveCount(0);
   const fits = await card.locator(".actions").evaluate((row) => {
     const buttons = [...row.children];
@@ -1357,28 +1513,35 @@ test("enabled Touch ID is the default approval and the passphrase stays an expli
   expect(fits).toEqual({ count: 2, rows: 1, outside: false, clipped: false });
   await card.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.poll(decisions).toEqual([{ id: critical.id, decision: "allow" }]);
-
-  await card.getByRole("button", { name: "Use approval passphrase", exact: true }).click();
+  await passphrase.fill("synthetic-discard");
+  await confirmation(page).getByRole("button", { name: "Cancel" }).click();
   await card.getByRole("button", { name: "Approve", exact: true }).click();
-  await expect(page.getByRole("alert")).toHaveText("Enter the approval passphrase");
-  await passphrase.fill("synthetic-passphrase");
-  await card.getByRole("button", { name: "Use Touch ID", exact: true }).click();
-  await card.getByRole("button", { name: "Use approval passphrase", exact: true }).click();
   await expect(passphrase).toHaveValue("");
   await passphrase.fill("synthetic-passphrase");
-  await card.getByRole("button", { name: "Approve", exact: true }).click();
+  await approvalButton(page).click();
   await expect.poll(decisions).toEqual([
+    { id: critical.id, decision: "allow" },
     { id: critical.id, decision: "allow" },
     { id: critical.id, decision: "allow", approval_passphrase: "synthetic-passphrase" },
   ]);
 });
 
-test("unavailable Touch ID leaves the approval passphrase", async ({ page }) => {
+test("without Touch ID the owner can switch from approval passphrase to master password", async ({ page }) => {
+  const critical = relayRequests.approvals[1];
   await fixture(page, "settings", { status: { ...relayCapable, touch_id_supported: false, touch_id_enabled: true },
-    relay: { status: relayReady, approvals: [relayRequests.approvals[1]] } });
+    relay: { status: relayReady, approvals: [critical] } });
   await openApprovals(page);
-  await expect(page.getByLabel("Approval passphrase", { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Use Touch ID", exact: true })).toHaveCount(0);
+  await page.getByRole("region", { name: "Critical request" }).getByRole("button", { name: "Approve" }).click();
+  await expect(phraseInput(page)).toBeFocused();
+  await phraseInput(page).fill("synthetic-unsent");
+  await confirmation(page).getByRole("button", { name: "Use master password" }).click();
+  const master = confirmation(page).getByLabel("Master password");
+  await expect(master).toHaveValue("");
+  expect(await operations(page, "relay_decide_approval")).toHaveLength(0);
+  await master.fill("synthetic-master");
+  await approvalButton(page).click();
+  await expect.poll(async () => (await operations(page, "relay_decide_approval")).map((call) => call.params))
+    .toEqual([{ id: critical.id, decision: "allow", master_password: "synthetic-master" }]);
 });
 
 test("Cloud pairing refusals explain the device limit and closed requests", async ({ page }) => {
@@ -1492,16 +1655,21 @@ test("the expired owner session opens sign-in and the relay view refreshes after
   }, { ready: relayReady, requests: relayRequests });
   await page.clock.runFor(2100);
   const critical = page.getByRole("region", { name: "Critical request" });
-  const passphrase = critical.getByLabel("Approval passphrase", { exact: true });
+  const review = critical.getByRole("button", { name: "Approve", exact: true });
+  await review.click();
+  const passphrase = phraseInput(page);
   await passphrase.fill("synthetic-passphrase");
   await page.clock.runFor(2100);
   await expect(passphrase).toHaveValue("synthetic-passphrase");
   await page.evaluate(() => { window.fixtureRelay.approvals = []; });
   await page.clock.runFor(2100);
+  await expect(confirmation(page)).toHaveCount(0);
   await expect(critical).toHaveCount(0);
   await page.evaluate((requests) => { window.fixtureRelay.approvals = requests.approvals; }, relayRequests);
   await page.clock.runFor(2100);
+  await review.click();
   await expect(passphrase).toHaveValue("");
+  expect(await operations(page, "relay_decide_approval")).toHaveLength(0);
 });
 
 test("Sync sign-in, cancellation and sign-out never change owner approval routing", async ({ page }) => {
@@ -1647,6 +1815,51 @@ test("a paired device can pause and resume without a local vault or Cloud Sync l
   await expect(toggle).toBeChecked();
   expect((await operations(page,"set_settings")).map(c=>c.params)).toEqual([{relay_enabled:false},{relay_enabled:true}]);
   expect(await operations(page,"cloud_sync_sign_in")).toHaveLength(0);
+});
+
+for (const [view, method] of [["settings", "enroll_touch_id"], ["unlock", "enable_touch_id"]]) {
+  test(`Touch ID setup from ${view} waits for one scan and returns to an empty form on decline`, async ({ page }) => {
+    await page.setViewportSize({ width: 460, height: 370 });
+    await fixture(page, view, {
+      status: { touch_id_supported: true, touch_id_available: view === "unlock", touch_id_enabled: false },
+      holdMethods: [method], declineScan: method,
+    });
+    await page.getByRole("switch", { name: view === "settings" ? "Touch ID" : "Enable Touch ID" }).click();
+    const password = page.getByLabel("Master password", { exact: true });
+    await password.fill("synthetic-only");
+    expect(await operations(page, method)).toHaveLength(0);
+    await page.getByRole("button", { name: view === "settings" ? "Enable Touch ID" : "Unlock", exact: true }).click();
+    const waiting = page.getByRole("heading", { name: "Waiting for Touch ID" });
+    await expect(waiting).toBeFocused();
+    await expect(waiting).toBeInViewport();
+    await expect(page.getByRole("status")).toContainText("sensor");
+    await expect(page.getByRole("status")).not.toContainText(/passphrase|master password/i);
+    await expect(password).toBeHidden();
+    await expect(password).toHaveValue("");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Escape");
+    await expect(waiting).toBeVisible();
+    await page.evaluate((method) => window.releaseReply(method), method);
+    await expect(page.getByRole("alert")).toHaveText("Synthetic scan declined");
+    await expect(password).toBeEnabled();
+    await expect(password).toHaveValue("");
+    await expect(waiting).toHaveCount(0);
+    expect(await operations(page, method)).toHaveLength(1);
+    for (const other of ["unlock_touch_id", "unlock_passphrase", "unlock"]) expect(await operations(page, other)).toHaveLength(0);
+  });
+}
+
+test("enabling Touch ID at unlock enters the vault after a single successful request", async ({ page }) => {
+  await fixture(page, "unlock", { status: { ...touchLocked, touch_id_enabled: false }, holdMethods: ["enable_touch_id"] });
+  await page.getByRole("switch", { name: "Enable Touch ID" }).click();
+  await page.getByLabel("Master password", { exact: true }).fill("synthetic-only");
+  await page.getByRole("button", { name: "Unlock", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Waiting for Touch ID" })).toBeVisible();
+  await page.evaluate(() => window.releaseReply("enable_touch_id"));
+  await expect(page.getByRole("button", { name: "Lock vault" })).toBeEnabled();
+  await expect(page.getByRole("heading", { name: "Waiting for Touch ID" })).toHaveCount(0);
+  expect(await operations(page, "enable_touch_id")).toHaveLength(1);
+  expect(await operations(page, "unlock_touch_id")).toHaveLength(0);
 });
 
 test("the Touch ID switch asks for setup before changing enrollment",async({page})=>{

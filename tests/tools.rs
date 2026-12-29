@@ -1,4 +1,6 @@
 mod common;
+#[path = "tools/env_paths.rs"]
+mod env_paths;
 use common::start_proxy;
 #[path = "common/vault.rs"]
 mod vault;
@@ -1792,8 +1794,7 @@ fn relay_api_tools_use_only_the_relay_proxy_and_keep_terminal_replies() {
     });
 }
 
-#[test]
-fn proxy_substitutes_only_at_the_loopback_destination() {
+fn loopback_proxy_reply(upstream_reply: &[u8]) -> (String, Vec<Value>) {
     use std::io::{BufRead, BufReader, Read};
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
@@ -1858,13 +1859,21 @@ fn proxy_substitutes_only_at_the_loopback_destination() {
         assert!(!line.contains(token));
     }
     assert!(saw_value);
-    peer.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-        .unwrap();
+    peer.write_all(upstream_reply).unwrap();
     drop(peer);
     let mut response = String::new();
     client.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 204") && !response.contains(SECRET));
+    assert!(!response.contains(SECRET));
     let rows = vault.tool_events("proxy/forward");
+    assert!(!serde_json::to_string(&rows).unwrap().contains(token));
+    (response, rows)
+}
+
+#[test]
+fn proxy_substitutes_only_at_the_loopback_destination() {
+    let (response, rows) =
+        loopback_proxy_reply(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+    assert!(response.starts_with("HTTP/1.1 204"));
     assert_eq!(
         rows.iter()
             .map(|row| row["event_type"].as_str().unwrap())
@@ -1877,7 +1886,23 @@ fn proxy_substitutes_only_at_the_loopback_destination() {
         ]
     );
     assert_eq!(rows.last().unwrap()["response_status"], 204);
-    assert!(!serde_json::to_string(&rows).unwrap().contains(token));
+}
+
+#[test]
+fn proxy_rejects_an_incomplete_upstream_response() {
+    // The upstream closes before the terminating zero-length chunk.
+    let (response, rows) = loopback_proxy_reply(
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nETag: \"partial\"\r\n\r\n2\r\nok\r\n",
+    );
+    assert!(response.starts_with("HTTP/1.1 502"));
+    assert!(!response.contains("partial"));
+    assert!(
+        rows.iter()
+            .any(|row| row["event_type"] == "ToolBodyReadFailed")
+    );
+    let last = rows.last().unwrap();
+    assert_eq!(last["event_type"], "ToolResponseReady");
+    assert_eq!(last["response_status"], 502);
 }
 
 #[test]

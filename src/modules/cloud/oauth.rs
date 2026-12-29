@@ -762,10 +762,7 @@ impl CloudClient {
                 "cloud_account_changed; log out before signing in to a different account",
             ));
         }
-        let mut candidate = Self {
-            config: self.config.clone(),
-            http_client: self.http_client.clone(),
-        };
+        let mut candidate = Self::with_http(self.config.clone(), self.http_client.clone());
         candidate.config.api_url = api_origin;
         candidate.config.clerk_session_token = Some(std::mem::take(&mut response.access_token));
         candidate.config.user_id = Some(session.account_id.clone());

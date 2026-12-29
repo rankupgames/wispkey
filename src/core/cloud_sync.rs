@@ -44,6 +44,114 @@ impl Drop for SnapshotCredential {
     }
 }
 
+#[cfg(feature = "experimental-sync")]
+impl Snapshot {
+    /// Replication is consent for the whole partition, never a filtered subset.
+    pub(crate) fn require_routine(&self) -> Result<()> {
+        if self.signup_profiles.is_some()
+            || self
+                .credentials
+                .iter()
+                .any(|c| c.access_ring != Some(access_ring::AccessRing::Routine))
+            || self.version
+                != transport_version(
+                    !self.credentials.is_empty(),
+                    false,
+                    self.auth_data.is_some(),
+                )
+        {
+            return Err(VaultError::AuthRejected(
+                "automatic sync requires a routine-only partition",
+            ));
+        }
+        validate_transport_auth_bindings(
+            self.credentials
+                .iter()
+                .map(|c| (c.name.as_str(), c.auth_id.as_deref())),
+            self.auth_data.as_ref(),
+        )
+    }
+
+    /// A conflict choice cannot make a revoked identity usable, drop its policy
+    /// or expand the registered secret's permitted origins or lifetime.
+    pub(crate) fn preserve_authority(&self, prior: &Self) -> Result<()> {
+        self.require_routine()?;
+        prior.require_routine()?;
+        let rejected = || VaultError::AuthRejected("automatic sync authorization conflict");
+        // Generic API tokens and logins can have release restrictions even
+        // without an auth registry entry. Empty host lists allow any host.
+        let existing: std::collections::HashMap<_, _> = prior
+            .credentials
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
+        for incoming in &self.credentials {
+            let Some(old) = existing.get(incoming.name.as_str()) else {
+                continue;
+            };
+            if old.credential_type != incoming.credential_type
+                || old.origin != incoming.origin
+                || (old.lifecycle_state == LIFECYCLE_ARCHIVED
+                    && incoming.lifecycle_state != LIFECYCLE_ARCHIVED)
+                || (!old.hosts.is_empty()
+                    && (incoming.hosts.is_empty()
+                        || incoming.hosts.iter().any(|host| !old.hosts.contains(host))))
+            {
+                return Err(rejected());
+            }
+        }
+        let Some(previous) = &prior.auth_data else {
+            return Ok(());
+        };
+        let next = self.auth_data.as_ref().ok_or_else(rejected)?;
+        let incoming: std::collections::HashMap<_, _> = next
+            .records
+            .iter()
+            .map(|r| (r.credential_name.as_str(), &r.metadata))
+            .collect();
+        for row in &previous.records {
+            let name = row.credential_name.as_str();
+            let updated = *incoming.get(name).ok_or_else(rejected)?;
+            updated.validate()?;
+            if !updated.preserves_grant(&row.metadata) {
+                return Err(rejected());
+            }
+        }
+        self.check_registered_material(prior)
+    }
+}
+
+impl Snapshot {
+    fn check_registered_material(&self, prior: &Self) -> Result<()> {
+        // Registration binds an identity to immutable secret material and its
+        // credential-level restrictions. Match the local update API: changing
+        // this material requires a new credential and a new auth identity.
+        // Metadata revisions, lifecycle changes, and token rotation do not
+        // authorize substituting a different underlying secret.
+        let registered_values: std::collections::HashMap<_, _> = prior
+            .credentials
+            .iter()
+            .filter_map(|credential| credential.auth_id.as_deref().map(|id| (id, credential)))
+            .collect();
+        for incoming in &self.credentials {
+            if let Some(previous) = incoming
+                .auth_id
+                .as_deref()
+                .and_then(|id| registered_values.get(id))
+                && (incoming.value != previous.value
+                    || incoming.credential_type != previous.credential_type
+                    || incoming.hosts != previous.hosts
+                    || incoming.origin != previous.origin)
+            {
+                return Err(VaultError::InvalidBundle(
+                    "registered auth material cannot be replaced".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Transport format versions. Version 4 carries access rings; older readers
 /// reject it, so a ring is never silently dropped and broadened.
 pub(crate) fn transport_version(access_rings: bool, signup_profiles: bool, auth: bool) -> u8 {
@@ -91,7 +199,176 @@ pub(crate) fn validate_transport_auth_bindings<'a>(
     Ok(())
 }
 
+impl Snapshot {
+    fn validate(&self) -> Result<HashSet<&String>> {
+        let snapshot = self;
+        if !matches!(
+            (
+                snapshot.version,
+                snapshot.auth_data.is_some(),
+                snapshot.signup_profiles.is_some(),
+                snapshot.credentials.iter().any(|c| c.access_ring.is_some())
+            ),
+            (1, false, false, false)
+                | (2, true, false, false)
+                | (3, _, true, false)
+                | (4, _, _, true)
+        ) || snapshot.project.is_empty()
+            || snapshot.partition.is_empty()
+        {
+            return Err(VaultError::InvalidBundle("invalid snapshot scope".into()));
+        }
+        let mut names = HashSet::new();
+        let mut tokens = HashSet::new();
+        for credential in &snapshot.credentials {
+            if credential.name.trim().is_empty()
+                || credential.value.trim().is_empty()
+                || !names.insert(&credential.name)
+                || !tokens.insert(&credential.wisp_token)
+                || !credential.wisp_token.starts_with("wk_")
+                || credential.wisp_token.len() > 256
+                || !credential
+                    .wisp_token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err(VaultError::InvalidBundle(
+                    "invalid snapshot credential".into(),
+                ));
+            }
+            validate_lifecycle_state(&credential.lifecycle_state)?;
+            if let Some(review) = &credential.review_at {
+                DateTime::parse_from_rfc3339(review)
+                    .map_err(|_| VaultError::InvalidBundle("invalid review date".into()))?;
+            }
+            if credential.credential_type == CredentialType::WebsiteLogin {
+                if parse_https_origin(&credential.origin)? != credential.origin {
+                    return Err(VaultError::InvalidBundle("invalid login origin".into()));
+                }
+                let login: WebsiteLoginPayload = serde_json::from_str(&credential.value)
+                    .map_err(|_| VaultError::InvalidBundle("invalid login payload".into()))?;
+                if login.username.trim().is_empty() || login.password.is_empty() {
+                    return Err(VaultError::InvalidBundle("invalid login payload".into()));
+                }
+            }
+        }
+        validate_transport_auth_bindings(
+            snapshot
+                .credentials
+                .iter()
+                .map(|credential| (credential.name.as_str(), credential.auth_id.as_deref())),
+            snapshot.auth_data.as_ref(),
+        )?;
+        Ok(names)
+    }
+
+    // Existing owners may propagate a revocation or a deletion. This is
+    // distinct from releasing active credentials to a selective replica.
+    #[cfg(feature = "experimental-background-sync")]
+    pub(crate) fn validate_background(&self) -> Result<()> {
+        self.validate()?;
+        if self.signup_profiles.is_some()
+            || self.credentials.iter().any(|c| {
+                c.access_ring != Some(access_ring::AccessRing::Routine) || c.hosts.is_empty()
+            })
+        {
+            return Err(VaultError::AuthRejected(
+                "owner partition requires policy review",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "experimental-device-access")]
+    pub(crate) fn validate_replica(&self) -> Result<()> {
+        self.validate()?;
+        if self.version != 4
+            || self.signup_profiles.is_some()
+            || self
+                .auth_data
+                .as_ref()
+                .is_some_and(|a| !a.bundles.is_empty())
+            || self.credentials.iter().any(|c| {
+                c.access_ring != Some(access_ring::AccessRing::Routine)
+                    || c.lifecycle_state != LIFECYCLE_ACTIVE
+                    || c.hosts.is_empty()
+            })
+        {
+            return Err(VaultError::AuthRejected(
+                "device snapshot policy unavailable",
+            ));
+        }
+        if let Some(auth) = &self.auth_data {
+            for record in &auth.records {
+                record.metadata.ensure_usable_at(Utc::now(), true)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Vault {
+    fn transport_row(&self, project: &str, credential: Credential) -> Result<SnapshotCredential> {
+        let value = self.decrypt_credential_for_transfer(project, &credential.name)?;
+        let auth_id = self
+            .auth_metadata_for_id(&credential.id)?
+            .map(|metadata| metadata.id);
+        Ok(SnapshotCredential {
+            access_ring: Some(self.transport_access_ring(&credential.id)?),
+            name: credential.name,
+            auth_id,
+            description: credential.description,
+            credential_type: credential.credential_type,
+            value,
+            wisp_token: credential.wisp_token,
+            hosts: credential.hosts,
+            tags: credential.tags,
+            origin: credential.origin,
+            lifecycle_state: credential.lifecycle_state,
+            review_at: credential.review_at.map(|date| date.to_rfc3339()),
+        })
+    }
+
+    /// The caller checks each grant under the same immediate transaction.
+    /// Select only those records. Never decrypt other rows in this partition.
+    #[cfg(feature = "experimental-device-access")]
+    pub(crate) fn device_snapshot(
+        &self,
+        project: &str,
+        partition: &str,
+        names: &[&str],
+    ) -> Result<Snapshot> {
+        let selected = self.get_partition_in_project(project, partition)?;
+        let mut credentials = Vec::new();
+        let mut auth = AuthPartitionData::default();
+        for name in names {
+            let row = self.get_credential_in_project(project, name)?;
+            if row.partition_id.as_deref() != Some(selected.id.as_str())
+                || self.transport_access_ring(&row.id)? != access_ring::AccessRing::Routine
+            {
+                return Err(VaultError::AuthRejected("credential outside device scope"));
+            }
+            if let Some(metadata) = self.auth_metadata_for_id(&row.id)? {
+                auth.records.push(auth::PortableAuthRecord {
+                    credential_name: row.name.clone(),
+                    metadata,
+                });
+            }
+            credentials.push(self.transport_row(project, row)?);
+        }
+        let snapshot = Snapshot {
+            version: 4,
+            project: project.to_owned(),
+            partition: partition.to_owned(),
+            description: String::new(),
+            credentials,
+            auth_data: (!auth.records.is_empty()).then_some(auth),
+            signup_profiles: None,
+        };
+        snapshot.validate_replica()?;
+        Ok(snapshot)
+    }
+
     /// Keep transport scope creation, secrets, and auth restrictions atomic.
     pub(crate) fn with_transport_transaction<T>(
         &self,
@@ -157,26 +434,7 @@ impl Vault {
         credentials.sort_by(|a, b| a.name.cmp(&b.name));
         let credentials = credentials
             .into_iter()
-            .map(|credential| {
-                let value = self.decrypt_credential_for_transfer(project, &credential.name)?;
-                let auth_id = self
-                    .auth_metadata_for_id(&credential.id)?
-                    .map(|metadata| metadata.id);
-                Ok(SnapshotCredential {
-                    access_ring: Some(self.transport_access_ring(&credential.id)?),
-                    name: credential.name,
-                    auth_id,
-                    description: credential.description,
-                    credential_type: credential.credential_type,
-                    value,
-                    wisp_token: credential.wisp_token,
-                    hosts: credential.hosts,
-                    tags: credential.tags,
-                    origin: credential.origin,
-                    lifecycle_state: credential.lifecycle_state,
-                    review_at: credential.review_at.map(|date| date.to_rfc3339()),
-                })
-            })
+            .map(|credential| self.transport_row(project, credential))
             .collect::<Result<Vec<_>>>()?;
         let auth_data = self.export_auth_partition(project, &partition.name)?;
         let managed = self.auth_partition_managed(project, &partition.name)?;
@@ -200,6 +458,15 @@ impl Vault {
             transaction.commit()?;
         }
         Ok(Some(snapshot))
+    }
+
+    pub(crate) fn cloud_sync_paired(&self, project: &str, partition: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM partitions p JOIN projects pr ON pr.id=p.project_id
+             JOIN vault_meta m ON m.key='auto_sync_v1:'||p.id WHERE pr.name=?1 AND p.name=?2)",
+            params![project, partition],
+            |r| r.get(0),
+        )?)
     }
 
     pub(crate) fn cloud_snapshot_hash(&self, snapshot: &Snapshot) -> Result<String> {
@@ -270,63 +537,7 @@ impl Vault {
     ) -> Result<String> {
         guard()?;
         let key = self.ensure_unlocked()?;
-        if !matches!(
-            (
-                snapshot.version,
-                snapshot.auth_data.is_some(),
-                snapshot.signup_profiles.is_some(),
-                snapshot.credentials.iter().any(|c| c.access_ring.is_some())
-            ),
-            (1, false, false, false)
-                | (2, true, false, false)
-                | (3, _, true, false)
-                | (4, _, _, true)
-        ) || snapshot.project.is_empty()
-            || snapshot.partition.is_empty()
-        {
-            return Err(VaultError::InvalidBundle("invalid snapshot scope".into()));
-        }
-        let mut names = HashSet::new();
-        let mut tokens = HashSet::new();
-        for credential in &snapshot.credentials {
-            if credential.name.trim().is_empty()
-                || credential.value.trim().is_empty()
-                || !names.insert(&credential.name)
-                || !tokens.insert(&credential.wisp_token)
-                || !credential.wisp_token.starts_with("wk_")
-                || credential.wisp_token.len() > 256
-                || !credential
-                    .wisp_token
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                return Err(VaultError::InvalidBundle(
-                    "invalid snapshot credential".into(),
-                ));
-            }
-            validate_lifecycle_state(&credential.lifecycle_state)?;
-            if let Some(review) = &credential.review_at {
-                DateTime::parse_from_rfc3339(review)
-                    .map_err(|_| VaultError::InvalidBundle("invalid review date".into()))?;
-            }
-            if credential.credential_type == CredentialType::WebsiteLogin {
-                if parse_https_origin(&credential.origin)? != credential.origin {
-                    return Err(VaultError::InvalidBundle("invalid login origin".into()));
-                }
-                let login: WebsiteLoginPayload = serde_json::from_str(&credential.value)
-                    .map_err(|_| VaultError::InvalidBundle("invalid login payload".into()))?;
-                if login.username.trim().is_empty() || login.password.is_empty() {
-                    return Err(VaultError::InvalidBundle("invalid login payload".into()));
-                }
-            }
-        }
-        validate_transport_auth_bindings(
-            snapshot
-                .credentials
-                .iter()
-                .map(|credential| (credential.name.as_str(), credential.auth_id.as_deref())),
-            snapshot.auth_data.as_ref(),
-        )?;
+        let names = snapshot.validate()?;
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let current = self.cloud_snapshot(&snapshot.project, &snapshot.partition)?;
         let hash = current
@@ -347,29 +558,18 @@ impl Vault {
                 "legacy snapshot cannot replace signup profiles".into(),
             ));
         }
-        // Registration binds an identity to immutable secret material and its
-        // credential-level restrictions. Match the local update API: changing
-        // this material requires a new credential and a new auth identity.
-        // Metadata revisions, lifecycle changes, and token rotation do not
-        // authorize substituting a different underlying secret.
-        let registered_values: std::collections::HashMap<_, _> = current
-            .iter()
-            .flat_map(|snapshot| snapshot.credentials.iter())
-            .filter_map(|credential| credential.auth_id.as_deref().map(|id| (id, credential)))
-            .collect();
-        for incoming in &snapshot.credentials {
-            if let Some(previous) = incoming
-                .auth_id
-                .as_deref()
-                .and_then(|id| registered_values.get(id))
-                && (incoming.value != previous.value
-                    || incoming.credential_type != previous.credential_type
-                    || incoming.hosts != previous.hosts
-                    || incoming.origin != previous.origin)
-            {
-                return Err(VaultError::InvalidBundle(
-                    "registered auth material cannot be replaced".into(),
+        if let Some(prior) = &current {
+            if self.cloud_sync_paired(&snapshot.project, &snapshot.partition)? {
+                // Recovery files and builds without automatic sync must obey the
+                // same policy as a live import, even while the poller is off.
+                #[cfg(feature = "experimental-sync")]
+                snapshot.preserve_authority(prior)?;
+                #[cfg(not(feature = "experimental-sync"))]
+                return Err(VaultError::AuthRejected(
+                    "automatic sync policy is unavailable",
                 ));
+            } else {
+                snapshot.check_registered_material(prior)?;
             }
         }
         // Resolve incoming portable IDs against the pre-apply registry, before
@@ -715,6 +915,205 @@ mod auth_transport_tests {
             )
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[cfg(feature = "experimental-sync")]
+    #[test]
+    fn paired_sync_keeps_generic_host_and_archive_restrictions() {
+        let source = vault();
+        add(&source, "generic", false);
+        classify_routine(&source);
+        let read = || {
+            source
+                .cloud_snapshot("default", "personal")
+                .unwrap()
+                .unwrap()
+        };
+        let active = read();
+        let mut changed = read();
+        changed.credentials[0].value.push('x');
+        changed.preserve_authority(&active).unwrap();
+        changed.credentials[0]
+            .hosts
+            .push("other.example.test".into());
+        assert!(changed.preserve_authority(&active).is_err());
+        changed.credentials[0].hosts.clear();
+        assert!(changed.preserve_authority(&active).is_err());
+        let mut archived = read();
+        archived.credentials[0].lifecycle_state = LIFECYCLE_ARCHIVED.into();
+        archived.preserve_authority(&active).unwrap();
+        assert!(active.preserve_authority(&archived).is_err());
+    }
+
+    #[cfg(feature = "experimental-sync")]
+    #[test]
+    fn paired_sync_only_accepts_same_or_narrower_authority() {
+        let source = vault();
+        paired(&source);
+        let read = || {
+            source
+                .cloud_snapshot("default", "personal")
+                .unwrap()
+                .unwrap()
+        };
+        assert!(read().require_routine().is_err());
+        classify_routine(&source);
+        let initial = read();
+        assert!(initial.require_routine().is_ok());
+        let mut invalid = read();
+        invalid.version += 1;
+        assert!(invalid.require_routine().is_err());
+        let mut narrowed = read();
+        let record = &mut narrowed.auth_data.as_mut().unwrap().records[0];
+        record.metadata.revision = uuid::Uuid::new_v4().to_string();
+        record.metadata.use_until = Some(Utc::now());
+        record.metadata.provider_expiry = ProviderExpiry::ExpiresAt { at: Utc::now() };
+        narrowed.preserve_authority(&initial).unwrap();
+        assert!(initial.preserve_authority(&narrowed).is_err());
+        for field in [
+            "origin",
+            "account",
+            "identity",
+            "value",
+            "deadline",
+            "revoked-without-revision",
+        ] {
+            let mut changed = read();
+            let record = &mut changed.auth_data.as_mut().unwrap().records[0];
+            if field != "revoked-without-revision" {
+                record.metadata.revision = uuid::Uuid::new_v4().to_string();
+            }
+            match field {
+                "origin" => record
+                    .metadata
+                    .origins
+                    .push("https://other.example.test".into()),
+                "account" => record.metadata.account = "someone-else".into(),
+                "identity" => record.metadata.id = uuid::Uuid::new_v4().to_string(),
+                "value" => changed.credentials[0].value.push('x'),
+                "deadline" => record.metadata.use_until = None,
+                _ => record.metadata.revoked_at = Some(Utc::now()),
+            }
+            assert!(changed.preserve_authority(&initial).is_err(), "{field}");
+        }
+        source.revoke_auth("default", "a-key").unwrap();
+        let revoked = read();
+        revoked.preserve_authority(&initial).unwrap();
+        assert!(initial.preserve_authority(&revoked).is_err());
+    }
+
+    #[test]
+    fn paired_sync_rejects_implicit_scope_changes() {
+        let vault = vault();
+        let partition = vault
+            .create_partition("paired", "", Some("default"))
+            .unwrap();
+        vault
+            .add_credential(
+                AddCredentialRequest::new("key", CredentialType::ApiKey, SECRET)
+                    .project(Some("default"))
+                    .partition(Some("paired")),
+            )
+            .unwrap();
+        vault.create_project("other", "").unwrap();
+        let other = vault.get_partition_in_project("other", "personal").unwrap();
+        for id in [&partition.id, &other.id] {
+            vault
+                .db
+                .execute(
+                    "INSERT INTO vault_meta(key,value) VALUES('auto_sync_v1:'||?1,'synthetic')",
+                    [id],
+                )
+                .unwrap();
+        }
+        assert!(
+            vault
+                .assign_credential_to_partition("key", "personal")
+                .is_err()
+        );
+        assert!(
+            vault
+                .delete_partition_in_project("default", "paired")
+                .is_err()
+        );
+        assert!(vault.delete_project("other").is_err());
+        assert_eq!(
+            vault
+                .get_credential_in_project("default", "key")
+                .unwrap()
+                .partition_id,
+            Some(partition.id)
+        );
+        assert!(vault.get_project("other").is_ok());
+    }
+
+    #[test]
+    fn paired_sync_missing_authority_keeps_owner_local_and_blocks_delegation_and_recovery() {
+        let source = vault();
+        add(&source, "token", false);
+        classify_routine(&source);
+        let credential = source
+            .get_credential_in_project("default", "token")
+            .unwrap();
+        let partition = credential.partition_id.as_deref().unwrap();
+        source
+            .db
+            .execute(
+                "INSERT INTO vault_meta(key,value) VALUES('auto_sync_v1:'||?1,'synthetic')",
+                [partition],
+            )
+            .unwrap();
+        assert!(source.cloud_sync_paired("default", "personal").unwrap());
+        source
+            .ensure_auth_usable(&credential.id, false, None)
+            .unwrap();
+        assert!(
+            source
+                .ensure_auth_usable(&credential.id, true, None)
+                .is_err()
+        );
+        let mut recovery = source
+            .cloud_snapshot("default", "personal")
+            .unwrap()
+            .unwrap();
+        recovery.credentials[0].access_ring = Some(AccessRing::Restricted);
+        let hash = current_hash(&source);
+        assert!(source.cloud_apply(&recovery, Some(&hash), None).is_err());
+        assert_eq!(current_hash(&source), hash);
+    }
+
+    #[test]
+    fn cloud_rejects_unknown_policy_format_before_apply_or_acknowledgement() {
+        let source = vault();
+        paired(&source);
+        let destination = vault();
+        add(&destination, "keep-key", true);
+        let before = current_hash(&destination);
+        let mut snapshot = source
+            .cloud_snapshot("default", "personal")
+            .unwrap()
+            .unwrap();
+        snapshot.version = 5;
+        let journal = "cloud_sync_v1:test:unsupported";
+        assert!(
+            destination
+                .cloud_apply(
+                    &snapshot,
+                    Some(&before),
+                    Some((journal, serde_json::json!({"revision": "unsupported"})))
+                )
+                .is_err()
+        );
+        assert!(current_hash(&destination) == before);
+        let written: bool = destination
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM vault_meta WHERE key=?1)",
+                [journal],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!written);
     }
 
     #[test]

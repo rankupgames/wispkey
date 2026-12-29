@@ -69,6 +69,7 @@ class VerifyTests(unittest.TestCase):
             "npm run build",
             "cargo test --locked --lib owner_ipc",
             "cargo test --locked --test owner_ipc --test owner_ipc_diagnostics",
+            "cargo clippy --locked -p wispkey-tray --all-targets --features trusted-devices -- -D warnings",
             "cargo test --locked -p wispkey-tray",
             "npm run test:browser -- tests/browser/tray.spec.mjs",
         ]:
