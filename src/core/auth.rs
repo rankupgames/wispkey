@@ -124,6 +124,35 @@ pub fn normalize_origin(value: &str) -> Result<String> {
 }
 
 impl AuthMetadata {
+    /// An unattended update can narrow the existing grant. In particular,
+    /// omitting a local deadline disables delegation but removes an owner limit,
+    /// so both transitions between Some and None need separate approval.
+    #[cfg(feature = "experimental-sync")]
+    pub(super) fn preserves_grant(&self, prior: &Self) -> bool {
+        if self == prior {
+            return true;
+        }
+        let expiry = match (&prior.provider_expiry, &self.provider_expiry) {
+            (ProviderExpiry::NonExpiring, ProviderExpiry::ExpiresAt { .. }) => true,
+            (ProviderExpiry::ExpiresAt { at: old }, ProviderExpiry::ExpiresAt { at: new }) => {
+                new <= old
+            }
+            (old, new) => old == new,
+        };
+        self.revision != prior.revision
+            && self.id == prior.id
+            && self.provider == prior.provider
+            && self.account == prior.account
+            && (prior.revoked_at.is_none() || self.revoked_at.is_some())
+            && self
+                .origins
+                .iter()
+                .all(|origin| prior.origins.contains(origin))
+            && expiry
+            && self.use_until.is_some() == prior.use_until.is_some()
+            && self.use_until <= prior.use_until
+    }
+
     /// Validates stored/transport metadata without requiring it to be usable now.
     pub fn validate(&self) -> Result<()> {
         if !canonical_uuid(&self.id)
@@ -421,11 +450,22 @@ impl Vault {
         origin: Option<&str>,
     ) -> Result<()> {
         let metadata = self.auth_metadata_for_id(credential_id)?;
-        let encoded: String = self.db.query_row(
-            "SELECT encrypted_value FROM credentials WHERE id=?1",
-            [credential_id],
-            |row| row.get(0),
-        )?;
+        let (encoded, partition, approval): (String, Option<String>, Option<String>) =
+            self.db.query_row(
+                "SELECT c.encrypted_value,c.partition_id,m.value FROM credentials c
+             LEFT JOIN vault_meta m ON m.key='auto_sync_v1:'||c.partition_id WHERE c.id=?1",
+                [credential_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+        if delegated && let (Some(partition), Some(generation)) = (partition, approval) {
+            #[cfg(feature = "experimental-sync")]
+            crate::cloud::auto::check_fresh(self, &partition, &generation)?;
+            #[cfg(not(feature = "experimental-sync"))]
+            {
+                let _ = (partition, generation);
+                return Err(rejected("automatic sync policy is unavailable"));
+            }
+        }
         if encoded.starts_with(CIPHERTEXT_PREFIX) != metadata.is_some() {
             return Err(rejected("auth metadata unavailable"));
         }
@@ -1435,9 +1475,15 @@ mod tests {
         ] {
             assert!(denial.contains(guidance), "{denial}");
         }
-        assert_eq!(
+        assert!(vault.decrypt_credential_value("key").is_err());
+        assert!(
             vault
                 .decrypt_credential_value_in_project("default", "key")
+                .is_err()
+        );
+        assert_eq!(
+            vault
+                .read_credential_for_maintenance("default", "key")
                 .unwrap(),
             "synthetic-auth-canary"
         );

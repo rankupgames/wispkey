@@ -15,8 +15,8 @@
 //!    for the exact request digest. Only an owner decision writes one.
 //! 3. The signed project and credential resolve inside the pairing project,
 //!    to the decision's credential id and revision, with a usable registry
-//!    lifecycle. Critical credentials need a passphrase-approved decision
-//!    bound to the Critical revision.
+//!    lifecycle. Critical credentials need fresh owner confirmation for
+//!    that request and credential revision.
 //! 4. Before decryption: the credential type has a defined header scheme,
 //!    the credential has a non-empty host restriction, and the caller's
 //!    destination check (host restriction and policy) passes.
@@ -242,7 +242,7 @@ pub(super) fn credential_header(credential_type: &CredentialType) -> Result<Stri
     }
 }
 
-fn header_value(credential_type: &CredentialType, secret: &str) -> Zeroizing<String> {
+pub(super) fn header_value(credential_type: &CredentialType, secret: &str) -> Zeroizing<String> {
     use base64::Engine;
     Zeroizing::new(match credential_type {
         CredentialType::BearerToken => format!("Bearer {secret}"),
@@ -306,7 +306,7 @@ pub(crate) trait RelaySshTarget {
     fn max_grant_seconds(&self) -> u32;
     fn credential_id(&self) -> &str;
     fn identity(&self) -> Option<RelaySshIdentity<'_>>;
-    /// The owner entered the approval passphrase for this one request.
+    /// The owner confirmed this request with Touch ID, an approval passphrase or the master password.
     fn passphrase_confirmed(&self) -> bool;
 }
 
@@ -613,7 +613,7 @@ impl Vault {
 
     /// Decrypts a credential whose release rules were checked in the caller's
     /// transaction.
-    fn relay_decrypt_credential(
+    pub(super) fn relay_decrypt_credential(
         &self,
         project_id: &str,
         credential_id: &str,
@@ -635,7 +635,7 @@ impl Vault {
     /// Decrypts the operation's vault-held SSH key for in-process use, after
     /// the caller has verified the pinned host key. The key never goes to the
     /// helper, so its ring is not lowered. A critical key needs the owner's
-    /// passphrase confirmation on this decision. The later credential delivery
+    /// fresh confirmation on this decision. The later credential delivery
     /// claims the request, and a claimed request cannot load the key again.
     pub(crate) fn relay_load_ssh_identity(
         &self,
@@ -727,17 +727,6 @@ impl Vault {
         Ok(plaintext)
     }
 
-    /// Owner confirmation of an operation that uses a critical credential. The
-    /// ring stays critical; this only checks the owner's confirmation.
-    pub(crate) fn relay_confirm_critical_operation(
-        &self,
-        opened: &OpenedRelayRequest,
-        confirmation: super::CriticalConfirmation<'_>,
-    ) -> Result<()> {
-        self.relay_verify_confirmation(opened, confirmation)
-            .map(|_| ())
-    }
-
     /// The active pairing and its stored Allowed decision for exactly this
     /// request, inside the caller's transaction.
     fn relay_allowed_decision(
@@ -807,7 +796,7 @@ impl Vault {
             AccessRing::Routine | AccessRing::Restricted => {
                 self.ensure_auth_usable(&scope.id, true, target.origin)
             }
-            // Only the passphrase path can write Allowed for this Critical revision.
+            // Only a fresh owner confirmation can allow this critical revision.
             AccessRing::Critical => self.ensure_auth_lifecycle(&scope.id, true, target.origin),
         };
         release()?;

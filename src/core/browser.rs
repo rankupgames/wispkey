@@ -11,7 +11,7 @@ const TTL_SECONDS: i64 = 300;
 const MAX_PENDING: i64 = 32;
 pub type Result<T> = std::result::Result<T, &'static str>;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct FillRequest {
     pub request_id: String,
     pub name: String,
@@ -88,6 +88,12 @@ fn expire(vault: &Vault) -> Result<()> {
     let tx = db
         .unchecked_transaction()
         .map_err(|_| "browser request store unavailable")?;
+    expire_in_transaction(vault)?;
+    tx.commit().map_err(|_| "browser request store unavailable")
+}
+
+fn expire_in_transaction(vault: &Vault) -> Result<()> {
+    let db = vault.db();
     let now = Utc::now().timestamp();
     let expired = read_requests(
         vault,
@@ -106,7 +112,7 @@ fn expire(vault: &Vault) -> Result<()> {
         [now - 86400],
     )
     .map_err(|_| "browser request store unavailable")?;
-    tx.commit().map_err(|_| "browser request store unavailable")
+    Ok(())
 }
 
 fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FillRequest> {
@@ -175,17 +181,7 @@ pub fn request(
     {
         return Err("login type, lifecycle or exact HTTPS origin does not match");
     }
-    let count: i64 = vault
-        .db()
-        .query_row(
-            "SELECT COUNT(*) FROM browser_fill_requests WHERE status IN ('pending','approved')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|_| "browser request store unavailable")?;
-    if count >= MAX_PENDING {
-        return Err("too many pending browser requests; deny or wait for expiry");
-    }
+    check_capacity(vault)?;
     let request = FillRequest {
         request_id: uuid::Uuid::new_v4().to_string(),
         name: name.into(),
@@ -203,6 +199,62 @@ pub fn request(
     tx.commit()
         .map_err(|_| "browser request store unavailable")?;
     Ok(request)
+}
+
+fn check_capacity(vault: &Vault) -> Result<()> {
+    let count: i64 = vault
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM browser_fill_requests WHERE status IN ('pending','approved')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| "browser request store unavailable")?;
+    if count >= MAX_PENDING {
+        return Err("too many pending browser requests; deny or wait for expiry");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "trusted-devices")]
+const DEVICE_REQUESTER: &str = "Trusted device";
+#[cfg(feature = "trusted-devices")]
+const DEVICE_REASON: &str = "Use this login once on this device";
+
+#[cfg(feature = "trusted-devices")]
+pub(crate) fn queue_device_login(
+    vault: &Vault,
+    grant: &str,
+    name: &str,
+    project: &str,
+    origin: &str,
+    revision: String,
+) -> Result<String> {
+    if vault.db().is_autocommit()
+        || !metadata_text(name, 96)
+        || !metadata_text(project, 96)
+        || origin.len() > 300
+        || parse_https_origin(origin).ok().as_deref() != Some(origin)
+    {
+        return Err("invalid device login");
+    }
+    expire_in_transaction(vault)?;
+    check_capacity(vault)?;
+    let request = FillRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        name: name.into(),
+        project: project.into(),
+        origin: origin.into(),
+        requester: DEVICE_REQUESTER.into(),
+        reason: DEVICE_REASON.into(),
+        status: "pending".into(),
+        expires_at: Utc::now().timestamp() + TTL_SECONDS,
+        revision,
+        credential_id: format!("device/{grant}"),
+        receiver_binding: None,
+    };
+    insert_request(vault, &request)?;
+    Ok(request.request_id)
 }
 
 pub(super) fn insert_request(vault: &Vault, request: &FillRequest) -> Result<()> {
@@ -267,13 +319,74 @@ fn transition(
 /// Only the native host calls this, after OS user verification. Never exposed via MCP/IPC.
 /// Reopen the session after the approval prompt, then revalidate within one transaction.
 pub(crate) fn release(vault: &Vault, approved: &FillRequest) -> Result<WebsiteLoginPayload> {
-    let result = release_in_transaction(vault, approved);
+    let result = release_approved(vault, approved);
     if result.is_err() {
-        // A failed release rolls its state transition back, but its denial
-        // must survive independently. The request remains pending for review.
+        // Keep denial evidence even when a guarded release rolled back.
         log(vault, approved, "BrowserFillDenied")?;
     }
     result
+}
+
+fn release_approved(vault: &Vault, approved: &FillRequest) -> Result<WebsiteLoginPayload> {
+    #[cfg(feature = "trusted-devices")]
+    if let Some(grant) = approved.credential_id.strip_prefix("device/") {
+        let consent = NativeDeviceConsent { approved, grant };
+        consent.check(vault)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "device unavailable")?;
+        return runtime
+            .block_on(crate::cloud::devices::release_login(vault, consent))
+            .map_err(|_| "device login denied or unavailable");
+    }
+    release_in_transaction(vault, approved)
+}
+
+/// Only the native release path above can construct this evidence of OS consent.
+#[cfg(feature = "trusted-devices")]
+pub(crate) struct NativeDeviceConsent<'a> {
+    approved: &'a FillRequest,
+    grant: &'a str,
+}
+
+#[cfg(feature = "trusted-devices")]
+impl NativeDeviceConsent<'_> {
+    fn check(&self, vault: &Vault) -> Result<()> {
+        let current = load(vault, &self.approved.request_id)?;
+        if current != *self.approved
+            || current.status != "pending"
+            || current.requester != DEVICE_REQUESTER
+            || current.reason != DEVICE_REASON
+            || current.receiver_binding.is_some()
+            || current.expires_at <= Utc::now().timestamp()
+        {
+            return Err("device fill changed or expired");
+        }
+        super::browser_receiver::validate_release(vault, &current)
+    }
+
+    pub(crate) fn scope(&self) -> (&str, &str, &str) {
+        (self.grant, &self.approved.origin, &self.approved.revision)
+    }
+
+    pub(crate) fn display(&self) -> (&str, &str) {
+        (&self.approved.project, &self.approved.name)
+    }
+
+    pub(crate) fn consume(&self, vault: &Vault) -> Result<()> {
+        if vault.db().is_autocommit() {
+            return Err("device fill unavailable");
+        }
+        self.check(vault)?;
+        transition(
+            vault,
+            self.approved,
+            "pending",
+            "approved",
+            "BrowserFillApproved",
+        )
+    }
 }
 
 fn release_in_transaction(vault: &Vault, approved: &FillRequest) -> Result<WebsiteLoginPayload> {

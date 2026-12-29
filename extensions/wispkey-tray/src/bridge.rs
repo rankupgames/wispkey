@@ -6,6 +6,8 @@ use zeroize::Zeroizing;
 use crate::owner_client::{OwnerClient, clear_json, failure};
 use crate::popout::{Anchor, Popout};
 use crate::update::Updater;
+#[cfg(all(target_os = "macos", feature = "trusted-devices"))]
+use wispkey::core::access_ring::TraySecretRequest;
 
 const MAX_RENDERER_BYTES: usize = 1024 * 1024;
 const ACCOUNT_URL: &str = "https://app.wispkey.com/";
@@ -28,6 +30,8 @@ enum HostCommand {
     ChooseImportDirectory,
     ClipboardImport(Value),
     CopyToken(Value),
+    #[cfg(all(target_os = "macos", feature = "trusted-devices"))]
+    CriticalSecret(TraySecretRequest),
     #[cfg(target_os = "macos")]
     ChangeAccessRing(crate::ring_prompt::RingChange),
     #[cfg(target_os = "macos")]
@@ -42,6 +46,8 @@ impl RendererBridge {
     }
 
     pub(super) fn release_clipboard(&mut self) {
+        #[cfg(all(target_os = "macos", feature = "trusted-devices"))]
+        TraySecretRequest::clear_clipboard();
         self.clipboard.take();
     }
 
@@ -92,6 +98,16 @@ impl RendererBridge {
                 dialog.focus();
             }
             HostCommand::ClipboardImport(mut params) => {
+                #[cfg(all(target_os = "macos", feature = "trusted-devices"))]
+                if TraySecretRequest::owns_clipboard() {
+                    clear_json(&mut params);
+                    deliver(
+                        dialog,
+                        &id,
+                        &failure("unavailable", "Copy other text before importing."),
+                    );
+                    return false;
+                }
                 let result = clipboard_mut(&mut self.clipboard)
                     .and_then(|clipboard| {
                         clipboard.get_text().map(Zeroizing::new).map_err(|_| {
@@ -112,6 +128,45 @@ impl RendererBridge {
                 }
             }
             HostCommand::CopyToken(request) => queue(dialog, owner, &id, request, true),
+            #[cfg(all(target_os = "macos", feature = "trusted-devices"))]
+            HostCommand::CriticalSecret(review) => {
+                if !dialog
+                    .evaluate_script(&format!(r#"window.__wispkeyProgress?.({id},"prompt");"#))
+                {
+                    return false;
+                }
+                // This branch never queues an owner IPC request or receives a value.
+                use wispkey::core::VaultError;
+                let response = match dialog.present_critical(review) {
+                    Ok(done) => json!({"ok":true,"result":{"cancelled":!done}}),
+                    Err(
+                        VaultError::Locked
+                        | VaultError::SessionExpired
+                        | VaultError::SessionInvalid,
+                    ) => failure(
+                        "locked",
+                        "Unlock the vault and review the credential again.",
+                    ),
+                    Err(VaultError::AuthRejected("relay critical passphrase rejected")) => {
+                        failure("unauthorized", "Incorrect approval passphrase.")
+                    }
+                    Err(VaultError::AuthRejected("owner confirmation failed")) => {
+                        failure("unauthorized", "Incorrect master password.")
+                    }
+                    Err(
+                        VaultError::CredentialNotFound(_)
+                        | VaultError::ProjectNotFound(_)
+                        | VaultError::AuthRejected(
+                            "access ring review is stale" | "credential inactive",
+                        ),
+                    ) => failure("stale_review", "The credential changed. Review it again."),
+                    Err(_) => failure(
+                        "unavailable",
+                        "Could not confirm this action. Review the credential again.",
+                    ),
+                };
+                deliver(dialog, &id, &response);
+            }
             #[cfg(target_os = "macos")]
             HostCommand::ChangeAccessRing(change) => {
                 if !dialog
@@ -218,14 +273,22 @@ fn decode(body: &str) -> Option<(Value, HostCommand)> {
             return Some((id, HostCommand::CopyToken(request)));
         }
         #[cfg(target_os = "macos")]
-        "change_access_ring" => {
+        "change_access_ring" | "critical_secret" => {
             let now = std::time::UNIX_EPOCH.elapsed().ok()?.as_millis();
-            if request["accept_by"]
-                .as_u64()
-                .is_some_and(|deadline| u128::from(deadline) > now)
-            {
-                crate::ring_prompt::RingChange::parse(&mut request["params"])
-                    .map_or(HostCommand::Unavailable, HostCommand::ChangeAccessRing)
+            if request["accept_by"].as_u64().is_some_and(|deadline| {
+                let deadline = u128::from(deadline);
+                deadline > now && (method == "change_access_ring" || deadline <= now + 30_000)
+            }) {
+                match method {
+                    "change_access_ring" => {
+                        crate::ring_prompt::RingChange::parse(&mut request["params"])
+                            .map_or(HostCommand::Unavailable, HostCommand::ChangeAccessRing)
+                    }
+                    #[cfg(feature = "trusted-devices")]
+                    "critical_secret" => serde_json::from_value(request["params"].take())
+                        .map_or(HostCommand::Unavailable, HostCommand::CriticalSecret),
+                    _ => HostCommand::Unavailable,
+                }
             } else {
                 HostCommand::RingRequestExpired
             }
@@ -242,10 +305,17 @@ fn decode(body: &str) -> Option<(Value, HostCommand)> {
 fn may_scan(request: &Value) -> bool {
     match request["method"].as_str() {
         Some("unlock_touch_id" | "enable_touch_id" | "enroll_touch_id") => true,
-        Some("relay_decide_approval" | "agent_run_decide") => {
+        Some("relay_decide_approval" | "agent_run_decide" | "trusted_devices") => {
+            let params = &request["params"];
+            let approving = if request["method"] == "trusted_devices" {
+                params["review_id"].is_string() && params.get("cancel").is_none()
+            } else {
+                params["decision"] == "allow"
+            };
             cfg!(target_os = "macos")
-                && request["params"]["decision"] != "deny"
-                && request["params"].get("approval_passphrase").is_none()
+                && approving
+                && params.get("approval_passphrase").is_none()
+                && params.get("master_password").is_none()
         }
         _ => false,
     }
@@ -357,6 +427,9 @@ fn owner_method_allowed(method: &str) -> bool {
         "status"
             | "initialize"
             | "unlock"
+            | "unlock_passphrase"
+            | "enable_passphrase_unlock"
+            | "disable_passphrase_unlock"
             | "lock"
             | "list_credentials"
             | "list_projects"
@@ -375,6 +448,7 @@ fn owner_method_allowed(method: &str) -> bool {
             | "cloud_sync_sign_in"
             | "cloud_sync_sign_out"
             | "cloud_sync_cancel"
+            | "trusted_devices"
             | "get_settings"
             | "set_settings"
             | "change_master_password"
@@ -440,6 +514,7 @@ mod tests {
 
     #[test]
     fn renderer_cannot_call_access_ring_owner_ipc_directly() {
+        assert!(!owner_method_allowed("critical_secret"));
         assert!(!owner_method_allowed("set_access_ring"));
         let (_, command) =
             decode(r#"{"id":"test","method":"set_access_ring","params":{}}"#).unwrap();
@@ -472,6 +547,16 @@ mod tests {
         assert!(!may_scan(&request(json!({
             "id":"synthetic","decision":"allow","approval_passphrase":"synthetic"
         }))));
+        assert!(!may_scan(&request(
+            json!({"decision":"allow","master_password":"synthetic"})
+        )));
+        assert_eq!(
+            may_scan(&json!({"method":"trusted_devices","params":{"review_id":"test"}})),
+            cfg!(target_os = "macos")
+        );
+        assert!(!may_scan(
+            &json!({"method":"trusted_devices","params":{"review_id":"test","cancel":true}})
+        ));
         assert!(!may_scan(&json!({"method":"relay_list_approvals"})));
         assert_eq!(
             may_scan(&json!({"method":"agent_run_decide","params":{"decision":"allow"}})),

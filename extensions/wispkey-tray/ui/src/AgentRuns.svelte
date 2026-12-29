@@ -1,5 +1,5 @@
 <script>
-  let { runs, busy, navigate, touchIdReady } = $props();
+  let { runs, busy, navigate } = $props();
   const run = $derived(runs.selected);
   const states = { pending: "Review", starting: "Starting", active: "Active", revoked: "Revoked" };
   const titles = { pending: "Allow agent run?", starting: "Waiting for the runner", active: "Agent run active", revoked: "Agent run revoked" };
@@ -42,28 +42,15 @@
     <div><dt>Origin</dt><dd class="mono">{run.origin}</dd></div>
   </dl>
   <p class="muted boundary">{run.state === "revoked" ? "Access stopped. This run cannot be reused." : run.state === "starting" ? "The CLI must collect the grant before the request expires." : "Ends at expiry or when you revoke this run."}</p>
-  {#if run.state === "pending"}
-    <form onsubmit={(event) => { event.preventDefault(); void runs.decide("allow"); }}>
-      {#if runs.touchId}
-        <div class="title-row"><span>Approve with Touch ID</span><button type="button" class="text-button" disabled={busy} onclick={() => runs.choosePassphrase(true)}>Use approval passphrase</button></div>
-      {:else}
-        <div class="title-row"><label for="run-passphrase">Approval passphrase</label>
-          {#if touchIdReady}<button type="button" class="text-button" disabled={busy} onclick={() => runs.choosePassphrase(false)}>Use Touch ID</button>{/if}
-        </div>
-        <input id="run-passphrase" type="password" placeholder="Enter passphrase" autocomplete="current-password"
-          value={runs.passphrase} oninput={(event) => runs.passphrase = event.currentTarget.value} required disabled={busy} />
-      {/if}
-      <div class="actions">
-        <button type="button" disabled={busy} onclick={() => runs.decide("deny")}>Deny</button>
-        <button type="submit" class="primary" disabled={busy}>Allow this run</button>
-      </div>
-    </form>
-  {:else}
-    <div class="actions">
+  <div class="actions">
+    {#if run.state === "pending"}
+      <button disabled={busy} onclick={() => runs.decide("deny")}>Deny</button>
+      <button class="primary" disabled={busy} onclick={() => runs.decide("allow")}>Allow this run</button>
+    {:else}
       <button disabled={busy} onclick={() => runs.select(null)}>{run.state === "revoked" ? "Close" : "Back"}</button>
       {#if run.state === "active"}<button class="revoke" disabled={busy} onclick={() => runs.decide("revoke")}>Revoke run</button>{/if}
-    </div>
-  {/if}
+    {/if}
+  </div>
 {/if}
 
 <style>
@@ -73,7 +60,6 @@
   .summary .grow { display: flex; flex-direction: column; gap: 4px; }
   .metadata { gap: 8px; }
   .boundary { margin-top: -4px; border-top: 1px solid var(--line); padding-top: 8px; line-height: 18px; font-size: 13px; }
-  form .actions { padding-top: 14px; }
   .revoked, .revoke { color: var(--error); }
   .revoke { font-weight: 600; border-color: currentColor; }
   .revoke:hover:not(:disabled) { background: var(--danger-surface); }

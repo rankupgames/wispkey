@@ -972,7 +972,7 @@ fn critical_passphrase_is_checked_each_time_and_survives_rotation() {
     );
     drop(vault);
 
-    Vault::change_master_password(OLD, NEW, NEW).unwrap();
+    Vault::change_fixture_password(OLD, NEW).unwrap();
     let vault = Vault::open_with_session().unwrap();
     assert_eq!(vault.relay_device_public().unwrap(), Some(device.clone()));
     let (after, _) = authorize(

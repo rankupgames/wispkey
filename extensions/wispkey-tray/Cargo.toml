@@ -7,6 +7,9 @@ description = "Optional WispKey desktop tray UI for secure credential entry"
 license = "Apache-2.0"
 publish = false
 
+[features]
+trusted-devices = ["wispkey/trusted-devices"]
+
 [dependencies]
 wispkey = { path = "../.." }
 tokio = { version = "1", features = ["full"] }
