@@ -253,6 +253,19 @@ The local decision changes when the transaction commits. Every subsequent check 
 
 A missing, stale or inconsistent status, including an older leaf without a status at issuance, blocks use. Reconcile the inventory against the owner's audit log. Keep use disabled and issue a replacement if the original state cannot be established. There is no cached approval, external revocation service or automatic update to relying systems. Apply their revocation controls separately.
 
+### Rotate a leaf
+
+Before expiry, generate a fresh key and a signed CSR on the machine that will keep the key. Keep the subject, alternative names, key algorithm and usage profile unchanged. On the owner, send one JSON object of at most 256 KiB to the following command.
+
+```sh
+wispkey --format json certificate rotate --project demo --partition personal \
+  --owner-id OWNER_ID --ca-credential ca < rotation.json
+```
+
+Supply a new nonzero UUID in `request_id`, the current public leaf in `certificate_pem`, the PEM signing request in `csr` and a positive `validity_days` within the issuer's lifetime. Add `ca_cert` if the issuer credential holds only the key. Never supply a private key. The response contains the predecessor fingerprint, new public PEM and inventory metadata.
+
+A single local transaction records the new leaf, revokes the old one and logs both fingerprints in `CertificateRotated`. There is no overlap. Plan the service cutover before issuing the command. Install the new leaf and enforce revocation at the relying service. If the result is lost, check the request ID in `certificate list` before retrying. The vault cannot recover a lost PEM. Revoke an undelivered replacement and issue again. A rejected, expired or revoked predecessor requires a fresh issuance.
+
 ## Local SSH and Git signing
 
 On macOS and Linux, use a dedicated Ed25519 key in the active project. Schema 18 stores signing keys in a separate encrypted table. These device-local keys do not enter the credential list, token proxy, Cloud sync, exports or vault backups. Keep an independent recovery method for your accounts. Existing credentials, including critical keys, are never imported automatically.

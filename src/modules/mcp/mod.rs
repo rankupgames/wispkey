@@ -1187,12 +1187,7 @@ fn handle_tool_issue_cert(arguments: &Value, arrived: DateTime<Utc>) -> Value {
         Err(error) => return tool_error(&error.to_string()),
     };
 
-    if response_contains_secret(&issued.certificate_pem, ca_pem)
-        || issued
-            .private_key_pem
-            .as_deref()
-            .is_some_and(|leaf_key| response_contains_secret(leaf_key, ca_pem))
-    {
+    if issued.contains_issuer_key(ca_pem) {
         return tool_error("refusing to return output that includes CA private key material");
     }
 
@@ -1278,34 +1273,6 @@ fn parse_validity_days(value: Option<&Value>) -> Result<Option<u32>, String> {
     u32::try_from(days)
         .map(Some)
         .map_err(|_| "validity_days must be between 1 and 3650".into())
-}
-
-fn response_contains_secret(output: &str, ca_pem: &str) -> bool {
-    for block in ca_pem.split("-----BEGIN ").skip(1) {
-        let Some((label, rest)) = block.split_once("-----") else {
-            continue;
-        };
-        if !label.contains("PRIVATE KEY") {
-            continue;
-        }
-        let body = rest
-            .split("-----END ")
-            .next()
-            .unwrap_or("")
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .collect::<String>();
-        if body.len() >= 32 {
-            let compact_output = output
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect::<String>();
-            if compact_output.contains(&body) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn tool_error(message: &str) -> Value {

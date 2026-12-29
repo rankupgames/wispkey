@@ -6,6 +6,9 @@ use rusqlite::{Transaction, TransactionBehavior};
 use x509_parser::{pem::parse_x509_pem, prelude::parse_x509_certificate};
 
 pub(super) mod revocation;
+mod rotation;
+
+pub(crate) use rotation::Rotation;
 
 const EXPIRED: &str = "leaf certificate expired";
 const FUTURE: &str = "leaf certificate is not yet valid";
@@ -87,21 +90,31 @@ pub struct LeafIdentity {
     pub not_after: i64,
 }
 
+fn leaf_pem(input: &str) -> Result<x509_parser::pem::Pem> {
+    let pem = input.trim();
+    if pem.len() > 64 * 1024 || !pem.starts_with("-----BEGIN CERTIFICATE-----") {
+        return Err(INVALID);
+    }
+    let (rest, pem) = parse_x509_pem(pem.as_bytes()).map_err(|_| INVALID)?;
+    if pem.label != "CERTIFICATE" || !rest.is_empty() {
+        return Err(INVALID);
+    }
+    Ok(pem)
+}
+
+fn leaf_der(input: &[u8]) -> Result<x509_parser::prelude::X509Certificate<'_>> {
+    let (rest, cert) = parse_x509_certificate(input).map_err(|_| INVALID)?;
+    if !rest.is_empty() || cert.is_ca() || cert.raw_serial().is_empty() {
+        return Err(INVALID);
+    }
+    Ok(cert)
+}
+
 impl LeafIdentity {
     /// Identify exactly one public X.509 object by SHA-256 of the signed DER.
     pub fn from_pem(input: &str) -> Result<Self> {
-        let pem = input.trim();
-        if pem.len() > 64 * 1024 || !pem.starts_with("-----BEGIN CERTIFICATE-----") {
-            return Err(INVALID);
-        }
-        let (rest, pem) = parse_x509_pem(pem.as_bytes()).map_err(|_| INVALID)?;
-        if pem.label != "CERTIFICATE" || !rest.is_empty() {
-            return Err(INVALID);
-        }
-        let (rest, cert) = parse_x509_certificate(&pem.contents).map_err(|_| INVALID)?;
-        if !rest.is_empty() || cert.is_ca() || cert.raw_serial().is_empty() {
-            return Err(INVALID);
-        }
+        let pem = leaf_pem(input)?;
+        let cert = leaf_der(&pem.contents)?;
         let identity = Self {
             fingerprint: hex(digest::digest(&digest::SHA256, &pem.contents).as_ref()),
             serial: hex(cert.raw_serial()),
@@ -477,12 +490,28 @@ impl Vault {
         request_id: Uuid,
         issued: &crate::pki::IssuedCertificate,
     ) -> Result<IssuedLeaf> {
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let pin = self.pin_loaded_session()?;
+        let leaf = self.insert_issued_leaf(scope, authority, request_id, issued)?;
+        pin.validate(self)?;
+        tx.commit()?;
+        Ok(leaf)
+    }
+
+    fn insert_issued_leaf(
+        &self,
+        scope: LeafScope<'_>,
+        authority: &Authority,
+        request_id: Uuid,
+        issued: &crate::pki::IssuedCertificate,
+    ) -> Result<IssuedLeaf> {
+        if self.db.is_autocommit() {
+            return Err(UNAVAILABLE);
+        }
         let identity = LeafIdentity::from_pem(&issued.certificate_pem)?;
         if identity.serial != issued.serial_hex {
             return Err(INVALID);
         }
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let pin = self.pin_loaded_session()?;
         let (live, partition) = self.certificate_authority(scope.project, scope.ca_credential)?;
         if live != *authority || partition != scope.partition {
             return Err(MISMATCH);
@@ -526,8 +555,6 @@ impl Vault {
         self.leaf_audit("CertificateIssued", scope.project, id, None)?;
         self.match_leaf(scope, &authority.owner_id, id)?;
         id.require_current(clock())?;
-        pin.validate(self)?;
-        tx.commit()?;
         Ok(leaf)
     }
 }

@@ -134,7 +134,7 @@ impl Vault {
         Ok(at)
     }
 
-    fn mark_revoked(&self, leaf: &IssuedLeaf) -> Result<i64> {
+    pub(super) fn mark_revoked(&self, leaf: &IssuedLeaf) -> Result<i64> {
         let fingerprint = &leaf.identity.fingerprint;
         let at = Utc::now().timestamp();
         if self.db.is_autocommit()

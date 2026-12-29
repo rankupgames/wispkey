@@ -317,3 +317,143 @@ fn leaf_can_be_revoked_after_the_issuer_is_removed() {
     assert_eq!(revoke(&v, &leaf, true)["state"], "revoked");
     assert_eq!(inventory(&v)[0]["state"], "revoked");
 }
+
+fn signing_request(key: &KeyPair, subject: &str, san: &str) -> String {
+    let mut params = CertificateParams::new(vec![san.into()]).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, subject);
+    params.serialize_request(key).unwrap().pem().unwrap()
+}
+
+fn rotation_data(leaf: &Value, csr: String) -> Value {
+    json!({"request_id":Uuid::new_v4().to_string(),"certificate_pem":leaf["certificate_pem"],"csr":csr,"validity_days":1})
+}
+
+fn rotate(v: &VaultFixture, owner: &str, data: &Value, expected: bool) -> Value {
+    let result = v.command(
+        &[
+            "--format",
+            "json",
+            "certificate",
+            "rotate",
+            "--project",
+            "default",
+            "--partition",
+            "personal",
+            "--owner-id",
+            owner,
+            "--ca-credential",
+            NAME,
+        ],
+        &serde_json::to_vec(data).unwrap(),
+    );
+    public(&result.stderr);
+    assert_eq!(
+        result.status.success(),
+        expected,
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    if !expected {
+        public(&result.stdout);
+        return Value::Null;
+    }
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("PRIVATE KEY"));
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+#[test]
+fn owner_rotation_replaces_only_the_intended_leaf_and_tracks_both_fingerprints() {
+    let v = setup();
+    let leaf = issue(&v, request());
+    let sibling = issue(&v, request());
+    let fresh = KeyPair::generate().unwrap();
+    let data = rotation_data(&leaf, signing_request(&fresh, SUBJECT, SUBJECT));
+    let rotated = rotate(&v, owner(&leaf), &data, true);
+    assert_eq!(rotated["replaced"], leaf["fingerprint"]);
+    let replacement = &rotated["certificate"];
+    assert_eq!(replacement["owner_id"], leaf["owner_id"]);
+    assert_eq!(replacement["request_id"], data["request_id"]);
+    assert_eq!(replacement["source"], "csr");
+    assert_eq!(replacement["state"], "active");
+    let (_, pem) =
+        x509_parser::pem::parse_x509_pem(rotated["certificate_pem"].as_str().unwrap().as_bytes())
+            .unwrap();
+    let (_, cert) = x509_parser::parse_x509_certificate(&pem.contents).unwrap();
+    assert_eq!(
+        cert.public_key().subject_public_key.data.as_ref(),
+        fresh.public_key_raw()
+    );
+    assert!(!check(&v, &leaf, "personal", owner(&leaf)));
+    assert!(check(&v, &sibling, "personal", owner(&sibling)));
+    assert!(check(&v, &rotated, "personal", owner(&leaf)));
+    rotate(&v, owner(&leaf), &data, false);
+    assert_eq!(inventory(&v).len(), 3);
+    assert_eq!(audit_count(&v, "CertificateRotated"), 1);
+    assert_eq!(audit_count(&v, "CertificateRevoked"), 1);
+    let path: String = db(&v)
+        .query_row(
+            "SELECT target_path FROM audit_log WHERE event_type='CertificateRotated'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    public(path.as_bytes());
+    assert_eq!(
+        path,
+        format!(
+            "leaf/{}/replacement/{}",
+            leaf["fingerprint"].as_str().unwrap(),
+            replacement["fingerprint"].as_str().unwrap()
+        )
+    );
+}
+
+#[test]
+fn rotation_rejects_substitution_reuse_and_revoked_predecessors() {
+    let v = setup();
+    let initial = KeyPair::generate().unwrap();
+    let mut input = request();
+    input["csr"] = json!(signing_request(&initial, SUBJECT, SUBJECT));
+    let leaf = issue(&v, input);
+    let fresh = KeyPair::generate().unwrap();
+    for csr in [
+        signing_request(&initial, SUBJECT, SUBJECT),
+        signing_request(&fresh, "another.example.test", SUBJECT),
+        signing_request(&fresh, SUBJECT, "another.example.test"),
+        String::new(),
+    ] {
+        rotate(&v, owner(&leaf), &rotation_data(&leaf, csr), false);
+    }
+    let data = rotation_data(&leaf, signing_request(&fresh, SUBJECT, SUBJECT));
+    rotate(&v, &Uuid::new_v4().to_string(), &data, false);
+    let mut duplicate = data.clone();
+    duplicate["request_id"] = leaf["request_id"].clone();
+    rotate(&v, owner(&leaf), &duplicate, false);
+    assert!(check(&v, &leaf, "personal", owner(&leaf)));
+    revoke(&v, &leaf, true);
+    rotate(&v, owner(&leaf), &data, false);
+    assert_eq!(inventory(&v).len(), 1);
+    assert_eq!(audit_count(&v, "CertificateRotated"), 0);
+}
+
+#[test]
+fn rotation_and_revocation_roll_back_together_on_late_audit_failure() {
+    let v = setup();
+    let leaf = issue(&v, request());
+    let data = rotation_data(
+        &leaf,
+        signing_request(&KeyPair::generate().unwrap(), SUBJECT, SUBJECT),
+    );
+    let sql = db(&v);
+    sql.execute_batch("CREATE TRIGGER block_rotation BEFORE INSERT ON audit_log WHEN NEW.event_type='CertificateRotated' BEGIN SELECT RAISE(ABORT,'blocked'); END;").unwrap();
+    rotate(&v, owner(&leaf), &data, false);
+    assert_eq!(inventory(&v).len(), 1);
+    assert!(check(&v, &leaf, "personal", owner(&leaf)));
+    assert_eq!(audit_count(&v, "CertificateIssued"), 1);
+    assert_eq!(audit_count(&v, "CertificateRevoked"), 0);
+    sql.execute_batch("DROP TRIGGER block_rotation;").unwrap();
+    rotate(&v, owner(&leaf), &data, true);
+    assert_eq!(inventory(&v).len(), 2);
+}
