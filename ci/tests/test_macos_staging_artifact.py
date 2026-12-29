@@ -1,4 +1,5 @@
 """Adversarial package fixtures; fake Mach-O bytes are never executed."""
+from contextlib import ExitStack
 import importlib.util
 import json
 from pathlib import Path
@@ -32,7 +33,22 @@ def synthetic_commit(root):
 
 def setUpModule():
     global SHA
-    SHA = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=a.ROOT, text=True).strip()
+    if (a.ROOT / ".git").exists():
+        SHA = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=a.ROOT, text=True).strip()
+        return
+
+    # Jenkins archives contain the verified sources but omit Git metadata.
+    contexts = ExitStack()
+    unittest.addModuleCleanup(contexts.close)
+    fixture = Path(contexts.enter_context(tempfile.TemporaryDirectory()))
+    extension_sources = set(a.EXTENSION_SOURCES.values())
+    fixture_files = set(a.STATIC.values()) | {"Cargo.lock", a.BROWSER_ROOT / "package.json"}
+    for name in fixture_files | extension_sources:
+        dest = fixture / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes((a.ROOT / name).read_bytes())
+    SHA = synthetic_commit(fixture)
+    contexts.enter_context(patch.object(a, "ROOT", fixture))
 
 
 def macho(cpu=0x0100000C, kind=2, platform=1):

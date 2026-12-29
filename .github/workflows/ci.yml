@@ -15,6 +15,10 @@ env:
 
 jobs:
   tray:
+    if: >-
+      (vars.WISPKEY_MAIN_CI != 'jenkins' || github.event_name == 'workflow_dispatch' ||
+       (github.base_ref || github.ref_name) != 'main' ||
+       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
     name: Native tray (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
@@ -30,23 +34,22 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Build embedded tray UI
-        working-directory: extensions/wispkey-tray/ui
-        run: |
-          npm ci
-          npm run build
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: native-tray
-      - name: Build native tray
-        run: cargo build --locked -p wispkey-tray
-      - name: Headless tray tests
-        run: cargo test --locked -p wispkey-tray
+      - name: Build and test native tray
+        env:
+          npm_config_min_release_age: '7'
+        run: python3 -B ci/verify.py --suite native-tray
 
   check:
+    if: >-
+      (vars.WISPKEY_MAIN_CI != 'jenkins' || github.event_name == 'workflow_dispatch' ||
+       (github.base_ref || github.ref_name) != 'main' ||
+       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     # Cold Windows builds need room for the full suite, release build and cache cleanup.
@@ -66,24 +69,8 @@ jobs:
           toolchain: stable
           components: clippy, rustfmt
 
-      - name: macOS native-host installer and ACL fixtures
-        if: runner.os == 'macOS'
-        run: python3 -B -m unittest discover -s ci/tests -p test_browser_host_macos.py -v
-
       - name: Rust cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
-      - name: Format check
-        run: cargo fmt --check
-
-      - name: Clippy
-        run: cargo clippy --all-targets --features experimental-browser-receiver -- -D warnings -W clippy::suspicious -W clippy::style -W clippy::perf -W clippy::complexity
-
-      - name: Default-off migration and receiver guards
-        run: cargo test --lib schema
-
-      - name: Tests
-        run: cargo test --features experimental-browser-receiver
-
-      - name: Build release
-        run: cargo build --release
+      - name: Native Rust and platform fixtures
+        run: python3 -B ci/verify.py --suite native-rust

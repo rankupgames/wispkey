@@ -25,7 +25,25 @@ def suites(root=ROOT, *, debug=False):
                 "--features", "trusted-devices", "--", "-D", "warnings"]),
         (root, ["cargo", "test", "--locked", "-p", "wispkey-tray"]),
     ]
+    host_fixture = "test_windows_receiver_artifact.py" if sys.platform == "win32" else "test_browser_host_macos.py"
+    host_tests = (root, [sys.executable, "-B", "-m", "unittest", "discover", "-s", "ci/tests", "-p", host_fixture, "-v"])
     return {
+        "native-rust": [
+            host_tests,
+            (root, ["cargo", "fmt", "--check"]),
+            (root, ["cargo", "clippy", "--locked", "--all-targets", "--features", "experimental-browser-receiver",
+                    "--", "-D", "warnings", "-W", "clippy::suspicious", "-W", "clippy::style",
+                    "-W", "clippy::perf", "-W", "clippy::complexity"]),
+            (root, ["cargo", "test", "--locked", "--lib", "schema"]),
+            (root, ["cargo", "test", "--locked", "--features", "experimental-browser-receiver"]),
+            (root, ["cargo", "build", "--locked", "--release"]),
+        ],
+        "native-tray": [
+            (tray, ["npm", "ci"]),
+            (tray, ["npm", "run", "build"]),
+            (root, ["cargo", "build", "--locked", "-p", "wispkey-tray"]),
+            (root, ["cargo", "test", "--locked", "-p", "wispkey-tray"]),
+        ],
         "local": [(root, [sys.executable, "-I", "-B", "ci/fixtures/local.py", *(["--debug"] if debug else [])])],
         "cli": [
             (root, ["cargo", "fmt", "--all", "--", "--check"]),
@@ -53,7 +71,7 @@ def suites(root=ROOT, *, debug=False):
             (root, ["cargo", "test", "--locked", "--lib", "core::browser::tests"]),
             (root, ["cargo", "test", "--locked", "--lib", "browser_host::tests"]),
             (root, ["cargo", "test", "--locked", "--test", "browser_handoff"]),
-            (root, [sys.executable, "-m", "unittest", "discover", "-s", "ci/tests", "-p", "test_browser_host_macos.py", "-v"]),
+            host_tests,
         ],
         "tray": [*tray_build, *tray_checks,
             (root, ["cargo", "build", "--locked", "-p", "wispkey-tray"]),

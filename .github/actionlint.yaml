@@ -1,2 +1,2 @@
 self-hosted-runner:
-  labels: [instabox-large, instabox-medium]
+  labels: [instabox-large, instabox-medium, instabox-macos]

@@ -175,6 +175,30 @@ Use infrastructure-managed credentials scoped to each job. Keep release credenti
 
 When changing authentication, verify that checks, status reporting and authorized deployment steps work with the owner device offline. A missing binding must fail the affected step without falling back to a personal vault. Tests of WispKey itself use disposable vaults and synthetic secrets.
 
+### Jenkins platform checks
+
+[The declaration](.github/jenkins.yml) defines eight independent checks for
+`main` and same-repository PRs into `main`. Each reports its own
+`jenkins/wispkey/<lane>` status after worker cleanup. Linux runs the four
+`ci/check.sh` suites and cross-node acceptance. The browser job also runs
+automation and compares the extracted extension archive with the build.
+Windows runs both native suites. The two Mac jobs run one suite each.
+
+Jenkins sends a Git archive to Linux and Windows. Keep the `export-subst`
+rule for the CLI package revision. Provision Git, Python, stable Rust, Clippy,
+rustfmt, Node 24 and npm with the seven-day age gate on the relevant workers.
+Linux also needs the tracing, GTK, browser and Docker dependencies used by the
+Actions checks. The two dispatch-only Mac workflows must match the server-configs
+`mac_workflow` template, including the dispatcher actor, phase and 40-minute
+job timeout. Each Mac lane reserves another 12 minutes for startup and cleanup.
+
+Enable independent checks in the private Jenkins binding and enroll all eight
+lanes. Verify each status, artifact and worker deletion on the same main and
+PR revisions before requiring the statuses. Set the GitHub repository variable
+`WISPKEY_MAIN_CI` to `jenkins` only after that verification. Clear it to
+restore overlapping Actions runs. Manual, non-main, scheduled, specialist
+artifact and release workflows keep their triggers. Promotion stays separate.
+
 ### InstaBox checks
 
 [InstaBox CI](.github/workflows/instabox.yml) checks pushes to `main` and

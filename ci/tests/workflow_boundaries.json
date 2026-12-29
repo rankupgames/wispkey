@@ -245,7 +245,7 @@
     ],
     "environment": [],
     "job_gates": [
-      "    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+      "    if: >-\n      (vars.WISPKEY_MAIN_CI != 'jenkins' || github.event_name == 'workflow_dispatch' ||\n       (github.base_ref || github.ref_name) != 'main') &&\n      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
     ],
     "action_inputs": [
       [
@@ -297,7 +297,7 @@
       "env:\n  DOCKER_CONFIG: ${{ runner.temp }}/cross-node-docker"
     ],
     "job_gates": [
-      "    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+      "    if: >-\n      (vars.WISPKEY_MAIN_CI != 'jenkins' || github.event_name == 'workflow_dispatch' ||\n       (github.base_ref || github.ref_name) != 'main') &&\n      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
     ],
     "action_inputs": [
       [
@@ -345,9 +345,13 @@
       "permissions:\n  contents: read"
     ],
     "environment": [
-      "env:\n  RUSTC_WRAPPER: ''"
+      "env:\n  RUSTC_WRAPPER: ''",
+      "env:\n  npm_config_min_release_age: '7'"
     ],
-    "job_gates": [],
+    "job_gates": [
+      "    if: >-\n      (vars.WISPKEY_MAIN_CI != 'jenkins' || github.event_name == 'workflow_dispatch' ||\n       (github.base_ref || github.ref_name) != 'main' ||\n       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))",
+      "    if: >-\n      (vars.WISPKEY_MAIN_CI != 'jenkins' || github.event_name == 'workflow_dispatch' ||\n       (github.base_ref || github.ref_name) != 'main' ||\n       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))"
+    ],
     "action_inputs": [
       [
         "actions/checkout",
@@ -634,7 +638,7 @@
       "env:\n  DOCKER_CONFIG: ${{ runner.temp }}/docker"
     ],
     "job_gates": [
-      "    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+      "    if: >-\n      (vars.WISPKEY_MAIN_CI != 'jenkins' || github.event_name == 'workflow_dispatch' ||\n       (github.base_ref || github.ref_name) != 'main') &&\n      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
     ],
     "action_inputs": [
       [
@@ -653,6 +657,68 @@
         "actions/download-artifact",
         [
           "with:\n  name: wispkey-browser-extensions\n  path: ${{ runner.temp }}/wispkey-browser-extensions"
+        ]
+      ]
+    ]
+  },
+  "jenkins-macos.yml": {
+    "events": [
+      "on:\n  workflow_dispatch:\n    inputs:\n      source_sha:\n        type: string\n        required: true\n      dispatch_key:\n        type: string\n        required: true"
+    ],
+    "runners": [
+      "runs-on: 'instabox-macos'"
+    ],
+    "permissions": [
+      "permissions:\n  contents: read"
+    ],
+    "environment": [
+      "env:\n  SOURCE_SHA: ${{ inputs.source_sha }}\n  DISPATCH_KEY: ${{ inputs.dispatch_key }}\n  PHASE: 'macos'"
+    ],
+    "job_gates": [
+      "    if: >-\n      github.repository == 'rankupgames/wispkey' && github.ref == 'refs/heads/main' &&\n      github.actor_id == '17356001' && github.run_attempt == '1'"
+    ],
+    "action_inputs": [
+      [
+        "actions/checkout",
+        [
+          "with:\n  ref: ${{ inputs.source_sha }}\n  persist-credentials: false"
+        ]
+      ],
+      [
+        "actions/upload-artifact",
+        [
+          "with:\n  name: jenkins-result\n  path: ${{ runner.temp }}/result.json\n  if-no-files-found: error"
+        ]
+      ]
+    ]
+  },
+  "jenkins-macos-tray.yml": {
+    "events": [
+      "on:\n  workflow_dispatch:\n    inputs:\n      source_sha:\n        type: string\n        required: true\n      dispatch_key:\n        type: string\n        required: true"
+    ],
+    "runners": [
+      "runs-on: 'instabox-macos'"
+    ],
+    "permissions": [
+      "permissions:\n  contents: read"
+    ],
+    "environment": [
+      "env:\n  SOURCE_SHA: ${{ inputs.source_sha }}\n  DISPATCH_KEY: ${{ inputs.dispatch_key }}\n  PHASE: 'macos-tray'"
+    ],
+    "job_gates": [
+      "    if: >-\n      github.repository == 'rankupgames/wispkey' && github.ref == 'refs/heads/main' &&\n      github.actor_id == '17356001' && github.run_attempt == '1'"
+    ],
+    "action_inputs": [
+      [
+        "actions/checkout",
+        [
+          "with:\n  ref: ${{ inputs.source_sha }}\n  persist-credentials: false"
+        ]
+      ],
+      [
+        "actions/upload-artifact",
+        [
+          "with:\n  name: jenkins-result\n  path: ${{ runner.temp }}/result.json\n  if-no-files-found: error"
         ]
       ]
     ]
