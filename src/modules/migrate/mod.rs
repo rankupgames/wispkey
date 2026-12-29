@@ -323,7 +323,7 @@ pub fn attach_env_file(
                         }
                     } else {
                         let existing_value =
-                            vault.decrypt_credential_value_in_project(project, &credential_name)?;
+                            vault.read_credential_for_maintenance(project, &credential_name)?;
                         if existing_value != entry.value {
                             return Err(VaultError::EnvCredentialConflict(format!(
                                 "credential '{credential_name}' already stores a different value"

@@ -686,6 +686,25 @@ async fn owner_ipc_ovh_success_creates_three() {
 }
 
 #[tokio::test]
+async fn first_credential_list_after_session_expiry_reports_locked() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = tempfile::tempdir().unwrap();
+    init_vault(dir.path());
+    let _server = start_owner_ipc(dir.path());
+    // Install a long-expired synthetic session after startup so the next
+    // request can observe the expiry before the background sweep.
+    let session = dir.path().join("session");
+    write_private_test_file(
+        &session,
+        &format!("{}\n1970-01-01T00:00:00Z\n30", STANDARD.encode([0; 32])),
+    );
+    let reply = owner_call(dir.path(), json!({"method":"list_credentials"})).await;
+    assert_eq!(reply["error"]["code"], "locked");
+    assert!(reply.get("result").is_none());
+    assert!(!session.exists());
+}
+
+#[tokio::test]
 async fn owner_ipc_locked_vault_fails_closed() {
     let dir = tempfile::tempdir().expect("vault dir");
     init_vault(dir.path());

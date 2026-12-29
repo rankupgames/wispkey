@@ -45,7 +45,7 @@ Both commands return JSON by default. Exit 0 means no unsuppressed supported fin
 
 ## Vault and recovery
 
-Use `wispkey unlock` for a bounded local session. On a trusted headless host, `wispkey unlock --remember --password-file <path>` can save a machine-bound unlock protector. Use `wispkey lock --forget` to revoke the session and remove the protector. [Headless unlock and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/headless-unlock.md)
+Use `wispkey unlock` for a bounded local session. On a trusted headless host, `wispkey unlock --remember --password-file <path>` can save a machine-bound unlock protector. Use `wispkey lock --forget` to end the session and remove remembered unlock, Touch ID and local approval-passphrase unlock. [Headless unlock and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/headless-unlock.md)
 
 Use `wispkey replace-value` with the explicit project and partition to replace one credential without changing its identity. Use the tray's master password change to re-encrypt the vault. Verify that you can recover the vault before starting. [Replace a value](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/replace-value.md) · [Change the master password](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/master-password-change.md)
 
@@ -71,7 +71,7 @@ Use the backup passphrase for verification and restore. Use the original master 
 | Ring | Release paths |
 | --- | --- |
 | `routine` and `restricted` (default) | Token proxy, credential tools, and local injection while unlocked. Browser fill and one-use operations require their own owner approval. |
-| `critical` | Paired relay releases after the owner confirms with Touch ID or the approval passphrase. Each remote credential use needs a fresh owner decision, including HTTPS reads. As an SSH identity, a key stays in the owner process and each approved operation confirms its use. |
+| `critical` | Each remote use needs a fresh owner decision, including HTTPS reads. Paired Relay requires [fresh owner confirmation](#desktop-and-browser-handoff). An SSH identity stays in the owner process. The optional [trusted-device flow](#trusted-devices-in-a-local-test) runs a scoped GET on the owner and returns only the HTTP status. |
 
 All release paths apply their scope and policy checks. Unknown rings and unsupported policy versions deny release. Broadening a ring requires a finite session and a fresh vault master password. On macOS, select the current ring in **Credentials**, choose the new ring, and confirm in the native dialog. The CLI prompts at an interactive terminal. Owner recovery and encrypted transfer use separate access rules. [Access rings](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/access-rings.md)
 
@@ -79,10 +79,11 @@ Use `wispkey policy check` to test host, path, method, identity, time, and rate 
 
 Use `wispkey audit export` for JSON or JSONL, or `audit tail --follow` for a local stream. For old fallback logs, `audit remediate-fallback` sanitizes an offline snapshot into a new owner-only file. Rotate affected capabilities separately. [Legacy audit remediation](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/audit-remediation.md)
 
-### Device permissions
+### Device and plugin permissions in the local executor
 
-`experimental-device-access` is a default-off library. It adds no Cloud route,
-automatic unlock, plugin registration or background service. The embedding pins
+`experimental-device-access` is a default-off library. Its grants are separate
+from [trusted devices in the tray](#trusted-devices-in-a-local-test). It adds no
+Cloud route, automatic unlock, plugin registration or background service. The embedding pins
 the signed-in account, API resource, issuer, CLI client, trusted owner key,
 vault, project, partition, epoch and policy revision. Withdraw the live channel
 on any change. A session expires after 30 seconds even if the channel stays open.
@@ -102,8 +103,8 @@ approval passphrase. Complete the exchange within five minutes.
 
 Each permission needs its own signed proof. A separate plugin consent pins its
 public key, client and resource and permits only discovery and requests.
-Unclassified records stay restricted. Critical credentials cannot be replicated
-or used under a device grant. Local owner recovery and export keep their own
+Unclassified records stay restricted. This adapter denies replication and use
+of critical credentials. Local owner recovery and export keep their own
 rules. The proxy, browser, CLI and MCP credential lookups cannot read replicas.
 
 Recipient keys and replicas are sealed inside the local vault, outside ordinary
@@ -149,7 +150,15 @@ For `wispkey exec`, the last recorded step shows how far a failed call got. Even
 | `ToolChildStarting`, then `ToolFailed` | The child program did not start, or a session signal stopped `exec` just before launch. The vault audit has `CredentialExecAttempted` and no `CredentialExec`. |
 | `ToolChildStarted`, then `ToolFailed` or `ToolSucceeded` | The child started. The vault audit `CredentialExec` holds the same status: the child exit code, 128 plus the signal number, or 1 when a `--stdin` write did not finish. A started child does not prove that a `--stdin` or askpass secret was read. |
 
-Records are best effort in an existing local directory. Help, parse errors before dispatch and protocol notifications do not start calls. A missing terminal event can indicate an interrupted process, a running service or an unavailable audit sink. Check the destination before retrying. The file grows with use. No analytics are uploaded.
+Records are best effort in an existing local directory. Help, parse errors before dispatch and protocol notifications do not start calls. A missing terminal event can indicate an interrupted process, a running service or an unavailable audit sink. Check the destination before retrying. The file grows with use. The audit log is never uploaded by analytics.
+
+### Optional product analytics
+
+Run `wispkey analytics status` to check sharing. It starts off. In a configured distribution build, run `wispkey analytics on` before `init` to include vault creation, or later to count only future use. Run `wispkey analytics off` to remove the random installation ID and stop future reports.
+
+PostHog in the US receives the ID and a fixed event for vault creation or successful credential use. WispKey counts the first successful report per UTC day for a vault-backed proxy response (HTTP 2xx) or a successful `exec` or `run` child with injected credentials. A zero exit code does not prove a child consumed the credential. Askpass is excluded. Reports omit account, command, destination, credential and vault contents. No website ID is sent.
+
+Development builds, custom vault paths, CI and SSH sessions do not send these events. Set `WISPKEY_INTERNAL=1` for internal use or `DO_NOT_TRACK=1` to pause reporting.
 
 ### Dot requester
 
@@ -270,7 +279,7 @@ wispkey instance session inspect <run-id>
 wispkey instance session revoke <run-id>
 ```
 
-For desktop review, add `--request-approval` to the start command. Use a running, unlocked local desktop with an approval passphrase set in **Settings → Relay → Owner approvals**. In **Settings → Vault → Agent runs**, check the runner, project and partition, bundle and alternative, HTTP method, HTTPS origin and expiry. Select **Deny** or **Allow this run**. Confirm with Touch ID when enabled or enter the approval passphrase.
+For desktop review, add `--request-approval` to the start command. Unlock the local desktop. In **Settings → Vault → Agent runs**, check the runner, project and partition, bundle and alternative, HTTP method, HTTPS origin and expiry. Select **Deny** or **Allow this run**. Allowing a run requires [fresh confirmation in the tray](#desktop-and-browser-handoff).
 
 The CLI waits up to two minutes. The run lifetime starts when you request approval. A lock, a desktop restart or the earlier deadline cancels a pending request. Only the requesting CLI can collect the grant. Without the flag, the owner starts the run directly.
 
@@ -288,7 +297,23 @@ Webhook verification uses a noncritical credential in the owner vault. The calli
 
 Start owner IPC with `wispkey tray`. Use the native tray for credential entry, local imports, and approval prompts. The CLI remains the vault owner. Password unlock in the tray opens a 24-hour session. Locking the vault ends the session. [Tray setup and diagnostics](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/tray.md)
 
-On a Mac with Touch ID, select **Enable Touch ID** on the locked tray, enter the vault master password there and scan your finger. Next time, select **Unlock with Touch ID**. Cancelling leaves the vault locked. When a local credential command or MCP tool finds your default vault locked, WispKey opens the tray and starts Touch ID if you already enabled it. If Touch ID is off or you cancel it, enter the master password there. The command waits up to 45 seconds. If you unlock during that time, a CLI command continues. An MCP tool that changes or issues something does nothing and asks the agent to send the request again, because the agent can have cancelled it. After an unlock that did not finish, commands do not open the tray again for five minutes. Status, listing, CI, SSH and relay requests never open it. Use the master password if Touch ID is unavailable. To enroll again after a fingerprint change, unlock with the password, turn **Settings → Vault → Touch ID** off and set it up again. When Touch ID is on, critical relay approvals use it too. Select **Use approval passphrase** on a request to type the passphrase instead. Use **Settings → Cloud Sync** to check your account, sign in or sign out. Signing in opens your browser. **View account** opens your Cloud account page there. Sync runs when you start it. Your Cloud Relay session is separate.
+**Confirm an item.** Each critical Relay use, Agent Run approval, trusted device review, Reveal and Copy needs its own confirmation. Unlocking the vault does not approve an item. The tray offers these methods in order.
+
+1. **Touch ID** starts when enabled and available. Check the action while the tray shows **Waiting for Touch ID**. Cancel the Mac scan to use a password.
+2. **Approval passphrase** appears if you set one. Select **Use master password** to skip it.
+3. **Master password** is always available. Enter it in the owner tray. WispKey never retries one password as the other.
+
+Cancel the review to stop without approving. A stale review or a changed session requires a new review. Changing a credential to a less restrictive ring still requires the master password.
+
+**Unlock a locked vault.** The same order applies, but the approval passphrase can open the vault only after you enable **Settings → Vault → Unlock with approval passphrase**. This option starts off. Set an approval passphrase first, then confirm both it and the master password to enable the option. The two must differ. **Anyone with the passphrase and the local vault files can then open the entire vault.** Use a strong, unique passphrase.
+
+The private `approval-unlock` file holds the encrypted vault key. WispKey excludes it from sync, backups and exports. Turning the option off, changing either password or running `wispkey lock --forget` removes the file. A normal lock keeps the setting.
+
+On a Mac, select **Enable Touch ID** in the locked tray, enter the master password and scan your finger. After a fingerprint change, unlock with a password, turn **Settings → Vault → Touch ID** off and set it up again.
+
+When a local credential command or MCP tool finds the default vault locked, it opens the tray and waits up to 45 seconds. After unlock, the CLI continues. An MCP tool that changes or issues something asks the agent to send the request again in case the agent cancelled it. After an unfinished unlock, commands wait five minutes before opening the tray again. Status, listing, CI, SSH and relay requests never open it.
+
+Use **Settings → Cloud Sync** to check your account, sign in or sign out. Signing in opens your browser. **View account** opens your Cloud account page there. Manual sync runs only when you start it. Your Cloud Relay session is separate.
 
 On macOS, the first `wispkey tray` start from an installed desktop release with the default vault adds `~/Applications/WispKey.app` and enables **Settings → Startup → Start at login**. Turn this off to start manually. The setting takes effect at the next login. If macOS blocks startup, check **System Settings → General → Login Items & Extensions**.
 
@@ -309,11 +334,13 @@ Unlock both vaults. On each client, run `wispkey cloud login` and use the system
 3. On the second client, run `wispkey cloud pull <partition>` with the same bundle passphrase. The clients encrypt and decrypt the partition locally.
 4. After you reopen and unlock the vault, run `wispkey list --partition <partition>`. Run `wispkey cloud status --remote` and check that the acknowledged and remote revisions match.
 
-After an edit or deletion, run `wispkey cloud sync` on the client you changed, then on the other client. Each run covers all tracked partitions in the project active when sync starts. If both copies changed, inspect the conflict on both devices before using `cloud resolve`. Use `cloud recover` to restore a saved encrypted recovery copy locally.
+After an edit or deletion, run `wispkey cloud sync` on the client you changed, then on the other client. Each run covers manually tracked partitions in the project active when sync starts. If both copies changed, inspect the conflict on both devices before using `cloud resolve`. Use `cloud recover` to restore a saved encrypted recovery copy locally.
 
 If the vault locks, you unlock it again, you switch projects, or your Cloud session changes during a transfer, WispKey stops before applying a download or accepting an upload receipt. A lock cannot recall data already sent. Unlock the vault and select the original project and account to retry. An encrypted download with `--download-to` needs only the original Cloud session.
 
-**Zero tracked partitions** is normal on a new client. Remote status compares Cloud revisions with records in this vault. It does not import partitions. A failed first pull can leave an error in status without enabling uploads. Check the account, project and partition name, then repeat the named pull. If an upload is pending, `cloud sync` retries the original encrypted request even after a restart.
+**Zero tracked partitions** is normal on a new client. Remote status compares Cloud revisions with records in this vault. It does not import partitions. A failed first pull can leave an error in status without enabling uploads. Check the account, project and partition name, then repeat the named pull.
+
+After an interrupted upload, `cloud sync` retries the same encrypted request if the local partition is unchanged. If you edited it, WispKey checks for the original receipt without sending the older contents again. A matching receipt leaves the newer edits pending. Run `cloud sync` again to send them. If Cloud cannot match the write to its current revision, inspect `cloud status --remote` and use `cloud resolve` to choose the version to keep.
 
 If the provider issues a refresh token while the vault is unlocked, WispKey encrypts it under the vault key and binds it to the sync account and deployment. While unlocked, the owner checks once a minute and renews within five minutes of expiry. Remote status, transfers and downloads also check before use. Local status does not contact the provider.
 
@@ -395,6 +422,70 @@ The request ID is `local1-` plus the unpadded base64url SHA-256 of a compact UTF
 Use Unix seconds for `expiresAt` and lowercase SHA-256 hex for both digests. The owner returns only `jobId`, `status` and a base64url Ed25519 signature over the compact JSON array `["wispkey-local-result-v1", requestId, status]`. Verify the exact request ID, pinned device key and job before trusting a receipt. A 2xx response yields `succeeded`. Other HTTP responses yield `failed`. The owner discards headers and bodies.
 
 Withdrawal before dispatch yields `cancelled`. Interruption after dispatch yields `outcome-unknown`. Treat lost or unverifiable receipts as unknown. Reconcile the same job before any new approval. Never retry automatically. To disable, withdraw the channel and remove the embedding. Revoke the pairing or credential independently. Previously sent requests cannot be recalled.
+
+### Automatic sync for two test vaults
+
+Automatic sync is off by default. The default build includes the `experimental-sync` feature. To test this preview, use a local Worker with device pairing enabled and two disposable owner vaults. Select one project and partition per vault. Every credential in that partition must have the routine ring. Keep signup profiles, restricted and critical credentials elsewhere. This preview has no production enrollment or replacement-device flow.
+
+1. Complete the manual push and pull above. Check that both clients have acknowledged the same revision. Pause edits during pairing.
+2. On each client, run `wispkey cloud auto prepare PARTITION --project PROJECT`. Give both signed public requests to the local Worker operator. They expire after five minutes. A request alone does not start sync.
+3. After approval, run `wispkey cloud auto on PARTITION --project PROJECT` on each client. Enter the bundle passphrase at the hidden prompt. For a trusted process, use `--bundle-passphrase-stdin`. The command ignores passphrase environment variables.
+4. The desktop owner service polls while the vault is unlocked and the selected project and sign-in match. Without the desktop, run `wispkey cloud auto run --for-seconds 300` on each client. The limit is 1 to 3600 seconds. Use `wispkey cloud auto once` for a single check.
+
+Check **Settings → Cloud Sync** or run `wispkey cloud auto status`. The last receipt identifies the revision this vault accepted. Only `peer_fresh: true` confirms a recent receipt from the other device for that revision. The manual list omits protected partitions. A manual push, pull or watch cannot replace the signed checks.
+
+| State | Action |
+| --- | --- |
+| Pending or offline | Leave both clients running. The next successful check reconciles missed changes. |
+| Locked or stale policy | Unlock the original vault and check the project, account, device approval and rings. Refresh both clients. |
+| Reconciliation required | Keep the journal. Retry with `cloud auto once`. An interrupted upload may already have committed. |
+| Conflict | On the device with the unsent edit, use `wispkey cloud resolve PARTITION --keep local --remote-revision REVISION` or choose `--keep remote`. Use the full `conflict_revision` from status. Keep the encrypted recovery file. A resolution cannot restore revoked access or widen an existing grant. |
+
+If the connection drops during a choice, run `wispkey cloud auto once` and check status. If the same conflict remains, repeat the same choice and revision. WispKey checks the original recovery file and reuses the pending upload if your local data is unchanged.
+
+The healthy target is 95% of changes within 15 seconds. A delegated use needs an unchanged local partition and matching receipts less than 30 seconds old. Earlier credential deadlines still apply. Offline owner use remains subject to local policy. Losing a connection or revoking a pair cannot erase previously decrypted or copied data.
+
+Before you enable sync, choose **Cancel setup** in Settings or run `wispkey cloud auto off` to clear the local selection. You can then prepare another partition. Ask the operator to discard the old request. It can still be approved until it expires. WispKey keeps the encrypted device key for the same Cloud account and deployment so you can return to the original partition if that happens.
+
+After you enable sync, **Turn off** in Settings or `wispkey cloud auto off` stops this device and clears its saved bundle passphrase. Use `on` again to resume the same partition. A master password change also requires fresh consent. The device key and consent are encrypted locally, outside the checkpoint and vault backup. Restore into a separate directory. A checkpoint cannot enroll a replacement device.
+
+Run `wispkey cloud auto revoke` to stop both devices at the Worker. If the response is lost, retry while signed in. Local stop alone does not confirm remote revocation. The partition stays protected after either action. Revocation is final for this test pair.
+
+### Trusted devices in a local test
+
+Trusted devices are off by default. Use synthetic vaults, a build with `trusted-devices` and a local Worker with this feature enabled. Each vault needs a finite unlock, a Cloud Sync sign-in for the same account and the same active project name. The owner must already hold the registered Cloud Relay keys. Terminal confirmations require the approval passphrase. The desktop uses [tray confirmation](#desktop-and-browser-handoff). A sign-in cannot replace that owner.
+
+Open **Settings → Trusted devices → Manage** or run the commands below. A headless requester can use the CLI. Owner confirmation needs an interactive terminal or the desktop. A comparison code authenticates a specific request. It cannot sign anyone in.
+
+1. On the requester, run `wispkey cloud devices enroll --label "Test laptop" --partition personal --allow discover,replicate,request,use`. Select only the permissions you need. Each vault can have one enrollment. The request expires in 4½ minutes.
+2. On the owner, run `wispkey cloud devices list`. Check the project, partition and requested permissions. Read the 16 characters directly from the other device or use an independent trusted channel. Cancel an unexpected request with `wispkey cloud devices cancel ID`.
+3. On the owner, run `wispkey cloud devices approve ID --compare CODE --grant NAME TARGET discover,request,use --seconds 3600`. Repeat `--grant` for each selected credential, up to 16. Enter the code without spaces. Review the exact target, ring, rights and expiry before entering the approval passphrase. Grants last up to seven days.
+4. On the requester, run `wispkey cloud devices status` to fetch the signed selection. Use the grant ID for an operation. Device records stay outside the local credential list, token proxy, MCP, exports and backups. Plugins need separate consent.
+
+| Permission | What the device can do |
+| --- | --- |
+| `discover` | See the credential name and exact target. |
+| `replicate` | Store an encrypted copy. Each use still needs a fresh owner response. |
+| `request` | Ask for a change with `cloud devices request GRANT TARGET`. Add `--browser` for a login. A request alone releases nothing. |
+| `use` | Ask for one operation at the approved destination. Restricted credentials also require `request` and fresh owner confirmation each time. |
+
+For an API credential, run `wispkey cloud devices get GRANT URL`. It sends one HTTPS GET to the approved URL without a query or redirects and returns only the HTTP status. For a website login, run `wispkey cloud devices fill GRANT ORIGIN` and approve the browser fill on the requesting device. Use the exact HTTPS origin. A headless client cannot confirm browser fills.
+
+Check `cloud devices list` on the owner. Run `cloud devices respond ID --sequence N` or `cloud devices deny ID --sequence N`. For routine credentials only, an unlocked owner can run `wispkey cloud devices serve --for-seconds 300` in the foreground. This does not approve new grants. Unclassified credentials count as restricted. A matching rate limit prevents use because separate clients cannot share the local counter.
+
+**Critical use.** Grant `request,use` for an exact HTTPS URL. Add `discover` to show the name and target. Leave `replicate` off. The owner reviews the device, account, credential and URL and confirms each GET in the tray or with the approval passphrase in the terminal. The owner sends the authenticated request to the approved provider. The requester gets only the HTTP status. It receives no credential, response body, headers or decryption key. Browser fills and unattended use are unavailable for critical credentials. After a timeout, check the provider before starting a new request.
+
+**Reveal or copy on the owner Mac.** In the opt-in desktop build, open **Credentials** and choose Reveal or Copy for an active critical credential. Check the action, project and name in the native window. Confirm each action separately with [Touch ID, the approval passphrase or the master password](#desktop-and-browser-handoff). For a website login, both actions use the saved password.
+
+Reveal closes after 20 seconds, on loss of focus or when the vault locks. Copy puts text on the Mac clipboard. Other apps can read it. WispKey clears its own unchanged copy after 20 seconds or when the session ends while the tray is running. A clipboard manager may retain a copy. The CLI, agent tools and webview receive no revealed value. **Copy token** on other credentials copies a `wk_*` reference.
+
+**Changes and revocation.** A changed credential, ring, policy or registered identity needs a new review. On the owner, run `cloud devices rotate ID --grant NAME TARGET RIGHTS` with the complete replacement selection. This changes record keys and keeps the expiry. If an approval or rotation was interrupted, check `list` and use `resume ID` for an unconfirmed update. Revoke the device if the saved update no longer matches. A requester can repeat the same unconfirmed enrollment or check `status`.
+
+Run `wispkey cloud devices revoke ID` on the owner. Check the result with `list` and retry a lost revocation receipt. `cloud devices forget` only removes this vault's local keys and copies. A locked, offline or stale client cannot get a new release. A signed response lasts at most 25 seconds within a 30-second freshness limit. Revocation cannot erase values or keys already obtained. Rotate the provider credential if a device may have copied it. Offline use of the owner's local credentials follows the usual vault policy.
+
+**Data-only recovery.** Before loss, export selected credentials with `wispkey credential export NAME --output FILE.wkcred`. Keep the encrypted files and their separate passphrase apart. Use current exports with explicit ring metadata. After loss, set `WISPKEY_VAULT_PATH` to a new, absolute directory, run `wispkey init` and leave the vault disconnected. Run `wispkey cloud devices recover FILE.wkcred` before adding accounts, projects or credentials. Supply up to 16 files with the same bundle passphrase. Check each export date, scope, hosts, ring and auth limits. Enter the replacement vault password at the terminal to import the complete selection atomically.
+
+Recovery preserves the restrictions saved at export. Check provider state and reapply current local policies before reconnecting consumers. A file cannot report later revocations. Recovery restores no Cloud session, device grant, Relay ownership or plugin permission. Each device must enroll again with a registered owner. Losing the only Relay owner still prevents new approvals. Neither email nor SSO decrypts an export.
 
 ## Paired remote requests
 
@@ -538,7 +629,7 @@ Use an absolute executable path and up to 16 literal arguments. Each argument ca
 
 Run `wispkey ssh check check-host` on the owner. Then use the route that matches the catalog entry.
 
-- **Paired requester** — Run `wispkey serve --relay` on the requester. Use `wispkey ssh exec check-host --project <project> --credential <key-name>` or `wispkey_relay_operation_request` with action `exec`. The owner checks the device, key, host pin and command, then approves once. A critical key requires Touch ID or the approval passphrase. Only `released` returns exit code zero.
+- **Paired requester** — Run `wispkey serve --relay` on the requester. Use `wispkey ssh exec check-host --project <project> --credential <key-name>` or `wispkey_relay_operation_request` with action `exec`. The owner checks the device, key, host pin and command, then approves once. A critical key requires [fresh tray confirmation](#desktop-and-browser-handoff). Only `released` returns exit code zero.
 - **Enrolled instance** — Set `requester_principal = "instance:<instance UUID>"`. Use the identity-required owner proxy (`wispkey serve --require-identity`) with a finite session. At the owner terminal, run `wispkey operation authorize check-host --seconds 60` and confirm with the vault password. The instance runs `wispkey operation execute --grant <grant-id> --identity-file <private-instance-json>` with its existing enrollment. The command returns status and exits nonzero on failure or uncertainty.
 
 A failed or missing reply can leave the remote outcome unknown. Check [the owner audit](#review-named-ssh-and-http-operations-locally) or `wispkey operation status --grant <grant-id>` and verify the destination before requesting a new approval.
@@ -603,11 +694,11 @@ WispKey stages the entire manifest, then publishes new files before replacing an
 
 On the paired requester, use `wispkey ssh upload <operation-id> --project <project> --credential <identity-name>` or replace `upload` with `download`. To replace files, set `overwrite = true` in both the profile rule and manifest and pass `--overwrite`. Remote replacement requires the POSIX rename extension. The MCP operation tool accepts `action` values `upload`, `download`, `upload-overwrite` and `download-overwrite`. The default is `exec`. Each signed request must match the manifest and needs one owner approval. The requester receives only an outcome and request ID.
 
-The `[operation.ssh]` table names one SSH identity: `identity_file` for a dedicated key on disk, or `identity_credential_id` for a key in the vault. Version 1 and 2 helpers accept either identity. Version 3 requires a vault identity. Use an Ed25519 key. RSA keys are not supported and fail at sign-in. Store the vault key as an unencrypted OpenSSH private key with `--type api_key --value-file` in the operation's project. WispKey loads a vault key only after the host key matches its pin. It uses the key to authenticate and never sends, writes or prints it. The key keeps its ring. For a `critical` key, the tray asks for Touch ID or the approval passphrase on each request, and `wispkey operation authorize` asks for the vault master password. A changed key needs a new approval. The identity cannot also be a delivered credential.
+The `[operation.ssh]` table names one SSH identity: `identity_file` for a dedicated key on disk, or `identity_credential_id` for a key in the vault. Version 1 and 2 helpers accept either identity. Version 3 requires a vault identity. Use an Ed25519 key. RSA keys are not supported and fail at sign-in. Store the vault key as an unencrypted OpenSSH private key with `--type api_key --value-file` in the operation's project. WispKey loads a vault key only after the host key matches its pin. It uses the key to authenticate and never sends, writes or prints it. The key keeps its ring. For a `critical` key, the tray asks for [fresh confirmation](#desktop-and-browser-handoff) on each request, and `wispkey operation authorize` asks for the vault master password. A changed key needs a new approval. The identity cannot also be a delivered credential.
 
 Use an `ssh-credential-set` entry for a fixed program with independent credential inputs. By default the helper expects one basic login and up to two bearer tokens. For one to three bearer tokens without a login, keep the owner catalog at version 2, set `helper_version = 3` under `[operation.credential_set]`, set `version = 3` in the destination helper configuration and use `identity_credential_id`. Give each token a distinct binding name, credential ID and environment variable. Pin the updated helper configuration digest. A version mismatch stops delivery before the helper receives any token.
 
-Only a paired relay requester can use this kind. The first binding must be the operation's `credential_id`, and the requester names that credential. One tray approval covers the complete set and names each credential. WispKey checks every credential again at release and sends the entire set or none. If any credential is `critical`, the tray asks for Touch ID or the approval passphrase on each request. Credentials must have no auth registry entry. As with `ssh-helper`, credential host limits do not apply to the SSH destination.
+Only a paired relay requester can use this kind. The first binding must be the operation's `credential_id`, and the requester names that credential. One tray approval covers the complete set and names each credential. WispKey checks every credential again at release and sends the entire set or none. If any credential is `critical`, the tray asks for [fresh confirmation](#desktop-and-browser-handoff) on each request. Credentials must have no auth registry entry. As with `ssh-helper`, credential host limits do not apply to the SSH destination.
 
 ```toml
 [operation.credential_set]

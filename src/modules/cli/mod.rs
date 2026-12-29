@@ -11,10 +11,16 @@
 mod agent;
 #[cfg(unix)]
 pub use agent::{AgentCommand, agent};
+mod analytics;
+pub use analytics::{AnalyticsAction, handle_analytics};
 mod audit;
 mod auth;
 mod backup;
 mod cloud;
+#[cfg(feature = "trusted-devices")]
+pub(crate) mod devices;
+#[cfg(feature = "trusted-devices")]
+pub use devices::{DeviceCommand, handle_devices};
 mod credential_sharing;
 mod credentials;
 mod existing_login;
@@ -60,7 +66,7 @@ pub use backup::{
     handle_backup_create, handle_backup_inspect, handle_backup_restore, handle_backup_verify,
 };
 #[cfg(feature = "experimental-sync")]
-pub use cloud::handle_cloud_watch;
+pub use cloud::{AutoCommand, handle_cloud_auto, handle_cloud_watch};
 #[cfg(feature = "experimental-background-sync")]
 pub use cloud::{BackgroundCommand, handle_cloud_background};
 pub use cloud::{

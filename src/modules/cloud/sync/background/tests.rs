@@ -406,6 +406,12 @@ async fn pair(benchmark: bool) {
     )
     .unwrap();
     broker.state.lock().unwrap().automatic_only = true;
+    // The partition passphrase cannot stand in for a fresh owner approval.
+    assert!(
+        client
+            .approve_background(&a, &s, &request, PART, PASS)
+            .is_err()
+    );
     let ticket = client
         .approve_background(&a, &s, &request, PART, STEP)
         .unwrap();

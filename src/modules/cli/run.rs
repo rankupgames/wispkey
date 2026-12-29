@@ -99,6 +99,9 @@ pub async fn handle_run(args: RunArgs<'_>) {
         Some(code),
         &project,
     );
+    if code == 0 && !credential_names.is_empty() {
+        crate::usage::record(crate::usage::Event::CredentialUsed).await;
+    }
     crate::cli::exit(code);
 }
 

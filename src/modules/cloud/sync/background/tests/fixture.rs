@@ -65,10 +65,7 @@ impl Endpoint {
             .add_root_certificate(reqwest::Certificate::from_der(&self.certificate).unwrap())
             .build()
             .unwrap();
-        CloudClient {
-            config,
-            http_client,
-        }
+        CloudClient::with_http(config, http_client)
     }
 }
 

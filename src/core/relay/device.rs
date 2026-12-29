@@ -281,25 +281,28 @@ impl Vault {
         self.relay_sign_pinned(expected_key, message, None)
     }
 
-    /// Signs while the session, the active device and the confirmed approval
-    /// passphrase stay current. Callers restrict the message domain.
+    /// Pins the session, device and any owner proof through signing.
     pub(super) fn relay_sign_pinned(
         &self,
         expected_key: &[u8; 32],
         message: &[u8],
-        confirmed_passphrase: Option<&str>,
+        confirmation: Option<&super::VerifiedOwner>,
     ) -> Result<[u8; 64]> {
         let transaction = rusqlite::Transaction::new_unchecked(
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        let session = self.pin_current_session()?;
+        let session = if confirmation.is_some() {
+            self.pin_loaded_session()?
+        } else {
+            self.pin_current_session()?
+        };
         let secret = self.relay_device_secret()?;
         if signing_public_key(&secret.signing_seed)? != *expected_key {
             return Err(rejected("relay device changed"));
         }
-        if let Some(verified) = confirmed_passphrase {
-            self.relay_critical_passphrase_unchanged(verified)?;
+        if let Some(verified) = confirmation {
+            verified.revalidate(self)?;
         }
         let signature = secret.sign(message)?;
         session.validate(self)?;

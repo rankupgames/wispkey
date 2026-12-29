@@ -112,16 +112,19 @@ impl Session {
         let i = self.approved(owner, request)?;
         require(i.rights.contains(&Right::Replicate))?;
         let scope = i.scope;
-        let hash = owner.relay_verify_critical_passphrase(passphrase)?;
+        let fingerprint = request.fingerprint();
+        let target = binding(project, partition, remote)?;
+        let confirmed =
+            owner.relay_verify_confirmation_for(&fingerprint, &target, passphrase.into())?;
         let grant_issued = now();
         let grant = Consent {
-            request: request.fingerprint(),
-            binding: binding(project, partition, remote)?,
+            request: fingerprint,
+            binding: target,
             object: remote.into(),
             issued_at: grant_issued,
             expires_at: i.expires_at,
         };
-        let consent = Signed::owner(owner, &scope.root, "owner-sync", grant, Some(&hash))?;
+        let consent = Signed::owner(owner, &scope.root, "owner-sync", grant, Some(&confirmed))?;
         store::transaction(owner, || {
             self.approved(owner, request)?;
             let target = OwnerTarget {
@@ -131,7 +134,7 @@ impl Session {
             };
             owner.check_scheduled_policy(&target.project, &target.partition)?;
             time(grant_issued, i.expires_at, now(), TTL, i.expires_at)?;
-            owner.relay_critical_passphrase_unchanged(&hash)?;
+            confirmed.revalidate(owner)?;
             store::put(
                 owner,
                 "owner-sync",

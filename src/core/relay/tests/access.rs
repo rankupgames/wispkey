@@ -126,6 +126,36 @@ fn enrollment() {
     assert!(s.inventory(&vault).is_err());
 }
 
+#[test]
+fn passphrase_change_invalidates_pending_device_confirmation() {
+    if !isolated("access::passphrase_change_invalidates_pending_device_confirmation") {
+        return;
+    }
+    let (vault, owner, _, _) = session_paired();
+    vault.relay_set_critical_passphrase(None, CRITICAL).unwrap();
+    let (_tx, session) = live(scope(&owner));
+    let request = session.propose(&vault, "Peer", &[Right::Discover]).unwrap();
+    let challenge = session.challenge(&vault, &request).unwrap();
+    let answer = session.answer(&vault, &request, &challenge).unwrap();
+    let fingerprint = request.fingerprint();
+    let verified = vault
+        .relay_verify_confirmation_for(&fingerprint, &answer.fingerprint(), CRITICAL.into())
+        .unwrap();
+    vault
+        .relay_set_critical_passphrase(Some(CRITICAL), NEXT_CRITICAL)
+        .unwrap();
+    let key = decode_key32(&owner.signing_public_key).unwrap();
+    assert_eq!(
+        rejected_reason(vault.relay_sign_pinned(&key, answer.as_bytes(), Some(&verified))),
+        "owner confirmation changed"
+    );
+    let approve =
+        |phrase| session.approve(&vault, &request, &challenge, &answer, &fingerprint, phrase);
+    assert!(approve(CRITICAL).is_err());
+    assert!(session.retry_approval(&vault, &request).is_err());
+    approve(NEXT_CRITICAL).unwrap();
+}
+
 pub(super) fn enroll(s: &Session, owner: &Vault, peer: &Vault, rights: &[Right]) -> Signed {
     let r = s.propose(peer, "Peer", rights).unwrap();
     let c = s.challenge(owner, &r).unwrap();

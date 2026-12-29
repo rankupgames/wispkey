@@ -41,6 +41,7 @@ pub async fn handle_init() {
                 None,
                 None,
             );
+            crate::usage::record(crate::usage::Event::VaultCreated).await;
             println!("Vault created at {}", Vault::vault_dir().display());
             println!("Vault is unlocked for this session (30 min timeout).");
             println!();

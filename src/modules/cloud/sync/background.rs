@@ -532,8 +532,9 @@ impl CloudClient {
                 remote.size_bytes == bytes.len()
                     && Some(&remote.revision) != state.revision.as_ref(),
             )?;
-            transfer.confirm(self).await?;
-            return self.acknowledge_upload(vault, state, remote, transfer.guard);
+            return self
+                .acknowledge_upload(vault, state, remote, transfer, "invalid_upload_receipt")
+                .await;
         }
         if Some(&remote.revision) != state.revision.as_ref()
             || Some(p.local_hash.as_str()) != local_hash

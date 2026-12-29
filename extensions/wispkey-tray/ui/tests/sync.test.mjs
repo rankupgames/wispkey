@@ -1,19 +1,37 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadView, render } from "./controllers.mjs";
+import { loadRenderer } from "./controllers.mjs";
 
-const Settings = await loadView("Settings");
+const renderSettings = await loadRenderer("Settings");
 const revision = "fbd9658f-dc2a-4a8d-b374-398ccc21afbb";
 function settings(background, unlocked = true, state = "signed_in") {
   const props = {
     vault: { initialized: true }, unlocked, busy: false, saving: false,
     settings: { cloud_sync: { state, background }, platform: "linux" },
   };
-  return render(Settings, { props }).body;
+  return renderSettings(props);
 }
 const row = state => ({
   state: "enabled",
   partitions: [{ partition: "work", state, acknowledged_revision: revision, extra: "hidden-marker" }],
+});
+
+test("scheduled partitions keep paired sync controls and trusted devices available", () => {
+  const html = renderSettings({
+    vault: { initialized: true }, unlocked: true, busy: false, saving: false,
+    settings: {
+      platform: "linux", trusted_devices: true,
+      cloud_sync: {
+        state: "signed_in", background: row("pending"),
+        automatic: { state: "prepared", enabled: false, project: "test", partition: "other" },
+      },
+    },
+  });
+  assert.match(html, /Manage trusted devices/);
+  assert.match(html, /Cancel setup for automatic sync/);
+  assert.match(html, /Pending changes/);
+  assert.match(html, /test \/ other/);
+  assert.doesNotMatch(html, /only when you start it/);
 });
 
 test("manual settings stay manual, locked settings withhold partition metadata", () => {

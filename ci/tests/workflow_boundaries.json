@@ -35,7 +35,7 @@
       "permissions:\n  contents: read"
     ],
     "environment": [
-      "env:\n  RUSTC_WRAPPER: ''\n  CARGO_TERM_COLOR: always\n  CARGO_INCREMENTAL: 0\n  BUILD_SUFFIX: ${{ github.ref != 'refs/heads/publish' && !startsWith(github.ref, 'refs/tags/v') && '-dev' || '' }}",
+      "env:\n  PUBLIC_POSTHOG_PROJECT_TOKEN: ${{ vars.PUBLIC_POSTHOG_PROJECT_TOKEN }}\n  RUSTC_WRAPPER: ''\n  CARGO_TERM_COLOR: always\n  CARGO_INCREMENTAL: 0\n  BUILD_SUFFIX: ${{ github.ref != 'refs/heads/publish' && !startsWith(github.ref, 'refs/tags/v') && '-dev' || '' }}",
       "env:\n  WISPKEY_RELEASE_VERSION: ${{ steps.meta.outputs.version }}",
       "env:\n  VERSION: ${{ steps.meta.outputs.version }}",
       "env:\n  WISPKEY_RELEASE_VERSION: ${{ (github.ref == 'refs/heads/publish' || startsWith(github.ref, 'refs/tags/v')) && needs.verify.outputs.version || '' }}",

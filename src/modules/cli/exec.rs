@@ -167,6 +167,9 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
         audited,
         &project,
     );
+    if audited == Some(0) && !args.askpass {
+        crate::usage::record(crate::usage::Event::CredentialUsed).await;
+    }
     session_signals.exit(audited.unwrap_or(1), status)
 }
 

@@ -1,8 +1,13 @@
-//! Opt-in usage counts for local development. Distribution builds send nothing.
+//! Development counters and separately consented distribution analytics.
+mod adoption;
+pub(crate) use adoption::{Event, configure, enabled_for_build, record};
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
+
+pub(crate) const ANALYTICS_ID_FILE: &str = "analytics-id";
+pub(crate) const ANALYTICS_DAY_FILE: &str = "analytics-day";
 
 /// Fixed one-byte codes of the development Worker's `POST /api/v1/usage`.
 #[derive(Clone, Copy)]
@@ -15,14 +20,16 @@ pub enum Feature {
     TrayOpen = 5,
 }
 
+fn suppressed() -> bool {
+    std::env::var_os("CI").is_some()
+        || std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("DO_NOT_TRACK").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 /// Counts one use when `WISPKEY_LOCAL_USAGE_PORT` names a loopback port.
 /// The CLI waits for delivery. The tray event loop never waits for network I/O.
 pub fn count(feature: Feature) {
-    if !crate::IS_DEV
-        || std::env::var_os("CI").is_some()
-        || std::env::var_os("SSH_CONNECTION").is_some()
-        || std::env::var_os("DO_NOT_TRACK").is_some_and(|v| !v.is_empty() && v != "0")
-    {
+    if !crate::IS_DEV || suppressed() {
         return;
     }
     let Some(port) = std::env::var_os("WISPKEY_LOCAL_USAGE_PORT") else {
