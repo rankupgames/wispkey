@@ -410,3 +410,110 @@ async fn cancellation_and_disconnect() {
         assert_eq!(server.seen.lock().unwrap().len(), usize::from(!before));
     }
 }
+
+#[cfg(feature = "experimental-device-access")]
+#[tokio::test]
+async fn permissions_at_dispatch() {
+    if !isolated("http::local::permissions_at_dispatch") {
+        return;
+    }
+    use super::super::access::{enroll, live, scope, selection};
+    use crate::core::relay::access::Right;
+    let server = Upstream::respond(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        std::time::Duration::ZERO,
+    );
+    let mut f = Fixture::new(&server);
+    f.vault
+        .relay_set_critical_passphrase(None, CRITICAL)
+        .unwrap();
+    let pin = scope(&f.owner);
+    f.scope.tenant = pin.account.clone();
+    f.scope.client = pin.client.clone();
+    f.scope.policy_revision = pin.policy_revision;
+    let (tx, s) = live(pin);
+    let request = enroll(&s, &f.vault, &f.vault, &[Right::Use, Right::Request]);
+    let grant = || {
+        s.grant_device(
+            &f.vault,
+            &request,
+            selection("api-bearer", &f.scope.target, &[Right::Use]),
+            CRITICAL,
+        )
+        .unwrap()
+    };
+    let handle = grant();
+    for step in ["send", "withdraw"] {
+        let call = f.job();
+        let opened = f.approved(&call);
+        let proof = s
+            .prove(&f.vault, &request, &handle, Right::Use, Some(&call))
+            .unwrap();
+        let mut changed = call.clone();
+        changed.scope.target.push_str("/different");
+        assert!(
+            s.permit_use(&f.vault, &handle, &proof, &changed, None)
+                .is_err()
+        );
+        let permit = s
+            .permit_use(&f.vault, &handle, &proof, &call, None)
+            .unwrap();
+        assert!(
+            s.permit_use(&f.vault, &handle, &proof, &call, None)
+                .is_err()
+        );
+        if step == "withdraw" {
+            s.withdraw(&f.vault, &handle).unwrap();
+        }
+        let (_job_tx, rx) = watch::channel(Some(call.clone()));
+        let outcome = permit
+            .execute(&f.adapter(&server), &f.vault, &opened, &call, rx)
+            .await;
+        assert_eq!(outcome.is_ok(), step == "send");
+    }
+    f.vault
+        .set_access_ring("default", "api-bearer", AccessRing::Restricted, None)
+        .unwrap();
+    f.scope.ring = "restricted".into();
+    f.scope.credential_revision = f
+        .vault
+        .get_credential_in_project("default", "api-bearer")
+        .unwrap()
+        .updated_at
+        .to_rfc3339();
+    let handle = s
+        .grant_device(
+            &f.vault,
+            &request,
+            selection("api-bearer", &f.scope.target, &[Right::Use]),
+            CRITICAL,
+        )
+        .unwrap();
+    for step in ["confirm", "offline"] {
+        let call = f.job();
+        let opened = f.approved(&call);
+        let proof = s
+            .prove(&f.vault, &request, &handle, Right::Use, Some(&call))
+            .unwrap();
+        assert!(
+            s.permit_use(&f.vault, &handle, &proof, &call, None)
+                .is_err()
+        );
+        assert!(
+            s.permit_use(&f.vault, &handle, &proof, &call, Some("invalid"))
+                .is_err()
+        );
+        let permit = s
+            .permit_use(&f.vault, &handle, &proof, &call, Some(CRITICAL))
+            .unwrap();
+        if step == "offline" {
+            tx.send(None).unwrap();
+        }
+        let (_job_tx, rx) = watch::channel(Some(call.clone()));
+        let outcome = permit
+            .execute(&f.adapter(&server), &f.vault, &opened, &call, rx)
+            .await;
+        assert_eq!(outcome.is_ok(), step == "confirm");
+    }
+    assert_eq!(server.seen.lock().unwrap().len(), 2);
+}

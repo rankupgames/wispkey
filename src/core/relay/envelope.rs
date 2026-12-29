@@ -35,7 +35,11 @@ pub(super) const KIND_PAIR: u8 = 3;
 pub(super) const KIND_PAIR_RESULT: u8 = 4;
 pub(super) const KIND_TRANSFER: u8 = 5;
 pub(super) const KIND_TRANSFER_RESULT: u8 = 6;
-// The private partition adapter uses 7 and 8. Do not reuse the previous Dev range 7 through 10.
+#[cfg(feature = "experimental-device-access")]
+pub(super) const KIND_DEVICE_CHALLENGE: u8 = 7;
+#[cfg(feature = "experimental-device-access")]
+pub(super) const KIND_DEVICE_REVISION: u8 = 8;
+// Trusted devices must not reuse their previous Dev range of 7 through 10.
 #[cfg(feature = "trusted-devices")]
 pub(super) const KIND_ENROLL: u8 = 11;
 #[cfg(feature = "trusted-devices")]
@@ -249,6 +253,10 @@ fn info(kind: u8) -> &'static [u8] {
         KIND_PAIR_RESULT => b"wispkey-relay-v1\0pair-result",
         KIND_TRANSFER => b"wispkey-relay-v1\0transfer",
         KIND_TRANSFER_RESULT => b"wispkey-relay-v1\0transfer-result",
+        #[cfg(feature = "experimental-device-access")]
+        KIND_DEVICE_CHALLENGE => b"wispkey-device-v1\0challenge",
+        #[cfg(feature = "experimental-device-access")]
+        KIND_DEVICE_REVISION => b"wispkey-device-v1\0revision",
         #[cfg(feature = "trusted-devices")]
         KIND_ENROLL => b"wispkey-devices-v1\0enrollment",
         #[cfg(feature = "trusted-devices")]

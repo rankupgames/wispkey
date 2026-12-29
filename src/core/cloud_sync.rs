@@ -199,7 +199,159 @@ pub(crate) fn validate_transport_auth_bindings<'a>(
     Ok(())
 }
 
+impl Snapshot {
+    fn validate(&self) -> Result<HashSet<&String>> {
+        let snapshot = self;
+        if !matches!(
+            (
+                snapshot.version,
+                snapshot.auth_data.is_some(),
+                snapshot.signup_profiles.is_some(),
+                snapshot.credentials.iter().any(|c| c.access_ring.is_some())
+            ),
+            (1, false, false, false)
+                | (2, true, false, false)
+                | (3, _, true, false)
+                | (4, _, _, true)
+        ) || snapshot.project.is_empty()
+            || snapshot.partition.is_empty()
+        {
+            return Err(VaultError::InvalidBundle("invalid snapshot scope".into()));
+        }
+        let mut names = HashSet::new();
+        let mut tokens = HashSet::new();
+        for credential in &snapshot.credentials {
+            if credential.name.trim().is_empty()
+                || credential.value.trim().is_empty()
+                || !names.insert(&credential.name)
+                || !tokens.insert(&credential.wisp_token)
+                || !credential.wisp_token.starts_with("wk_")
+                || credential.wisp_token.len() > 256
+                || !credential
+                    .wisp_token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err(VaultError::InvalidBundle(
+                    "invalid snapshot credential".into(),
+                ));
+            }
+            validate_lifecycle_state(&credential.lifecycle_state)?;
+            if let Some(review) = &credential.review_at {
+                DateTime::parse_from_rfc3339(review)
+                    .map_err(|_| VaultError::InvalidBundle("invalid review date".into()))?;
+            }
+            if credential.credential_type == CredentialType::WebsiteLogin {
+                if parse_https_origin(&credential.origin)? != credential.origin {
+                    return Err(VaultError::InvalidBundle("invalid login origin".into()));
+                }
+                let login: WebsiteLoginPayload = serde_json::from_str(&credential.value)
+                    .map_err(|_| VaultError::InvalidBundle("invalid login payload".into()))?;
+                if login.username.trim().is_empty() || login.password.is_empty() {
+                    return Err(VaultError::InvalidBundle("invalid login payload".into()));
+                }
+            }
+        }
+        validate_transport_auth_bindings(
+            snapshot
+                .credentials
+                .iter()
+                .map(|credential| (credential.name.as_str(), credential.auth_id.as_deref())),
+            snapshot.auth_data.as_ref(),
+        )?;
+        Ok(names)
+    }
+
+    #[cfg(feature = "experimental-device-access")]
+    pub(crate) fn validate_replica(&self) -> Result<()> {
+        self.validate()?;
+        if self.version != 4
+            || self.signup_profiles.is_some()
+            || self
+                .auth_data
+                .as_ref()
+                .is_some_and(|a| !a.bundles.is_empty())
+            || self.credentials.iter().any(|c| {
+                c.access_ring != Some(access_ring::AccessRing::Routine)
+                    || c.lifecycle_state != LIFECYCLE_ACTIVE
+                    || c.hosts.is_empty()
+            })
+        {
+            return Err(VaultError::AuthRejected(
+                "device snapshot policy unavailable",
+            ));
+        }
+        if let Some(auth) = &self.auth_data {
+            for record in &auth.records {
+                record.metadata.ensure_usable_at(Utc::now(), true)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Vault {
+    fn transport_row(&self, project: &str, credential: Credential) -> Result<SnapshotCredential> {
+        let value = self.decrypt_credential_for_transfer(project, &credential.name)?;
+        let auth_id = self
+            .auth_metadata_for_id(&credential.id)?
+            .map(|metadata| metadata.id);
+        Ok(SnapshotCredential {
+            access_ring: Some(self.transport_access_ring(&credential.id)?),
+            name: credential.name,
+            auth_id,
+            description: credential.description,
+            credential_type: credential.credential_type,
+            value,
+            wisp_token: credential.wisp_token,
+            hosts: credential.hosts,
+            tags: credential.tags,
+            origin: credential.origin,
+            lifecycle_state: credential.lifecycle_state,
+            review_at: credential.review_at.map(|date| date.to_rfc3339()),
+        })
+    }
+
+    /// The caller checks each grant under the same immediate transaction.
+    /// Select only those records. Never decrypt other rows in this partition.
+    #[cfg(feature = "experimental-device-access")]
+    pub(crate) fn device_snapshot(
+        &self,
+        project: &str,
+        partition: &str,
+        names: &[&str],
+    ) -> Result<Snapshot> {
+        let selected = self.get_partition_in_project(project, partition)?;
+        let mut credentials = Vec::new();
+        let mut auth = AuthPartitionData::default();
+        for name in names {
+            let row = self.get_credential_in_project(project, name)?;
+            if row.partition_id.as_deref() != Some(selected.id.as_str())
+                || self.transport_access_ring(&row.id)? != access_ring::AccessRing::Routine
+            {
+                return Err(VaultError::AuthRejected("credential outside device scope"));
+            }
+            if let Some(metadata) = self.auth_metadata_for_id(&row.id)? {
+                auth.records.push(auth::PortableAuthRecord {
+                    credential_name: row.name.clone(),
+                    metadata,
+                });
+            }
+            credentials.push(self.transport_row(project, row)?);
+        }
+        let snapshot = Snapshot {
+            version: 4,
+            project: project.to_owned(),
+            partition: partition.to_owned(),
+            description: String::new(),
+            credentials,
+            auth_data: (!auth.records.is_empty()).then_some(auth),
+            signup_profiles: None,
+        };
+        snapshot.validate_replica()?;
+        Ok(snapshot)
+    }
+
     /// Keep transport scope creation, secrets, and auth restrictions atomic.
     pub(crate) fn with_transport_transaction<T>(
         &self,
@@ -265,26 +417,7 @@ impl Vault {
         credentials.sort_by(|a, b| a.name.cmp(&b.name));
         let credentials = credentials
             .into_iter()
-            .map(|credential| {
-                let value = self.decrypt_credential_for_transfer(project, &credential.name)?;
-                let auth_id = self
-                    .auth_metadata_for_id(&credential.id)?
-                    .map(|metadata| metadata.id);
-                Ok(SnapshotCredential {
-                    access_ring: Some(self.transport_access_ring(&credential.id)?),
-                    name: credential.name,
-                    auth_id,
-                    description: credential.description,
-                    credential_type: credential.credential_type,
-                    value,
-                    wisp_token: credential.wisp_token,
-                    hosts: credential.hosts,
-                    tags: credential.tags,
-                    origin: credential.origin,
-                    lifecycle_state: credential.lifecycle_state,
-                    review_at: credential.review_at.map(|date| date.to_rfc3339()),
-                })
-            })
+            .map(|credential| self.transport_row(project, credential))
             .collect::<Result<Vec<_>>>()?;
         let auth_data = self.export_auth_partition(project, &partition.name)?;
         let managed = self.auth_partition_managed(project, &partition.name)?;
@@ -387,63 +520,7 @@ impl Vault {
     ) -> Result<String> {
         guard()?;
         let key = self.ensure_unlocked()?;
-        if !matches!(
-            (
-                snapshot.version,
-                snapshot.auth_data.is_some(),
-                snapshot.signup_profiles.is_some(),
-                snapshot.credentials.iter().any(|c| c.access_ring.is_some())
-            ),
-            (1, false, false, false)
-                | (2, true, false, false)
-                | (3, _, true, false)
-                | (4, _, _, true)
-        ) || snapshot.project.is_empty()
-            || snapshot.partition.is_empty()
-        {
-            return Err(VaultError::InvalidBundle("invalid snapshot scope".into()));
-        }
-        let mut names = HashSet::new();
-        let mut tokens = HashSet::new();
-        for credential in &snapshot.credentials {
-            if credential.name.trim().is_empty()
-                || credential.value.trim().is_empty()
-                || !names.insert(&credential.name)
-                || !tokens.insert(&credential.wisp_token)
-                || !credential.wisp_token.starts_with("wk_")
-                || credential.wisp_token.len() > 256
-                || !credential
-                    .wisp_token
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                return Err(VaultError::InvalidBundle(
-                    "invalid snapshot credential".into(),
-                ));
-            }
-            validate_lifecycle_state(&credential.lifecycle_state)?;
-            if let Some(review) = &credential.review_at {
-                DateTime::parse_from_rfc3339(review)
-                    .map_err(|_| VaultError::InvalidBundle("invalid review date".into()))?;
-            }
-            if credential.credential_type == CredentialType::WebsiteLogin {
-                if parse_https_origin(&credential.origin)? != credential.origin {
-                    return Err(VaultError::InvalidBundle("invalid login origin".into()));
-                }
-                let login: WebsiteLoginPayload = serde_json::from_str(&credential.value)
-                    .map_err(|_| VaultError::InvalidBundle("invalid login payload".into()))?;
-                if login.username.trim().is_empty() || login.password.is_empty() {
-                    return Err(VaultError::InvalidBundle("invalid login payload".into()));
-                }
-            }
-        }
-        validate_transport_auth_bindings(
-            snapshot
-                .credentials
-                .iter()
-                .map(|credential| (credential.name.as_str(), credential.auth_id.as_deref())),
-            snapshot.auth_data.as_ref(),
-        )?;
+        let names = snapshot.validate()?;
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let current = self.cloud_snapshot(&snapshot.project, &snapshot.partition)?;
         let hash = current

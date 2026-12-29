@@ -9,6 +9,9 @@ use crate::core::{AddCredentialRequest, CredentialType, UpdateCredentialRequest,
 const ACCOUNT: &str = "acct_synthetic";
 const REQUEST_ID: &str = "req-synthetic-000001";
 
+#[cfg(feature = "experimental-device-access")]
+mod access;
+
 fn now() -> DateTime<Utc> {
     Utc::now()
 }
