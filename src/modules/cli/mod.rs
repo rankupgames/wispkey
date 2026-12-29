@@ -16,6 +16,8 @@ pub use analytics::{AnalyticsAction, handle_analytics};
 mod audit;
 mod auth;
 mod backup;
+mod certificate;
+pub use certificate::{CertificateCommand, handle_certificate};
 mod cloud;
 #[cfg(feature = "trusted-devices")]
 pub(crate) mod devices;

@@ -345,6 +345,7 @@ async fn handle_jsonrpc(
                                 "type": "object",
                                 "properties": {
                                     "ca_credential": { "type": "string", "description": "Name of the vault credential that holds the CA private key (PEM), optionally bundled with the CA certificate" },
+                                    "request_id": { "type": "string", "format": "uuid", "description": "Optional unique request UUID. Reuse is rejected without returning another key." },
                                     "common_name": { "type": "string", "description": "Leaf subject CN. Required when generating a keypair; optional when signing a CSR that already has a CN" },
                                     "san": { "type": "array", "items": { "type": "string" }, "description": "Subject Alternative Names (DNS names or IP addresses). Defaults to common_name when it is a valid DNS name or IP" },
                                     "validity_days": { "type": "integer", "description": "Leaf validity in days (1-3650, default 365)", "default": 365 },
@@ -1097,6 +1098,26 @@ fn handle_tool_delete(arguments: &Value, arrived: DateTime<Utc>) -> Value {
 }
 
 fn handle_tool_issue_cert(arguments: &Value, arrived: DateTime<Utc>) -> Value {
+    if [
+        "owner",
+        "owner_id",
+        "issuer_id",
+        "partition",
+        "partition_id",
+        "project_id",
+    ]
+    .iter()
+    .any(|field| arguments.get(*field).is_some())
+    {
+        return tool_error("certificate ownership and placement come from the vault");
+    }
+    let request_id = match arguments.get("request_id") {
+        None => uuid::Uuid::new_v4(),
+        Some(value) => match value.as_str().and_then(|v| uuid::Uuid::parse_str(v).ok()) {
+            Some(id) if !id.is_nil() => id,
+            _ => return tool_error("request_id must be a nonzero UUID"),
+        },
+    };
     let ca_credential = match arguments
         .get("ca_credential")
         .and_then(|value| value.as_str())
@@ -1148,23 +1169,13 @@ fn handle_tool_issue_cert(arguments: &Value, arrived: DateTime<Utc>) -> Value {
         .map(String::from)
         .unwrap_or_else(core::resolve_active_project);
 
-    let credential = match vault.get_credential_in_project(&active, ca_credential) {
-        Ok(credential) => credential,
-        Err(error) => {
-            return tool_error(&credential_not_found_message(
-                &vault,
-                ca_credential,
-                &error.to_string(),
-            ));
-        }
+    let signer = match vault.prepare_leaf_issuer(&active, ca_credential) {
+        Ok(context) => context,
+        Err(_) => return tool_error("CA credential or owner unavailable"),
     };
-    let ca_pem = match vault.decrypt_credential_for_delegated_use(&active, ca_credential) {
-        Ok(value) => value,
-        Err(error) => return tool_error(&format!("failed to read CA credential: {error}")),
-    };
-
+    let ca_pem = &signer.ca_pem;
     let issued = match issue_certificate(IssueCertRequest {
-        ca_pem: &ca_pem,
+        ca_pem,
         ca_cert_pem: ca_cert,
         common_name,
         san: &san,
@@ -1176,47 +1187,32 @@ fn handle_tool_issue_cert(arguments: &Value, arrived: DateTime<Utc>) -> Value {
         Err(error) => return tool_error(&error.to_string()),
     };
 
-    if response_contains_secret(&issued.certificate_pem, &ca_pem)
+    if response_contains_secret(&issued.certificate_pem, ca_pem)
         || issued
             .private_key_pem
             .as_deref()
-            .is_some_and(|leaf_key| response_contains_secret(leaf_key, &ca_pem))
+            .is_some_and(|leaf_key| response_contains_secret(leaf_key, ca_pem))
     {
         return tool_error("refusing to return output that includes CA private key material");
     }
 
-    // Signing can be slow (especially RSA generation). Do not release a new
-    // capability after the registered CA expires or is locally revoked.
-    if vault
-        .ensure_auth_usable(&credential.id, true, None)
-        .is_err()
-    {
-        return tool_error("CA auth unavailable");
-    }
-
-    audit::log_event(
-        vault.db(),
-        "CertificateIssued",
-        Some(ca_credential),
-        Some(&credential.wisp_token),
-        Some(&issued.common_name),
-        Some(&format!(
-            "sans={};key={};days={};serial={};source={}",
-            issued.san.join(","),
-            issued.key_type,
-            issued.validity_days,
-            issued.serial_hex,
-            issued.source
-        )),
-        Some("mcp"),
-        None,
-        false,
-        None,
-        Some(&active),
-    );
-
+    let scope = core::certificates::LeafScope {
+        project: &active,
+        partition: &signer.partition,
+        ca_credential,
+    };
+    let leaf = match vault.record_issued_leaf(scope, &signer.authority, request_id, &issued) {
+        Ok(record) => record,
+        Err(_) => {
+            return tool_error("CA authority changed, duplicate request or issuance unavailable");
+        }
+    };
     let mut body = json!({
         "action": "issued",
+        "owner_id": leaf.authority.owner_id,
+        "request_id": leaf.request_id,
+        "fingerprint": leaf.identity.fingerprint,
+        "partition": signer.partition,
         "ca_credential": ca_credential,
         "project": active,
         "common_name": issued.common_name,
@@ -1233,12 +1229,12 @@ fn handle_tool_issue_cert(arguments: &Value, arrived: DateTime<Utc>) -> Value {
         body["private_key_pem"] = json!(private_key_pem);
     }
 
-    // Audit persistence may wait on another writer; recheck at output too.
+    // Fail closed on a concurrent issuer or owner change before output.
     if vault
-        .ensure_auth_usable(&credential.id, true, None)
+        .check_issued_leaf(scope, &leaf.authority.owner_id, &issued.certificate_pem)
         .is_err()
     {
-        return tool_error("CA auth unavailable");
+        return tool_error("certificate release denied");
     }
 
     json!({

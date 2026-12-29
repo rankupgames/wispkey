@@ -668,7 +668,7 @@ impl Vault {
             super::signup::create_schema(db)?;
             db.execute("UPDATE vault_meta SET value=?1 WHERE key='version'", ["15"])?;
             migration.commit()?;
-        } else if !matches!(version.as_str(), "15" | "16" | "17" | "18" | "19")
+        } else if !matches!(version.as_str(), "15" | "16" | "17" | "18" | "19" | "20")
             && version != CURRENT_SCHEMA_VERSION
         {
             return Err(VaultError::AuthRejected("unsupported vault schema"));
@@ -721,6 +721,13 @@ impl Vault {
         if matches!(version.as_str(), "16" | "17" | "18" | "19") {
             let migration = MigrationSavepoint::begin(db)?;
             super::history::create_schema(db)?;
+            db.execute("UPDATE vault_meta SET value='20' WHERE key='version'", [])?;
+            migration.commit()?;
+        }
+
+        if matches!(version.as_str(), "16" | "17" | "18" | "19" | "20") {
+            let migration = MigrationSavepoint::begin(db)?;
+            super::certificates::create_schema(db)?;
             db.execute(
                 "UPDATE vault_meta SET value=?1 WHERE key='version'",
                 [CURRENT_SCHEMA_VERSION],
@@ -813,6 +820,7 @@ impl Vault {
         super::signup::create_schema(db)?;
         super::browser_receiver::create_schema(db)?;
         super::history::create_schema(db)?;
+        super::certificates::create_schema(db)?;
         Ok(())
     }
 }

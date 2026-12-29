@@ -23,6 +23,7 @@ pub mod access_ring;
 pub(crate) mod approval_unlock;
 pub(crate) mod audit;
 pub mod auth;
+pub mod certificates;
 pub(crate) mod cloud_sync;
 mod crypto;
 pub(crate) mod desktop;
@@ -83,7 +84,7 @@ pub const DEFAULT_PARTITION_NAME: &str = "personal";
 /// Default project name for new vaults and implicit project context (`default`).
 pub const DEFAULT_PROJECT_NAME: &str = "default";
 /// Current on-disk SQLite schema version written to `vault_meta`.
-pub const CURRENT_SCHEMA_VERSION: &str = "20";
+pub const CURRENT_SCHEMA_VERSION: &str = "21";
 
 pub mod browser;
 pub mod browser_receiver;

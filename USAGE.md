@@ -224,6 +224,19 @@ wispkey audit export --encoding jsonl | jq -n '
      reason: .[0].deny_reason, requests: (unique_by(.target_path) | length)}'
 ```
 
+## Issued certificates
+
+The owner vault assigns each leaf a fingerprint, request ID and owner ID. `wispkey_issue_cert` accepts an optional nonzero `request_id` UUID. Persist it before sending if a retry is possible. A duplicate is rejected without returning a key. Check the inventory after a lost reply. A generated key cannot be retrieved a second time.
+
+```sh
+wispkey --format json certificate list --project demo
+wispkey certificate check --project demo --partition personal --ca-credential signing-ca --owner-id OWNER_ID < leaf.pem
+```
+
+Use the expected owner ID from issuance and one public PEM leaf. The check compares the signed DER fingerprint, serial, scope and live CA revision. A missing owner, moved or replaced CA, unavailable audit or changed registration prevents acceptance. Match the fingerprint with `CertificateIssued`, `CertificateChecked` and `CertificateDenied` events. The inventory's `issued` state records issuance only.
+
+The schema 21 inventory belongs to this owner vault. It survives restarts and master password changes. Sync and backup restore do not transfer certificate authority. A new or restored vault cannot validate the previous owner's leaves. Reissue with the intended owner and reconfigure relying services.
+
 ## Local SSH and Git signing
 
 On macOS and Linux, use a dedicated Ed25519 key in the active project. Schema 18 stores signing keys in a separate encrypted table. These device-local keys do not enter the credential list, token proxy, Cloud sync, exports or vault backups. Keep an independent recovery method for your accounts. Existing credentials, including critical keys, are never imported automatically.

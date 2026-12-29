@@ -19,6 +19,8 @@ use vault::{PASSWORD, SECRET, VaultFixture};
 #[cfg(unix)]
 use vault::{default_signals, wait_for_exit, wait_for_pid};
 
+#[path = "tools/certificates.rs"]
+mod certificates;
 #[path = "tools/history.rs"]
 mod history;
 
