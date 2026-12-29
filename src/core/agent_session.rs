@@ -150,7 +150,7 @@ impl Vault {
         &self,
         run: AgentSession,
         issued_at: DateTime<Utc>,
-        verified_hash: &str,
+        proof: &relay::VerifiedOwner,
     ) -> Result<(AgentSession, String)> {
         let secret = random::alphanumeric(48, false)?;
         let hash = hash_instance_secret(&secret)?;
@@ -159,7 +159,7 @@ impl Vault {
         if pin.issued_at() != issued_at {
             return Err(VaultError::SessionInvalid);
         }
-        self.relay_critical_passphrase_unchanged(verified_hash)?;
+        proof.revalidate(self)?;
         self.check_run(&run, None)?;
         self.insert_run(&run, &hash)?;
         pin.validate(self)?;

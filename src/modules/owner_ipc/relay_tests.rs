@@ -2,7 +2,9 @@ use super::*;
 use crate::cloud::relay::{RelayRequest as CloudRequest, RequestState};
 use crate::core::AddCredentialRequest;
 use crate::core::CredentialType;
-use crate::core::relay::{RelayDevicePublic, RelayPairOutcome, RelayRequest, RequesterKeys};
+use crate::core::relay::{
+    CriticalConfirmation, RelayDevicePublic, RelayPairOutcome, RelayRequest, RequesterKeys,
+};
 
 const ACCOUNT: &str = "acct_synthetic";
 const MASTER: &str = "synthetic-owner-master";
@@ -2084,10 +2086,6 @@ fn touch_id_approves_a_critical_request_without_a_passphrase() {
         return;
     }
     let fixture = fixture();
-    fixture
-        .vault
-        .relay_set_critical_passphrase(None, CRITICAL)
-        .unwrap();
     let id = stage_critical(&fixture, "touch-once");
     let allow = json!({"id": id, "decision": "allow"});
 
@@ -2133,9 +2131,45 @@ fn touch_id_approves_a_critical_request_without_a_passphrase() {
         )
         .is_err()
     );
-    let stage = stage().unwrap();
-    assert_eq!(stage.releases.len(), 1);
-    assert!(stage.approvals.contains_key(&next));
+    {
+        let stage = stage().unwrap();
+        assert_eq!(stage.releases.len(), 1);
+        assert!(stage.approvals.contains_key(&next));
+    }
+    let before = Vault::session_metadata().unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let declined: TouchIdScan = |_, _| {
+            Err(VaultError::AuthRejected(
+                crate::core::touch_id::SCAN_DECLINED,
+            ))
+        };
+        let request = json!({"id": next, "decision": "allow"});
+        assert_eq!(
+            decide_approval_with(&request, Some(declined)).unwrap_err()["code"],
+            "touch_id_declined"
+        );
+        assert!(stage().unwrap().approvals.contains_key(&next));
+    }
+    let password = json!({"id":next,"decision":"allow","master_password":MASTER});
+    for (field, input) in [
+        ("verified", json!(true)),
+        ("approval_passphrase", json!(CRITICAL)),
+        ("touch_id", Value::Null),
+        ("master_password", Value::Null),
+    ] {
+        let mut ambiguous = password.clone();
+        ambiguous[field] = input;
+        assert_eq!(
+            decide_approval_with(&ambiguous, Some(unexpected)).unwrap_err()["code"],
+            "invalid_input"
+        );
+        assert!(stage().unwrap().approvals.contains_key(&next));
+    }
+    decide_approval_with(&password, Some(unexpected)).unwrap();
+    assert_eq!(Vault::session_metadata().unwrap(), before);
+    assert!(decide_approval_with(&password, Some(unexpected)).is_err());
+    assert_eq!(stage().unwrap().releases.len(), 2);
 }
 
 #[test]

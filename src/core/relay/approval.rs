@@ -2,7 +2,7 @@
 //! key to its reply key, the Cloud account, the owner generation and one
 //! project. Every credential use needs an explicit owner decision for that one
 //! request, also a read with a routine credential. A critical credential also
-//! needs the owner passphrase or Touch ID. No decision covers a later request.
+//! needs fresh owner confirmation. No decision covers a later request.
 //!
 //! A pending decision row binds the request digest. Only a pending row can
 //! change, and only to a final outcome. Unknown, revoked, mismatched, expired
@@ -13,6 +13,7 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::envelope::{OpenedRelayRequest, RelayContext, RelayOutcome};
 use super::{create_schema, rejected, valid_text};
@@ -53,7 +54,7 @@ pub enum RelayResolution<'a> {
 pub(crate) struct RelayTouchIdRequest {
     client_request_id: String,
     digest: String,
-    passphrase_hash: String,
+    enrollment: ApprovalEnrollment,
 }
 
 /// Proof of one successful scan for one exact request. It is never accepted
@@ -71,6 +72,7 @@ impl RelayTouchIdRequest {
 #[derive(Clone, Copy)]
 pub(crate) enum CriticalConfirmation<'a> {
     Passphrase(&'a str),
+    MasterPassword(&'a str),
     TouchId(&'a RelayTouchIdApproval),
 }
 
@@ -83,6 +85,7 @@ impl<'a> From<&'a str> for CriticalConfirmation<'a> {
 #[derive(Clone, Copy)]
 enum Resolution<'a> {
     Critical(CriticalConfirmation<'a>),
+    CriticalOperation(CriticalConfirmation<'a>),
     Once,
     Deny,
 }
@@ -138,6 +141,55 @@ fn verify_phc(secret: &str, stored: &str) -> Result<bool> {
     Ok(argon2_hasher()
         .verify_password(secret.as_bytes(), &parsed)
         .is_ok())
+}
+
+fn verify_approval_passphrase(input: &str, hash: &str) -> Result<()> {
+    if input.is_empty() || !verify_phc(input, hash)? {
+        return Err(rejected("relay critical passphrase rejected"));
+    }
+    Ok(())
+}
+
+/// Local verifiers captured before the owner prompt. Equality is checked
+/// again under the writer lock. A password check never renews the session.
+#[derive(PartialEq)]
+pub(crate) struct ApprovalEnrollment {
+    master: Zeroizing<String>,
+    passphrase: Option<Zeroizing<String>>,
+}
+
+impl ApprovalEnrollment {
+    #[cfg(all(feature = "trusted-devices", any(target_os = "macos", test)))]
+    pub(crate) fn has_passphrase(&self) -> bool {
+        self.passphrase.is_some()
+    }
+
+    pub(crate) fn verify_master(&self, input: &str) -> Result<()> {
+        if input.is_empty() || !verify_phc(input, &self.master)? {
+            return Err(rejected("owner confirmation failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_passphrase(&self, input: &str) -> Result<()> {
+        let hash = self
+            .passphrase
+            .as_ref()
+            .ok_or(rejected("relay critical passphrase not enrolled"))?;
+        verify_approval_passphrase(input, hash)
+    }
+}
+
+/// Created only after a fresh password check or a scan for the exact review.
+pub(crate) struct VerifiedOwner(ApprovalEnrollment);
+
+impl VerifiedOwner {
+    pub(crate) fn revalidate(&self, vault: &Vault) -> Result<()> {
+        if self.0 != vault.approval_enrollment()? {
+            return Err(rejected("owner confirmation changed"));
+        }
+        Ok(())
+    }
 }
 
 /// SHA-256 over the length-prefixed signed request fields and its expiry.
@@ -364,11 +416,7 @@ impl Vault {
         let stored = self.relay_critical_hash()?;
         match (&stored, current) {
             (None, None) => {}
-            (Some(hash), Some(current)) => {
-                if !verify_phc(current, hash)? {
-                    return Err(rejected("relay critical passphrase rejected"));
-                }
-            }
+            (Some(hash), Some(current)) => verify_approval_passphrase(current, hash)?,
             (Some(_), None) => {
                 return Err(rejected(
                     "relay critical passphrase change needs current phrase",
@@ -395,6 +443,9 @@ impl Vault {
         };
         if changed != 1 {
             return Err(rejected("relay critical passphrase changed concurrently"));
+        }
+        if stored.is_some() {
+            crate::core::approval_unlock::remove()?;
         }
         session.validate(self)?;
         tx.commit()?;
@@ -554,6 +605,17 @@ impl Vault {
         self.relay_resolve_inner(opened, Resolution::Critical(confirmation), now)
     }
 
+    /// A secondary credential or the SSH identity is critical. Check the
+    /// confirmation in the same transaction that consumes the primary request.
+    pub(crate) fn relay_resolve_critical_operation(
+        &self,
+        opened: &OpenedRelayRequest,
+        confirmation: CriticalConfirmation<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<RelayDecision> {
+        self.relay_resolve_inner(opened, Resolution::CriticalOperation(confirmation), now)
+    }
+
     fn relay_resolve_inner(
         &self,
         opened: &OpenedRelayRequest,
@@ -565,19 +627,23 @@ impl Vault {
         if expired(opened, now) {
             return Err(rejected("relay request expired"));
         }
-        // The passphrase check is slow; run it before the write lock.
-        let verified_hash = if let Resolution::Critical(confirmation) = resolution {
-            Some(self.relay_verify_confirmation(opened, confirmation)?)
-        } else {
-            None
-        };
         let context = opened.context();
         let digest = request_digest(opened);
+        // Do the expensive checks before reserving a writer.
+        let verified = match resolution {
+            Resolution::Critical(input) | Resolution::CriticalOperation(input) => Some(
+                self.relay_verify_confirmation_for(&context.client_request_id, &digest, input)?,
+            ),
+            Resolution::Once | Resolution::Deny => None,
+        };
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let session = self.pin_current_session()?;
-        if let Some(hash) = verified_hash.as_deref() {
-            self.relay_critical_passphrase_unchanged(hash)?;
-        }
+        let session = if let Some(proof) = verified {
+            let pin = self.pin_loaded_session()?;
+            proof.revalidate(self)?;
+            pin
+        } else {
+            self.pin_current_session()?
+        };
         let pairing = self
             .relay_active_pairing(opened)?
             .ok_or(rejected("relay requester not paired"))?;
@@ -602,11 +668,18 @@ impl Vault {
                 (Resolution::Once, AccessRing::Routine | AccessRing::Restricted) => {
                     decision(RelayOutcome::Allowed, "owner approved request")
                 }
-                (Resolution::Critical(confirmation), AccessRing::Critical) => decision(
+                (Resolution::Critical(confirmation), AccessRing::Critical)
+                | (
+                    Resolution::CriticalOperation(confirmation),
+                    AccessRing::Routine | AccessRing::Restricted,
+                ) => decision(
                     RelayOutcome::Allowed,
                     match confirmation {
                         CriticalConfirmation::Passphrase(_) => "critical passphrase verified",
                         CriticalConfirmation::TouchId(_) => "critical Touch ID verified",
+                        CriticalConfirmation::MasterPassword(_) => {
+                            "critical master password verified"
+                        }
                     },
                 ),
                 _ => return Err(rejected("relay approval tier unsupported")),
@@ -783,27 +856,45 @@ impl Vault {
     /// that never used relay has no relay tables and reports `false`.
     pub fn relay_critical_passphrase_set(&self) -> Result<bool> {
         let _ = self.ensure_unlocked()?;
+        Ok(self.approval_passphrase_hash()?.is_some())
+    }
+
+    pub(crate) fn approval_enrollment(&self) -> Result<ApprovalEnrollment> {
+        let _ = self.ensure_unlocked()?;
+        Ok(ApprovalEnrollment {
+            master: Zeroizing::new(self.db.query_row(
+                "SELECT value FROM vault_meta WHERE key = 'password_hash'",
+                [],
+                |row| row.get(0),
+            )?),
+            passphrase: self.approval_passphrase_hash()?.map(Zeroizing::new),
+        })
+    }
+
+    pub(crate) fn approval_passphrase_hash(&self) -> Result<Option<String>> {
         let has_table: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='relay_settings')",
             [],
             |row| row.get(0),
         )?;
-        Ok(has_table && self.relay_critical_hash()?.is_some())
+        if has_table {
+            self.relay_critical_hash()
+        } else {
+            Ok(None)
+        }
     }
 
     /// Slow check; call it before the write lock. Returns the verified hash
     /// for `relay_critical_passphrase_unchanged` inside the transaction.
     pub(crate) fn relay_verify_critical_passphrase(&self, passphrase: &str) -> Result<String> {
         let stored = self
-            .relay_critical_hash()?
+            .approval_passphrase_hash()?
             .ok_or(rejected("relay critical passphrase not enrolled"))?;
-        if !verify_phc(passphrase, &stored)? {
-            return Err(rejected("relay critical passphrase rejected"));
-        }
+        verify_approval_passphrase(passphrase, &stored)?;
         Ok(stored)
     }
 
-    /// Captures the exact request and passphrase enrollment before a scan.
+    /// Captures the exact request and owner enrollment before a scan.
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     pub(crate) fn relay_touch_id_request(
         &self,
@@ -817,27 +908,11 @@ impl Vault {
         id: &str,
         digest: String,
     ) -> Result<RelayTouchIdRequest> {
-        let _ = self.ensure_unlocked()?;
         Ok(RelayTouchIdRequest {
             client_request_id: id.to_owned(),
             digest,
-            passphrase_hash: self
-                .relay_critical_hash()?
-                .ok_or(rejected("relay critical passphrase not enrolled"))?,
+            enrollment: self.approval_enrollment()?,
         })
-    }
-
-    /// Returns the passphrase hash for `relay_critical_passphrase_unchanged`.
-    pub(super) fn relay_verify_confirmation(
-        &self,
-        opened: &OpenedRelayRequest,
-        confirmation: CriticalConfirmation<'_>,
-    ) -> Result<String> {
-        self.relay_verify_confirmation_for(
-            &opened.context().client_request_id,
-            &request_digest(opened),
-            confirmation,
-        )
     }
 
     pub(crate) fn relay_verify_confirmation_for(
@@ -845,19 +920,21 @@ impl Vault {
         id: &str,
         digest: &str,
         confirmation: CriticalConfirmation<'_>,
-    ) -> Result<String> {
+    ) -> Result<VerifiedOwner> {
+        let enrollment = self.approval_enrollment()?;
         match confirmation {
-            CriticalConfirmation::Passphrase(passphrase) => {
-                self.relay_verify_critical_passphrase(passphrase)
-            }
+            CriticalConfirmation::Passphrase(input) => enrollment.verify_passphrase(input)?,
+            CriticalConfirmation::MasterPassword(input) => enrollment.verify_master(input)?,
             CriticalConfirmation::TouchId(RelayTouchIdApproval(approved)) => {
                 if approved.client_request_id != id || approved.digest != digest {
                     return Err(rejected("Touch ID approved a different request"));
                 }
-                self.relay_critical_passphrase_unchanged(&approved.passphrase_hash)?;
-                Ok(approved.passphrase_hash.clone())
+                if enrollment != approved.enrollment {
+                    return Err(rejected("owner confirmation changed"));
+                }
             }
         }
+        Ok(VerifiedOwner(enrollment))
     }
 
     pub(crate) fn relay_critical_passphrase_unchanged(&self, verified_hash: &str) -> Result<()> {

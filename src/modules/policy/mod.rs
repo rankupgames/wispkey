@@ -206,6 +206,14 @@ impl PolicyEngine {
         &self.policies
     }
 
+    /// A short-lived CLI process cannot enforce a shared, in-memory rate bucket.
+    #[cfg(feature = "trusted-devices")]
+    pub(crate) fn device_rate_limit(&self, name: &str) -> bool {
+        self.policies
+            .iter()
+            .any(|p| p.rate_limit.is_some() && policy_matches_credential(p, name))
+    }
+
     /// Evaluate all policies against a request context. Returns the first denial, or None if allowed.
     pub fn evaluate(
         &self,

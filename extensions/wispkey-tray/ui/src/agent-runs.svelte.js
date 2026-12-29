@@ -13,29 +13,19 @@ function projectRun(item) {
   return run;
 }
 
-export function createAgentRuns({ session, request, feedback, fail, isTouchIdReady }) {
+export function createAgentRuns({ session, request, feedback, fail, confirmItem }) {
   let items = $state(null);
   let selectedId = $state(null);
-  let passphrase = $state("");
-  let manual = $state(false);
   let revision = 0;
   const selected = $derived(items?.find((item) => item.id === selectedId));
-  const touchId = $derived(isTouchIdReady() && !manual);
-
-  function clearSecrets() {
-    passphrase = "";
-    manual = false;
-  }
 
   function clearPrivate() {
     ++revision;
     items = null;
     selectedId = null;
-    clearSecrets();
   }
 
   function select(id) {
-    clearSecrets();
     feedback.message = "";
     feedback.notice = "";
     selectedId = id;
@@ -54,10 +44,6 @@ export function createAgentRuns({ session, request, feedback, fail, isTouchIdRea
       feedback.message = "Invalid agent run list";
       return;
     }
-    const current = selected;
-    const replacement = next.find((item) => item.id === selectedId);
-    if (current && (!replacement || current.state !== replacement.state || current.expires !== replacement.expires ||
-        fields.some((key) => current[key] !== replacement[key]))) clearSecrets();
     items = next;
     if (openId && items.some((item) => item.id === openId)) select(openId);
     if (selectedId && !selected) {
@@ -71,21 +57,25 @@ export function createAgentRuns({ session, request, feedback, fail, isTouchIdRea
     if (session.busy || !run) return;
     const revoke = decision === "revoke";
     if (revoke ? run.state !== "active" : run.state !== "pending" || !["allow", "deny"].includes(decision)) return;
-    if (decision === "allow" && !touchId && !passphrase) {
-      feedback.message = "Enter the approval passphrase";
+    const epoch = session.generation;
+    const isCurrent = () => epoch === session.generation && selected?.state === "pending" &&
+      selected.expires === run.expires && run.expires * 1000 > Date.now() &&
+      fields.every((key) => selected[key] === run[key]);
+    if (decision === "allow" && !isCurrent()) {
+      feedback.message = "This run expired or is no longer pending.";
       return;
     }
     const params = { id: run.id };
     if (!revoke) params.decision = decision;
-    if (decision === "allow" && !touchId) params.approval_passphrase = passphrase;
-    passphrase = "";
     feedback.message = "";
     ++revision;
-    const epoch = session.generation;
     const owner = session.begin();
     try {
-      const response = await request(revoke ? "agent_run_revoke" : "agent_run_decide", params);
-      if (epoch !== session.generation) return;
+      const response = decision === "allow"
+        ? await confirmItem("agent_run_decide", params, `Allow ${run.runner} to use ${run.bundle} on ${run.origin}`, isCurrent)
+        : await request(revoke ? "agent_run_revoke" : "agent_run_decide", params);
+      // Only a confirmation returns null: the owner cancelled or the run went stale.
+      if (epoch !== session.generation || response === null) return;
       if (!response.ok) { fail(response); return; }
       const expected = { revoke: "revoked", allow: "starting", deny: "denied" }[decision];
       if (response.result.id !== run.id || response.result.state !== expected) {
@@ -106,10 +96,6 @@ export function createAgentRuns({ session, request, feedback, fail, isTouchIdRea
   return {
     get items() { return items; },
     get selected() { return selected; },
-    get touchId() { return touchId; },
-    get passphrase() { return passphrase; },
-    set passphrase(value) { passphrase = value; },
-    choosePassphrase(chosen) { manual = chosen; passphrase = ""; feedback.message = ""; },
-    clearPrivate, clearSecrets, select, load, decide,
+    clearPrivate, select, load, decide,
   };
 }

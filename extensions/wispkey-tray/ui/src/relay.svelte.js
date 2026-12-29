@@ -1,9 +1,9 @@
-import { SvelteMap } from "svelte/reactivity";
-
 // Relay approvals are public metadata. Passphrases stay in this controller only
 // until their request is sent, and every reply is checked against the epoch.
 const tiers = new Map([["import", ["deny", "allow"]], ["device", ["deny", "allow"]], ["critical", ["deny", "allow"]], ["operation", ["deny", "allow"]], ["critical_operation", ["deny", "allow"]]]);
-export const needsPassphrase = (tier) => tier === "critical" || tier === "critical_operation";
+const needsConfirmation = (tier) => tier === "critical" || tier === "critical_operation";
+const criticalFields = ["id", "tier", "credential", "agent", "device", "action", "destination"];
+export const actionName = (action) => action === "operation.ssh-helper" ? "SSH operation" : action;
 const reasons = new Map([
   ["expired", "Expired"],
   ["unknown_credential", "Unknown credential"],
@@ -39,8 +39,8 @@ function projectApproval(item) {
     if (item.headless && !text(item.project)) return null;
     return { id: item.id, tier: "device", device: item.device, code: item.code, headless: item.headless === true, project: item.project };
   }
-  if (!fields(item, ["credential", "agent", "device", "action", "destination"])) return null;
-  return { id: item.id, tier: item.tier, credential: item.credential, agent: item.agent, device: item.device, action: item.action, destination: item.destination };
+  if (!fields(item, criticalFields)) return null;
+  return Object.fromEntries(criticalFields.map(key => [key, item[key]]));
 }
 
 function projectUnavailable(item) {
@@ -55,21 +55,18 @@ function stageFor(status) {
   return status.owner_signed_in ? "approvals" : "owner";
 }
 
-export function createRelay({ session, request, feedback, fail, isAvailable, isTouchIdReady, onAllDecided }) {
+export function createRelay({ session, request, feedback, fail, isAvailable, confirmItem, onAllDecided }) {
   let status = $state(null);
   let signInFailed = $state(false);
   let approvals = $state([]);
   let unavailable = $state([]);
-  const secrets = $state({ passphrase: "", confirmation: "", critical: new SvelteMap() });
-  let passphraseChosen = $state(false);
+  const secrets = $state({ passphrase: "", confirmation: "" });
   let loadRevision = 0;
-  const touchId = $derived(isTouchIdReady() && !passphraseChosen);
   const stage = $derived(signInFailed ? "owner" : stageFor(status));
 
   function clearSecrets() {
     secrets.passphrase = "";
     secrets.confirmation = "";
-    secrets.critical.clear();
   }
 
   function clearPrivate() {
@@ -78,14 +75,7 @@ export function createRelay({ session, request, feedback, fail, isAvailable, isT
     signInFailed = false;
     approvals = [];
     unavailable = [];
-    passphraseChosen = false;
     clearSecrets();
-  }
-
-  function choosePassphrase(chosen) {
-    clearSecrets();
-    feedback.message = "";
-    passphraseChosen = chosen;
   }
 
   function invalid(message) {
@@ -132,8 +122,6 @@ export function createRelay({ session, request, feedback, fail, isAvailable, isT
       return false;
     }
     if (stage !== nextStage) clearSecrets();
-    const criticalIds = new Set(nextApprovals.filter((item) => needsPassphrase(item.tier)).map((item) => item.id));
-    for (const id of secrets.critical.keys()) if (!criticalIds.has(id)) secrets.critical.delete(id);
     status = next;
     approvals = nextApprovals;
     unavailable = nextUnavailable;
@@ -141,13 +129,14 @@ export function createRelay({ session, request, feedback, fail, isAvailable, isT
   }
 
   // Returns true only when the owner accepted the request and the list refreshed.
-  async function send(method, params, notice) {
+  async function send(method, params, notice, submit = request) {
     loadRevision += 1;
     const owner = session.begin();
     const epoch = session.generation;
     try {
-      const response = await request(method, params);
-      if (epoch !== session.generation) return false;
+      const response = await submit(method, params);
+      // Only a confirmation returns null: the owner cancelled or the item went stale.
+      if (epoch !== session.generation || response === null) return false;
       if (!response.ok) { fail(response); return false; }
       const accepted = response.result.accepted === true;
       if (!accepted) feedback.message = "Check the approval result before retrying.";
@@ -191,15 +180,12 @@ export function createRelay({ session, request, feedback, fail, isAvailable, isT
     return response.result.partitions.map((part) => part.name);
   }
 
-  async function sendDecision(params, notice) {
-    if (await send("relay_decide_approval", params, notice) && !approvals.length && !unavailable.length) onAllDecided();
+  async function sendDecision(params, notice, submit) {
+    if (await send("relay_decide_approval", params, notice, submit) && !approvals.length && !unavailable.length) onAllDecided();
   }
 
   async function decide(item, decision, destination) {
     if (!start()) return;
-    const passphrase = secrets.critical.get(item.id) ?? "";
-    const scan = touchId;
-    clearSecrets();
     if (!tiers.get(item.tier)?.includes(decision)) { feedback.message = "Invalid decision"; return; }
     const params = { id: item.id, decision };
     if (item.tier === "import" && decision === "allow") {
@@ -207,13 +193,14 @@ export function createRelay({ session, request, feedback, fail, isAvailable, isT
       await sendDecision({ ...params, project: destination.project, partition: destination.partition, destination_confirmed: true }, "Import saved");
       return;
     }
-    // Without a passphrase the owner process asks for Touch ID itself.
-    if (needsPassphrase(item.tier) && decision !== "deny" && !scan) {
-      if (!passphrase) { feedback.message = "Enter the approval passphrase"; return; }
-      params.approval_passphrase = passphrase;
-    }
     const notice = decision === "deny" ? "Request denied" : item.headless ? "Pairing approval submitted" : "Request allowed";
-    await sendDecision(params, notice);
+    if (!needsConfirmation(item.tier) || decision === "deny") { await sendDecision(params, notice); return; }
+    const epoch = session.generation;
+    const isCurrent = () => epoch === session.generation && isAvailable() && stage === "approvals" &&
+      approvals.some((held) => criticalFields.every((key) => held[key] === item[key]));
+    if (!isCurrent()) { feedback.message = "This request changed. Review it again."; return; }
+    const label = `Allow ${actionName(item.action)} on ${item.destination} with ${item.credential}`;
+    await sendDecision(params, notice, (method, values) => confirmItem(method, values, label, isCurrent));
   }
 
   async function removeUnavailable(item) {
@@ -242,8 +229,7 @@ export function createRelay({ session, request, feedback, fail, isAvailable, isT
     get transfer() { return status?.transfer ?? null; },
     get approvals() { return approvals; },
     get unavailable() { return unavailable; },
-    get touchId() { return touchId; },
-    secrets, choosePassphrase,
+    secrets,
     load, partitions, clearSecrets, clearPrivate, setPassphrase, signIn, decide, removeUnavailable, prepareTransfer, confirmTransfer,
   };
 }

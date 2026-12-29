@@ -15,7 +15,7 @@ export function request(method, params = {}) {
   return new Promise((resolve) => {
     // Requests and their replies belong to this webview instance.
     const id = String(++nextRequestId);
-    const isRingChange = method === "change_access_ring";
+    const nativePrompt = method === "change_access_ring" || method === "critical_secret";
     let phase = "waiting";
     const finish = (response) => {
       if (!pending[id]) return;
@@ -32,7 +32,7 @@ export function request(method, params = {}) {
     let timer = setTimeout(() => finish(timedOut), REQUEST_TIMEOUT_MS);
     const acceptBy = Date.now() + REQUEST_TIMEOUT_MS;
     const progress = (next) => {
-      if (!isRingChange) return;
+      if (!nativePrompt) return;
       if (phase === "waiting" && next === "prompt") {
         if (Date.now() >= acceptBy) {
           finish(timedOut);
@@ -52,7 +52,7 @@ export function request(method, params = {}) {
     }
     Promise.resolve().then(() => {
       if (!pending[id]) return;
-      const body = JSON.stringify({ id, method, params, accept_by: isRingChange ? acceptBy : undefined });
+      const body = JSON.stringify({ id, method, params, accept_by: nativePrompt ? acceptBy : undefined });
       if (new TextEncoder().encode(body).byteLength > MAX_RENDERER_BYTES) {
         finish({ ok: false, error: { code: "limit_exceeded", message: "Request exceeds the desktop size limit" } });
         return;

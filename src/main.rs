@@ -235,6 +235,12 @@ struct InjectArgs {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Share a random installation ID, vault creation and daily credential use with PostHog
+    Analytics {
+        #[arg(value_enum)]
+        action: cli::AnalyticsAction,
+    },
+
     /// Create a new vault with a master password
     Init,
 
@@ -243,7 +249,7 @@ enum Commands {
 
     /// Lock the current session and optionally forget a remembered unlock
     Lock {
-        /// Also delete the OS or file protector so later unlocks require the master password
+        /// Also remove the remembered unlock, Touch ID and approval-passphrase unlock
         #[arg(long)]
         forget: bool,
     },
@@ -1389,6 +1395,18 @@ enum CloudRelayCommands {
 
 #[derive(Subcommand)]
 enum CloudCommands {
+    /// Review device enrollment and per-credential permissions
+    #[cfg(feature = "trusted-devices")]
+    Devices {
+        #[command(subcommand)]
+        command: cli::DeviceCommand,
+    },
+    /// Manage the automatic sync preview for one approved pair of owner vaults
+    #[cfg(feature = "experimental-sync")]
+    Auto {
+        #[command(subcommand)]
+        command: cli::AutoCommand,
+    },
     /// Automatically sync explicitly selected, already paired partitions while signed in
     #[cfg(feature = "experimental-sync")]
     Watch {
@@ -1588,6 +1606,7 @@ fn count_usage(command: &Commands) {
 
 async fn dispatch(command: Commands) {
     match command {
+        Commands::Analytics { action } => cli::handle_analytics(action),
         Commands::Init => {
             cli::handle_init().await;
         }
@@ -2400,6 +2419,10 @@ async fn dispatch(command: Commands) {
 
 async fn dispatch_cloud(command: CloudCommands) {
     match command {
+        #[cfg(feature = "trusted-devices")]
+        CloudCommands::Devices { command } => Box::pin(cli::handle_devices(command)).await,
+        #[cfg(feature = "experimental-sync")]
+        CloudCommands::Auto { command } => Box::pin(cli::handle_cloud_auto(command)).await,
         #[cfg(feature = "experimental-sync")]
         CloudCommands::Watch {
             partitions,

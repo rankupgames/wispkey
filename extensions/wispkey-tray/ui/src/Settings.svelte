@@ -1,7 +1,9 @@
 <script>
   import Icon from "./Icon.svelte";
-  let { vault, unlocked, settings, busy, saving, navigate, save, syncAction, toggleTouch, relaySupported, signInOwner, viewAccount, pauseFailed, touchFailed } = $props();
+  import { automaticSyncView } from "./automatic-sync.js";
+  let { vault, unlocked, settings, busy, saving, navigate, save, syncAction, toggleTouch, togglePassphrase, relaySupported, signInOwner, viewAccount, pauseFailed, touchFailed } = $props();
   const sync = $derived(settings?.cloud_sync);
+  const automatic = $derived(automaticSyncView(sync?.automatic));
   const relay = $derived(settings?.relay);
   const owner = $derived(relay?.role === "owner" || relay?.role === "owner_setup");
   const requester = $derived(relay?.role === "requester" && typeof relay.enabled === "boolean");
@@ -23,7 +25,7 @@
     const [label, detail, tone] = syncCopy[sync?.state] ?? (settings ? ["Status unavailable", "Check your Cloud Sync settings."] : ["Checking sign-in…", ""]);
     if (sync?.error === "failed") return [label, sync.state === "signed_in" ? "Could not change sign-in. Try again." : "Sign-in did not finish. Try again.", "error-text"];
     if (sync?.error === "revocation_unconfirmed") return [label, "Signed out locally. Cloud revocation is unconfirmed."];
-    return [label, detail, tone];
+    return [label, automatic && sync?.state === "signed_in" ? "" : detail, tone];
   });
   const routeTone = $derived(pauseFailed && requester && relay.enabled ? "error-text" : requester && relay.enabled && relay.project && ["expired", "offline"].includes(relay.presence) ? "warning-text" : "muted");
   const routeText = $derived.by(() => {
@@ -72,6 +74,24 @@
         <button aria-label="Sign in to Cloud Sync" disabled={busy || saving} onclick={() => syncAction("sign_in")}>Sign in</button>
       {/if}
     </div>
+    {#if unlocked && settings?.trusted_devices === true && sync?.state === "signed_in"}
+      <div class="row compact">
+        <span>Trusted devices</span>
+        <button class="text-button" aria-label="Manage trusted devices" disabled={busy || saving} onclick={() => navigate("devices")}>Manage</button>
+      </div>
+    {/if}
+    {#if automatic}
+      <div class="row" aria-live="polite">
+        <span class="caption">
+          <span class:warning-text={automatic.warning}>{automatic.label}</span>
+          {#if automatic.scope}<span class="name muted" title={automatic.scope}>{automatic.scope}</span>{/if}
+          {#if automatic.receipt}<span class="muted" title={automatic.revision}>{automatic.receipt}</span>{/if}
+        </span>
+        {#if automatic.canStop}
+          <button class="text-button" aria-label="Turn off automatic sync" disabled={busy || saving} onclick={() => save({ automatic_sync: false })}>Turn off</button>
+        {/if}
+      </div>
+    {/if}
   </section>
   {#if relaySupported || requester || pairing || relay?.role === "unpaired"}
     <section aria-label="Relay">
@@ -103,7 +123,7 @@
   <h2>Vault</h2>
   {#if !unlocked}
     <div class="row">
-      {@render caption(locked ? "Locked" : "No local vault", locked ? "Unlock to change sync, relay and vault settings." : "")}
+      {@render caption(locked ? "Locked" : "No local vault", locked ? (automatic ? "Automatic sync is paused." : "Unlock to change sync, relay and vault settings.") : "")}
       <button onclick={() => navigate("unlock")}>{locked ? "Unlock" : "Create vault"}</button>
     </div>
   {:else}
@@ -120,6 +140,14 @@
     </div>
     {#if vault.touch_id_supported || vault.touch_id_enabled}
       {@render toggle("Touch ID", vault.touch_id_enabled ? "Unlocks this vault and approves requests." : touchFailed ? "Setup did not finish. Touch ID is off." : "Setup asks for your vault password.", !!vault.touch_id_enabled, false, toggleTouch, touchFailed && !vault.touch_id_enabled ? "error-text" : "muted")}
+    {/if}
+    {#if vault.approval_passphrase_set || vault.passphrase_unlock_enabled}
+      {@render toggle("Unlock with approval passphrase", vault.passphrase_unlock_enabled ? "Opens this vault on this device." : "Off until you confirm both passwords.", vault.passphrase_unlock_enabled === true, false, togglePassphrase)}
+    {:else if relaySupported && vault.approval_passphrase_set === false}
+      <div class="row compact">
+        <span>Approval passphrase</span>
+        <button class="text-button" disabled={busy || saving} onclick={() => navigate("relay")}>Set up</button>
+      </div>
     {/if}
   {/if}
 </section>

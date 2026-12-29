@@ -352,7 +352,7 @@ impl ImportSession {
                         } else {
                             let existing_value = Zeroizing::new(
                                 vault
-                                    .decrypt_credential_value_in_project(
+                                    .read_credential_for_maintenance(
                                         &request.project,
                                         &item.metadata.name,
                                     )
@@ -472,10 +472,7 @@ impl ImportSession {
                     ConflictAction::Keep => {
                         let current = Zeroizing::new(
                             vault
-                                .decrypt_credential_value_in_project(
-                                    &plan.project,
-                                    &item.metadata.name,
-                                )
+                                .read_credential_for_maintenance(&plan.project, &item.metadata.name)
                                 .map_err(|_| ImportError::Conflict)?,
                         );
                         if request.replace_http_values && *current != *item.value {

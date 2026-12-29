@@ -24,8 +24,10 @@ path = "src/lib.rs"
 
 [features]
 default = ["experimental-sync"]
-# Includes owner-started foreground encrypted sync. No device/key enrollment.
+# Includes the foreground watch and the default-off paired-owner sync controls.
 experimental-sync = []
+# Opt-in local custody. The Worker also has to enable the signed device routes.
+trusted-devices = ["experimental-sync"]
 # Local bridge only; no shipping ingress, device enrollment or transport activation.
 experimental-browser-receiver = []
 # Owner-side library only. No ingress, pairing or runtime activation.
