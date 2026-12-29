@@ -12,7 +12,10 @@ permissions:
 
 jobs:
   fixtures:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      (vars.WISPKEY_MAIN_CI != 'jenkins' || github.event_name == 'workflow_dispatch' ||
+       (github.base_ref || github.ref_name) != 'main') &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: instabox-medium
     timeout-minutes: 5
     steps:

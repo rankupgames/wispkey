@@ -45,7 +45,11 @@ rust)
     cargo publish --dry-run --locked
     cargo build --locked --release
     version="$(awk '/^\[package\]/{p=1} p&&/^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
-    revision="$(git rev-parse --verify HEAD)"
+    revision='$Format:%H$'
+    if [[ -e .git ]]; then
+        revision="$(git rev-parse --verify HEAD)"
+    fi
+    [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo 'Missing source revision' >&2; exit 1; }
     target="$(rustc -vV | sed -n 's/^host: //p')"
     archive="$(bash ci/release/package-release-asset.sh --target "$target" \
         --binary "$CARGO_TARGET_DIR/release/wispkey" --version "$version" --commit "$revision" \

@@ -33,6 +33,7 @@ def blocks(text, key):
 
 
 def boundary(text):
+    text = re.sub(r"(?m)^'on':$", "on:", text)
     actions = []
     for step in re.split(r"(?m)^      - ", text)[1:]:
         match = re.search(r"(?:^|\n\s*)uses: ([^@\s]+)@", step)
@@ -46,7 +47,7 @@ def boundary(text):
         "runners": blocks(text, "runs-on"),
         "permissions": blocks(text, "permissions"),
         "environment": blocks(text, "env"),
-        "job_gates": re.findall(r"(?m)^    (?:if|needs): .+$", text),
+        "job_gates": re.findall(r"(?m)^    (?:if|needs): .+(?:\n      [^\n]+)*", text),
         "action_inputs": actions,
     }
 
