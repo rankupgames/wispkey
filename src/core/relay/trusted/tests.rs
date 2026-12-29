@@ -13,6 +13,10 @@ const ENDPOINT: &str = "https://cloud.example.test";
 const ALL: &str = "discover,replicate,request,use";
 
 fn isolated(name: &str) -> bool {
+    isolated_test(module_path!(), name)
+}
+
+pub(crate) fn isolated_test(module: &str, name: &str) -> bool {
     const FLAG: &str = "WISPKEY_TRUSTED_UNIT";
     if std::env::var(FLAG).as_deref() == Ok(name) {
         return true;
@@ -21,7 +25,7 @@ fn isolated(name: &str) -> bool {
     let result = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            &format!("{}::{name}", module_path!().split_once("::").unwrap().1),
+            &format!("{}::{name}", module.split_once("::").unwrap().1),
             "--nocapture",
         ])
         .env(FLAG, name)
@@ -39,7 +43,7 @@ fn isolated(name: &str) -> bool {
     false
 }
 
-fn vault() -> Vault {
+pub(crate) fn vault() -> Vault {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     Vault::create_schema(&db).unwrap();
     let vault = Vault {

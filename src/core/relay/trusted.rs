@@ -22,7 +22,7 @@ mod release;
 pub(crate) use access::{GrantSpec, Review};
 pub(crate) use release::{Decision, Released, Use};
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 const MAX_PACKAGE: usize = 48 * 1024;
 const MAX_INTENT: usize = 4096;

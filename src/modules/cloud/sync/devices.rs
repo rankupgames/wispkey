@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 const PATH: &str = "/api/v1/devices";
 #[cfg(test)]
 mod proof;
+#[cfg(test)]
+mod tests;
 const NO_DEVICE: VaultError = VaultError::AuthRejected("device unavailable");
 const STALE: VaultError = VaultError::AuthRejected("device permission expired or changed");
 
@@ -359,7 +361,7 @@ impl<'a> Session<'a> {
     }
 
     pub(crate) async fn confirm(
-        &self,
+        mut self,
         approval: Approval,
         confirm: Confirm<'_>,
     ) -> CloudResult<Value> {
@@ -367,6 +369,9 @@ impl<'a> Session<'a> {
             return Err(STALE.into());
         }
         let verified = self.verify(confirm, &approval.summary())?;
+        // The prompt and passphrase check block this runtime, so it cannot see
+        // the server close an idle connection. Send signed requests on a new one.
+        self.client = CloudClient::new(self.client.config);
         let (id, _) = approval.audit_context();
         let row = self.read(Signer::Owner, id).await?;
         if !approval.current() || approval.session != self.identity()? {

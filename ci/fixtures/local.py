@@ -308,8 +308,9 @@ class Suite:
                      "only_touch_id_setup_and_scan_candidates_leave_the_ipc_loop")
             self.run("Touch ID and tray-only disclosure", binaries[0], *names, tests=names)
         self.run("device policy and native review", binaries[0], "relay::trusted::tests", "owner_ipc::trusted_devices::tests",
-                 "access_ring::disclosure::tests",
+                 "access_ring::disclosure::tests", "owner_confirmation_survives_an_idle_connection_close",
                  tests=("enrollment_binds_account_scope_both_keys_and_approval",
+                        "owner_confirmation_survives_an_idle_connection_close",
                         "cancelled_enrollment_discards_only_its_interrupted_grant",
                         "independent_permissions_unknown_policy_and_local_collisions",
                         "critical_use_spends_one_approval_and_returns_only_owner_status",
