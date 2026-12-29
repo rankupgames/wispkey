@@ -21,6 +21,7 @@
   {:else if name === "alert"}<path d="M10 2L1.5 17h17zM10 7v4M10 14v.1" />
   {:else if name === "close"}<path d="M5 5l10 10M15 5L5 15" />
   {:else if name === "copy"}<rect x="7" y="7" width="10" height="10" rx="2" /><path d="M13 7V3H3v10h4" />
+  {:else if name === "history"}<path d="M3 8a7 7 0 1 1 0 5M3 3v5h5M10 6v4l3 2" />
   {:else if name === "refresh"}<path d="M17 8a7 7 0 10-.5 6M17 3v5h-5" />
   {:else if name === "trash"}<path d="M3 5h14M7 5V2h6v3M5 5l1 13h8l1-13M8 8v7M12 8v7" />
   {/if}

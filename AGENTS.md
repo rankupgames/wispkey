@@ -43,7 +43,7 @@ export HTTP_PROXY=http://localhost:7700
 
 Credentials are isolated by project. Each project contains partitions, which contain credentials.
 By default all commands scope to the active project.
-Credential names are unique within a project, not vault-wide. The same name can exist in different projects. CLI name lookups such as `get`, `remove`, and `rotate` resolve in the active project; API lookups can use an explicit `?project=` scope. Existing vaults migrate to schema v19 automatically. Enroll with `--session-only` for per-run proxy grants. See [worker instances](USAGE.md#worker-instances-and-scoped-operations). Device-local SSH signing keys have a dedicated encrypted table and are excluded from generic credentials, sync, and backups. Encrypted signup profiles have explicit project/partition scope; see [usage guide](USAGE.md#desktop-and-browser-handoff). Browser fill requests are short-lived metadata, omitted from encrypted backups.
+Credential names are unique within a project, not vault-wide. The same name can exist in different projects. CLI name lookups such as `get`, `remove`, and `rotate` resolve in the active project; API lookups can use an explicit `?project=` scope. Existing vaults migrate to `CURRENT_SCHEMA_VERSION` automatically. Local item history and trash are included in encrypted credential backups. Enroll with `--session-only` for per-run proxy grants. See [worker instances](USAGE.md#worker-instances-and-scoped-operations). Device-local SSH signing keys have a dedicated encrypted table and are excluded from generic credentials, sync, and backups. Encrypted signup profiles have explicit project/partition scope; see [usage guide](USAGE.md#desktop-and-browser-handoff). Browser fill requests are short-lived metadata, omitted from encrypted backups.
 
 ```bash
 # Create a project
@@ -147,7 +147,8 @@ wispkey inject -i .env.template -o .env.local
 | `wispkey list [--partition P] [--project P] [--all-projects]` | List credentials (names only) |
 | `wispkey get <name> [--show-token]` | Credential details + wisp token |
 | `wispkey replace-value <name> --project P --partition P [--stdin]` | Owner whole-value replacement with hidden input and stale-change checks; see [usage guide](USAGE.md#vault-and-recovery) |
-| `wispkey remove <name>` | Delete credential |
+| `wispkey remove <name>` | Invalidate the credential and move it to local trash |
+| `wispkey history list/trash/restore/purge` | Owner review and recovery of encrypted local revisions. See [vault and recovery](USAGE.md#local-history-and-trash). |
 | `wispkey rotate <name>` | Regenerate wisp token |
 | `wispkey ring <name> [--project P] [--set routine|restricted|critical]` | Show or set the access ring; broadening asks for the owner password at a terminal |
 | `wispkey signup-profile create/list/update/remove` | Manage encrypted reusable identities; owner input from file/stdin, metadata-only output |
@@ -180,9 +181,10 @@ wispkey inject -i .env.template -o .env.local
 | `wispkey instance enroll/list/show/scope/bootstrap/join/revoke/requests/approve/deny` | Manage instance identities, bootstrap self-enrollment, scopes, and access requests |
 | `wispkey instance rotate-secret <name> [--if-older-than AGE] [--grace AGE]` | Due-aware instance-secret rotation for protected automation |
 | `wispkey cloud status/login/logout` | Public OAuth + S256 PKCE; see [usage guide](USAGE.md#cloud-sign-in-and-encrypted-sync) |
-| `wispkey cloud push/pull/sync` | Conditional encrypted partition sync using a separate bundle passphrase; see [usage guide](USAGE.md#cloud-sign-in-and-encrypted-sync) |
+| `wispkey cloud push/pull/sync` | [Pair vaults](USAGE.md#cloud-sign-in-and-encrypted-sync) with a named push and pull using a separate bundle passphrase. Sync checks revisions and retries pending uploads in the active project. |
 | `wispkey cloud resolve/recover` | Explicit conflict choice with encrypted recovery copies, and atomic local recovery |
 | `wispkey cloud relay upload --project P --credential C --url URL --content-type T --file PATH|- [--method post|put|patch] [--select PTR]` | One owner-approved upload of at most 32 MiB; the owner reviews destination, method, type, size and SHA-256 |
+| `wispkey cloud relay reports on\|off\|status [--create-projects]` | Opt-in machine reports for the current account; see [usage guide](USAGE.md#paired-remote-requests) |
 | `wispkey mcp serve [--relay]` | Start owner-local MCP over stdio. Use `--relay` on a paired Cloud requester. |
 
 ## Credential Types
@@ -350,9 +352,13 @@ When the proxy is running (`wispkey serve`):
 - Projects: team/project isolation (e.g. `client-alpha`, `internal-tools`)
 - Values starting with `-`: use `--value='-1abc...'` (equals syntax), though `--value-file` is preferred for secret material
 
+## Release setup
+
+Read the [desktop release checks](CONTRIBUTING.md#desktop-releases-from-publish) before changing CI or promotion. Verify the release writer and the checks on the exact source commit before promotion.
+
 ## Cursor Cloud specific instructions
 
-Workspace crate with an optional `wispkey-tray` GUI member. Default `cargo test` / `cargo clippy` build the CLI only (`default-members = ["."]`). SQLite is bundled via `rusqlite`. Standard dev commands live in `CONTRIBUTING.md` (`cargo build`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`) and the CI matrix in `.github/workflows/ci.yml`.
+Workspace crate with an optional `wispkey-tray` GUI member. Default `cargo test` / `cargo clippy` build the CLI only (`default-members = ["."]`). SQLite is bundled via `rusqlite`. Standard dev commands live in `CONTRIBUTING.md` (`cargo build`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`) with Linux checks in [InstaBox CI](.github/workflows/instabox.yml) and [native Windows and macOS checks](.github/workflows/ci.yml).
 
 - Toolchain: the base image's default Rust is too old to compile this crate (`edition = "2024"` needs Rust ≥ 1.85; the project targets 1.94+). The startup update script installs and defaults the `stable` toolchain (currently 1.98) with `clippy`/`rustfmt`, so just use `cargo`/`clippy`/`fmt` normally. If a session ever lands on old Rust, run `rustup default stable`.
 - `cargo test` compiles and boots real loopback TCP proxies; the full suite takes ~2-3 min. This is expected, not a hang.

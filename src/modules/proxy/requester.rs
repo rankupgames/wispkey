@@ -135,7 +135,7 @@ pub(crate) fn relay_hint(code: &str) -> Option<&'static str> {
         "relay_owner_locked" => Some("unlock the vault in the owner tray"),
         "relay_owner_session_expired" => Some("sign in to Cloud Relay from the owner tray"),
         "relay_proxy_unavailable" | "relay_proxy_required" => Some(
-            "check `wispkey proxy status` for a running relay proxy that supports this request",
+            "check `wispkey proxy status` on the paired requester. Named relay operations require `wispkey serve --relay`",
         ),
         "relay_proxy_operation_unavailable" => Some(
             "check the request with the owner or destination before retrying. Check `wispkey proxy status` for relay support",
@@ -373,6 +373,8 @@ pub async fn start_relay_proxy(port: u16) -> StartResult {
         metadata: metadata.clone(),
     };
     tokio::task::spawn(serve_relay_listener(listener, runtime));
+    cloud::machine::record_requester_event("proxy_started", "done");
+    tokio::task::spawn(cloud::machine::run_requester_reports());
 
     let reason = tokio::select! {
         _ = tokio::signal::ctrl_c() => "ctrl-c signal".to_string(),
@@ -627,6 +629,15 @@ async fn send_once(request: &RelayRequest, upload: Option<&[u8]>) -> Response<Fu
         .unwrap_or(Err(RequesterError::DeadlinePassed));
     if let Ok(callback) = &reply {
         crate::audit::tools::remote(callback.outcome(), callback.http_status());
+        match callback.outcome() {
+            RequesterOutcome::Released => {
+                cloud::machine::record_requester_event("credential_used", "allowed");
+            }
+            RequesterOutcome::Denied => {
+                cloud::machine::record_requester_event("credential_used", "denied");
+            }
+            _ => {}
+        }
     }
     match reply {
         Ok(callback) if request.is_api() => json_response(

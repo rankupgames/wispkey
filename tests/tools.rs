@@ -1,4 +1,7 @@
 mod common;
+#[path = "tools/env_paths.rs"]
+mod env_paths;
+use common::start_proxy;
 #[path = "common/vault.rs"]
 mod vault;
 
@@ -16,8 +19,16 @@ use vault::{PASSWORD, SECRET, VaultFixture};
 #[cfg(unix)]
 use vault::{default_signals, wait_for_exit, wait_for_pid};
 
+#[path = "tools/certificates.rs"]
+mod certificates;
+#[path = "tools/history.rs"]
+mod history;
+
 const ORIGIN: &str = "https://account.example.test";
 const IDENTITY: &str = "fixture-owner@example.test";
+
+#[path = "tools/login_import.rs"]
+mod login_import;
 
 impl VaultFixture {
     fn tool_events(&self, path: &str) -> Vec<Value> {
@@ -87,30 +98,6 @@ fn assert_tools(vault: &VaultFixture, relay: bool, names: &[&str]) {
     assert_eq!(actual, names, "exercise each advertised tool");
 }
 
-fn start_proxy(mut command: std::process::Command) -> (common::ChildGuard, u16) {
-    use std::time::{Duration, Instant};
-    let path = command.get_current_dir().unwrap().to_owned();
-    let _proxy = common::ChildGuard(
-        command
-            .arg("--random-port")
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let port = loop {
-        if let Ok(bytes) = std::fs::read(path.join("vault/proxy.json"))
-            && let Ok(info) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(port) = info["port"].as_u64()
-        {
-            break u16::try_from(port).unwrap();
-        }
-        assert!(Instant::now() < deadline, "proxy startup timed out");
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    (_proxy, port)
-}
-
 #[test]
 fn agent_session_survives_cli_restart_without_reissuing_the_capability() {
     use std::io::{BufRead, BufReader, Read};
@@ -174,7 +161,7 @@ fn agent_session_survives_cli_restart_without_reissuing_the_capability() {
         "--credential",
         "pilot-key",
     ]);
-    let start = json_cli(&[
+    let start_args = [
         "instance",
         "session",
         "start",
@@ -193,7 +180,18 @@ fn agent_session_survives_cli_restart_without_reissuing_the_capability() {
         "GET",
         "--ttl-seconds",
         "600",
-    ]);
+    ];
+    // A missing owner must never turn a review request into a direct grant.
+    let mut review = start_args.to_vec();
+    review.push("--request-approval");
+    let unavailable = vault.command(&review, b"");
+    assert!(!unavailable.status.success());
+    assert!(unavailable.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("local owner unavailable"));
+    let history = vault.cli(&["audit", "export", "--encoding", "json"], b"");
+    assert!(!String::from_utf8_lossy(&history.stdout).contains("AgentRunStarted"));
+
+    let start = json_cli(&start_args);
     let id = start["session"]["id"].as_str().unwrap();
     let capability = start["capability"].as_str().unwrap();
     assert!(capability.starts_with(&format!("{id}.")));
@@ -1030,6 +1028,36 @@ fn backup_recovers_on_a_new_machine_with_only_the_archive_and_both_passwords() {
 }
 
 #[test]
+fn critical_keys_do_not_offer_local_token_substitution() {
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    let added = vault.cli(
+        &[
+            "add",
+            "fixture-key",
+            "--type",
+            "api_key",
+            "--ring",
+            "critical",
+            "--value-file",
+            "-",
+        ],
+        SECRET.as_bytes(),
+    );
+    let output = String::from_utf8(added.stdout).unwrap();
+    assert!(!output.contains("proxy will swap"));
+    assert!(output.contains("critical") && output.contains("SSH"));
+    let error = vault.tool(
+        false,
+        "wispkey_get_token",
+        json!({"name":"fixture-key"}),
+        true,
+    );
+    assert!(error.contains("queued no approval") && error.contains("named SSH operation"));
+    assert!(!error.contains("wk_"));
+}
+
+#[test]
 fn owner_tools_use_the_same_vault_as_the_cli() {
     let vault = VaultFixture::new();
     vault.cli(&["init"], b"");
@@ -1575,6 +1603,7 @@ fn relay_tools_require_a_paired_requester_and_never_use_a_local_vault() {
     assert_eq!(no_proxy["error"], "relay_proxy_unavailable");
     let hint = no_proxy["hint"].as_str().unwrap();
     assert!(hint.contains("wispkey proxy status"));
+    assert!(hint.contains("wispkey serve --relay"));
     let cli = vault.command(
         &[
             "ssh",
@@ -1770,8 +1799,7 @@ fn relay_api_tools_use_only_the_relay_proxy_and_keep_terminal_replies() {
     });
 }
 
-#[test]
-fn proxy_substitutes_only_at_the_loopback_destination() {
+fn loopback_proxy_reply(upstream_reply: &[u8]) -> (String, Vec<Value>) {
     use std::io::{BufRead, BufReader, Read};
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
@@ -1836,13 +1864,21 @@ fn proxy_substitutes_only_at_the_loopback_destination() {
         assert!(!line.contains(token));
     }
     assert!(saw_value);
-    peer.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-        .unwrap();
+    peer.write_all(upstream_reply).unwrap();
     drop(peer);
     let mut response = String::new();
     client.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 204") && !response.contains(SECRET));
+    assert!(!response.contains(SECRET));
     let rows = vault.tool_events("proxy/forward");
+    assert!(!serde_json::to_string(&rows).unwrap().contains(token));
+    (response, rows)
+}
+
+#[test]
+fn proxy_substitutes_only_at_the_loopback_destination() {
+    let (response, rows) =
+        loopback_proxy_reply(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+    assert!(response.starts_with("HTTP/1.1 204"));
     assert_eq!(
         rows.iter()
             .map(|row| row["event_type"].as_str().unwrap())
@@ -1855,7 +1891,23 @@ fn proxy_substitutes_only_at_the_loopback_destination() {
         ]
     );
     assert_eq!(rows.last().unwrap()["response_status"], 204);
-    assert!(!serde_json::to_string(&rows).unwrap().contains(token));
+}
+
+#[test]
+fn proxy_rejects_an_incomplete_upstream_response() {
+    // The upstream closes before the terminating zero-length chunk.
+    let (response, rows) = loopback_proxy_reply(
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nETag: \"partial\"\r\n\r\n2\r\nok\r\n",
+    );
+    assert!(response.starts_with("HTTP/1.1 502"));
+    assert!(!response.contains("partial"));
+    assert!(
+        rows.iter()
+            .any(|row| row["event_type"] == "ToolBodyReadFailed")
+    );
+    let last = rows.last().unwrap();
+    assert_eq!(last["event_type"], "ToolResponseReady");
+    assert_eq!(last["response_status"], 502);
 }
 
 #[test]
@@ -1914,7 +1966,14 @@ fn local_usage_counts_only_opted_in_feature_groups() {
     fixture.cli(&["init"], b"");
     let run = |args: &[&str], environment: &[(&str, &str)]| {
         let mut command = fixture.process();
-        command.env_remove("DO_NOT_TRACK");
+        for key in [
+            "DO_NOT_TRACK",
+            "CI",
+            "SSH_CONNECTION",
+            "WISPKEY_LOCAL_USAGE_PORT",
+        ] {
+            command.env_remove(key);
+        }
         command.envs(environment.iter().copied());
         command.args(args).stdin(Stdio::null()).output().unwrap()
     };
@@ -1982,7 +2041,9 @@ fn local_usage_counts_only_opted_in_feature_groups() {
         &[opted_in],
     );
     run(&["project", "list"], &[]);
-    run(&["project", "list"], &[opted_in, ("DO_NOT_TRACK", "1")]);
+    for key in ["DO_NOT_TRACK", "CI", "SSH_CONNECTION"] {
+        run(&["project", "list"], &[opted_in, (key, "1")]);
+    }
     assert!(received.try_recv().is_err());
 
     let disabled = run(&["project", "list"], &[]);

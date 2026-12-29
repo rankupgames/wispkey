@@ -34,6 +34,39 @@ fn distribution_identity() {
 }
 
 #[test]
+fn forget_attempts_every_unlock_method_after_a_local_removal_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let vault = home.join("scratch/vault");
+    fs::create_dir(home.join("scratch")).unwrap();
+    let command = || {
+        let mut cmd = cli(home);
+        cmd.env("WISPKEY_VAULT_PATH", &vault);
+        cmd
+    };
+    assert!(
+        command()
+            .env("WISPKEY_PASSWORD", "synthetic-dev-test-only")
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    fs::create_dir(vault.join("approval-unlock")).unwrap();
+    fs::write(vault.join("session-protector"), b"synthetic").unwrap();
+    #[cfg(target_os = "macos")]
+    fs::write(vault.join("touch-id"), b"synthetic").unwrap();
+    let result = command().args(["lock", "--forget"]).output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(!vault.join("session").exists());
+    assert!(vault.join("approval-unlock").is_dir());
+    assert!(!vault.join("session-protector").exists());
+    #[cfg(target_os = "macos")]
+    assert!(!vault.join("touch-id").exists());
+}
+
+#[test]
 fn local_status_cannot_open_or_migrate_the_owner_vault() {
     if !wispkey::IS_DEV {
         return;

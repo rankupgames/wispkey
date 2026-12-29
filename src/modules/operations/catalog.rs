@@ -41,11 +41,74 @@ pub struct Operation {
 #[derive(Clone, Serialize)]
 pub enum OperationKind {
     SshHelper(SshTarget),
+    SshCommand(SshTarget, FixedCommand),
     Sftp(SshTarget, super::transfer::Manifest),
     SshCredentialSet(SshCredentialSet),
     HttpLoopback(super::loopback_http::HttpTarget),
     KubernetesSecret(super::environment::KubernetesTarget),
     PostgresPassword(super::postgres::PostgresTarget),
+}
+
+/// SSH exec carries one string. Only the owner's catalog can build it, from
+/// an absolute program and bounded words that need no shell quoting.
+#[derive(Clone, Serialize)]
+pub struct FixedCommand(String);
+
+impl FixedCommand {
+    pub(super) fn line(&self) -> &str {
+        &self.0
+    }
+
+    pub(super) fn review(&self, target: &SshTarget) -> String {
+        format!(
+            "{}@{} ({}), command: {}",
+            target.account,
+            std::net::SocketAddr::new(target.address, target.port),
+            target.host_key_sha256,
+            self.0
+        )
+    }
+}
+
+impl Operation {
+    pub(crate) fn command_review(&self) -> Option<String> {
+        match &self.kind {
+            OperationKind::SshCommand(target, command) => Some(command.review(target)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCommand {
+    program: String,
+    args: Vec<String>,
+}
+
+impl RawCommand {
+    fn validate(self) -> Result<FixedCommand, &'static str> {
+        let mut line = self.program;
+        if !valid_helper_path(&line) || self.args.len() > 16 {
+            return Err("invalid SSH command");
+        }
+        for arg in self.args {
+            if arg.is_empty()
+                || !arg.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'_' | b'-' | b'.' | b'/' | b'=' | b':')
+                })
+            {
+                return Err("invalid SSH command argument");
+            }
+            line.push(' ');
+            line.push_str(&arg);
+        }
+        if line.len() > MAX_FIELD_BYTES {
+            return Err("SSH command too long");
+        }
+        Ok(FixedCommand(line))
+    }
 }
 
 #[derive(Clone, Serialize, PartialEq, Eq)]
@@ -108,6 +171,7 @@ struct RawOperation {
     connect_timeout_seconds: u32,
     max_concurrency: u32,
     ssh: Option<RawSshTarget>,
+    command: Option<RawCommand>,
     credential_set: Option<RawCredentialSet>,
     transfer: Option<super::transfer::Manifest>,
     http: Option<super::loopback_http::HttpTarget>,
@@ -167,6 +231,7 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
                     "kubernetes-secret"
                         | "postgres-password"
                         | "ssh-credential-set"
+                        | "ssh-command"
                         | "sftp"
                         | "http-loopback"
                 ))
@@ -188,7 +253,7 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
             .is_some_and(canonical_uuid);
         let relay_principal = matches!(
             operation.kind.as_str(),
-            "ssh-helper" | "ssh-credential-set" | "sftp" | "http-loopback"
+            "ssh-helper" | "ssh-command" | "ssh-credential-set" | "sftp" | "http-loopback"
         ) && operation
             .requester_principal
             .strip_prefix("relay:")
@@ -220,6 +285,9 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
         if operation.transfer.is_some() != (operation.kind == "sftp") {
             return Err("invalid transfer configuration");
         }
+        if operation.command.is_some() != (operation.kind == "ssh-command") {
+            return Err("invalid SSH command configuration");
+        }
         if operation.http.is_some() != (operation.kind == "http-loopback") {
             return Err("invalid HTTP configuration");
         }
@@ -230,16 +298,20 @@ pub fn parse_catalog(raw: &str) -> Result<Catalog, &'static str> {
             operation.kubernetes,
             operation.postgres,
         ) {
-            ("sftp", Some(ssh), None, None, None) => {
+            ("ssh-command" | "sftp", Some(ssh), None, None, None) => {
                 let target = parse_ssh_target(ssh, &[])?;
                 if target.helper_path.is_some()
                     || target.identity_credential_id.as_deref() != Some(&operation.credential_id)
                 {
-                    return Err("SFTP requires the approved vault identity");
+                    return Err("SSH operation requires the approved vault identity");
                 }
-                let manifest = operation.transfer.ok_or("missing transfer")?;
-                manifest.validate()?;
-                OperationKind::Sftp(target, manifest)
+                if let Some(command) = operation.command {
+                    OperationKind::SshCommand(target, command.validate()?)
+                } else {
+                    let manifest = operation.transfer.ok_or("missing transfer")?;
+                    manifest.validate()?;
+                    OperationKind::Sftp(target, manifest)
+                }
             }
             ("http-loopback", None, None, None, None) => {
                 let target = operation.http.ok_or("missing HTTP target")?;
@@ -873,6 +945,60 @@ identity_file = "/home/runner/.ssh/restricted_key"
     const PRIMARY: &str = "00000000-0000-4000-8000-000000000001";
     const IDENTITY: &str = "00000000-0000-4000-8000-000000000009";
     const FILE_IDENTITY: &str = "identity_file = \"/home/runner/.ssh/restricted_key\"";
+
+    #[test]
+    fn ssh_command_binds_one_key_and_only_literal_catalog_words() {
+        let raw = vault_identity(&valid(), "00000000-0000-4000-8000-000000000001")
+            .replace("version = 1", "version = 2")
+            .replace("unix-uid:1000", &format!("instance:{IDENTITY}"))
+            .replace("kind = \"ssh-helper\"", "kind = \"ssh-command\"")
+            .replace("helper_path = \"/usr/local/libexec/wispkey-helper\"", "");
+        let command = "\n[operation.command]\nprogram = \"/usr/bin/uname\"\nargs = [\"-s\"]\n";
+        let valid = format!("{raw}{command}");
+        let parsed = parse_catalog(&valid).unwrap();
+        let entry = &parsed.operations[0];
+        let review = entry.command_review().unwrap();
+        for part in ["restricted@192.0.2.1:22", "SHA256:", "/usr/bin/uname -s"] {
+            assert!(review.contains(part));
+        }
+        let relay = replace(
+            &valid,
+            &format!("instance:{IDENTITY}"),
+            &format!("relay:{}", URL_SAFE_NO_PAD.encode([1; 32])),
+        );
+        assert!(parse_catalog(&relay).is_ok());
+        for invalid in [
+            raw,
+            replace(&valid, "version = 2", "version = 1"),
+            replace(&valid, "ssh-command", "ssh-helper"),
+            replace(
+                &valid,
+                "[operation.command]",
+                "helper_path = \"/bin/helper\"\n[operation.command]",
+            ),
+            replace(
+                &valid,
+                "identity_credential_id = \"00000000-0000-4000-8000-000000000001\"",
+                FILE_IDENTITY,
+            ),
+            replace(
+                &valid,
+                "identity_credential_id = \"00000000-0000-4000-8000-000000000001\"",
+                &format!("identity_credential_id = \"{IDENTITY}\""),
+            ),
+            replace(&valid, "/usr/bin/uname", "uname"),
+            replace(&valid, "/usr/bin/uname", "/bin/../uname"),
+            replace(&valid, "-s", &"a".repeat(256)),
+            format!("{valid}stdin = \"ignored\""),
+        ] {
+            assert!(parse_catalog(&invalid).is_err());
+        }
+        for arg in [
+            "", "a b", "x;", "$x", "a|b", ">x", "<x", "a&b", "`x`", "*", "x\n", "x'",
+        ] {
+            assert!(parse_catalog(&replace(&valid, "\"-s\"", &format!("\"{arg}\""))).is_err());
+        }
+    }
 
     fn vault_identity(raw: &str, id: &str) -> String {
         replace(

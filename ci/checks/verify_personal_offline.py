@@ -61,13 +61,16 @@ def run_isolated(binaries, tracer):
         raise ValueError("missing required test binaries")
     connections = 0
     with tempfile.TemporaryDirectory(prefix="wispkey-offline-") as scratch:
+        # Each fixture owns its vault and ephemeral ports. Run two at a time
+        # and bound the runtime threads traced for each CLI process on large hosts.
         environment = {"PATH": os.environ["PATH"], "HOME": scratch, "TMPDIR": scratch,
+                       "TOKIO_WORKER_THREADS": "2",
                        "WISPKEY_VAULT_PATH": str(Path(scratch) / "unused-vault"), "WISPKEY_PROTECTOR": "file"}
         for index, binary in enumerate(binaries):
             prefix = Path(scratch) / f"egress-{index}"
             result = subprocess.run([tracer, "-ff", "-qq", "-s", "0", "-e",
                 "trace=connect,bind,sendto,sendmsg,sendmmsg", "-e",
-                "raw=sendto,sendmsg,sendmmsg", "-o", str(prefix), binary, "--test-threads=1"],
+                "raw=sendto,sendmsg,sendmmsg", "-o", str(prefix), binary, "--test-threads=2"],
                 env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=240)
             # Never export raw fixture output, including panic text or canaries.
             if result.returncode or not re.search(rb"test result: ok\. [1-9][0-9]* passed", result.stdout):
@@ -124,6 +127,9 @@ if __name__ == "__main__":
     except ValueError as error:
         print(f"Personal offline proof failed: {error}.", file=sys.stderr)
         sys.exit(1)
-    except (OSError, subprocess.SubprocessError):
-        print("Personal offline proof failed; check tools, namespace permissions, or the build.", file=sys.stderr)
+    except (OSError, subprocess.SubprocessError) as error:
+        if isinstance(error, subprocess.TimeoutExpired):
+            print(f"Personal offline proof exceeded {error.timeout} seconds.", file=sys.stderr)
+        else:
+            print("Personal offline proof failed. Check tools, namespace permissions or the build.", file=sys.stderr)
         sys.exit(1)

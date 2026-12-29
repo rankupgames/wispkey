@@ -39,10 +39,11 @@ The request uses a credential restricted to `api.openai.com`. Plain HTTP forward
 | Local vault | Accountless storage, project and partition isolation, encrypted exports, backup and restore |
 | Credential policy | Host, path, HTTP method, identity, time and rate rules, credential access rings, and local audit export |
 | Developer workflows | Selective `.env` attachment, Git worktree bindings, audited child-process and template injection, and a Cursor shell hook |
+| [Python SDK and shell adapters](sdk/README.md) | Local status and owner-approved HTTPS probes from Python, Bash and PowerShell |
 | Worker access | Enrolled instances, scoped bootstrap tokens, instance-secret rotation, and identity-required listeners |
 | Owner desktop | Optional tray for credential entry, imports, and owner approvals |
 | Browser handoff | Preview for owner-approved HTTPS login and signup fill with Windows Hello or macOS Touch ID. The owner submits the form. |
-| Cloud | Compatible deployments support encrypted partition sync and paired owner-device requests. Relay requests support HTTPS `GET` and `HEAD` and return status metadata. Each API call or upload needs one owner approval. |
+| Cloud | Compatible deployments support [encrypted partition sync](USAGE.md#cloud-sign-in-and-encrypted-sync) and paired owner-device requests. Relay requests support HTTPS `GET` and `HEAD` and return status metadata. Each API call or upload needs one owner approval. |
 | Scoped operations | One-use owner grants for cataloged SSH, Kubernetes Secret delivery, and PostgreSQL password changes |
 | Certificate issuance | Sign a leaf certificate with a vault-held CA. Requests that generate a leaf key return that key to the caller. |
 
@@ -64,7 +65,7 @@ wispkey integrate codex --print
 - Treat wisp tokens as capabilities. Configure a host restriction and use identity-required listeners for untrusted workers.
 - Give the vault owner and untrusted agents separate OS identities or stronger isolation. A process with the vault owner's OS access can inspect local files and memory.
 - `exec`, `run`, and `inject` deliberately give the selected child or output destination plaintext. The proxy workflow keeps the stored credential outside the normal agent interface.
-- The unlocked proxy can use routine and restricted credentials within policy. Critical credentials require an authorized Cloud relay. [Access rings](USAGE.md#policy-and-lifecycle)
+- The unlocked proxy can use routine and restricted credentials within policy. Critical credentials require owner approval through the paired relay. A critical SSH key can also authenticate [one fixed command](USAGE.md#run-one-fixed-ssh-command) for an enrolled instance with a one-use owner grant. [Access rings](USAGE.md#policy-and-lifecycle)
 
 ## Roadmap
 

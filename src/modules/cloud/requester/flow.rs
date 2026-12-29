@@ -407,6 +407,58 @@ impl RequesterFlow<RelayClient> {
     }
 }
 
+/// Sends one opt-in report with the saved enrollment. An authorized update is
+/// checked with the owner key from that enrollment.
+pub(crate) async fn report_enrolled_machine(
+    reporter: &mut crate::cloud::machine::Reporter,
+) -> Result<(), &'static str> {
+    let Some((invite, signer)) =
+        super::enrollment::load_enrollment().map_err(|_| "relay_enrollment_invalid")?
+    else {
+        return Ok(());
+    };
+    let Some(scope) = crate::cloud::machine::ReportScope::load(&invite.account) else {
+        return Ok(());
+    };
+    let (generation, _) = invite.owner.pinned();
+    reporter.bind(&invite.account, generation, &invite.id);
+    let flow = RequesterFlow::for_enrollment(&invite, signer);
+    match flow.check_routing() {
+        Err(RequesterError::Paused) => return Ok(()),
+        result => result.map_err(|error| error.public_code())?,
+    }
+    let reply = flow
+        .transport
+        .report_enrolled(&reporter.requester_report(&scope), &flow.signer)
+        .await
+        .map_err(|error| RequesterError::from(error).public_code())?;
+    enrolled_reply(reporter, &invite, scope.platform(), reply).await;
+    Ok(())
+}
+
+/// Handles the reply for a paired device. It has access to one project and never
+/// opens a vault here, so it creates and confirms none of the listed projects.
+async fn enrolled_reply(
+    reporter: &mut crate::cloud::machine::Reporter,
+    invite: &super::enrollment::EnrollmentInvite,
+    platform: &str,
+    reply: crate::cloud::relay::MachineReply,
+) {
+    if !reply.projects.is_empty() {
+        tracing::debug!("ignored Cloud projects on a paired device");
+    }
+    let (generation, owner_key) = invite.owner.pinned();
+    let machine = crate::core::relay::UpdateMachine {
+        account: &invite.account,
+        generation,
+        owner_key,
+        machine_id: &invite.id,
+        version: env!("CARGO_PKG_VERSION"),
+        platform,
+    };
+    reporter.delivered(reply.update, &machine).await;
+}
+
 impl<T: RequesterTransport> RequesterFlow<T> {
     fn check_routing(&self) -> Result<(), RequesterError> {
         let prefs = crate::core::desktop::DesktopPreferences::read()

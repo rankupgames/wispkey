@@ -345,10 +345,8 @@ fn main() {
                 if let Some(dialog) = popout.as_mut().filter(|dialog| dialog.id() == window_id) {
                     match event {
                         WindowEvent::CloseRequested => dismiss(&mut popout, &owner),
-                        WindowEvent::Focused(focused) => {
-                            if dialog.focus_changed(focused, &owner) {
-                                dismiss(&mut popout, &owner);
-                            }
+                        WindowEvent::Focused(focused) if dialog.focus_changed(focused, &owner) => {
+                            dismiss(&mut popout, &owner);
                         }
                         _ => {}
                     }

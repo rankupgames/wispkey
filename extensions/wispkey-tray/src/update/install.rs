@@ -13,16 +13,6 @@ const HELPER: &str = if cfg!(windows) {
     "apply-update"
 };
 
-pub(super) fn quiet(mut command: Command) -> Command {
-    command.stdin(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    command
-}
-
 pub(super) fn launch(prepared: &Prepared) -> io::Result<File> {
     let root = prepared.staging.path();
     let lock = File::create(root.join(HANDOFF))?;
@@ -57,7 +47,7 @@ pub(super) fn apply(install: &Path, version: &str, commit: &str) -> io::Result<(
         || install.parent() != root.parent()
         || install.canonicalize()? != install
         || stable_version(version).is_none_or(|version| Some(version) <= stable_version(CURRENT))
-        || !valid_hex(commit, 40)
+        || !lowercase_hex(commit, 40)
     {
         return Err(io::Error::other("invalid install directory"));
     }

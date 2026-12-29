@@ -668,8 +668,10 @@ impl Vault {
             super::signup::create_schema(db)?;
             db.execute("UPDATE vault_meta SET value=?1 WHERE key='version'", ["15"])?;
             migration.commit()?;
-        } else if !matches!(version.as_str(), "15" | "16" | "17" | "18")
-            && version != CURRENT_SCHEMA_VERSION
+        } else if !matches!(
+            version.as_str(),
+            "15" | "16" | "17" | "18" | "19" | "20" | "21"
+        ) && version != CURRENT_SCHEMA_VERSION
         {
             return Err(VaultError::AuthRejected("unsupported vault schema"));
         }
@@ -714,6 +716,27 @@ impl Vault {
             super::signing_keys::create_schema(db)?;
             create_instance_tables(db)?;
             super::agent_session::create_schema(db)?;
+            db.execute("UPDATE vault_meta SET value='19' WHERE key='version'", [])?;
+            migration.commit()?;
+        }
+
+        if matches!(version.as_str(), "16" | "17" | "18" | "19") {
+            let migration = MigrationSavepoint::begin(db)?;
+            super::history::create_schema(db)?;
+            db.execute("UPDATE vault_meta SET value='20' WHERE key='version'", [])?;
+            migration.commit()?;
+        }
+
+        if matches!(version.as_str(), "16" | "17" | "18" | "19" | "20") {
+            let migration = MigrationSavepoint::begin(db)?;
+            super::certificates::create_schema(db)?;
+            db.execute("UPDATE vault_meta SET value='21' WHERE key='version'", [])?;
+            migration.commit()?;
+        }
+
+        if matches!(version.as_str(), "16" | "17" | "18" | "19" | "20" | "21") {
+            let migration = MigrationSavepoint::begin(db)?;
+            super::certificates::revocation::create_schema(db)?;
             db.execute(
                 "UPDATE vault_meta SET value=?1 WHERE key='version'",
                 [CURRENT_SCHEMA_VERSION],
@@ -805,6 +828,9 @@ impl Vault {
         super::auth::create_schema(db)?;
         super::signup::create_schema(db)?;
         super::browser_receiver::create_schema(db)?;
+        super::history::create_schema(db)?;
+        super::certificates::create_schema(db)?;
+        super::certificates::revocation::create_schema(db)?;
         Ok(())
     }
 }

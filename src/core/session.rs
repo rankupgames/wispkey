@@ -52,10 +52,19 @@ pub(super) fn validate_session_key(vault: &Vault, record: &SessionRecord) -> Res
 impl Vault {
     /// Acquire only after the database reservation to preserve lock order.
     pub(crate) fn pin_current_session(&self) -> Result<SessionPin> {
+        self.pin_session(validate_session_key)
+    }
+
+    /// A transfer cannot resume under a replacement unlock, even with the same key.
+    pub(crate) fn pin_loaded_session(&self) -> Result<SessionPin> {
+        self.pin_session(Self::validate_loaded_session)
+    }
+
+    fn pin_session(&self, check: fn(&Self, &SessionRecord) -> Result<()>) -> Result<SessionPin> {
         let store = session_store();
         let guard = store.lock()?;
         let record = store.load_locked()?;
-        validate_session_key(self, &record)?;
+        check(self, &record)?;
         Ok(SessionPin {
             store,
             _guard: guard,
@@ -153,14 +162,18 @@ impl Vault {
         session_store().clear()
     }
 
-    /// Deletes any remembered OS or file protector.
+    /// Deletes remembered unlock methods without changing the active session.
     pub fn forget_protector() -> Result<()> {
-        #[cfg(target_os = "macos")]
-        {
+        // Try every method and report the first error. A damaged record must
+        // not prevent removal of an independent unlock method.
+        let desktop = {
             let _guard = session_store().lock()?;
-            super::touch_id::remove()?;
-        }
-        protector::clear_protector()
+            let result = super::approval_unlock::remove();
+            #[cfg(target_os = "macos")]
+            let result = result.and(super::touch_id::remove());
+            result
+        };
+        desktop.and(protector::clear_protector())
     }
 
     /// Whether the derived master key is currently loaded in memory.

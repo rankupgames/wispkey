@@ -1,5 +1,34 @@
 # Changes
 
+## 1.0.0
+
+- Approve one agent run from the desktop. Add `--request-approval` to
+  `wispkey instance session start` for a session-only runner. Check the bundle,
+  project, runner, method, HTTPS origin and expiry. Use Touch ID or the approval
+  passphrase. Only the requesting CLI receives the grant. The existing direct
+  start command still works without this flag.
+- Open **Settings → Vault → Agent runs** to review pending requests, inspect
+  active runs or revoke one run. Other runs keep their own grants.
+- Verify the Rust dependencies of the CLI and tray with the signed desktop
+  inventory, `wispkey-desktop.cyclonedx.json`.
+- `wispkey cloud watch` syncs up to ten previously synced partitions in the
+  foreground. It stops when you lock the vault, the session expires or the
+  account or project changes.
+- Cloud sync stays in the selected project. If both copies changed, WispKey
+  verifies matching contents before it acknowledges the remote revision.
+  You still choose which copy to keep when the contents differ.
+- A failed first `cloud pull` still shows an error in status. It no longer
+  causes `cloud sync` to upload a local partition with the same name. Pending
+  uploads still retry with the original encrypted data after you reopen the vault.
+- Machine reports are off by default. In an installed release, run
+  `wispkey cloud relay reports on` to send this device's version, platform,
+  health checks and basic activity to Cloud. On the owner, add
+  `--create-projects` to create assigned Cloud projects locally.
+- A paired machine verifies the owner's authorization for a specific update,
+  the publisher attestation and the file digest. It does not install the update.
+- When the local signing agent cannot use a key, the CLI explains how to use a
+  vault SSH key through a named operation with a pinned host key.
+
 ## 0.9.0
 
 - On macOS, the installed desktop starts at login by default after you first

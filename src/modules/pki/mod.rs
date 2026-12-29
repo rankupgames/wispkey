@@ -85,6 +85,44 @@ pub struct IssuedCertificate {
     pub source: &'static str,
 }
 
+impl IssuedCertificate {
+    pub(crate) fn contains_issuer_key(&self, ca_pem: &str) -> bool {
+        response_contains_secret(&self.certificate_pem, ca_pem)
+            || self
+                .private_key_pem
+                .as_deref()
+                .is_some_and(|leaf| response_contains_secret(leaf, ca_pem))
+    }
+}
+
+fn response_contains_secret(output: &str, ca_pem: &str) -> bool {
+    for block in ca_pem.split("-----BEGIN ").skip(1) {
+        let Some((label, rest)) = block.split_once("-----") else {
+            continue;
+        };
+        if !label.contains("PRIVATE KEY") {
+            continue;
+        }
+        let body = rest
+            .split("-----END ")
+            .next()
+            .unwrap_or("")
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>();
+        if body.len() >= 32 {
+            let compact_output = output
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>();
+            if compact_output.contains(&body) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Errors from CA parsing, request validation, or certificate issuance.
 #[derive(Debug, Error)]
 pub enum PkiError {

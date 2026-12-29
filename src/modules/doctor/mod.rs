@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::audit;
+use crate::cloud::relay::CheckState;
 use crate::core::Vault;
 use crate::integrate::{self, IntegrateClient};
 use crate::policy;
@@ -193,6 +194,34 @@ fn status_label(status: CheckStatus) -> &'static str {
     }
 }
 
+/// Health states for a machine report. They carry no message, path or address.
+fn health(check: &Check) -> CheckState {
+    match check.status {
+        CheckStatus::Pass => CheckState::Ok,
+        CheckStatus::Fail => CheckState::Failed,
+        CheckStatus::Warn | CheckStatus::Skip => CheckState::Unknown,
+    }
+}
+
+pub(crate) fn vault_permissions_health() -> CheckState {
+    if !Vault::exists() {
+        return CheckState::Unknown;
+    }
+    health(&check_vault_permissions())
+}
+
+pub(crate) fn proxy_health(status: &lifecycle::ProxyStatus) -> CheckState {
+    health(&check_proxy_readiness(status))
+}
+
+pub(crate) fn policy_health() -> CheckState {
+    health(&check_policy_validity())
+}
+
+pub(crate) fn mcp_health() -> CheckState {
+    health(&check_mcp_initialization())
+}
+
 fn check_binary_version() -> Check {
     Check::pass(
         "binary.version",
@@ -233,6 +262,11 @@ fn check_vault_permissions() -> Check {
         "session",
         "session-protector",
         "touch-id",
+        "approval-unlock",
+        crate::cloud::AUTO_CONSENT_FILE,
+        crate::cloud::AUTO_CHECKPOINT_FILE,
+        crate::usage::ANALYTICS_ID_FILE,
+        crate::usage::ANALYTICS_DAY_FILE,
         "proxy.json",
     ] {
         let path = vault_dir.join(relative);

@@ -1368,5 +1368,11 @@ fn request_from_wire(wire: RequestWire) -> Result<RelayRequest, RelayError> {
     })
 }
 
+mod machine;
+pub(crate) use machine::{
+    CheckState, CloudProject, DeliveredUpdate, MachineChecks, MachineEvent, MachineReply,
+    MachineReport, RequestedUpdate,
+};
+
 #[cfg(test)]
 pub(crate) mod tests;

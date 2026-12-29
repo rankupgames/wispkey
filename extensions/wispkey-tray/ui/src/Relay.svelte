@@ -1,7 +1,7 @@
 <script>
-  import { needsPassphrase } from "./relay.svelte.js";
+  import { actionName } from "./relay.svelte.js";
   import ImportApproval from "./ImportApproval.svelte";
-  let { relay, busy, navigate, projects, touchIdReady } = $props();
+  let { relay, busy, navigate, projects } = $props();
   const titles = { import: "Import credentials", device: "Approve device", critical: "Critical request", operation: "Operation request", critical_operation: "Critical operation" };
 </script>
 
@@ -11,9 +11,9 @@
   </dl>
 {/snippet}
 
-{#snippet passphrase(id, label, autocomplete, value, update, offerTouchId = false)}
+{#snippet passphrase(id, label, autocomplete, value, update)}
   <div class="password-field">
-    <div class="title-row"><label for={id}>{label}</label>{#if offerTouchId}<button type="button" class="text-button" disabled={busy} onclick={() => relay.choosePassphrase(false)}>Use Touch ID</button>{/if}</div>
+    <label for={id}>{label}</label>
     <input {id} type="password" {value} oninput={(event) => update(event.currentTarget.value)} {autocomplete} disabled={busy} />
   </div>
 {/snippet}
@@ -58,14 +58,7 @@
             : [["Device", item.device], ["Device code", item.code, true]])}
           <p class="muted">{item.headless ? "Match this code with the agent before approving." : "Match this code on the device before approving."}</p>
         {:else}
-          {@render metadata([["Credential", item.credential], ["Agent", `${item.agent} · ${item.device}`], ["Action", item.action], ["Destination", item.destination, true]])}
-        {/if}
-        {#if needsPassphrase(item.tier)}
-          {#if relay.touchId}
-            <div class="method"><span class="field-label">Approval</span><span>Touch ID</span><button class="text-button" disabled={busy} onclick={() => relay.choosePassphrase(true)}>Use approval passphrase</button></div>
-          {:else}
-            {@render passphrase(`critical-${item.id}`, "Approval passphrase", "current-password", relay.secrets.critical.get(item.id) ?? "", (value) => relay.secrets.critical.set(item.id, value), touchIdReady)}
-          {/if}
+          {@render metadata([["Credential", item.credential], ["Agent", `${item.agent} · ${item.device}`], ["Action", actionName(item.action)], ["Destination", item.destination, true]])}
         {/if}
         <div class="actions">
           <button disabled={busy} onclick={() => relay.decide(item, "deny")}>Deny</button>
@@ -95,17 +88,10 @@
   form, .relay-card { display: flex; flex-direction: column; gap: 12px; }
   form h1 { margin: 0; }
   .password-field { display: flex; flex-direction: column; gap: 6px; }
-  .metadata { display: flex; flex-direction: column; gap: 4px; margin: 0; }
-  .metadata div { display: flex; align-items: center; gap: 12px; min-height: 24px; }
-  .metadata dt { width: 88px; flex-shrink: 0; color: var(--muted); font-size: 12px; line-height: 16px; font-weight: 600; }
-  .metadata dd { margin: 0; min-width: 0; color: var(--ink); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; }
   .unavailable-list { display: flex; flex-direction: column; gap: 12px; }
   .unavailable-row { display: flex; align-items: center; gap: 8px; }
   .unavailable-row .grow { display: flex; flex-direction: column; gap: 2px; }
   .unavailable-row strong { font-size: 13px; line-height: 18px; font-weight: 400; }
-  .method { display: flex; align-items: center; gap: 12px; min-height: 28px; font-size: 13px; line-height: 18px; }
-  .method .field-label { width: 88px; flex-shrink: 0; }
-  .method .text-button { margin-left: auto; }
   /* Firefox can round a fractional button edge past the row, so keep one pixel inside it. */
   section.relay-card .actions { padding-inline-end: 1px; }
 </style>

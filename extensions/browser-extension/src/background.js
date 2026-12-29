@@ -30,7 +30,11 @@ async function dispatch(message) {
     // popup closes as the OS approval dialog takes focus.
     void flow.fill(api, native, tab, request)
       .then((status) => { lastStatus = status; })
-      .catch(() => { lastStatus = "Fill refused or failed. Reopen the site and create a new request if needed."; })
+      .catch((error) => {
+        lastStatus = error instanceof flow.NativeHostUnavailable
+          ? "Lost contact with the WispKey native host. Check the form before requesting another fill."
+          : "Fill refused or failed. Reopen the site and create a new request if needed.";
+      })
       .finally(() => { busy = false; native.close(); });
     return { status: lastStatus };
   } finally {

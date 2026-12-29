@@ -1,0 +1,13 @@
+{
+  "host": "api.example.test",
+  "owner": "owner-fixture",
+  "agent": "agent-fixture",
+  "critical": "owner-only",
+  "run": {
+    "credential": "docs-key",
+    "account": "test",
+    "bundle": "Docs",
+    "alternative": "read",
+    "worker": "worker"
+  }
+}

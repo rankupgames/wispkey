@@ -14,7 +14,7 @@ export function createIntake({ session, request, feedback, fail, isUnlocked, nav
   const selectedItems = $derived(importItems.filter((item) => item.selected));
   const mixedEnvironments = $derived(new Set(importItems.map((item) => item.environment)).size > 1);
   const canRewrite = $derived(selectedItems.length > 0 && selectedItems.every(rewritable));
-  const unresolved = $derived(selectedItems.filter((item) => (item.conflict_status === "scope_conflict") || (item.conflict && !item.action) || (item.needs_hosts && (!item.conflict || item.action !== "keep") && !meaningfulHosts(item.hosts))));
+  const unresolved = $derived(selectedItems.filter((item) => (plan?.logins && selectedItems.some((other) => other.id !== item.id && other.name === item.name)) || (item.conflict_status === "scope_conflict") || (item.conflict && !item.action) || (item.needs_hosts && (!item.conflict || item.action !== "keep") && !meaningfulHosts(item.hosts))));
 
   function rewritable(item) {
     return item.tokenizable && !(item.conflict && item.action === "keep") && /(?:^|[\\/])\.env(?:\.[^\\/]+)?$/.test(item.source || "");
@@ -62,7 +62,7 @@ export function createIntake({ session, request, feedback, fail, isUnlocked, nav
     }
     plan = next;
     previewSource = { method, params };
-    importItems = next.items.map((item) => ({ ...item, selected: true, hosts: Array.isArray(item.hosts) ? item.hosts.join(", ") : "", action: item.conflict ? "" : "keep" }));
+    importItems = next.items.map((item) => ({ ...item, selected: item.type !== "website_login", hosts: Array.isArray(item.hosts) ? item.hosts.join(", ") : "", action: item.conflict ? "" : "keep" }));
     environment = next.items.length && next.items.every((item) => item.environment === next.items[0].environment) ? next.items[0].environment : "";
     destinationConfirmed = false;
     navigation.view = "review";
@@ -96,7 +96,7 @@ export function createIntake({ session, request, feedback, fail, isUnlocked, nav
     const owner = session.begin();
     feedback.message = "";
     const epoch = session.generation;
-    const response = await request("import_commit", { plan_id: plan.plan_id, project, environment, items: importItems.map(({ id, selected, hosts, action, environment }) => ({ id, selected, hosts, action, environment })), rewrite_http: rewriteHttp && canRewrite, destination_confirmed: true });
+    const response = await request("import_commit", { plan_id: plan.plan_id, project, environment, items: importItems.map(({ id, selected, hosts, action, environment, type }) => ({ id, selected, hosts: type === "website_login" ? [] : hosts, action, environment })), rewrite_http: rewriteHttp && canRewrite, destination_confirmed: true });
     session.finish(owner);
     if (epoch === session.generation) destinationConfirmed = false;
     if (!response.ok) { if (epoch === session.generation) fail(response); else feedback.message = "The import failed. Check its result before retrying."; return; }

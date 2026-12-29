@@ -17,6 +17,17 @@ use tokio::io::AsyncWriteExt;
 use crate::core::{Vault, VaultError};
 use crate::secure_files;
 
+mod agent_runs;
+#[cfg(feature = "trusted-devices")]
+mod trusted_devices;
+#[cfg(all(test, feature = "trusted-devices"))]
+pub(crate) fn synthetic_device_request(
+    params: &Value,
+    scan: Option<relay::TouchIdScan>,
+) -> Result<Value, Value> {
+    trusted_devices::dispatch_with(params, scan)
+}
+pub(crate) use agent_runs::request_approval;
 mod dispatch;
 mod imports;
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
@@ -57,6 +68,7 @@ const DESKTOP_BUILD: &str = if crate::IS_DEV {
 const SECRET_FIELD_NAMES: &[&str] = &[
     "value",
     "password",
+    "master_password",
     "current_password",
     "new_password",
     "confirm_password",
@@ -64,6 +76,8 @@ const SECRET_FIELD_NAMES: &[&str] = &[
     "application_secret",
     "consumer_key",
     "approval_passphrase",
+    "receipt",
+    "capability",
     "confirm_approval_passphrase",
 ];
 
@@ -158,10 +172,25 @@ pub async fn serve_at(path: &Path) -> Result<(), OwnerIpcError> {
             }
         }
     };
+    let automatic_sync = async {
+        #[cfg(feature = "experimental-sync")]
+        crate::cloud::auto::background().await;
+        #[cfg(not(feature = "experimental-sync"))]
+        std::future::pending::<()>().await;
+    };
+    let scheduled_sync = async {
+        #[cfg(feature = "experimental-background-sync")]
+        crate::cloud::background::run_worker().await;
+        #[cfg(not(feature = "experimental-background-sync"))]
+        std::future::pending::<()>().await;
+    };
     let result = tokio::select! {
+        () = scheduled_sync => unreachable!("scheduled sync runs until the server stops"),
+        () = automatic_sync => unreachable!("automatic sync runs until the server stops"),
         () = sync_renewal => unreachable!("sync renewal runs until the server stops"),
         result = serve_platform(path) => result,
         () = expiry => unreachable!("import expiry runs until the server stops"),
+        () = relay::run_reports() => unreachable!("machine reports run until the server stops"),
         () = relay::run_worker() => unreachable!("the relay worker runs until the server stops"),
     };
     cleanup_endpoint(path);
@@ -423,14 +452,21 @@ mod unix {
         write_metadata, write_response,
     };
 
-    /// True for setup, and for an approval that can ask for a scan because it
-    /// carries no approval passphrase.
+    /// Recognize possible scans without making copies of typed secrets.
     #[cfg(target_os = "macos")]
     pub(super) fn may_scan(line: &[u8], enrolled: impl FnOnce() -> bool) -> bool {
+        fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+            <serde::de::IgnoredAny as serde::Deserialize>::deserialize(d).map(|_| true)
+        }
         #[derive(Default, serde::Deserialize)]
         struct Approval {
             decision: Option<String>,
-            approval_passphrase: Option<serde::de::IgnoredAny>,
+            review_id: Option<serde::de::IgnoredAny>,
+            cancel: Option<bool>,
+            #[serde(default, deserialize_with = "present")]
+            approval_passphrase: bool,
+            #[serde(default, deserialize_with = "present")]
+            master_password: bool,
         }
         #[derive(serde::Deserialize)]
         struct Header {
@@ -438,14 +474,17 @@ mod unix {
             #[serde(default)]
             params: Approval,
         }
-        serde_json::from_slice::<Header>(line).is_ok_and(|header| match header.method.as_str() {
-            "enroll_touch_id" => true,
-            "relay_decide_approval" => {
-                header.params.decision.as_deref() == Some("allow")
-                    && header.params.approval_passphrase.is_none()
-                    && enrolled()
-            }
-            _ => false,
+        serde_json::from_slice::<Header>(line).is_ok_and(|header| {
+            let params = header.params;
+            let approval = match header.method.as_str() {
+                "enroll_touch_id" => return true,
+                "relay_decide_approval" | "agent_run_decide" | "relay_decide_update" => {
+                    params.decision.as_deref() == Some("allow")
+                }
+                "trusted_devices" => params.review_id.is_some() && params.cancel.is_none(),
+                _ => false,
+            };
+            approval && !params.approval_passphrase && !params.master_password && enrolled()
         })
     }
 
@@ -732,7 +771,7 @@ mod windows {
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
-fn only_setup_and_approvals_without_a_passphrase_leave_the_ipc_loop() {
+fn only_touch_id_setup_and_scan_candidates_leave_the_ipc_loop() {
     let scans = |line: &str, enrolled: bool| unix::may_scan(line.as_bytes(), || enrolled);
     let touch =
         r#"{"method":"relay_decide_approval","params":{"id":"synthetic","decision":"allow"}}"#;
@@ -750,8 +789,36 @@ fn only_setup_and_approvals_without_a_passphrase_leave_the_ipc_loop() {
         false
     ));
     assert!(scans(touch, true));
+    assert!(scans(
+        &touch.replace("relay_decide_approval", "agent_run_decide"),
+        true
+    ));
+    assert!(!scans(
+        &passphrase.replace("relay_decide_approval", "agent_run_decide"),
+        true
+    ));
     assert!(!scans(touch, false));
     assert!(!scans(passphrase, true));
+    assert!(!scans(
+        &passphrase.replace("approval_passphrase", "master_password"),
+        true
+    ));
+    assert!(!scans(
+        r#"{"method":"agent_run_decide","params":{"decision":"allow","master_password":null}}"#,
+        true
+    ));
+    assert!(scans(
+        r#"{"method":"trusted_devices","params":{"review_id":"item"}}"#,
+        true
+    ));
+    assert!(!scans(
+        r#"{"method":"trusted_devices","params":{"review_id":"item","cancel":true}}"#,
+        true
+    ));
+    assert!(scans(
+        &touch.replace("relay_decide_approval", "relay_decide_update"),
+        true
+    ));
     assert!(!scans(r#"{"method":"status"}"#, true));
 }
 
@@ -819,13 +886,17 @@ mod tests {
                 "name": "openai-key",
                 "value": "sk-live-secret",
                 "application_secret": "ovh-secret",
-                "new_password": "new-secret"
+                "new_password": "new-secret",
+                "master_password": "synthetic-owner",
+                "approval_passphrase": "synthetic-approval"
             }
         }));
         let encoded = redacted.to_string();
         assert!(!encoded.contains("sk-live-secret"));
         assert!(!encoded.contains("ovh-secret"));
         assert!(!encoded.contains("new-secret"));
+        assert!(!encoded.contains("synthetic-owner"));
+        assert!(!encoded.contains("synthetic-approval"));
         assert_eq!(redacted["params"]["value"], "[redacted]");
         assert_eq!(redacted["params"]["name"], "openai-key");
     }

@@ -195,6 +195,9 @@ struct ReplaceValueArgs {
 
 #[derive(Args)]
 struct RunArgs {
+    /// Allow one declared cross-project import for this launch (PROJECT/ENV/NAME@CREDENTIAL_ID)
+    #[arg(long = "allow-import", requires = "manifest")]
+    imports: Vec<String>,
     /// Override a declared worktree setting (NAME=VALUE); repeat as needed
     #[arg(long = "env")]
     overrides: Vec<String>,
@@ -235,6 +238,12 @@ struct InjectArgs {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Share a random installation ID, vault creation and daily credential use with PostHog
+    Analytics {
+        #[arg(value_enum)]
+        action: cli::AnalyticsAction,
+    },
+
     /// Create a new vault with a master password
     Init,
 
@@ -243,7 +252,7 @@ enum Commands {
 
     /// Lock the current session and optionally forget a remembered unlock
     Lock {
-        /// Also delete the OS or file protector so later unlocks require the master password
+        /// Also remove the remembered unlock, Touch ID and approval-passphrase unlock
         #[arg(long)]
         forget: bool,
     },
@@ -260,6 +269,14 @@ enum Commands {
 
     /// Replace an existing whole value, preserving identity and metadata
     ReplaceValue(ReplaceValueArgs),
+
+    /// Review, restore or purge encrypted local item history
+    #[command(subcommand)]
+    History(cli::HistoryCommand),
+
+    /// Inspect and verify locally issued leaf certificates
+    #[command(subcommand)]
+    Certificate(cli::CertificateCommand),
 
     /// List all credentials (names only, never values)
     List {
@@ -511,7 +528,7 @@ enum SshCommands {
         #[command(subcommand)]
         command: cli::AgentCommand,
     },
-    /// Request one fixed SSH helper operation through the paired relay proxy
+    /// Request one fixed SSH command or helper through the paired relay proxy
     Exec(NamedOperation),
     /// Send the owner's approved files to the pinned server
     Upload(NamedTransfer),
@@ -594,6 +611,16 @@ enum OperationCommands {
 
 #[derive(Subcommand)]
 enum EnvCommands {
+    /// Check a path manifest and list its dependencies without reading secret values
+    Inspect {
+        #[arg(long)]
+        manifest: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        /// Explicit cross-project grant (PROJECT/ENV/NAME@CREDENTIAL_ID)
+        #[arg(long = "allow-import", requires = "manifest")]
+        imports: Vec<String>,
+    },
     /// Bind this Git repository and all registered worktrees to a development environment
     Bind {
         #[arg(long)]
@@ -1294,6 +1321,14 @@ enum CloudRelayCommands {
     },
     /// Show relay sign-in metadata
     Status,
+    /// Send this device's version, health and activity to Cloud, and receive approved updates
+    Reports {
+        #[arg(value_parser = ["on", "off", "status"])]
+        state: String,
+        /// Also create the projects that you assign to this device in Cloud
+        #[arg(long)]
+        create_projects: bool,
+    },
     /// Offer one local action to a hosted OAuth client
     DotOffer {
         action: String,
@@ -1381,14 +1416,34 @@ enum CloudRelayCommands {
 
 #[derive(Subcommand)]
 enum CloudCommands {
-    /// Bounded foreground polling of an already manually paired partition
+    /// Schedule owner-approved encrypted reconciliation
+    #[cfg(feature = "experimental-background-sync")]
+    Background {
+        #[command(subcommand)]
+        command: cli::BackgroundCommand,
+    },
+    /// Review device enrollment and per-credential permissions
+    #[cfg(feature = "trusted-devices")]
+    Devices {
+        #[command(subcommand)]
+        command: cli::DeviceCommand,
+    },
+    /// Manage the automatic sync preview for one approved pair of owner vaults
+    #[cfg(feature = "experimental-sync")]
+    Auto {
+        #[command(subcommand)]
+        command: cli::AutoCommand,
+    },
+    /// Automatically sync explicitly selected, already paired partitions while signed in
     #[cfg(feature = "experimental-sync")]
     Watch {
-        partition: String,
+        #[arg(required = true, num_args = 1..=10, value_name = "PARTITION")]
+        partitions: Vec<String>,
         #[arg(long)]
         bundle_passphrase_file: String,
-        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=3600))]
-        for_seconds: u64,
+        /// Limit the run further than the current vault and Cloud sessions
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        for_seconds: Option<u64>,
     },
     /// Show local sync state; --remote also checks the authenticated backend
     Status {
@@ -1578,6 +1633,7 @@ fn count_usage(command: &Commands) {
 
 async fn dispatch(command: Commands) {
     match command {
+        Commands::Analytics { action } => cli::handle_analytics(action),
         Commands::Init => {
             cli::handle_init().await;
         }
@@ -1663,6 +1719,8 @@ async fn dispatch(command: Commands) {
         }) => {
             cli::handle_replace_value(&name, &project, &partition, stdin);
         }
+        Commands::History(command) => cli::handle_history(command),
+        Commands::Certificate(command) => cli::handle_certificate(command),
         Commands::List {
             partition,
             project,
@@ -1814,19 +1872,23 @@ async fn dispatch(command: Commands) {
             }
         },
         Commands::Run(RunArgs {
+            imports,
             overrides,
             credentials,
             manifest,
             project,
             command,
         }) => {
-            cli::handle_run(cli::RunArgs {
-                overrides: &overrides,
-                credentials: &credentials,
-                manifest: manifest.as_deref(),
-                project: project.as_deref(),
-                command: &command,
-            })
+            cli::handle_run_with_imports(
+                cli::RunArgs {
+                    overrides: &overrides,
+                    credentials: &credentials,
+                    manifest: manifest.as_deref(),
+                    project: project.as_deref(),
+                    command: &command,
+                },
+                &imports,
+            )
             .await;
         }
         Commands::Inject(InjectArgs {
@@ -1886,6 +1948,13 @@ async fn dispatch(command: Commands) {
             .await;
         }
         Commands::Env { command } => match command {
+            EnvCommands::Inspect {
+                manifest,
+                project,
+                imports,
+            } => {
+                cli::handle_env_inspect(manifest.as_deref(), project.as_deref(), &imports);
+            }
             EnvCommands::Bind {
                 project,
                 environment,
@@ -2278,7 +2347,7 @@ async fn dispatch(command: Commands) {
             }
         },
         Commands::Instance { command } => match command {
-            InstanceCommands::Session { command } => cli::handle_session(command),
+            InstanceCommands::Session { command } => cli::handle_session(command).await,
             InstanceCommands::Enroll {
                 session_only,
                 name,
@@ -2390,14 +2459,22 @@ async fn dispatch(command: Commands) {
 
 async fn dispatch_cloud(command: CloudCommands) {
     match command {
+        #[cfg(feature = "experimental-background-sync")]
+        CloudCommands::Background { command } => {
+            Box::pin(cli::handle_cloud_background(command)).await
+        }
+        #[cfg(feature = "trusted-devices")]
+        CloudCommands::Devices { command } => Box::pin(cli::handle_devices(command)).await,
+        #[cfg(feature = "experimental-sync")]
+        CloudCommands::Auto { command } => Box::pin(cli::handle_cloud_auto(command)).await,
         #[cfg(feature = "experimental-sync")]
         CloudCommands::Watch {
-            partition,
+            partitions,
             bundle_passphrase_file,
             for_seconds,
         } => {
             Box::pin(cli::handle_cloud_watch(
-                &partition,
+                &partitions,
                 &bundle_passphrase_file,
                 for_seconds,
             ))
@@ -2415,6 +2492,10 @@ async fn dispatch_cloud(command: CloudCommands) {
                 cli::handle_cloud_relay_login(requester).await
             }
             CloudRelayCommands::Status => cli::handle_cloud_relay_status(),
+            CloudRelayCommands::Reports {
+                state,
+                create_projects,
+            } => cli::handle_cloud_relay_reports(&state, create_projects),
             CloudRelayCommands::DotOffer { action, client_id } => {
                 cli::handle_dot_offer(&action, client_id.as_deref()).await
             }

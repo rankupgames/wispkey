@@ -33,6 +33,11 @@ pub(crate) struct EnrollmentOwner {
 }
 
 impl EnrollmentOwner {
+    /// The owner identity from pairing. Cloud cannot change it.
+    pub(super) fn pinned(&self) -> (u64, &[u8; 32]) {
+        (self.generation, &self.signing_key)
+    }
+
     pub(crate) fn matches(&self, owner: &Owner) -> bool {
         self.generation == owner.generation
             && self.signing_key == owner.signing_public_key
@@ -201,6 +206,10 @@ pub(crate) fn pending_device_code() -> CloudResult<Option<String>> {
 
 pub(crate) fn enrollment_summary() -> CloudResult<Option<String>> {
     Ok(load_saved()?.map(|saved| saved.invite.project.clone()))
+}
+
+pub(crate) fn enrolled_account() -> CloudResult<Option<String>> {
+    Ok(load_saved()?.map(|saved| saved.invite.account.clone()))
 }
 
 fn invite_device_name(output: &Path) -> Option<&str> {
@@ -620,6 +629,8 @@ mod tests {
         persist(&pending_path(), &confirmed).unwrap();
         enroll_requester(&path, "office", true).await.unwrap();
         assert!(load_pending().unwrap().is_none());
+        let refused_projects = crate::cloud::set_machine_reports(true, true).unwrap_err();
+        assert!(refused_projects.to_string().contains("paired device"));
         assert_eq!(load_enrollment().unwrap().unwrap().1.public_key(), key);
         assert!(enroll_requester(&path, "office", true).await.is_err());
         assert!(attempt_for(invite, false).is_err());

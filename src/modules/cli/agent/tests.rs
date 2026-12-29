@@ -11,12 +11,8 @@ const APPROVAL: &str = "fixture-owner-approval";
 #[test]
 fn isolated_agent() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "modules::cli::agent::tests::agent_child",
-            "--nocapture",
-        ])
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "modules::cli::agent::tests::agent_child"])
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("HOME", dir.path())
@@ -26,9 +22,12 @@ fn isolated_agent() {
         .env("WISPKEY_PROTECTOR", "file")
         .env("WK_AGENT_CHILD", "yes")
         .current_dir(dir.path())
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success());
+    assert!(
+        result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed;"),
+        "isolated SSH agent test did not pass"
+    );
 }
 
 struct Peer(PublicKey);
@@ -192,6 +191,39 @@ async fn agent_child() {
         )
         .is_err()
     );
+    v.add_classified_credential(
+        core::AddCredentialRequest {
+            name: "vault-ssh",
+            credential_type: core::CredentialType::ApiKey,
+            value: "fixture-vault-value",
+            hosts: None,
+            tags: None,
+            description: None,
+            partition: None,
+            project: Some("default"),
+            origin: None,
+            lifecycle_state: None,
+            review_at: None,
+        },
+        Some(core::access_ring::AccessRing::Critical),
+    )
+    .unwrap();
+    let refuse = |name: &str| {
+        Grant::approve(
+            &v,
+            "default".into(),
+            name.into(),
+            Purpose::Auth,
+            120,
+            |_| panic!("unavailable key reached approval"),
+        )
+        .err()
+        .unwrap()
+    };
+    let refused = refuse("vault-ssh");
+    assert_eq!(refused, refuse("absent"));
+    assert!(refused.contains("device-local signing keys"));
+    assert!(refused.contains("named SSH operation"));
     let public_bytes = public.to_bytes().unwrap();
     let request = sshsig_request(&public_bytes, b"git");
     let auth = approve(Purpose::Auth);

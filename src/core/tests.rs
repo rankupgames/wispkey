@@ -2353,6 +2353,34 @@ fn narrowing_access_ring_needs_no_password_and_invalidates_revision() {
 }
 
 #[test]
+fn access_ring_write_requires_the_requested_value_to_be_stored() {
+    use access_ring::{AccessRing, STALE_RING_REVIEW};
+    let Some(vault) =
+        isolated_ring_vault("access_ring_write_requires_the_requested_value_to_be_stored")
+    else {
+        return;
+    };
+    vault
+        .add_classified_credential(ring_request("checked"), Some(AccessRing::Restricted))
+        .unwrap();
+    // A successful SQL statement can still leave the old ring in place.
+    vault
+        .db
+        .execute_batch(
+            "CREATE TEMP TRIGGER keep_ring AFTER UPDATE OF access_ring ON credentials
+             WHEN NEW.access_ring='critical'
+             BEGIN UPDATE credentials SET access_ring=OLD.access_ring WHERE id=NEW.id; END;",
+        )
+        .unwrap();
+    let before = vault.review_access_ring("default", "checked").unwrap();
+    assert!(matches!(
+        vault.set_reviewed_access_ring(&before, AccessRing::Critical, None),
+        Err(VaultError::AuthRejected(STALE_RING_REVIEW))
+    ));
+    assert!(before == vault.review_access_ring("default", "checked").unwrap());
+}
+
+#[test]
 fn access_ring_audit_records_metadata_only() {
     use access_ring::AccessRing;
     let Some(vault) = isolated_ring_vault("access_ring_audit_records_metadata_only") else {

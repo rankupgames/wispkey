@@ -79,7 +79,7 @@ pub(super) fn tool_definitions() -> Value {
         }
     }, {
         "name": OPERATION_TOOL,
-        "description": "Request a fixed SSH helper, SFTP transfer or loopback HTTP operation through the relay proxy. Use the project and exact operation and credential pair from wispkey_relay_list. Never pass a host or command. Each request needs owner approval. Returns only the request ID and outcome. Stop on denial. Check uncertain outcomes with the owner before retrying.",
+        "description": "Request a fixed SSH command, SSH helper, SFTP transfer or loopback HTTP operation through the relay proxy. Use the project and exact operation and credential pair from wispkey_relay_list. For SSH with a vault key alone, use the named ssh-command with action exec. Never pass a host, command text or key. Each request needs owner approval. Returns only the request ID and outcome. Stop on denial. Check uncertain outcomes with the owner before retrying.",
         "inputSchema": {
             "type": "object",
             "properties": {

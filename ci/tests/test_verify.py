@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("verify", Path(__file__).parents[1] / "verify.py")
 verify = importlib.util.module_from_spec(spec)
@@ -44,6 +45,11 @@ class VerifyTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertNotIn("PASSED", output)
 
+    def test_automation_discovers_ci_and_plugin_tests(self):
+        steps = verify.suites()["automation"]
+        self.assertEqual([command[command.index("-s") + 1] for _, command in steps],
+                         ["ci/tests", "tests"])
+
     def test_dry_run_does_not_execute_or_claim_success(self):
         def forbidden(*args, **kwargs):
             self.fail("dry run attempted execution or lookup")
@@ -64,6 +70,7 @@ class VerifyTests(unittest.TestCase):
             "npm run build",
             "cargo test --locked --lib owner_ipc",
             "cargo test --locked --test owner_ipc --test owner_ipc_diagnostics",
+            "cargo clippy --locked -p wispkey-tray --all-targets --features trusted-devices -- -D warnings",
             "cargo test --locked -p wispkey-tray",
             "npm run test:browser -- tests/browser/tray.spec.mjs",
         ]:
@@ -80,6 +87,22 @@ class VerifyTests(unittest.TestCase):
             code, _ = self.run_quietly(["fixture"], {"fixture": [(path, [sys.executable, str(script), "literal spaces & symbols"])]})
             self.assertEqual(code, 1)
             self.assertEqual((path / "ran.txt").read_text(), "literal spaces & symbols")
+
+    def test_offline_proof_bounds_traced_workers_without_filtering_the_suite(self):
+        network = {Path("/proc/net/dev"): "header\nheader\n lo: 0\n",
+                   Path("/proc/net/route"): "header\n"}
+        with (patch.object(Path, "read_text", lambda path: network[path]),
+              patch.object(offline.socket, "socket") as socket,
+              patch.object(offline.subprocess, "run") as run):
+            socket.return_value.__enter__.return_value.connect_ex.return_value = offline.errno.ENETUNREACH
+            run.side_effect = [None, subprocess.TimeoutExpired("tracer", 240)]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                offline.run_isolated(["tools"], "tracer")
+        command = run.call_args.args[0]
+        self.assertIn("-ff", command)
+        self.assertEqual(command[command.index("tools"):], ["tools", "--test-threads=2"])
+        self.assertEqual(run.call_args.kwargs["env"]["TOKIO_WORKER_THREADS"], "2")
+        self.assertEqual(run.call_args.kwargs["timeout"], 240)
 
     def test_offline_trace_accepts_only_decoded_loopback_connections_and_connected_writes(self):
         trace = '\n'.join([

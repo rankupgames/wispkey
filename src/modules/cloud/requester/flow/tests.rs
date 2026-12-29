@@ -1146,3 +1146,51 @@ async fn import_requires_a_pinned_enrollment_and_signed_save_receipt() {
     assert_eq!(result.outcome(), RequesterOutcome::Released);
     assert!(result.http_status().is_none());
 }
+
+#[tokio::test]
+async fn a_paired_device_ignores_projects_and_trusts_only_its_pinned_owner() {
+    if !isolated("a_paired_device_ignores_projects_and_trusts_only_its_pinned_owner") {
+        return;
+    }
+    use crate::cloud::relay::{CloudProject, DeliveredUpdate, MachineReply};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use uuid::Uuid;
+    let pinned = Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
+    let cloud = Ed25519KeyPair::from_seed_unchecked(&[2; 32]).unwrap();
+    let id = Uuid::new_v4().to_string();
+    let invite: super::super::enrollment::EnrollmentInvite =
+        serde_json::from_value(serde_json::json!({
+            "version": 1, "id": id, "api_origin": "https://relay.example.test",
+            "account": ACCOUNT, "project": "default", "expires_at_ms": now_ms() + 60_000,
+            "owner": {"generation": 1, "signing_key": pinned.public_key().as_ref(),
+                "encryption_key": vec![2u8; 32]},
+        }))
+        .unwrap();
+    let update: crate::core::relay::RelayUpdate = serde_json::from_value(serde_json::json!({
+        "id": Uuid::new_v4().to_string(), "generation": 1, "machineId": id,
+        "fromVersion": env!("CARGO_PKG_VERSION"), "version": "99.0.0",
+        "platform": "x86_64-unknown-linux-gnu", "sha256": "ab".repeat(32),
+        "expiresAt": now_ms() + 600_000,
+    }))
+    .unwrap();
+    let authorization = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        cloud.sign(update.message(ACCOUNT).unwrap().as_bytes()),
+    );
+    let mut reporter = crate::cloud::machine::Reporter::default();
+    let reply = MachineReply {
+        projects: vec![CloudProject {
+            id: "p_1".into(),
+            name: "default".into(),
+        }],
+        update: Some(DeliveredUpdate {
+            update: update.clone(),
+            authorization,
+        }),
+    };
+    enrolled_reply(&mut reporter, &invite, "x86_64-unknown-linux-gnu", reply).await;
+    let (synced, failed) = reporter.results();
+    assert!(synced.is_empty());
+    assert_eq!(failed, Some(update.id.as_str()));
+    assert!(!Vault::vault_dir().join("vault.db").exists());
+}

@@ -128,7 +128,7 @@ impl Vault {
             }
             self.ensure_auth_usable(&credential.id, false, Some(origin))?;
             // Refuse unknown stored fields instead of silently dropping an extended/future schema.
-            let old = Zeroizing::new(self.decrypt_credential_value_in_project(project, name)?);
+            let old = Zeroizing::new(self.read_credential_for_maintenance(project, name)?);
             if old.len() > MAX_EXISTING_LOGIN_INPUT_BYTES {
                 return Err(rejected("stored login schema unavailable"));
             }
@@ -180,6 +180,7 @@ impl PreparedExistingLogin<'_> {
         }
         let event = if let Some(credential) = &self.credential {
             vault.ensure_auth_usable(&credential.id, false, Some(&self.origin))?;
+            vault.capture_revision(&self.project, credential, super::history::Action::Edit)?;
             let ciphertext = vault.encrypt_bytes(vault.ensure_unlocked()?, value.as_bytes())?;
             let prefix = if vault.auth_metadata_for_id(&credential.id)?.is_some() {
                 super::auth::CIPHERTEXT_PREFIX
