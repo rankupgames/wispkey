@@ -237,6 +237,10 @@ Use the expected owner ID from issuance and one public PEM leaf. The check compa
 
 The schema 21 inventory belongs to this owner vault. It survives restarts and master password changes. Sync and backup restore do not transfer certificate authority. A new or restored vault cannot validate the previous owner's leaves. Reissue with the intended owner and reconfigure relying services.
 
+### Validity checks
+
+The issuer backdates the signed start by one minute. The local check uses the signed UTC seconds without another clock allowance. It accepts the exact start and rejects the exact end. An inventory entry or an earlier successful check cannot extend the window. An early or expired leaf produces a `CertificateDenied` event with a fixed reason. Check the owner's UTC clock and the signed dates. Wait until the recorded start or request a replacement after expiry. Do not change the clock to extend validity.
+
 ## Local SSH and Git signing
 
 On macOS and Linux, use a dedicated Ed25519 key in the active project. Schema 18 stores signing keys in a separate encrypted table. These device-local keys do not enter the credential list, token proxy, Cloud sync, exports or vault backups. Keep an independent recovery method for your accounts. Existing credentials, including critical keys, are never imported automatically.
