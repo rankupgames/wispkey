@@ -155,6 +155,16 @@ impl Vault {
     }
 }
 
+/// The native tray keeps only the session revision while a secret is visible
+/// or on the clipboard. It never needs to retain a vault handle or master key.
+#[cfg(all(feature = "trusted-devices", any(target_os = "macos", test)))]
+pub(super) fn disclosure_session_current(revision: &[u8]) -> bool {
+    session_store()
+        .load()
+        .and_then(|r| binding_from_record(&r.key, r.issued_at, r.timeout_minutes, Utc::now()))
+        .is_ok_and(|current| current.revision.as_bytes() == revision)
+}
+
 fn binding_from_record(
     key: &[u8; 32],
     issued_at: DateTime<Utc>,

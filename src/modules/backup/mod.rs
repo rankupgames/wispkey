@@ -69,6 +69,11 @@ const PROTECTED_VAULT_OUTPUT_NAMES: &[&str] = &[
     "session-device-seed",
     "session-protector",
     "touch-id",
+    "approval-unlock",
+    crate::cloud::AUTO_CONSENT_FILE,
+    crate::cloud::AUTO_CHECKPOINT_FILE,
+    crate::usage::ANALYTICS_ID_FILE,
+    crate::usage::ANALYTICS_DAY_FILE,
     "proxy.pid",
     "proxy.json",
     "owner.sock",
@@ -393,7 +398,7 @@ pub(crate) fn recovery_limits() -> Vec<String> {
     vec![
         "A lost vault master password cannot be recovered from a backup. The backup passphrase only unwraps the archive; credential blobs stay encrypted with the original master key.".into(),
         "A lost backup passphrase makes the archive unreadable.".into(),
-        "Session files and remembered protectors are machine-bound and are never restored. Unlock the restored vault with the original master password.".into(),
+        "Sessions, remembered unlock methods, trusted-device keys and automatic sync settings are excluded. Unlock the restored vault with the original master password.".into(),
         "A corrupt vault.db can be replaced by restoring onto an empty --target path or with --replace.".into(),
         "A partial backup cannot recreate omitted tables or sidecars. Inspect the recorded scope before restore.".into(),
         "Database rows are snapshotted in one SQLite read transaction, but sidecars are read separately; stop WispKey and quiesce the vault for a cross-file-consistent backup.".into(),
@@ -1012,7 +1017,7 @@ fn parse_schema_version(version: &str) -> Result<u32> {
 
 fn backup_warnings(scope: &BackupScope) -> Vec<String> {
     let mut warnings = vec![
-        "session, protector, proxy, and owner IPC files are excluded".to_string(),
+        "sessions, remembered unlock methods, trusted-device keys, automatic sync settings, proxy and owner IPC files are excluded".to_string(),
         "cross-node operation grants and attempts are excluded; operation audit rows follow the audits scope".to_string(),
         "env-sideload secrets are not stored in the vault and are not backed up".to_string(),
         "database rows are captured in one SQLite read transaction; sidecars are read separately, so stop WispKey and quiesce the vault for cross-file consistency".to_string(),
@@ -1141,7 +1146,12 @@ fn reject_protected_backup_output(vault_dir: &Path, output_path: &str) -> Result
         Err(error) if error.kind() == ErrorKind::NotFound => false,
         Err(error) => return Err(error.into()),
     };
-    if (lexical_match || symlink_match) && PROTECTED_VAULT_OUTPUT_NAMES.contains(&name) {
+    // A case-insensitive vault can resolve another spelling to the same file.
+    if (lexical_match || symlink_match)
+        && PROTECTED_VAULT_OUTPUT_NAMES
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(name))
+    {
         return Err(VaultError::Backup(format!(
             "backup output '{}' is a protected active-vault file",
             output.display()

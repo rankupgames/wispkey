@@ -8,7 +8,7 @@ pub use policy::{Capabilities, Plugin, Selection, UsePermit};
 mod wire;
 
 use super::{
-    RequesterKeys, Result, decode_key32,
+    RequesterKeys, Result, VerifiedOwner, decode_key32,
     device::{canonical_uuid_v4, random_32},
     encode_b64url, envelope, rejected, valid_identifier,
 };
@@ -234,7 +234,9 @@ impl Session {
                 && response.challenge == challenge.fingerprint()
                 && digest(&decode_key32(&response.proof)?) == c.commitment,
         )?;
-        let hash = owner.relay_verify_critical_passphrase(passphrase)?;
+        let answer_digest = answer.fingerprint();
+        let confirmed =
+            owner.relay_verify_confirmation_for(&c.request, &answer_digest, passphrase.into())?;
         let at = now();
         time(c.issued_at, c.expires_at, at, FRESH, i.expires_at)?;
         let approval = Signed::owner(
@@ -244,16 +246,16 @@ impl Session {
             Approval {
                 request: c.request.clone(),
                 challenge: response.challenge,
-                answer: answer.fingerprint(),
+                answer: answer_digest,
                 comparison: comparison.into(),
                 issued_at: at,
                 expires_at: i.expires_at,
             },
-            Some(&hash),
+            Some(&confirmed),
         )?;
         store::transaction(owner, || {
             self.owner(owner)?;
-            owner.relay_critical_passphrase_unchanged(&hash)?;
+            confirmed.revalidate(owner)?;
             time(c.issued_at, c.expires_at, now(), FRESH, i.expires_at)?;
             // Keep the grant bound to this exact approval. The row becomes a
             // tombstone on withdrawal, including if a late reply arrives.

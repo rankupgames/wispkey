@@ -670,6 +670,96 @@ fn print_cloud_error(error: &CloudError) {
     }
 }
 
+#[cfg(feature = "experimental-sync")]
+#[derive(clap::Subcommand)]
+pub enum AutoCommand {
+    /// Print this vault's public approval request for an already paired partition
+    Prepare {
+        #[arg(long)]
+        project: String,
+        partition: String,
+    },
+    /// Verify the approved pair and save encrypted consent in this unlocked vault
+    On {
+        #[arg(long)]
+        project: String,
+        partition: String,
+        /// Read the bundle passphrase once from standard input instead of a hidden prompt
+        #[arg(long)]
+        bundle_passphrase_stdin: bool,
+    },
+    /// Stop local polling and discard the saved bundle passphrase
+    Off,
+    /// Stop both devices at the Worker. Previously copied data cannot be erased
+    Revoke,
+    /// Inspect this device's local state without a network request
+    Status,
+    /// Reconcile once with the same checks as the desktop
+    Once,
+    /// Poll without a desktop session for a bounded number of seconds
+    Run {
+        #[arg(long,value_parser=clap::value_parser!(u64).range(1..=3600))]
+        for_seconds: u64,
+    },
+}
+
+#[cfg(feature = "experimental-sync")]
+fn auto_passphrase(stdin: bool) -> Result<zeroize::Zeroizing<String>, CloudError> {
+    use std::io::{IsTerminal, Read};
+    let mut password = zeroize::Zeroizing::new(String::new());
+    let failed = || CloudError::ApiError("automatic_sync_passphrase_unavailable".into());
+    if stdin {
+        std::io::stdin()
+            .take(16_387)
+            .read_to_string(&mut password)
+            .map_err(|_| failed())?;
+        let end = password.trim_end_matches(['\r', '\n']).len();
+        if password.len() > 16_386 {
+            return Err(failed());
+        }
+        password.truncate(end);
+    } else if std::io::stdin().is_terminal() {
+        *password = rpassword::prompt_password("Bundle passphrase: ").map_err(|_| failed())?;
+    } else {
+        return Err(failed());
+    }
+    Ok(password)
+}
+
+#[cfg(feature = "experimental-sync")]
+pub async fn handle_cloud_auto(command: AutoCommand) {
+    use cloud::auto;
+    let result = match command {
+        AutoCommand::Prepare { project, partition } => auto::prepare(&project, &partition),
+        AutoCommand::On {
+            project,
+            partition,
+            bundle_passphrase_stdin,
+        } => match auto_passphrase(bundle_passphrase_stdin) {
+            Ok(password) => auto::enable(&project, &partition, password).await,
+            Err(error) => Err(error),
+        },
+        AutoCommand::Off => auto::disable(),
+        AutoCommand::Revoke => auto::revoke().await,
+        AutoCommand::Once => auto::once().await,
+        AutoCommand::Status => Ok(auto::status()),
+        AutoCommand::Run { for_seconds } => auto::run(for_seconds).await,
+    };
+    match result {
+        Ok(report) => print_json(report),
+        Err(error) => {
+            if json_output() {
+                print_json(
+                    serde_json::json!({"ok":false,"status":auto::status(),"error":error.to_string()}),
+                );
+            } else {
+                print_cloud_error(&error)
+            }
+            crate::cli::exit(1)
+        }
+    }
+}
+
 /// Explicit foreground opt-in; no environment passphrase fallback or enrollment.
 #[cfg(feature = "experimental-sync")]
 pub async fn handle_cloud_watch(

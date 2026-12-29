@@ -60,7 +60,7 @@ class LocalTests(unittest.TestCase):
     def test_isolated_homes_and_no_runtime_inheritance(self):
         keys = ("WISPKEY_PASSWORD", "WISPKEY_PROJECT", "WISPKEY_RELEASE_VERSION", "WISPKEY_SIDELOAD_TEST",
                 "CLERK_SECRET_KEY", "PUBLIC_POSTHOG_PROJECT_TOKEN", "CLOUDFLARE_API_TOKEN", "NODE_OPTIONS",
-                "WISPKEY_LOCAL_USAGE_PORT", "WISPKEY_PROOF_CLI", "HTTPS_PROXY", "RUST_LOG", "SSH_AUTH_SOCK")
+                "WISPKEY_LOCAL_USAGE_PORT", "WISPKEY_PROOF_CLI", "WISPKEY_DEVICE_TEST_BIN", "HTTPS_PROXY", "RUST_LOG", "SSH_AUTH_SOCK")
         with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
             with patch.dict(os.environ, dict.fromkeys((*keys, "WISPKEY_VAULT_PATH"), "private")):
                 environments = [local.environment(Path(path)) for path in (first, second)]
@@ -87,6 +87,21 @@ class LocalTests(unittest.TestCase):
         self.assertNotIn(secret, output.getvalue())
         self.assertIn("fixture", output.getvalue())
 
+    def test_failed_node_check_reports_only_known_source_locations(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as output:
+            path = Path(tmp)
+            (path / "fixture.test.mjs").touch()
+            suite = local.Suite(path, debug=True)
+            failure = ("not ok 4 - private input\n  at /private/fixture.test.mjs:42:7\n"
+                       "  at /private/unrelated.test.ts:9:8\n  at /private/fixture.test.mjs:42:9\n")
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, failure, "")):
+                with self.assertRaises(local.LocalError):
+                    suite.run("fixture", sys.executable, "fixture.test.mjs", cwd=path, tests="node")
+            self.assertIn("failed test number 4", output.getvalue())
+            self.assertEqual(output.getvalue().count("fixture.test.mjs:42"), 1)
+            self.assertNotIn("private", output.getvalue())
+            self.assertNotIn("unrelated", output.getvalue())
+
     def test_missing_or_skipped_results_fail(self):
         tap = "# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n"
         self.assertEqual(local.test_count("test", tap, "node"), 1)
@@ -96,17 +111,44 @@ class LocalTests(unittest.TestCase):
         with self.assertRaises(local.LocalError):
             local.test_count("test", "test result: ok. 1 passed; 0 failed; 0 ignored;", ("absent",))
 
-    def test_controller_checks_load_only_state_modules_in_node(self):
+    def test_controller_checks_render_only_confirmation_markup_without_the_tray(self):
         with tempfile.TemporaryDirectory() as tmp:
             suite = local.Suite(Path(tmp).resolve(), debug=True)
             with patch.object(suite, "run") as run:
                 suite.check_controllers()
             commands = [call.args[1] for call in run.call_args_list]
             self.assertEqual(commands, ["npm", "node"])
+            self.assertIn("--test-concurrency=1", run.call_args.args)
             self.assertIn("tests/inventory.test.mjs", run.call_args.args)
             self.assertIn("tests/relay.test.mjs", run.call_args.args)
+            self.assertIn("tests/automatic-sync.test.mjs", run.call_args.args)
+            self.assertIn("tests/trusted-devices.test.mjs", run.call_args.args)
+            self.assertIn("tests/confirmation.test.mjs", run.call_args.args)
+            self.assertIn("tests/agent-runs.test.mjs", run.call_args.args)
+            src = Path(tmp) / "extensions/wispkey-tray/ui/src"
+            self.assertTrue((src / "automatic-sync.js").is_file())
             self.assertFalse(list(Path(tmp).rglob("*.html")))
-            self.assertFalse(list(Path(tmp).rglob("*.svelte")))
+            self.assertEqual(set(Path(tmp).rglob("*.svelte")), {src / "Confirmation.svelte", src / "Icon.svelte"})
+            self.assertFalse((src / "main.js").exists())
+            self.assertFalse((src / "ipc.js").exists())
+
+    def test_tray_agent_uses_only_the_packaged_page_and_disposable_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp).resolve()
+            suite = local.Suite(scratch, debug=False)
+            cloud, cli = scratch / "cloud", scratch / "wispkey"
+            with patch.object(suite, "run") as run:
+                suite.check_tray_agent(cloud, cli)
+            tray = cloud / "tray"
+            self.assertEqual({path.name for path in tray.iterdir()}, {"index.html", "tray-agent.test.mjs", "local-vault.json"})
+            data = json.loads((tray / "local-vault.json").read_text())
+            self.assertEqual(set(data), {"host", "owner", "agent", "critical", "run"})
+            self.assertTrue(data["host"].endswith(".test"))
+            self.assertEqual(len({data["owner"], data["agent"], data["critical"], data["run"]["credential"]}), 4)
+            self.assertEqual((tray / "index.html").read_bytes(),
+                             (ROOT / "extensions/wispkey-tray/ui-dist/index.html").read_bytes())
+            self.assertEqual(run.call_args.args[1:], ("node", "--test", "--test-reporter=tap", "tray-agent.test.mjs"))
+            self.assertEqual(run.call_args.kwargs, dict(cwd=tray, tests="node", WISPKEY_PROOF_CLI=str(cli)))
 
     def test_empty_or_unverified_storage_cannot_pass_as_ciphertext_proof(self):
         report = dict(result="passed", recovery="passed", failure="redacted", requests=3, tables=2,

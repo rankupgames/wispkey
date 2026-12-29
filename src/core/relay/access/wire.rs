@@ -91,10 +91,10 @@ impl Signed {
         root: &str,
         purpose: &str,
         value: T,
-        step_up: Option<&str>,
+        confirmation: Option<&VerifiedOwner>,
     ) -> Result<Self> {
         let bytes = payload(purpose, value)?;
-        let signature = vault.relay_sign_pinned(&decode_key32(root)?, &bytes, step_up)?;
+        let signature = vault.relay_sign_pinned(&decode_key32(root)?, &bytes, confirmation)?;
         Ok(Self([signature.as_slice(), &bytes].concat()))
     }
 }

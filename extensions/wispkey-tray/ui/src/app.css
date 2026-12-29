@@ -40,6 +40,7 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 button.primary:active:not(:disabled) { background: var(--accent-pressed); }
 button.danger-button { border-color: transparent; background: var(--danger); color: var(--ink); font-weight: 600; }
 input, select { width: 100%; min-width: 0; height: 36px; border: 2px solid var(--line); background: var(--raised); padding: 0 10px 0 12px; font-size: 13px; color: var(--ink); caret-color: var(--focus); }
+input[type=password] { letter-spacing: .15em; font-size: 16px; }
 input::placeholder { color: var(--disabled); }
 select { appearance: none; padding-right: 32px; background: var(--raised) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M4 8l6 6 6-6' fill='none' stroke='%23B8BDCB' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 10px center / 14px; }
 input[type=checkbox] { appearance: none; width: 16px; height: 16px; padding: 0; margin: 0; flex-shrink: 0; border: 2px solid var(--muted); background: transparent; cursor: pointer; }
@@ -99,7 +100,6 @@ form > label:not(:first-child), .field-row { margin-top: 6px; }
 .password-input { display: flex; align-items: center; gap: 4px; height: 40px; border: 2px solid var(--line); padding: 0 5px 0 12px; background: var(--raised); }
 .password-input:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
 .password-input input { flex: 1; width: 0; height: 100%; padding: 0; border: 0; background: transparent; outline: none; }
-.password-input input[type=password] { letter-spacing: .15em; font-size: 16px; }
 .password-input .reveal { width: 28px; height: 28px; min-height: 28px; }
 .password-input .inline-unlock { min-height: 28px; height: 28px; padding: 0 12px; font-size: 13px; }
 .password-input.invalid, input[aria-invalid=true] { border-color: var(--error); }
