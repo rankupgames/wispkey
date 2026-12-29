@@ -83,18 +83,12 @@ impl Vault {
         new_password: &str,
         confirm_password: &str,
     ) -> Result<MasterPasswordChange> {
-        if new_password.trim().is_empty() {
-            return Err(invalid("new master password must not be empty"));
-        }
-        if new_password != confirm_password {
-            return Err(invalid("new master password entries do not match"));
-        }
-        let mut vault = Self::open_exclusive()?;
-        let result = vault.rotate_master_password(current_password, new_password);
-        if let Some(mut key) = vault.master_key.take() {
-            key.zeroize();
-        }
-        result
+        Self::change_master_password_with(
+            current_password,
+            new_password,
+            confirm_password,
+            protector::clear_all_protectors,
+        )
     }
 
     fn open_exclusive() -> Result<Self> {
@@ -126,33 +120,45 @@ impl Vault {
         })
     }
 
-    fn rotate_master_password(
-        &mut self,
+    fn change_master_password_with(
         current_password: &str,
         new_password: &str,
+        confirm_password: &str,
+        clear_protectors: fn() -> Result<()>,
     ) -> Result<MasterPasswordChange> {
-        self.db.execute_batch("BEGIN IMMEDIATE")?;
+        if new_password.trim().is_empty() {
+            return Err(invalid("new master password must not be empty"));
+        }
+        if new_password != confirm_password {
+            return Err(invalid("new master password entries do not match"));
+        }
+        let mut vault = Self::open_exclusive()?;
+        vault.db.execute_batch("BEGIN IMMEDIATE")?;
         let store = session_store();
-        let prepared = self.rotate_in_transaction(current_password, new_password);
+        let prepared = vault.rotate_in_transaction(current_password, new_password);
+        if let Some(mut key) = vault.master_key.take() {
+            key.zeroize();
+        }
         let (new_key, relay_seal_keys, guard) =
             match prepared.and_then(|(new_key, relay_seal_keys)| {
-                // Invalidate the old session and protector before commit. If the
-                // commit then fails, the old password still unlocks the vault.
+                // Invalidate old unlock methods before committing. On failure
+                // the old password still opens the unchanged vault.
                 let guard = store.lock()?;
-                protector::clear_all_protectors()?;
+                clear_protectors()?;
                 store.clear_locked()?;
+                approval_unlock::remove()?;
                 #[cfg(target_os = "macos")]
                 touch_id::remove()?;
                 Ok((new_key, relay_seal_keys, guard))
             }) {
                 Ok(value) => value,
                 Err(error) => {
-                    let _ = self.db.execute_batch("ROLLBACK");
+                    let _ = vault.db.execute_batch("ROLLBACK");
                     return Err(error);
                 }
             };
-        if let Err(error) = self.db.execute_batch("COMMIT") {
-            let _ = self.db.execute_batch("ROLLBACK");
+        if let Err(error) = vault.db.execute_batch("COMMIT") {
+            let _ = vault.db.execute_batch("ROLLBACK");
             return Err(error.into());
         }
         let session_active = store
@@ -243,6 +249,10 @@ impl Vault {
         self.rewrap_table("credentials", true, old_key, new_key)?;
         self.rewrap_table("signup_profiles", false, old_key, new_key)?;
         super::signing_keys::rewrap(&self.db, old_key, new_key)?;
+        super::device_store::rewrap(&self.db, old_key, new_key)?;
+        super::history::rewrap(&self.db, old_key, new_key)?;
+        super::certificates::rewrap(&self.db, old_key, new_key)?;
+        super::certificates::revocation::rewrap(&self.db, old_key, new_key)?;
         if super::relay::schema_present(&self.db)? {
             self.rewrap_table("relay_device_keys", false, old_key, new_key)?;
         }
@@ -401,6 +411,20 @@ impl Vault {
             params![updated, state.key, state.value],
         )?)
     }
+
+    // A production rotation also clears the OS protector, even in file mode.
+    #[cfg(test)]
+    pub(crate) fn change_fixture_password(
+        current: &str,
+        new: &str,
+    ) -> Result<MasterPasswordChange> {
+        assert_eq!(std::env::var("WISPKEY_PROTECTOR").as_deref(), Ok("file"));
+        assert_eq!(
+            Self::vault_dir().canonicalize()?.parent(),
+            Some(std::env::temp_dir().canonicalize()?.as_path())
+        );
+        Self::change_master_password_with(current, new, new, protector::clear_protector)
+    }
 }
 
 #[cfg(test)]
@@ -553,11 +577,8 @@ mod tests {
         vault.delete_project("retired").unwrap();
         drop(vault);
 
-        assert!(
-            Vault::change_master_password(OLD, NEW, NEW)
-                .unwrap()
-                .session_active
-        );
+        let change = Vault::change_fixture_password(OLD, NEW).unwrap();
+        assert!(change.session_active);
         let vault = Vault::open_with_session().unwrap();
         assert_eq!(
             vault.decrypt_credential_value("moved-key").unwrap(),
@@ -590,6 +611,10 @@ mod tests {
             key.public_key().clone()
         };
         vault.remember_protector(None).unwrap();
+        let phrase = "synthetic-rotation-approval";
+        vault.relay_set_critical_passphrase(None, phrase).unwrap();
+        approval_unlock::enable(&vault, OLD, phrase).unwrap();
+        assert!(approval_unlock::enrolled());
         #[cfg(target_os = "macos")]
         secure_files::write_private(&Vault::vault_dir().join("touch-id"), b"synthetic").unwrap();
         let before = snapshot_bytes(&vault);
@@ -616,11 +641,12 @@ mod tests {
             .unwrap();
         drop(vault);
 
-        let change = Vault::change_master_password(OLD, NEW, NEW).unwrap();
+        let change = Vault::change_fixture_password(OLD, NEW).unwrap();
         assert!(change.session_active);
 
         assert!(!unlocks_with(OLD));
         assert!(!Vault::protector_status().available);
+        assert!(!approval_unlock::enrolled());
         #[cfg(target_os = "macos")]
         assert!(!touch_id::enrolled());
         let mut vault = Vault::open_with_session().unwrap();
@@ -677,6 +703,28 @@ mod tests {
     }
 
     #[test]
+    fn protector_failure_keeps_the_old_passphrase_unlock() {
+        if !isolated("protector_failure_keeps_the_old_passphrase_unlock") {
+            return;
+        }
+        const PHRASE: &str = "synthetic-rotation-approval";
+        let vault = fixture();
+        vault.relay_set_critical_passphrase(None, PHRASE).unwrap();
+        approval_unlock::enable(&vault, OLD, PHRASE).unwrap();
+        drop(vault);
+        let result = Vault::change_master_password_with(OLD, NEW, NEW, || {
+            Err(VaultError::ProtectorUnavailable)
+        });
+        assert!(matches!(result, Err(VaultError::ProtectorUnavailable)));
+        Vault::lock_session().unwrap();
+        let locked = Vault::open().unwrap();
+        approval_unlock::unlock(&locked, PHRASE, 30).unwrap();
+        assert!(Vault::open_with_session().is_ok());
+        assert!(unlocks_with(OLD));
+        assert!(!unlocks_with(NEW));
+    }
+
+    #[test]
     fn old_session_key_is_rejected_after_rotation() {
         if !isolated("old_session_key_is_rejected_after_rotation") {
             return;
@@ -686,7 +734,7 @@ mod tests {
         let mut stale = Vault::open_with_session().unwrap();
         // Release the shared lease so the rotation can run, keeping the old key.
         stale._lifecycle_lease = None;
-        Vault::change_master_password(OLD, NEW, NEW).unwrap();
+        Vault::change_fixture_password(OLD, NEW).unwrap();
         assert!(matches!(
             stale.pin_current_session(),
             Err(VaultError::SessionInvalid)

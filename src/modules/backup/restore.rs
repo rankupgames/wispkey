@@ -22,10 +22,11 @@ use super::{
     BackupCounts, BackupScope, SIDECAR_ACTIVE_PROJECT, SIDECAR_AUDIT_FINGERPRINT, SIDECAR_CLOUD,
     SIDECAR_CLOUD_MANIFESTS, SIDECAR_POLICIES, TABLE_ACCESS_REQUESTS, TABLE_AUDIT_LOG,
     TABLE_AUTH_BUNDLES, TABLE_AUTH_REGISTRY, TABLE_BOOTSTRAP_TOKENS, TABLE_CREDENTIALS,
-    TABLE_INSTANCE_SCOPES, TABLE_INSTANCES, TABLE_OPERATION_AUDIT, TABLE_PARTITIONS,
-    TABLE_PROJECTS, TABLE_SIGNUP_PROFILES, TABLE_VAULT_META, VaultBackupPayload, dest_has_vault,
-    insert_row, inspect_payload, read_payload, recovery_limits, restore_sidecar_paths,
-    schema_compatibility, string_field, verify_payload, write_optional_b64, write_optional_text,
+    TABLE_INSTANCE_SCOPES, TABLE_INSTANCES, TABLE_ITEM_REVISIONS, TABLE_OPERATION_AUDIT,
+    TABLE_PARTITIONS, TABLE_PROJECTS, TABLE_SIGNUP_PROFILES, TABLE_VAULT_META, VaultBackupPayload,
+    dest_has_vault, insert_row, inspect_payload, read_payload, recovery_limits,
+    restore_sidecar_paths, schema_compatibility, string_field, verify_payload, write_optional_b64,
+    write_optional_text,
 };
 use crate::core::{
     Result, Vault, VaultError, prepare_restored_instance_secrets,
@@ -383,6 +384,7 @@ struct SkipSet {
     partitions: HashSet<String>,
     credentials: HashSet<String>,
     signup_profiles: HashSet<String>,
+    item_revisions: HashSet<String>,
     auth_records: HashSet<String>,
     auth_bundles: HashSet<(String, String)>,
     audits: HashSet<String>,
@@ -675,6 +677,24 @@ fn classify_auth_rows(
     imported: &mut BackupCounts,
     skipped: &mut BackupCounts,
 ) -> Result<()> {
+    // Never append an older history on merge or silently recover a removed item.
+    // A replacement restore into an empty vault preserves the complete timeline.
+    if payload.scope.credentials {
+        let existing = load_table_index(db, TABLE_ITEM_REVISIONS, "id")?;
+        if existing.len() != payload.contents.item_revisions.len()
+            || payload
+                .contents
+                .item_revisions
+                .iter()
+                .any(|row| string_field(row, "id").and_then(|id| existing.get(&id)) != Some(row))
+        {
+            return Err(VaultError::Backup(
+                "local item history differs. Restore to a new vault".into(),
+            ));
+        }
+        skipped.item_revisions = existing.len();
+        skip.item_revisions.extend(existing.into_keys());
+    }
     let profiles = load_table_index(db, TABLE_SIGNUP_PROFILES, "id")?;
     let profile_partitions = load_table_index(db, TABLE_PARTITIONS, "id")?;
     let profile_projects = load_table_index(db, TABLE_PROJECTS, "id")?;
@@ -1174,6 +1194,7 @@ fn validate_payload_graph(payload: &VaultBackupPayload) -> Result<()> {
     validate_unique_ids(&payload.contents.projects, TABLE_PROJECTS)?;
     validate_unique_ids(&payload.contents.partitions, TABLE_PARTITIONS)?;
     validate_unique_ids(&payload.contents.credentials, TABLE_CREDENTIALS)?;
+    validate_unique_ids(&payload.contents.item_revisions, TABLE_ITEM_REVISIONS)?;
     validate_unique_ids(&payload.contents.instances, TABLE_INSTANCES)?;
     validate_unique_ids(&payload.contents.instance_scopes, TABLE_INSTANCE_SCOPES)?;
     validate_unique_ids(&payload.contents.access_requests, TABLE_ACCESS_REQUESTS)?;
@@ -1296,6 +1317,13 @@ fn insert_payload_tables(
         TABLE_CREDENTIALS,
         &payload.contents.credentials,
         &skip.credentials,
+        "id",
+    )?;
+    insert_table(
+        db,
+        TABLE_ITEM_REVISIONS,
+        &payload.contents.item_revisions,
+        &skip.item_revisions,
         "id",
     )?;
     insert_table(
@@ -1525,10 +1553,23 @@ fn open_merge_planning_db(path: &Path) -> Result<Connection> {
 }
 
 fn validate_replace_target(target: &Path, payload: &VaultBackupPayload) -> Result<()> {
+    // A database restored over an earlier copy of the same vault could
+    // otherwise match a still-live device key, consent and receipt.
+    for name in [
+        crate::cloud::AUTO_CONSENT_FILE,
+        crate::cloud::AUTO_CHECKPOINT_FILE,
+    ] {
+        if path_entry_exists(&target.join(name))? {
+            return Err(VaultError::Backup(
+                "restore into a separate directory to preserve the existing sync device".into(),
+            ));
+        }
+    }
     for name in [
         "session",
         "session-protector",
         "touch-id",
+        "approval-unlock",
         "vault.db-wal",
         "vault.db-shm",
         "vault.db-journal",
@@ -1756,6 +1797,25 @@ fn meta_values_equal(left: &Map<String, Value>, right: &Map<String, Value>) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_sync_cannot_reuse_device_consent_on_replace() {
+        let payload = super::super::tests::auth_payload();
+        for file in ["cloud-auto.json", "cloud-auto-checkpoint.json"] {
+            let target = tempfile::tempdir().unwrap();
+            validate_replace_target(target.path(), &payload).unwrap();
+            fs::write(target.path().join(file), "synthetic").unwrap();
+            assert!(validate_replace_target(target.path(), &payload).is_err());
+        }
+    }
+
+    #[test]
+    fn passphrase_unlock_record_blocks_replace() {
+        let payload = super::super::tests::auth_payload();
+        let target = tempfile::tempdir().unwrap();
+        fs::write(target.path().join("approval-unlock"), "synthetic").unwrap();
+        assert!(validate_replace_target(target.path(), &payload).is_err());
+    }
 
     // Independent schema15 DDL, with existing ciphertext/IDs/tokens, registry,
     // profile, audit and browser metadata. No current schema builder is called.

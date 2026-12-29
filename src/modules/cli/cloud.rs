@@ -35,6 +35,13 @@ pub async fn handle_cloud_status(remote: bool) {
                 let client = CloudClient::new(config.clone());
                 match client.sync_status(&vault, remote).await {
                     Ok(status) => {
+                        #[cfg(feature = "experimental-background-sync")]
+                        let status = {
+                            let mut status = status;
+                            status["background"] = cloud::background::summary(&config)
+                                .unwrap_or_else(|_| serde_json::json!({"state":"unavailable"}));
+                            status
+                        };
                         if json_output() {
                             print_json(status);
                         } else {
@@ -70,6 +77,11 @@ pub async fn handle_cloud_status(remote: bool) {
     if json_output() {
         let mut output = serde_json::to_value(&status).expect("cloud status is serializable");
         output["source"] = serde_json::json!("local");
+        #[cfg(feature = "experimental-background-sync")]
+        {
+            output["background"] = cloud::background::summary(&config)
+                .unwrap_or_else(|_| serde_json::json!({"state":"unavailable"}));
+        }
         output["remote_verified"] = serde_json::json!(false);
         output["sync_available"] = serde_json::json!(true);
         output["pending_changes"] = serde_json::json!("unknown_until_unlocked");
@@ -283,6 +295,25 @@ pub fn handle_cloud_relay_status() {
         return;
     }
     print_relay_status(&status, identity.as_ref());
+}
+
+/// Changes or shows the local opt-in. This sends nothing.
+pub fn handle_cloud_relay_reports(state: &str, create_projects: bool) {
+    if create_projects && state != "on" {
+        eprintln!("Use --create-projects only with `reports on`.");
+        crate::cli::exit(2);
+    }
+    if state != "status" {
+        exit_on_cloud_error(cloud::set_machine_reports(state == "on", create_projects));
+    }
+    let setting = exit_on_cloud_error(cloud::machine_report_setting());
+    if json_output() {
+        print_json(serde_json::to_value(setting).expect("report setting serializes"));
+        return;
+    }
+    let shown = |enabled| if enabled { "on" } else { "off" };
+    println!("Machine reports: {}", shown(setting.machine_reports));
+    println!("Create Cloud projects: {}", shown(setting.create_projects));
 }
 
 pub async fn handle_cloud_relay_invite(project: &str, output: &std::path::Path) {
@@ -651,9 +682,197 @@ fn print_cloud_error(error: &CloudError) {
     }
 }
 
+#[cfg(feature = "experimental-background-sync")]
+#[derive(clap::Subcommand)]
+pub enum BackgroundCommand {
+    /// Enable one manually paired partition with a native owner approval
+    Enable {
+        partition: String,
+        /// Owner-only file containing a signed device ticket
+        #[arg(long)]
+        approval: std::path::PathBuf,
+    },
+    /// Forget this partition's local schedule and sealed passphrase
+    Disable { partition: String },
+    /// Show local worker state without contacting Cloud
+    Status,
+    /// Run the scheduler on a device without owner IPC, until interrupted
+    Run,
+}
+
+#[cfg(feature = "experimental-background-sync")]
+async fn background_command(command: BackgroundCommand) -> cloud::CloudResult<serde_json::Value> {
+    use cloud::background;
+    if matches!(command, BackgroundCommand::Run) {
+        tokio::select! {
+            _=background::run_worker()=>return Err(CloudError::ApiError("scheduler_stopped".into())),
+            result=tokio::signal::ctrl_c()=>return result.map(|_|serde_json::json!({"state":"stopped"}))
+                .map_err(|_|CloudError::ApiError("interrupt_unavailable".into())),
+        }
+    }
+    let config = cloud::load_config()?;
+    if matches!(command, BackgroundCommand::Status) {
+        return background::summary(&config);
+    }
+    let vault = Vault::open_with_session()?;
+    let mut client = CloudClient::new(config);
+    match command {
+        BackgroundCommand::Enable {
+            partition,
+            approval,
+        } => {
+            use std::io::IsTerminal;
+            let fail = || CloudError::ApiError("owner_approval_required".into());
+            let raw =
+                crate::secure_files::read_private_string(&approval, 32768).map_err(|_| fail())?;
+            let ticket = serde_json::from_str(&raw).map_err(|_| fail())?;
+            if !std::io::stdin().is_terminal() {
+                return Err(fail());
+            }
+            let passphrase = zeroize::Zeroizing::new(
+                rpassword::prompt_password("Partition passphrase for automatic sync: ")
+                    .map_err(|_| fail())?,
+            );
+            client
+                .enable_background(&vault, &partition, ticket, &passphrase)
+                .await?;
+            Ok(serde_json::json!({"state":"pending","partition":partition}))
+        }
+        BackgroundCommand::Disable { partition } => {
+            client.disable_background(&vault, &partition)?;
+            Ok(serde_json::json!({"state":"disabled","partition":partition}))
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(feature = "experimental-background-sync")]
+pub async fn handle_cloud_background(command: BackgroundCommand) {
+    match background_command(command).await {
+        Ok(result) => print_json(result),
+        Err(error) => {
+            let reason = match error {
+                CloudError::NotAuthenticated => "Sign in to Cloud.",
+                CloudError::Network(_) => "Cloud is offline. No approval was confirmed.",
+                CloudError::Vault(
+                    crate::core::VaultError::Locked | crate::core::VaultError::SessionExpired,
+                ) => "Unlock the local vault.",
+                CloudError::ApiError(ref s) if s == "already_enabled" => {
+                    "Disable this partition before replacing the approval."
+                }
+                CloudError::ApiError(ref s) if s == "not_enabled" => {
+                    "This partition has no local schedule."
+                }
+                CloudError::ApiError(ref s) if s == "manual_pairing_required" => {
+                    "Sync this partition manually before enabling it."
+                }
+                _ => {
+                    "Cannot confirm automatic sync. Check the current account, partition, enrollment and owner approval."
+                }
+            };
+            eprintln!("{reason}");
+            crate::cli::exit(1)
+        }
+    }
+}
+
+#[cfg(feature = "experimental-sync")]
+#[derive(clap::Subcommand)]
+pub enum AutoCommand {
+    /// Print this vault's public approval request for an already paired partition
+    Prepare {
+        #[arg(long)]
+        project: String,
+        partition: String,
+    },
+    /// Verify the approved pair and save encrypted consent in this unlocked vault
+    On {
+        #[arg(long)]
+        project: String,
+        partition: String,
+        /// Read the bundle passphrase once from standard input instead of a hidden prompt
+        #[arg(long)]
+        bundle_passphrase_stdin: bool,
+    },
+    /// Cancel pending setup or stop local polling and discard the saved bundle passphrase
+    Off,
+    /// Stop both devices at the Worker. Previously copied data cannot be erased
+    Revoke,
+    /// Inspect this device's local state without a network request
+    Status,
+    /// Reconcile once with the same checks as the desktop
+    Once,
+    /// Poll without a desktop session for a bounded number of seconds
+    Run {
+        #[arg(long,value_parser=clap::value_parser!(u64).range(1..=3600))]
+        for_seconds: u64,
+    },
+}
+
+#[cfg(feature = "experimental-sync")]
+fn auto_passphrase(stdin: bool) -> Result<zeroize::Zeroizing<String>, CloudError> {
+    use std::io::{IsTerminal, Read};
+    let mut password = zeroize::Zeroizing::new(String::new());
+    let failed = || CloudError::ApiError("automatic_sync_passphrase_unavailable".into());
+    if stdin {
+        std::io::stdin()
+            .take(16_387)
+            .read_to_string(&mut password)
+            .map_err(|_| failed())?;
+        let end = password.trim_end_matches(['\r', '\n']).len();
+        if password.len() > 16_386 {
+            return Err(failed());
+        }
+        password.truncate(end);
+    } else if std::io::stdin().is_terminal() {
+        *password = rpassword::prompt_password("Bundle passphrase: ").map_err(|_| failed())?;
+    } else {
+        return Err(failed());
+    }
+    Ok(password)
+}
+
+#[cfg(feature = "experimental-sync")]
+pub async fn handle_cloud_auto(command: AutoCommand) {
+    use cloud::auto;
+    let result = match command {
+        AutoCommand::Prepare { project, partition } => auto::prepare(&project, &partition),
+        AutoCommand::On {
+            project,
+            partition,
+            bundle_passphrase_stdin,
+        } => match auto_passphrase(bundle_passphrase_stdin) {
+            Ok(password) => auto::enable(&project, &partition, password).await,
+            Err(error) => Err(error),
+        },
+        AutoCommand::Off => auto::disable(),
+        AutoCommand::Revoke => auto::revoke().await,
+        AutoCommand::Once => auto::once().await,
+        AutoCommand::Status => Ok(auto::status()),
+        AutoCommand::Run { for_seconds } => auto::run(for_seconds).await,
+    };
+    match result {
+        Ok(report) => print_json(report),
+        Err(error) => {
+            if json_output() {
+                print_json(
+                    serde_json::json!({"ok":false,"status":auto::status(),"error":error.to_string()}),
+                );
+            } else {
+                print_cloud_error(&error)
+            }
+            crate::cli::exit(1)
+        }
+    }
+}
+
 /// Explicit foreground opt-in; no environment passphrase fallback or enrollment.
 #[cfg(feature = "experimental-sync")]
-pub async fn handle_cloud_watch(partition: &str, passphrase_file: &str, seconds: u64) {
+pub async fn handle_cloud_watch(
+    partitions: &[String],
+    passphrase_file: &str,
+    seconds: Option<u64>,
+) {
     let contents =
         crate::secure_files::read_private_string(std::path::Path::new(passphrase_file), 16 * 1024)
             .map(zeroize::Zeroizing::new)
@@ -668,7 +887,7 @@ pub async fn handle_cloud_watch(partition: &str, passphrase_file: &str, seconds:
         eprintln!("Error: watch_passphrase_too_short");
         crate::cli::exit(1);
     }
-    let result = cloud::watch::watch_partition(partition, &passphrase, seconds).await;
+    let result = cloud::watch::watch_partitions(partitions, &passphrase, seconds).await;
     // Ensure passphrase buffers are wiped before any process::exit path.
     drop(passphrase);
     drop(contents);

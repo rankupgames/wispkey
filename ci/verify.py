@@ -13,38 +13,65 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def suites(root=ROOT):
+def suites(root=ROOT, *, debug=False):
     """Each step is (working directory, argv); never invoke a shell."""
     browser = root / "extensions/browser-extension"
     tray = root / "extensions/wispkey-tray/ui"
+    browser_deps = ["--with-deps"] if sys.platform == "linux" and os.environ.get("GITHUB_ACTIONS") == "true" else []
     tray_build = [(tray, ["npm", "ci"]), (tray, ["npm", "test"]), (tray, ["npm", "run", "build"])]
     tray_checks = [
         (root, ["cargo", "clippy", "--locked", "-p", "wispkey-tray", "--all-targets", "--", "-D", "warnings"]),
+        (root, ["cargo", "clippy", "--locked", "-p", "wispkey-tray", "--all-targets",
+                "--features", "trusted-devices", "--", "-D", "warnings"]),
         (root, ["cargo", "test", "--locked", "-p", "wispkey-tray"]),
     ]
+    host_fixture = "test_windows_receiver_artifact.py" if sys.platform == "win32" else "test_browser_host_macos.py"
+    host_tests = (root, [sys.executable, "-B", "-m", "unittest", "discover", "-s", "ci/tests", "-p", host_fixture, "-v"])
     return {
+        "native-rust": [
+            host_tests,
+            (root, ["cargo", "fmt", "--check"]),
+            (root, ["cargo", "clippy", "--locked", "--all-targets", "--features", "experimental-browser-receiver",
+                    "--", "-D", "warnings", "-W", "clippy::suspicious", "-W", "clippy::style",
+                    "-W", "clippy::perf", "-W", "clippy::complexity"]),
+            (root, ["cargo", "test", "--locked", "--lib", "schema"]),
+            (root, ["cargo", "test", "--locked", "--features", "experimental-browser-receiver"]),
+            (root, ["cargo", "build", "--locked", "--release"]),
+        ],
+        "native-tray": [
+            (tray, ["npm", "ci"]),
+            (tray, ["npm", "run", "build"]),
+            (root, ["cargo", "build", "--locked", "-p", "wispkey-tray"]),
+            (root, ["cargo", "test", "--locked", "-p", "wispkey-tray"]),
+        ],
+        "local": [(root, [sys.executable, "-I", "-B", "ci/fixtures/local.py", *(["--debug"] if debug else [])])],
         "cli": [
             (root, ["cargo", "fmt", "--all", "--", "--check"]),
             (root, ["cargo", "clippy", "--locked", "--all-targets", "--all-features", "--", "-D", "warnings"]),
             # Default and all-features exercise different transport branches.
             (root, ["cargo", "test", "--locked"]),
             (root, ["cargo", "test", "--locked", "--all-features"]),
+            (root, ["cargo", "test", "--locked", "--no-default-features", "--test", "cloud_sync",
+                    "watch_and_automatic_sync_are_unavailable_without_experimental_feature"]),
         ],
         "browser": [
             (browser, ["npm", "ci"]),
             (browser, ["npm", "test"]),
             (browser, ["npm", "run", "build"]),
             *tray_build,
-            (browser, ["npx", "--no-install", "playwright", "install", "chromium", "firefox"]),
+            (browser, ["npx", "--no-install", "playwright", "install", *browser_deps, "chromium", "firefox"]),
             (browser, ["npm", "run", "test:browser"]),
         ],
-        "automation": [(root, [sys.executable, "-m", "unittest", "discover", "-s", "ci/tests", "-v"])],
+        "automation": [
+            (root, [sys.executable, "-B", "-m", "unittest", "discover", "-s", directory, "-v"])
+            for directory in ("ci/tests", "tests")
+        ],
         # Compiles the real platform backend, but never opens its OS prompt.
         "native-host": [
             (root, ["cargo", "test", "--locked", "--lib", "core::browser::tests"]),
             (root, ["cargo", "test", "--locked", "--lib", "browser_host::tests"]),
             (root, ["cargo", "test", "--locked", "--test", "browser_handoff"]),
-            (root, [sys.executable, "-m", "unittest", "discover", "-s", "ci/tests", "-p", "test_browser_host_macos.py", "-v"]),
+            host_tests,
         ],
         "tray": [*tray_build, *tray_checks,
             (root, ["cargo", "build", "--locked", "-p", "wispkey-tray"]),
@@ -69,7 +96,10 @@ def run(selected, catalog, *, dry_run=False, execute=subprocess.run, find=shutil
     failed = []
     for name in dict.fromkeys(selected):
         for directory, argv in catalog[name]:
-            print(f"[{name}] {directory}: {' '.join(argv)}", flush=True)
+            if name == "local":
+                print(f"[local] python3 {' '.join(argv[1:])}", flush=True)
+            else:
+                print(f"[{name}] {directory}: {' '.join(argv)}", flush=True)
             if dry_run:
                 continue
             executable = find(argv[0])
@@ -98,15 +128,17 @@ def run(selected, catalog, *, dry_run=False, execute=subprocess.run, find=shutil
 
 
 def main(argv=None):
-    catalog = suites()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", action="append", choices=catalog, help="repeat to combine; defaults to cli")
+    parser.add_argument("--suite", action="append", choices=suites(), help="repeat to combine; defaults to cli")
     parser.add_argument("--all", action="store_true", help="cli, browser and automation; optional suites require explicit --suite")
     parser.add_argument("--dry-run", action="store_true", help="print commands without executing or claiming a pass")
+    parser.add_argument("--debug", action="store_true", help="show safe local test details, counts and timing")
     args = parser.parse_args(argv)
     selected = (["cli", "browser", "automation"] if args.all else []) + (args.suite or [])
+    if args.debug and "local" not in selected:
+        parser.error("--debug requires --suite local")
     try:
-        return run(selected or ["cli"], catalog, dry_run=args.dry_run)
+        return run(selected or ["cli"], suites(debug=args.debug), dry_run=args.dry_run)
     except KeyboardInterrupt:
         print("Validation interrupted; incomplete suites did not pass.", file=sys.stderr)
         return 130

@@ -11,10 +11,18 @@
 mod agent;
 #[cfg(unix)]
 pub use agent::{AgentCommand, agent};
+mod analytics;
+pub use analytics::{AnalyticsAction, handle_analytics};
 mod audit;
 mod auth;
 mod backup;
+mod certificate;
+pub use certificate::{CertificateCommand, handle_certificate};
 mod cloud;
+#[cfg(feature = "trusted-devices")]
+pub(crate) mod devices;
+#[cfg(feature = "trusted-devices")]
+pub use devices::{DeviceCommand, handle_devices};
 mod credential_sharing;
 mod credentials;
 mod existing_login;
@@ -24,8 +32,12 @@ pub use value_update::handle_replace_value;
 mod doctor;
 mod egress;
 mod env;
+mod env_paths;
+pub use env_paths::handle_env_inspect;
 mod exec;
 mod guard;
+mod history;
+pub use history::{HistoryCommand, handle_history};
 mod risk;
 pub use risk::{RiskCommand, handle_risk};
 mod inject;
@@ -60,14 +72,17 @@ pub use backup::{
     handle_backup_create, handle_backup_inspect, handle_backup_restore, handle_backup_verify,
 };
 #[cfg(feature = "experimental-sync")]
-pub use cloud::handle_cloud_watch;
+pub use cloud::{AutoCommand, handle_cloud_auto, handle_cloud_watch};
+#[cfg(feature = "experimental-background-sync")]
+pub use cloud::{BackgroundCommand, handle_cloud_background};
 pub use cloud::{
     RelayUploadArgs, handle_cloud_download, handle_cloud_login, handle_cloud_logout,
     handle_cloud_recover, handle_cloud_relay_api, handle_cloud_relay_enroll,
     handle_cloud_relay_import, handle_cloud_relay_invite, handle_cloud_relay_login,
-    handle_cloud_relay_logout, handle_cloud_relay_pair, handle_cloud_relay_request,
-    handle_cloud_relay_revoke_enrollment, handle_cloud_relay_status, handle_cloud_relay_upload,
-    handle_cloud_status, handle_cloud_transfer, handle_dot_finish, handle_dot_offer,
+    handle_cloud_relay_logout, handle_cloud_relay_pair, handle_cloud_relay_reports,
+    handle_cloud_relay_request, handle_cloud_relay_revoke_enrollment, handle_cloud_relay_status,
+    handle_cloud_relay_upload, handle_cloud_status, handle_cloud_transfer, handle_dot_finish,
+    handle_dot_offer,
 };
 pub use credential_sharing::{handle_credential_export, handle_credential_import};
 pub use credentials::{
@@ -114,7 +129,7 @@ pub use projects::{
 pub use proxy::{
     handle_proxy_cleanup, handle_proxy_status, handle_proxy_stop, handle_relay_serve, handle_serve,
 };
-pub use run::{RunArgs, handle_run};
+pub use run::{RunArgs, handle_run, handle_run_with_imports};
 pub use shared::set_json_output;
 pub use status::handle_status;
 pub use tray::handle_tray;

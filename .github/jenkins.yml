@@ -1,0 +1,113 @@
+env:
+  JENKINS_CI: |
+    {
+      "schemaVersion": 1,
+      "project": "wispkey",
+      "independent": true,
+      "lanes": {
+        "linux-rust": {
+          "status": "jenkins/wispkey/linux-rust",
+          "runner": {
+            "os": "linux",
+            "profile": "small-web"
+          },
+          "execution": "instabox-only",
+          "pullRequests": "same-repository",
+          "timeoutMinutes": 60,
+          "command": "bash ci/jenkins-linux-rust.sh",
+          "cleanup": "",
+          "artifacts": "proof/linux-rust.txt"
+        },
+        "linux-tray": {
+          "status": "jenkins/wispkey/linux-tray",
+          "runner": {
+            "os": "linux",
+            "profile": "small-web"
+          },
+          "execution": "instabox-only",
+          "pullRequests": "same-repository",
+          "timeoutMinutes": 60,
+          "command": "bash ci/jenkins-linux-tray.sh",
+          "cleanup": "",
+          "artifacts": "proof/linux-tray.txt"
+        },
+        "linux-browser": {
+          "status": "jenkins/wispkey/linux-browser",
+          "runner": {
+            "os": "linux",
+            "profile": "small-web"
+          },
+          "execution": "instabox-only",
+          "pullRequests": "same-repository",
+          "timeoutMinutes": 60,
+          "command": "bash ci/jenkins-linux-browser.sh",
+          "cleanup": "",
+          "artifacts": "proof/linux-browser.txt,proof/extensions.tar"
+        },
+        "linux-postgres": {
+          "status": "jenkins/wispkey/linux-postgres",
+          "runner": {
+            "os": "linux",
+            "profile": "small-web"
+          },
+          "execution": "instabox-only",
+          "pullRequests": "same-repository",
+          "timeoutMinutes": 60,
+          "command": "bash ci/jenkins-linux-postgres.sh",
+          "cleanup": "",
+          "artifacts": "proof/linux-postgres.txt"
+        },
+        "cross-node": {
+          "status": "jenkins/wispkey/cross-node",
+          "runner": {
+            "os": "linux",
+            "profile": "small-web"
+          },
+          "execution": "instabox-only",
+          "pullRequests": "same-repository",
+          "timeoutMinutes": 30,
+          "command": "bash ci/jenkins-cross-node.sh",
+          "cleanup": "",
+          "artifacts": "proof/cross-node.txt"
+        },
+        "macos": {
+          "status": "jenkins/wispkey/macos",
+          "runner": {
+            "os": "macos",
+            "profile": "instabox-macos"
+          },
+          "execution": "instabox-only",
+          "pullRequests": "same-repository",
+          "timeoutMinutes": 52,
+          "command": "bash ci/jenkins-macos.sh check macos",
+          "cleanup": "bash ci/jenkins-macos.sh cleanup macos",
+          "artifacts": ""
+        },
+        "macos-tray": {
+          "status": "jenkins/wispkey/macos-tray",
+          "runner": {
+            "os": "macos",
+            "profile": "instabox-macos"
+          },
+          "execution": "instabox-only",
+          "pullRequests": "same-repository",
+          "timeoutMinutes": 52,
+          "command": "bash ci/jenkins-macos.sh check macos-tray",
+          "cleanup": "bash ci/jenkins-macos.sh cleanup macos-tray",
+          "artifacts": ""
+        },
+        "windows": {
+          "status": "jenkins/wispkey/windows",
+          "runner": {
+            "os": "windows",
+            "profile": "small-web"
+          },
+          "execution": "instabox-only",
+          "pullRequests": "same-repository",
+          "timeoutMinutes": 80,
+          "command": "& ./ci/jenkins-windows.ps1",
+          "cleanup": "",
+          "artifacts": "proof/windows.txt"
+        }
+      }
+    }

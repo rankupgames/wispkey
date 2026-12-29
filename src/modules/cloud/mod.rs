@@ -17,12 +17,20 @@ use crate::core::{Vault, VaultError};
 use crate::secure_files;
 #[cfg(feature = "experimental-sync")]
 pub mod coordinator;
+pub(crate) mod machine;
 mod oauth;
 pub(crate) mod relay;
 mod requester;
 mod sync;
 #[cfg(feature = "experimental-sync")]
+pub use sync::auto;
+#[cfg(feature = "experimental-background-sync")]
+pub use sync::background;
+#[cfg(feature = "trusted-devices")]
+pub(crate) use sync::devices;
+#[cfg(feature = "experimental-sync")]
 pub mod watch;
+pub use machine::{MachineReportSetting, machine_report_setting, set_machine_reports};
 pub(crate) use oauth::ConfigLock;
 pub(crate) use oauth::refresh::{
     refresh_owner_relay_session, renew_sync_if_due, reseal_owner_relay_refresh, reseal_sync_refresh,
@@ -41,6 +49,11 @@ pub(crate) use requester::{
     pending_device_code, requester_settings, revoke_enrollment,
 };
 pub use sync::{PartitionState, SyncMode, recover_partition};
+
+// Backups and permission checks protect device-local state even in builds
+// without automatic sync.
+pub(crate) const AUTO_CONSENT_FILE: &str = "cloud-auto.json";
+pub(crate) const AUTO_CHECKPOINT_FILE: &str = "cloud-auto-checkpoint.json";
 
 /// Result alias for cloud operations.
 pub type CloudResult<T> = std::result::Result<T, CloudError>;
@@ -159,6 +172,8 @@ pub struct CloudStatus {
 /// HTTP client for WispKey Cloud API operations.
 pub struct CloudClient {
     config: CloudConfig,
+    #[cfg(feature = "experimental-sync")]
+    device: Option<auto::Device>,
     #[allow(dead_code)]
     http_client: reqwest::Client,
 }
@@ -172,9 +187,15 @@ impl CloudClient {
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("fixed cloud HTTP client configuration");
+        Self::with_http(config, http_client)
+    }
+
+    fn with_http(config: CloudConfig, http_client: reqwest::Client) -> Self {
         Self {
             config,
             http_client,
+            #[cfg(feature = "experimental-sync")]
+            device: None,
         }
     }
 
@@ -212,27 +233,34 @@ impl CloudClient {
             .await
     }
 
-    /// Syncs explicitly tracked partitions in the active project, stopping on conflict.
+    /// Syncs tracked partitions in the project selected at the start of the command.
+    /// Stop on the first error, including a conflict.
     pub async fn sync_all(
         &self,
         vault: &Vault,
         passphrase: &str,
     ) -> CloudResult<Vec<SyncManifest>> {
-        self.ensure_authenticated()?;
+        let project = crate::core::resolve_active_project();
+        let guard = self.manual_sync_guard(vault, &project)?;
+        guard()?;
         self.check_tier_limit("sync_all")?;
         let mut results = Vec::new();
-        for state in self
-            .partition_states(vault)?
-            .into_iter()
-            .filter(|state| state.project == crate::core::resolve_active_project())
-        {
+        for state in self.partition_states(vault)? {
+            if state.project != project
+                || !state.is_tracked()
+                || vault.cloud_sync_paired(&project, &state.partition)?
+            {
+                continue;
+            }
             results.push(
-                self.synchronize_partition(
+                self.synchronize_scoped(
                     vault,
+                    &project,
                     &state.partition,
                     passphrase,
                     SyncMode::Sync,
                     None,
+                    &guard,
                 )
                 .await?,
             );

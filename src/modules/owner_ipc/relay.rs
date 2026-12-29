@@ -13,9 +13,9 @@ use crate::cloud::relay::{
 use crate::cloud::{CloudClient, CloudError, refresh_owner_relay_session};
 use crate::core::access_ring::AccessRing;
 use crate::core::relay::{
-    CriticalConfirmation, OpenedRelayPairIntent, OpenedRelayRequest, OpenedRelayTransferIntent,
-    RelayContext, RelayDeliveryLedger, RelayOutcome, RelayPairOutcome, RelayRequestStatus,
-    RelayResolution, RelayTouchIdApproval,
+    OpenedRelayPairIntent, OpenedRelayRequest, OpenedRelayTransferIntent, RelayContext,
+    RelayDeliveryLedger, RelayOutcome, RelayPairOutcome, RelayRequestStatus, RelayResolution,
+    RelayTouchIdApproval, RelayUpdate,
 };
 use crate::core::{Vault, VaultError};
 use crate::operations::{relay as operation_relay, ssh::SshOutcome};
@@ -36,6 +36,9 @@ use zeroize::Zeroizing;
 #[path = "relay_replacement.rs"]
 mod replacement;
 use replacement::ReplacementTransfer;
+#[path = "relay_updates.rs"]
+mod updates;
+pub(super) use updates::{decide_update, list_updates, run_reports};
 
 const MAX_STAGED: usize = 32;
 const MAX_COMPLETIONS: usize = 32;
@@ -73,6 +76,14 @@ struct Staged {
 }
 
 impl Staged {
+    fn needs_confirmation(&self) -> bool {
+        self.ring == AccessRing::Critical
+            || self
+                .operation
+                .as_ref()
+                .is_some_and(|op| op.needs_passphrase())
+    }
+
     fn destination(&self) -> String {
         let target = &self.opened.request().target;
         self.operation.as_ref().map_or_else(
@@ -191,6 +202,8 @@ struct Stage {
     approvals: BTreeMap<String, Staged>,
     pairings: BTreeMap<String, StagedPairing>,
     unavailable: BTreeMap<String, Unavailable>,
+    /// Machine updates that wait for the owner, keyed by update id.
+    updates: BTreeMap<String, updates::StagedUpdate>,
     completions: VecDeque<Completion>,
     releases: VecDeque<Staged>,
     /// At most one transfer intent, keyed by Cloud request id.
@@ -233,6 +246,11 @@ enum Job {
         epoch: u64,
         replacement: Arc<ReplacementTransfer>,
         sealed: String,
+    },
+    UpdateDecision {
+        epoch: u64,
+        update: RelayUpdate,
+        authorization: Option<[u8; 64]>,
     },
     Drain,
 }
@@ -323,6 +341,7 @@ pub(super) fn expire_relay() {
             || !stage.approvals.is_empty()
             || !stage.pairings.is_empty()
             || !stage.unavailable.is_empty()
+            || !stage.updates.is_empty()
             || stage.transfer.is_some()
             || stage.replacement.is_some()
             || stage.replacement_running
@@ -443,12 +462,12 @@ pub(super) fn list_approvals() -> Result<Value, Value> {
             }
             json!({
                 "id": id,
-                "tier": match &staged.operation {
-                    Some(operation) if operation.needs_passphrase() => "critical_operation",
-                    Some(_) => "operation",
-                    None if staged.ring != AccessRing::Critical => "operation",
-                    None if request.is_api() => "critical_operation",
-                    None => "critical",
+                "tier": if !staged.needs_confirmation() {
+                    "operation"
+                } else if staged.operation.is_some() || request.is_api() {
+                    "critical_operation"
+                } else {
+                    "critical"
                 },
                 "credential": request.credential,
                 "agent": staged.agent,
@@ -512,27 +531,29 @@ pub(super) fn owner_sign_in() -> Result<Value, Value> {
 }
 
 /// Runs one native scan that shows the given reason.
-type TouchIdScan = fn(&Vault, &str) -> crate::core::Result<()>;
+pub(super) type TouchIdScan = fn(&Vault, &str) -> crate::core::Result<()>;
 
-/// A critical approval without a passphrase uses Touch ID when the owner has
+/// A critical approval without manual input uses Touch ID when the owner has
 /// enabled it. The scan runs here, so a client cannot supply its result.
 pub(super) fn decide_approval(params: &Value) -> Result<Value, Value> {
+    decide_approval_with(params, touch_id_scan())
+}
+
+pub(super) fn touch_id_scan() -> Option<TouchIdScan> {
     #[cfg(target_os = "macos")]
-    let scan =
-        crate::core::touch_id::enrolled().then_some(crate::core::touch_id::approve as TouchIdScan);
+    return crate::core::touch_id::enrolled()
+        .then_some(crate::core::touch_id::approve as TouchIdScan);
     #[cfg(not(target_os = "macos"))]
-    let scan = None;
-    decide_approval_with(params, scan)
+    None
 }
 
 fn decide_approval_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Value, Value> {
     let id = required_string(params, "id")?;
     let decision = required_string(params, "decision")?;
     let vault = Vault::open_with_session().map_err(vault_error)?;
+    let manual = super::protocol::manual_confirmation(params)?;
     let touch_id = match scan {
-        Some(scan) if params.get("approval_passphrase").is_none() => {
-            touch_id_approval(&vault, &id, &decision, scan)?
-        }
+        Some(scan) if manual.is_none() => touch_id_approval(&vault, &id, &decision, scan)?,
         _ => None,
     };
     let mut stage = stage()?;
@@ -618,17 +639,7 @@ fn decide_approval_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Val
         return Err(error_body("busy", "relay release queue is full"));
     }
     let now = Utc::now();
-    let require_confirmation = || {
-        if let Some(approval) = &touch_id {
-            return Ok(CriticalConfirmation::TouchId(approval));
-        }
-        params
-            .get("approval_passphrase")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(CriticalConfirmation::Passphrase)
-            .ok_or_else(|| error_body("invalid_input", "approval_passphrase is required"))
-    };
+    let require_confirmation = || super::protocol::require_confirmation(manual, touch_id.as_ref());
     if let Some(operation) = &staged.operation {
         match decision.as_str() {
             "allow" => operation
@@ -643,32 +654,32 @@ fn decide_approval_with(params: &Value, scan: Option<TouchIdScan>) -> Result<Val
             }
         }
     }
-    let mut critical_confirmed = false;
-    if decision == "allow" && staged.ring == AccessRing::Critical {
-        vault
-            .relay_resolve_critical(&staged.opened, require_confirmation()?, now)
-            .map_err(relay_error)?;
-        critical_confirmed = true;
-    } else {
-        let resolution = match (decision.as_str(), &staged.operation) {
-            ("deny", _) => RelayResolution::Deny,
-            ("allow", None) => RelayResolution::AllowOnce,
-            ("allow", Some(operation)) => {
-                // Only a secondary credential or the SSH key can require it here.
-                if operation.needs_passphrase() {
-                    vault
-                        .relay_confirm_critical_operation(&staged.opened, require_confirmation()?)
-                        .map_err(relay_error)?;
-                    critical_confirmed = true;
-                }
+    let critical_confirmed = match decision.as_str() {
+        "allow" if staged.ring == AccessRing::Critical => {
+            vault
+                .relay_resolve_critical(&staged.opened, require_confirmation()?, now)
+                .map_err(relay_error)?;
+            true
+        }
+        "allow" if staged.needs_confirmation() => {
+            vault
+                .relay_resolve_critical_operation(&staged.opened, require_confirmation()?, now)
+                .map_err(relay_error)?;
+            true
+        }
+        "deny" | "allow" => {
+            let resolution = if decision == "deny" {
+                RelayResolution::Deny
+            } else {
                 RelayResolution::AllowOnce
-            }
-            _ => return Err(error_body("invalid_input", "decision is not supported")),
-        };
-        vault
-            .relay_resolve(&staged.opened, resolution, now)
-            .map_err(relay_error)?;
-    }
+            };
+            vault
+                .relay_resolve(&staged.opened, resolution, now)
+                .map_err(relay_error)?;
+            false
+        }
+        _ => return Err(error_body("invalid_input", "decision is not supported")),
+    };
     if decision == "deny" {
         let completion = denied_completion(&vault, staged, now)?;
         if let Some(operation) = &staged.operation {
@@ -707,12 +718,11 @@ fn touch_id_approval(
         let Some(staged) = stage.approvals.get(id) else {
             return Ok(None);
         };
-        let critical = match (decision, &staged.operation) {
-            ("allow", Some(operation)) => operation.needs_passphrase(),
-            ("allow", None) => staged.ring == AccessRing::Critical,
-            _ => false,
-        };
-        if !critical || stage.releases_fenced() || stage.releases.len() >= MAX_STAGED {
+        if decision != "allow"
+            || !staged.needs_confirmation()
+            || stage.releases_fenced()
+            || stage.releases.len() >= MAX_STAGED
+        {
             return Ok(None);
         }
         let request = vault
@@ -729,15 +739,27 @@ fn touch_id_approval(
 /// Names the exact request in the system prompt.
 fn scan_reason(staged: &Staged) -> String {
     let request = staged.opened.request();
+    // The operation ID, host, pin and command are bounded, validated ASCII
+    // from the owner catalog. Truncating this line can hide the command.
+    let destination = staged.destination();
+    let review = if staged
+        .operation
+        .as_ref()
+        .is_some_and(|op| op.is_fixed_command())
+    {
+        destination
+    } else {
+        prompt_text(&destination)
+    };
     format!(
         "Approve {} for {}",
         prompt_text(&request.credential),
-        prompt_text(&staged.destination())
+        review
     )
 }
 
 /// Keeps requester text on one short line and in its displayed order.
-fn prompt_text(value: &str) -> String {
+pub(super) fn prompt_text(value: &str) -> String {
     const MAX: usize = 120;
     let mut visible = value.chars().filter(|character| {
         !character.is_control()
@@ -910,6 +932,7 @@ fn fence_releases(stage: &mut Stage) {
     stage.transfer_fence = stage.owner.clone();
     stage.approvals.clear();
     stage.pairings.clear();
+    stage.updates.clear();
     stage.releases.clear();
 }
 
@@ -1036,6 +1059,9 @@ pub(super) async fn run_worker() {
                 }
                 Some(Job::Transfer { epoch, replacement, sealed }) => {
                     finish_replacement(epoch, replacement.submit(epoch, &sealed).await);
+                }
+                Some(Job::UpdateDecision { epoch, update, authorization }) => {
+                    updates::send_decision(epoch, &update, authorization).await;
                 }
                 Some(Job::Drain) => drain(&ledger, &mut policy, http.as_ref()).await,
                 None => std::future::pending().await,
@@ -1870,6 +1896,8 @@ fn stage_delivered(
 
 fn relay_error(error: VaultError) -> Value {
     match error {
+        #[cfg(target_os = "macos")]
+        VaultError::AuthRejected(crate::core::touch_id::SCAN_DECLINED) => vault_error(error),
         VaultError::AuthRejected(reason) => error_body("rejected", reason),
         error => vault_error(error),
     }

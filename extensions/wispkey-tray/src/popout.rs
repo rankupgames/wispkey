@@ -21,6 +21,8 @@ use crate::{APP_NAME, UserEvent};
 const UI_HTML: &str = include_str!("../ui-dist/index.html");
 const WIDTH: f64 = 460.0;
 const HEIGHT: f64 = 370.0;
+// The selected agent run is the tallest panel requested by App.svelte.
+const MAX_REVIEW_HEIGHT: f64 = 383.0;
 const DEV_ICON_COLOR: [u8; 3] = [0xe0, 0x8a, 0x00];
 
 pub(super) struct Popout {
@@ -110,7 +112,7 @@ impl Popout {
     }
 
     pub(super) fn resize(&self, height: f64, anchor: Option<Anchor>) {
-        let height = height.min(HEIGHT);
+        let height = height.min(MAX_REVIEW_HEIGHT);
         let height = monitor_height(&self.window).map_or(height, |limit| height.min(limit));
         self.window.set_inner_size(LogicalSize::new(WIDTH, height));
         position_popout(&self.window, anchor, height);
@@ -136,8 +138,29 @@ impl Popout {
     ) -> Result<Option<serde_json::Value>, serde_json::Value> {
         self.returning_from_native_dialog = true;
         let result = change.confirm(id);
-        self.focus();
+        self.return_from_prompt();
         result
+    }
+
+    #[cfg(all(target_os = "macos", feature = "trusted-devices"))]
+    pub(super) fn present_critical(
+        &mut self,
+        request: wispkey::core::access_ring::TraySecretRequest,
+    ) -> wispkey::core::Result<bool> {
+        self.returning_from_native_dialog = true;
+        let result = request.present();
+        self.return_from_prompt();
+        result
+    }
+
+    #[cfg(target_os = "macos")]
+    fn return_from_prompt(&mut self) {
+        self.focus();
+        // A stale request can finish before any modal opens. In that case
+        // there is no focus event to reset the flag for the next real blur.
+        if self.window.is_focused() {
+            self.returning_from_native_dialog = false;
+        }
     }
 
     pub(super) fn focus_changed(&mut self, focused: bool, owner: &OwnerClient) -> bool {
@@ -390,7 +413,8 @@ pub(super) fn tray_icon_image() -> Icon {
         .next_frame(&mut rgba)
         .expect("bundled tray PNG pixels");
     if wispkey::IS_DEV {
-        for pixel in rgba.chunks_exact_mut(4) {
+        let (pixels, _) = rgba.as_chunks_mut::<4>();
+        for pixel in pixels {
             pixel[..3].copy_from_slice(&DEV_ICON_COLOR);
         }
     }

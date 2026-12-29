@@ -1,11 +1,11 @@
 <script>
   import Icon from "./Icon.svelte";
-  let { cancelSetup, vault, fields, message, busy, unlockVault, submitUnlock } = $props();
+  let { cancelSetup, vault, fields, preferredUnlock, message, busy, unlockVault, submitUnlock } = $props();
 </script>
 
 <form class="vault-form" onsubmit={unlockVault}>
-  {#if vault.initialized && vault.touch_id_enabled && vault.touch_id_available}
-    <button class="primary" type="button" disabled={busy} onclick={() => submitUnlock("unlock_touch_id")}>Unlock with Touch ID</button>
+  {#if vault.initialized && !cancelSetup && preferredUnlock}
+    <button class="primary" type="button" disabled={busy} onclick={() => submitUnlock("preferred")}>Unlock with {preferredUnlock}</button>
   {/if}
   <label for="master-password">Master password</label>
   <div class="password-input" class:invalid={!!message}>

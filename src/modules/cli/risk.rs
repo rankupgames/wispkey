@@ -147,7 +147,7 @@ fn evaluate_project(project: &str) -> core::Result<Report> {
             continue;
         }
         let login = vault
-            .decrypt_credential_value_in_project(project, &credential.name)
+            .read_credential_for_maintenance(project, &credential.name)
             .ok()
             .and_then(|raw| serde_json::from_str::<WebsiteLoginPayload>(&Zeroizing::new(raw)).ok());
         let Some(mut login) = login else {

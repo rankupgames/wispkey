@@ -12,8 +12,15 @@ permissions:
 
 jobs:
   fixtures:
-    runs-on: ubuntu-latest
+    if: >-
+      (vars.WISPKEY_MAIN_CI != 'jenkins' || github.event_name == 'workflow_dispatch' ||
+       (github.base_ref || github.ref_name) != 'main') &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: instabox-medium
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: python3 -B -m unittest discover -s ci/tests -p 'test_*.py'
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: python3 -B ci/verify.py --suite automation

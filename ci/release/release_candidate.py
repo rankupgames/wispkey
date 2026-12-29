@@ -1,6 +1,6 @@
 """Prepare and verify reviewed desktop releases on the publish branch.
 
-candidate: run from the Jenkins promotion job on an accepted main commit.
+candidate: run from a trusted release job on an accepted main commit.
 Wait for the package checks, then prepare its pull request to publish.
 verify: on a publish push, prove the commit is the accepted main tree plus the
 version bump, then print the tag and notes for the desktop GitHub Release.
@@ -226,7 +226,7 @@ def require_main_release_checks(api, repository, source, wait_seconds=0):
 def promote_accepted_source(repo, source, source_repository, api, wait_seconds):
     match = re.fullmatch(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\.git", source_repository)
     if not match or git("remote", "get-url", "origin", repo=repo) != source_repository:
-        raise ReleaseError("checkout does not match the Jenkins source repository")
+        raise ReleaseError("checkout does not match the release source repository")
     repository = match[1]
     if api(f"repos/{repository}/git/ref/heads/main")["object"]["sha"] != source:
         return f"skip: {source[:12]} is no longer the main head"

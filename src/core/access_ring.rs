@@ -7,10 +7,22 @@ use serde::{Deserialize, Serialize};
 
 use super::{Result, Vault, VaultError};
 
+#[cfg(all(feature = "trusted-devices", any(target_os = "macos", test)))]
+mod disclosure;
+#[cfg(all(feature = "trusted-devices", target_os = "macos"))]
+pub use disclosure::TraySecretRequest;
+
 pub(crate) const ACCESS_RING_POLICY_KEY: &str = "access_ring_policy";
 pub(crate) const ACCESS_RING_POLICY_VERSION: &str = "1";
 pub(crate) const STALE_RING_REVIEW: &str = "access ring review is stale";
 pub(crate) const RING_PASSWORD_REQUIRED: &str = "broadening an access ring requires owner password";
+/// Shared by every local and delegated path, so it names no credential.
+const CRITICAL_RELEASE_DENIED: &str = concat!(
+    "access ring critical denies local and delegated release. This request queued no approval. ",
+    "Use a paired HTTPS relay request. For a vault SSH key, use a named SSH operation ",
+    "with a pinned host key. Use wispkey ssh exec on a paired requester or ",
+    "wispkey operation execute with an owner-approved instance grant."
+);
 
 /// Records the ring policy for a new or migrated vault. An existing row is kept,
 /// so an unsupported stored policy still fails closed.
@@ -111,9 +123,7 @@ impl Vault {
     pub(crate) fn ensure_noncritical_release(&self, credential_id: &str) -> Result<()> {
         self.ensure_access_ring_policy()?;
         if self.stored_access_ring(credential_id)? == AccessRing::Critical {
-            return Err(rejected(
-                "access ring critical denies release without trusted-device presence",
-            ));
+            return Err(rejected(CRITICAL_RELEASE_DENIED));
         }
         Ok(())
     }
@@ -245,10 +255,13 @@ impl Vault {
         if current.access_ring == Some(ring) {
             return Ok(previous);
         }
-        self.db.execute(
+        let changed = self.db.execute(
             "UPDATE credentials SET access_ring=?1, updated_at=?2 WHERE id=?3",
             params![ring.as_str(), Utc::now().to_rfc3339(), current.id],
         )?;
+        if changed != 1 || self.explicit_access_ring(&current.id)? != Some(ring) {
+            return Err(rejected(STALE_RING_REVIEW));
+        }
         self.log_access_ring_change(
             &current.name,
             previous.as_str(),

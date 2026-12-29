@@ -20,6 +20,7 @@ permissions:
   contents: read
 
 env:
+  PUBLIC_POSTHOG_PROJECT_TOKEN: ${{ vars.PUBLIC_POSTHOG_PROJECT_TOKEN }}
   RUSTC_WRAPPER: ''
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
@@ -35,6 +36,7 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       desktop-matrix: ${{ steps.desktop-targets.outputs.matrix }}
+      desktop-sbom-sha256: ${{ steps.inventory.outputs.sha256 }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,12 +110,29 @@ jobs:
         if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
         run: cargo publish --dry-run --locked
 
-      - name: Generate CycloneDX SBOM
-        if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
+      - name: Generate CycloneDX inventories from the locked workspace
         run: |
           set -euo pipefail
           cargo install cargo-cyclonedx --version 0.5.9 --locked
+          cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/release-graph.json"
           cargo cyclonedx --format json --spec-version 1.5 --all --target all --override-filename wispkey
+          git diff --exit-code -- Cargo.lock
+
+      - name: Check the desktop inventory against the resolved Cargo graph
+        id: inventory
+        if: ${{ (github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == true) }}
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          digest="$(python3 ci/release/desktop_release_assets.py inventory \
+            --version "$VERSION" < "$RUNNER_TEMP/release-graph.json")"
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Check the CLI inventory
+        if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
+        run: |
+          set -euo pipefail
           if [[ -f wispkey.cdx.json ]]; then
             mv wispkey.cdx.json wispkey.cyclonedx.json
           elif [[ -f wispkey.json ]]; then
@@ -135,7 +154,16 @@ jobs:
               raise SystemExit(f"unexpected CycloneDX spec version: {spec!r}")
           PY
 
-      - name: Upload SBOM
+      - name: Upload the checked desktop inventory
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/publish' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: desktop-sbom-${{ github.sha }}
+          path: wispkey-desktop.cyclonedx.json
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload CLI SBOM
         if: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -178,6 +206,7 @@ jobs:
     outputs:
       version: ${{ needs.release-checks.outputs.version }}
       desktop-matrix: ${{ needs.release-checks.outputs.desktop-matrix }}
+      desktop-sbom-sha256: ${{ needs.release-checks.outputs.desktop-sbom-sha256 }}
     steps:
       - name: Require both release test jobs to pass
         shell: bash
@@ -465,16 +494,21 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # A merged candidate publishes the bundles built from this exact publish commit.
-  publish-desktop:
-    name: Desktop GitHub Release
+  # Only an accepted candidate can sign. This job cannot create or edit releases.
+  attest-desktop:
+    name: Sign the desktop inventory
     needs: [verify, desktop-tray]
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/publish' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       actions: read
-      contents: write
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+      checksums: ${{ steps.assets.outputs.checksums }}
     env:
       VERSION: ${{ needs.verify.outputs.version }}
     steps:
@@ -490,20 +524,83 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 ci/release/release_candidate.py verify --version "${VERSION}" --notes release-notes.md
 
-      - name: Download desktop bundles
+      - name: Download the candidate bundles and inventory
         if: ${{ steps.plan.outputs.publish == 'true' }}
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: desktop-tray-*-${{ github.sha }}
+          pattern: desktop-*-${{ github.sha }}
           path: artifacts
 
-      - name: Check bundles and write release checksums
+      - name: Check all desktop assets before signing
+        id: assets
         if: ${{ steps.plan.outputs.publish == 'true' }}
         run: |
           set -euo pipefail
           python3 ci/release/desktop_release_assets.py stage \
-            --artifacts artifacts --dist dist --commit "$GITHUB_SHA"
+            --artifacts artifacts --dist dist --commit "$GITHUB_SHA" \
+            --sbom-sha256 "${{ needs.verify.outputs.desktop-sbom-sha256 }}"
           bash ci/release/sha256sums.sh --dir dist --out dist/SHA256SUMS.txt
+          echo "checksums=$(sha256sum dist/SHA256SUMS.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Sign the desktop inventory with build provenance
+        if: ${{ steps.plan.outputs.publish == 'true' }}
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: dist/wispkey-desktop.cyclonedx.json
+
+      - name: Attest the inventory for the desktop archives
+        if: ${{ steps.plan.outputs.publish == 'true' }}
+        uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0
+        with:
+          subject-path: dist/wispkey-with-tray-*
+          sbom-path: dist/wispkey-desktop.cyclonedx.json
+
+  publish-desktop:
+    name: Desktop GitHub Release
+    needs: [verify, attest-desktop]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/publish' && needs.attest-desktop.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      attestations: read
+      contents: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Recheck the candidate and release tag before publishing
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/release/release_candidate.py verify --version "${VERSION}" --notes release-notes.md
+
+      - name: Download the candidate bundles and inventory
+        if: ${{ steps.plan.outputs.publish == 'true' }}
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: desktop-*-${{ github.sha }}
+          path: artifacts
+
+      - name: Verify the signed inventory and exact archive set
+        if: ${{ steps.plan.outputs.publish == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 ci/release/desktop_release_assets.py stage \
+            --artifacts artifacts --dist dist --commit "$GITHUB_SHA" \
+            --sbom-sha256 "${{ needs.verify.outputs.desktop-sbom-sha256 }}"
+          bash ci/release/sha256sums.sh --dir dist --out dist/SHA256SUMS.txt
+          test "$(sha256sum dist/SHA256SUMS.txt | cut -d' ' -f1)" = "${{ needs.attest-desktop.outputs.checksums }}"
+          gh attestation verify dist/wispkey-desktop.cyclonedx.json \
+            --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-digest "$GITHUB_SHA" --source-ref refs/heads/publish --deny-self-hosted-runners
 
       - name: Stage the desktop GitHub Release
         id: draft

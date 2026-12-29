@@ -1,6 +1,9 @@
 use std::path::Path;
 
-use crate::{core::Vault, operations};
+use crate::{
+    core::{Vault, operation_grants::GrantState},
+    operations,
+};
 
 use super::shared::{json_output, print_json};
 
@@ -142,7 +145,7 @@ pub fn handle_operation_authorize(operation: &str, seconds: u32) {
     }
     let vault = Vault::open_with_session()
         .unwrap_or_else(|_| fail("a finite unlocked session is required"));
-    let (_, reviewed) =
+    let (entry, reviewed) =
         operations::runtime::load_operation(&operations::runtime::catalog_path(), operation)
             .unwrap_or_else(|e| fail(e));
     if seconds == 0 || seconds > reviewed.max_grant_seconds {
@@ -151,7 +154,7 @@ pub fn handle_operation_authorize(operation: &str, seconds: u32) {
     // Read before the details below, so the grant covers what the owner saw.
     let credential_revision = crate::core::operation_grants::review_revision(&vault, &reviewed)
         .unwrap_or_else(|error| fail(error));
-    let identity = match &reviewed.identity_credential_id {
+    let identity = match reviewed.identity_id() {
         Some(id) => {
             let (name, ring) = vault
                 .operation_identity(&reviewed.project_id, id)
@@ -170,6 +173,9 @@ pub fn handle_operation_authorize(operation: &str, seconds: u32) {
         identity,
         seconds
     );
+    if let Some(command) = entry.command_review() {
+        eprintln!("SSH destination: {command}");
+    }
     // The shared password helper deliberately accepts env input; authorization does not.
     let password = zeroize::Zeroizing::new(
         rpassword::prompt_password("Owner approval - enter vault password: ")
@@ -352,4 +358,11 @@ pub async fn handle_operation_execute(grant: &str, identity_file: &Path, proxy: 
         fail("invalid operation response");
     }
     print_json(serde_json::json!(status));
+    if !matches!(
+        status.state,
+        GrantState::Succeeded | GrantState::DeliveryAcknowledged
+    ) || status.exit_code.is_some_and(|code| code != 0)
+    {
+        crate::cli::exit(1);
+    }
 }

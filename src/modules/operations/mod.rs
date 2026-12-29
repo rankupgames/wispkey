@@ -1,5 +1,7 @@
 //! Owner-controlled catalogs and authenticated, one-use cross-node operations.
 mod catalog;
+#[cfg(test)]
+pub(crate) mod command_fixture;
 mod credential_set;
 pub(crate) mod environment;
 pub(crate) mod helper;
@@ -91,7 +93,9 @@ fn validate_ssh_profile(catalog: &catalog::Catalog, profile: &str) -> Result<(),
         .find(|op| op.id == profile)
         .ok_or("SSH profile not found")?;
     let target = match &entry.kind {
-        OperationKind::SshHelper(target) | OperationKind::Sftp(target, _) => target,
+        OperationKind::SshHelper(target)
+        | OperationKind::SshCommand(target, _)
+        | OperationKind::Sftp(target, _) => target,
         OperationKind::SshCredentialSet(set) => &set.ssh,
         _ => return Err("operation is not an SSH profile"),
     };

@@ -1,4 +1,4 @@
-"""Share the desktop build matrix and check bundles before publication."""
+"""Check the desktop build matrix, Cargo inventory and release assets."""
 
 import argparse
 import hashlib
@@ -7,10 +7,12 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import tomllib
 
 
 TARGETS = Path(__file__).resolve().parents[1] / "desktop-targets.json"
 CHECKSUMS = "SHA256SUMS.txt"
+DESKTOP_SBOM = "wispkey-desktop.cyclonedx.json"
 
 
 def desktop_matrix():
@@ -38,33 +40,104 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def stage(artifacts, dist, commit):
+def prepare_inventory(metadata, version):
+    """Compare the generated tray graph with Cargo's locked, resolved build graph."""
+    tray = Path("extensions/wispkey-tray")
+    inputs = [path for path in (tray / "wispkey.json", tray / "wispkey.cdx.json") if path.is_file()]
+    if len(inputs) != 1 or inputs[0].is_symlink():
+        raise SystemExit("expected exactly one CycloneDX inventory in the tray crate")
+    bom = json.loads(inputs[0].read_text(encoding="utf-8"))
+    if bom.get("bomFormat") != "CycloneDX" or bom.get("specVersion") != "1.5":
+        raise SystemExit("desktop inventory must use CycloneDX 1.5")
+
+    packages = {pkg["id"]: pkg for pkg in metadata["packages"]}
+    members = {packages[key]["name"]: key for key in metadata["workspace_members"]}
+    root = bom["metadata"]["component"]
+    if (root["bom-ref"] != members["wispkey-tray"] or root["type"] != "application"
+            or any(packages[members[name]]["version"] != version
+                   for name in ("wispkey", "wispkey-tray"))):
+        raise SystemExit("desktop inventory must describe the release tray and CLI versions")
+
+    # Cargo includes development-only edges and optional packages in some views.
+    # Follow only dependencies resolved for this build, across all targets.
+    graph = {
+        node["id"]: {dep["pkg"] for dep in node["deps"]
+                     if any(kind["kind"] != "dev" for kind in dep["dep_kinds"])}
+        for node in metadata["resolve"]["nodes"]
+    }
+    expected = {}
+    pending = [members["wispkey-tray"]]
+    while pending:
+        key = pending.pop()
+        if key not in expected:
+            expected[key] = sorted(graph[key])
+            pending.extend(graph[key])
+    if members["wispkey"] not in expected[members["wispkey-tray"]]:
+        raise SystemExit("desktop inventory must include the CLI library")
+
+    components = [root, *bom["components"]]
+    refs = {entry["bom-ref"] for entry in components}
+    if refs != expected.keys() or len(components) != len(expected):
+        raise SystemExit("desktop inventory components differ from the resolved Cargo graph")
+    # Order is immaterial, but a repeated edge must fail the comparison.
+    edges = {item["ref"]: sorted(item.get("dependsOn", [])) for item in bom["dependencies"]}
+    if edges != expected or len(bom["dependencies"]) != len(expected):
+        raise SystemExit("desktop inventory dependencies differ from the resolved Cargo graph")
+
+    locked = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
+    checksums = {(pkg["name"], pkg["version"]): pkg["checksum"]
+                 for pkg in locked["package"] if "checksum" in pkg}
+    for entry in components:
+        pkg = packages[entry["bom-ref"]]
+        identity = (pkg["name"], pkg["version"])
+        if (entry["name"], entry["version"]) != identity:
+            raise SystemExit("desktop inventory package name or version mismatch")
+        if pkg["source"] is not None:
+            digest = checksums.get(identity)
+            hashes = [h["content"] for h in entry.get("hashes", []) if h["alg"] == "SHA-256"]
+            if not digest or hashes != [digest]:
+                raise SystemExit(f"{pkg['name']}: desktop inventory checksum differs from Cargo.lock")
+    inputs[0].replace(DESKTOP_SBOM)
+    return sha256(Path(DESKTOP_SBOM))
+
+
+def stage(artifacts, dist, commit, sbom_sha256):
     bundles = {
         f"desktop-tray-{row['target']}-{commit}": row["archive"]
         for row in desktop_matrix()["include"]
     }
-    if {path.name for path in artifacts.iterdir()} != bundles.keys():
+    inventory = f"desktop-sbom-{commit}"
+    if {path.name for path in artifacts.iterdir()} != bundles.keys() | {inventory}:
         raise SystemExit("desktop artifacts do not match the expected platforms and commit")
-    archives = []
+    sbom = artifacts / inventory / DESKTOP_SBOM
+    if (not sbom.is_file() or sbom.is_symlink() or not sbom.stat().st_size
+            or set(sbom.parent.iterdir()) != {sbom}
+            or sha256(sbom) != sbom_sha256):
+        raise SystemExit("desktop inventory missing or different from the checked build")
+    assets = [sbom]
     for folder, name in bundles.items():
         archive = artifacts / folder / name
         checksum = archive.with_name(CHECKSUMS).read_text(encoding="utf-8").splitlines()
         if checksum != [f"{sha256(archive)}  {name}"]:
             raise SystemExit(f"{name}: checksum mismatch")
-        archives.append(archive)
+        assets.append(archive)
     dist.mkdir()
-    for archive in archives:
-        shutil.copy2(archive, dist / archive.name)
+    for asset in assets:
+        shutil.copy2(asset, dist / asset.name)
 
 
 def verify_draft(release, dist, tag, commit):
     if (release["draft"] is not True or release["tag_name"] != tag
             or release["target_commitish"] != commit):
         raise SystemExit("desktop draft does not match this release")
-    names = {row["archive"] for row in desktop_matrix()["include"]} | {CHECKSUMS}
+    names = {row["archive"] for row in desktop_matrix()["include"]} | {CHECKSUMS, DESKTOP_SBOM}
     if {path.name for path in dist.iterdir()} != names:
         raise SystemExit("desktop release staging does not contain exactly the expected assets")
-    expected = {name: f"sha256:{sha256(dist / name)}" for name in names}
+    hashes = {name: sha256(dist / name) for name in names}
+    manifest = [f"{hashes[name]}  {name}" for name in sorted(names - {CHECKSUMS})]
+    if (dist / CHECKSUMS).read_text(encoding="utf-8").splitlines() != manifest:
+        raise SystemExit("desktop checksums do not cover the exact archives and inventory")
+    expected = {name: f"sha256:{digest}" for name, digest in hashes.items()}
     assets = release["assets"]
     uploaded = {asset["name"]: asset.get("digest") for asset in assets
                 if asset["state"] == "uploaded"}
@@ -76,8 +149,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("matrix")
+    inventory = commands.add_parser("inventory")
+    inventory.add_argument("--version", required=True)
     prepare = commands.add_parser("stage")
     prepare.add_argument("--artifacts", required=True, type=Path)
+    prepare.add_argument("--sbom-sha256", required=True)
     verify = commands.add_parser("verify-draft")
     verify.add_argument("--tag", required=True)
     for command in (prepare, verify):
@@ -87,10 +163,16 @@ def main():
     if args.command == "matrix":
         print(json.dumps(desktop_matrix(), separators=(",", ":")))
         return
+    if args.command == "inventory":
+        try:
+            print(prepare_inventory(json.load(sys.stdin), args.version))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise SystemExit("invalid desktop inventory or Cargo metadata") from None
+        return
     if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         parser.error("--commit must be a full Git commit SHA")
     if args.command == "stage":
-        stage(args.artifacts, args.dist, args.commit)
+        stage(args.artifacts, args.dist, args.commit, args.sbom_sha256)
     else:
         verify_draft(json.load(sys.stdin), args.dist, args.tag, args.commit)
 

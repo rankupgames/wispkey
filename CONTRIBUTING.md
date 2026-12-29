@@ -32,7 +32,69 @@ service. This is off by default. In a `wispkey-cloud` checkout with the
 to its port. Each invocation of `doctor`, `env list`, `integrate` or
 `project list/current/create/delete/use` sends one fixed byte to `127.0.0.1`,
 even if the command fails. Opening the tray from its icon or menu also counts.
-Set `DO_NOT_TRACK=1` to stop it. Distribution builds send nothing.
+Use a port from 1024 to 65535. Set `DO_NOT_TRACK=1` to stop counting.
+Distribution builds and sessions with `CI` or `SSH_CONNECTION` set skip these development counters.
+
+For [optional product analytics](USAGE.md#optional-product-analytics), configure the release repository variable `PUBLIC_POSTHOG_PROJECT_TOKEN` with the public project token. Never use a personal key. Distribution builds without a valid public token keep reporting disabled.
+
+### Local verification
+
+Run this from the WispKey checkout or a linked worktree.
+
+```bash
+python3 ci/verify.py --suite local
+```
+
+Use Python 3.10+, Git, Bash, the Rust toolchain below, Node 24.21+ (24 LTS)
+and npm 11.14.1+. On macOS and Linux, install the OpenSSH client tools
+(`ssh`, `ssh-add`, `ssh-keygen`) for local authentication and Git signing.
+Keep `wispkey-cloud` and `wispkey-browser-extension` beside
+the main checkout, or set `WISPKEY_CLOUD_DIR` and `WISPKEY_EXTENSION_DIR`
+to their absolute paths. The first run can download locked packages and
+Playwright Chromium. It requires no Clerk, Cloud or PostHog account.
+
+Add `--debug` for stage times, source revision, development version, test
+counts and encryption checks. Failed Node tests report their number and
+known test file locations. Child logs and environment values stay private.
+The suite reuses Cargo's build directory. Each run installs Cloud and UI dependencies
+in its own temporary directory and removes its vaults, browser profile, local
+databases and signing material on exit. It leaves peer checkouts untouched.
+
+Reuse the names, host and agent run in [local-vault.json](ci/fixtures/local-vault.json).
+The Cloud checkout supplies the sync accounts, partition and test markers in
+`tests/fixtures/local-sync.json`. Keep only synthetic data in these files.
+The suite creates fresh vaults and sessions each time.
+
+The suite checks loopback OAuth, signed Clerk fixtures, scoped sessions,
+browser handoff, consent and local feature counts. Node tests check approval
+and inventory state, including a ring change that reports success while
+the stored ring stays unchanged. The suite verifies critical-key
+denial and a fixed SSH command against a disposable loopback server with
+one key and no remote helper. On macOS and Linux it also tests one-use
+instance grants, host pin rejection, failed and uncertain command outcomes,
+and the next `exec` after a ring change in a private terminal. Two synthetic CLI sessions
+exercise encrypted sync and recovery against a local Worker. The suite tests
+the CLI archive with an ephemeral key and signs a temporary CLI copy ad hoc
+on macOS. Keep installed-client, live sign-in and signed distribution checks
+in release acceptance.
+
+On macOS and Linux, the local suite connects the bundled tray page in
+offline Chromium to a disposable Dev CLI running `tray --ipc-only`. The
+page and real MCP tools share a fresh vault for each test. They check
+credential changes, critical access, run approval and revocation, stale
+reviews and unlock methods. On a Mac the suite checks that only the
+`trusted-devices` build offers Reveal and Copy for a critical secret.
+It never opens a native tray window or copies a secret to the clipboard.
+Use `python3 ci/verify.py --suite browser`
+for the separate Chromium and Firefox tests with simulated owner replies.
+
+The suite builds a separate CLI with `--features trusted-devices` after the
+default build. A Rust test executable supplies synthetic owner and browser
+confirmations. Only the test executable accepts those fixtures. The local
+Worker exercises signed device requests, approval races, selective revocation,
+rotation, interrupted replies and offline recovery. The fixture checks
+credential canaries and the 30-second revocation limit. Physical devices,
+OS prompts and a production rollout require separate acceptance.
 
 ### Prerequisites
 
@@ -57,6 +119,10 @@ and `cargo test --locked --test exec_shell` for `exec` inside a Bash script.
 Installed browser, native approval, and real destination checks need
 separate acceptance. [Feature coverage and acceptance procedures](https://github.com/rankupgames/wispkey/blob/0d499b5a916c5f17b0c661860433e1091dd4a069/docs/testing.md)
 
+Run `python3 ci/checks/verify_paired_sync.py` with cached dependencies to build two development CLIs with different feature sets. The test uses fresh processes and synthetic vaults against the authenticated loopback fixture. It reports both binary digests, fixture and schema source digests and host platform. It does not sign in to a service or certify an installed release.
+
+For release acceptance, record both installed candidate versions and digests, supported OS builds, authenticated service revision and schema, and the reviewed account and partition. Verify both directions, scoped use, revocation, conflict recovery and restart against that exact combination. Keep that check open until a separate live trial is approved and passes.
+
 1. Fork the repo and create a feature branch from `main`
 2. Make your changes
 3. Run the full check suite:
@@ -67,7 +133,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 ```
 
-Default `cargo test` and `cargo clippy` build the CLI crate only (`default-members = ["."]`). Bootstrap workflows keep their prior automatic triggers and Linux, Windows, and macOS matrices until matching Jenkins lanes prove parity. Linux Jenkins results do not establish Windows or macOS coverage. GUI dependencies remain optional for CLI development. To reproduce the native tray checks on Debian/Ubuntu:
+Default `cargo test` and `cargo clippy` build the CLI crate only (`default-members = ["."]`). InstaBox runs the Linux checks. Windows and macOS have [separate native checks](.github/workflows/ci.yml). GUI dependencies remain optional for CLI development. To reproduce the native tray checks on Debian/Ubuntu:
 
 ```bash
 sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev
@@ -78,8 +144,9 @@ cargo test --locked -p wispkey-tray
 ```
 
 On macOS and Windows, run the same commands without the Linux package install.
-The tray test harness runs without opening windows. The default CLI matrix also
-runs `cargo test --locked --test owner_ipc`, including concurrent clients,
+For the optional trusted-device build, use `cargo build --locked -p wispkey-tray --features trusted-devices`.
+The tray test harness runs without opening windows. The CLI test suite
+includes `cargo test --locked --test owner_ipc`, including concurrent clients,
 bounded log-pressure capture, authentication, and redaction with temporary
 vaults and synthetic values. Interactive tray menus, webview focus, OS approval,
 and desktop integration still need a manual check in a real desktop session.
@@ -100,60 +167,56 @@ Firecracker UDS bridge.
 
 See [tray usage](USAGE.md#desktop-and-browser-handoff) for owner IPC and tray usage.
 
+4. Open a PR against `main`.
+
 ### CI credential ownership
 
-Jenkins and the release workflows use infrastructure-managed credentials scoped to each job. An operator can use WispKey to inspect a failure or provision a credential directly into the platform's secret store. Keep that handoff outside the pipeline.
+Use infrastructure-managed credentials scoped to each job. Keep release credentials out of InstaBox checks. An operator can use WispKey to inspect a failure or provision a credential directly into the platform's secret store. Keep that handoff outside the pipeline.
 
 When changing authentication, verify that checks, status reporting and authorized deployment steps work with the owner device offline. A missing binding must fail the affected step without falling back to a personal vault. Tests of WispKey itself use disposable vaults and synthetic secrets.
 
-### Jenkins checks
+### Jenkins platform checks
 
-`.github/workflows/jenkins.yml` owns the Linux CI contract and status names.
-Each lane calls the local generic `jenkins-submit.yml`, which submits metadata only.
-Jenkins reads the exact committed workflow and source before execution.
-Rust and browser use the existing Jenkins VM runner and request 40 GiB of disk.
-The `linux-tray` lane uses the existing local small-web worker with Linux GUI
-development packages. Its status is `jenkins/wispkey/tray`. PostgreSQL and
-tray submit independently. Jenkins waits for an idle local worker before
-it admits PostgreSQL. The cross-node acceptance workflow
-uses a disposable GitHub Actions runner for kind.
-A started failure never moves to another runner.
-Worker toolchains, credential references, capacity, and trust policy stay private.
-Unsupported profiles or resources fail explicitly.
+[The declaration](.github/jenkins.yml) defines eight independent checks for
+`main` and same-repository PRs into `main`. Each reports its own
+`jenkins/wispkey/<lane>` status after worker cleanup. Linux runs the four
+`ci/check.sh` suites and cross-node acceptance. The browser job also runs
+automation and compares the extracted extension archive with the build.
+Windows runs both native suites. The two Mac jobs run one suite each.
 
-Run `bash ci/jenkins/check.sh rust|tray|browser|postgres` on a prepared Linux
-worker. Run `python3 ci/verify.py --suite cross-node` for the standalone
-cross-node fixture on a disposable Linux runner with Docker and kind.
-The `rust` lane uses the GitHub Releases packaging script and verifies the
-extracted Linux binary, version, and commit.
-The browser lane archives `target/jenkins/artifacts/wispkey-browser-extensions.tar`
-and checks its unpacked contents. These checks do not publish packages.
-Use GitHub Release jobs for Windows and macOS downloads. Release assets,
-attestations, native test artifacts, and registry publication keep their separate
-workflow gates.
+Jenkins sends a Git archive to Linux and Windows. Keep the `export-subst`
+rule for the CLI package revision. Provision Git, Python, stable Rust, Clippy,
+rustfmt, Node 24 and npm with the seven-day age gate on the relevant workers.
+Linux also needs the tracing, GTK, browser and Docker dependencies used by the
+Actions checks. The two dispatch-only Mac workflows must match the server-configs
+`mac_workflow` template, including the dispatcher actor, phase and 40-minute
+job timeout. Each Mac lane reserves another 12 minutes for startup and cleanup.
 
-During bootstrap, retain `Jenkinsfile`, `ci/jenkins/request.py`, and automatic
-bootstrap workflows. The additive bootstrap can merge under the existing hosted
-required checks before its first default-branch Jenkins job exists. The ordinary
-default-branch submission creates that job after integration. This bootstrap merge
-does not establish native parity.
-To print a dispatch request, run
-`python3 ci/jenkins/request.py --branch <branch> --source-sha <sha> --lane <lane>`.
-This command only prints the request.
+Enable independent checks in the private Jenkins binding and enroll all eight
+lanes. Verify each status, artifact and worker deletion on the same main and
+PR revisions before requiring the statuses. Set the GitHub repository variable
+`WISPKEY_MAIN_CI` to `jenkins` only after that verification. Clear it to
+restore overlapping Actions runs. Manual, non-main, scheduled, specialist
+artifact and release workflows keep their triggers. Promotion stays separate.
 
-Remove bootstrap checks only after matching lane and native OS coverage is proven
-in Jenkins. Delete the replaced loader and request emitter after ordinary committed
-PR and post-merge default-branch submissions prove the trusted pending-to-terminal
-status, native build URL, exact source, actual route, artifact retention, and
-owned-resource cleanup. Keep existing required checks until that acceptance and
-an authorized cutover.
+### InstaBox checks
 
-Size each lane from full-build CPU, aggregate memory, filesystem and temporary-data
-measurements, including toolchain, browser and artifact growth with the required
-free-space floor. Cache footprints alone do not establish those requirements.
-Unsupported requests remain blocked until the owning runtime policy supports them.
+[InstaBox CI](.github/workflows/instabox.yml) checks pushes to `main` and
+`development`, plus same-repository PRs into those branches or `release`.
+Each job checks out the exact head with read-only access. Release jobs handle
+signing, provenance and publication separately.
 
-4. Open a PR against `main`
+On a disposable Linux runner, run one check with `bash ci/check.sh rust`.
+Replace `rust` with `tray`, `browser` or `postgres` for the other jobs.
+The Rust job checks the packaged CLI against the build, version and commit.
+The browser job compares the downloaded extension artifacts with the build.
+For the separate cross-node fixture, use `python3 ci/verify.py --suite cross-node`
+on a disposable Linux runner with Docker and kind.
+
+Run `python3 ci/verify.py --suite automation` for CI fixtures and the Dot
+requester tests in [tests/](tests/). [Plugin/](Plugin/) contains both clients.
+Cursor uses the local CLI and [Cursor skills](Plugin/skills/cursor/).
+Codex uses the hosted Cloud endpoint and [Codex skills](Plugin/skills/codex/).
 
 ## Cutting a Release
 
@@ -172,13 +235,14 @@ External publication is sequential rather than atomic. If a post-publication job
 Desktop releases go through the `publish` branch. The workflow creates the tag.
 The supported desktop targets and runners are in [`ci/desktop-targets.json`](ci/desktop-targets.json).
 
-1. After Jenkins accepts `main`, the promotion job runs `release.promoteCommand` from `ci/pipeline.json`. It waits up to ten minutes for the exact successful Release run, then opens or updates one PR from `publish-candidate` to `publish`. The candidate records the accepted source in `.github/release.json` and takes a higher version from `main` or increments the highest published patch.
+1. After InstaBox checks pass on `main`, run `release.promoteCommand` from [ci/pipeline.json](ci/pipeline.json) in a trusted release environment. Set `SOURCE_SHA` to the checked-out `main` head and `RELEASE_SOURCE_REPOSITORY` to `release.repository` from that file. The command waits up to ten minutes for a successful Release run on that commit, then opens or updates one PR from `publish-candidate` to `publish`. The candidate records the accepted source in `.github/release.json` and takes a higher version from `main` or increments the highest published patch.
 2. Review and merge the release PR when ready to publish. Keep the generated release tree intact.
-3. Release checks the candidate tree and exact successful `main` run. It builds and attests the macOS and Windows bundles from the `publish` commit. The job publishes `desktop-vX.Y.Z` after it verifies all draft assets against those bundles and their checksums.
+3. Release checks the candidate tree and the successful run on the exact `main` commit. It builds the macOS and Windows bundles from `publish` and checks the tray's CycloneDX inventory against the resolved Cargo graph and `Cargo.lock`.
+4. The signing job attests the inventory and binds it to the desktop archives. The publication job verifies the signature against the `publish` commit, compares the checksums with the signing job and checks every draft asset before publishing `desktop-vX.Y.Z`.
 
 Record publication with the `publish` commit, the successful Desktop GitHub Release job, and the published tag. Record the `main` verification run on its own commit.
 
-Protect `publish` with required pull requests. Bind the existing Jenkins release caller in its `promote` phase to WispKey's trusted main check and a WispKey-scoped release writer. Keep that writer separate from the check runner. If packaging exceeds the timeout, rerun promotion for the same current `main` SHA after Release passes.
+Protect `publish` with required pull requests. Limit the release writer to WispKey and keep it separate from CI. Verify that it can read Actions runs and write contents and pull requests. Before merging, check that the candidate records the exact `main` commit that passed InstaBox and Release and that `publish` still points to the last release. If packaging exceeds the timeout, rerun promotion for the same current `main` SHA after Release passes.
 
 Run **Promote & Backmerge** manually when you need to reconcile `development`, `release`, and `main`.
 

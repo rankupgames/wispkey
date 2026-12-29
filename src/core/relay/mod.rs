@@ -23,6 +23,8 @@ pub(crate) fn valid_operation_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
+#[cfg(feature = "experimental-device-access")]
+pub mod access;
 mod api;
 pub(crate) use api::{ApiTarget, numbers_are_exact, valid_pointer};
 mod approval;
@@ -30,6 +32,8 @@ mod device;
 mod envelope;
 mod execute;
 mod import;
+#[cfg(feature = "experimental-local-executor")]
+pub mod local;
 pub(crate) use import::{IMPORTED, NO_HTTP_HOST, RelayImport};
 mod pairing;
 mod references;
@@ -37,13 +41,20 @@ pub(crate) use references::{BoundOperation, References, reference_revision};
 #[cfg(test)]
 mod tests;
 mod transfer;
+#[cfg(feature = "trusted-devices")]
+pub(crate) mod trusted;
+mod update;
+pub(crate) use update::{RelayUpdate, UpdateMachine};
+pub use update::{lowercase_hex, stable_version};
 mod upload;
 pub(crate) use upload::{
     MAX_INLINE_ATTEMPT_BYTES, MAX_SEALED_CHUNK_BYTES, MAX_UPLOAD_BYTES, MAX_UPLOAD_CHUNKS,
     UploadMeta, UploadSource, seal_chunks,
 };
 
-pub(crate) use approval::{CriticalConfirmation, RelayTouchIdApproval};
+#[cfg(all(feature = "trusted-devices", any(target_os = "macos", test)))]
+pub(crate) use approval::ApprovalEnrollment;
+pub(crate) use approval::{CriticalConfirmation, RelayTouchIdApproval, VerifiedOwner};
 pub use approval::{
     RelayApprovalView, RelayDecision, RelayPairing, RelayRequestStatus, RelayResolution,
 };
@@ -57,7 +68,7 @@ pub(crate) use execute::{
     RelayCredentialBinding, RelayLoopbackHttp, RelaySshIdentity, RelaySshTarget,
     parse_relay_http_target,
 };
-/// How the owner's catalog runs a named operation. The default is a fixed SSH helper.
+/// The owner catalog selects the fixed command or helper for an SSH exec request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OperationAction {
@@ -99,6 +110,7 @@ impl OperationAction {
     }
 }
 
+// Both SSH exec modes use the existing signed request format.
 pub(crate) const SSH_OPERATION_ACTION: &str = "operation.ssh-helper";
 pub(crate) const HTTP_OPERATION_ACTION: &str = "operation.http-loopback";
 pub use pairing::{OpenedRelayPairIntent, RelayPairOutcome, RequesterPairIntent};

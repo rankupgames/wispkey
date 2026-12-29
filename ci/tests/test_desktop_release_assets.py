@@ -1,4 +1,4 @@
-"""Exercise the desktop bundle checks without a GitHub release or native build."""
+"""Exercise the desktop inventory and archive checks without publishing."""
 
 import hashlib
 import json
@@ -14,11 +14,93 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "ci/release/desktop_release_assets.py"
 COMMIT = "a" * 40
 TAG = "desktop-v1.2.3"
+SBOM = "wispkey-desktop.cyclonedx.json"
 
 
-def release_assets(*args, release=None):
+def release_assets(*args, payload=None, cwd=None):
     return subprocess.run([sys.executable, "-B", str(SCRIPT), *map(str, args)],
-                          input=json.dumps(release), capture_output=True, text=True)
+                          input=json.dumps(payload), cwd=cwd, capture_output=True, text=True)
+
+
+class DesktopInventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.input = self.root / "extensions/wispkey-tray/wispkey.json"
+        self.input.parent.mkdir(parents=True)
+        self.output = self.root / SBOM
+        digest = "b" * 64
+        (self.root / "Cargo.lock").write_text(
+            f'[[package]]\nname = "tray-icon"\nversion = "1.2.3"\nchecksum = "{digest}"\n')
+        tray, cli, library, dev = "wispkey-tray", "wispkey", "tray-icon", "dev-only"
+        self.graph = {
+            "workspace_members": [cli, tray],
+            "packages": [
+                {"id": key, "name": key, "version": "1.2.3",
+                 "source": None if key in (cli, tray) else "registry"}
+                for key in (tray, cli, library, dev)
+            ],
+            "resolve": {"nodes": [
+                {"id": tray, "deps": [{"pkg": cli, "dep_kinds": [{"kind": None}]},
+                                     {"pkg": library, "dep_kinds": [{"kind": "build"}]}]},
+                {"id": cli, "deps": [{"pkg": dev, "dep_kinds": [{"kind": "dev"}]}]},
+                {"id": library, "deps": []}, {"id": dev, "deps": []},
+            ]},
+        }
+        self.bom = {
+            "bomFormat": "CycloneDX", "specVersion": "1.5",
+            "metadata": {"component": {"type": "application", "name": tray,
+                                       "bom-ref": tray, "version": "1.2.3"}},
+            "components": [
+                {"bom-ref": cli, "name": cli, "version": "1.2.3"},
+                {"bom-ref": library, "name": library, "version": "1.2.3",
+                 "hashes": [{"alg": "SHA-256", "content": digest}]},
+            ],
+            "dependencies": [{"ref": tray, "dependsOn": [cli, library]},
+                             {"ref": cli}, {"ref": library}],
+        }
+
+    def prepare(self, bom, version="1.2.3"):
+        self.input.write_text(json.dumps(bom))
+        return release_assets("inventory", "--version", version, payload=self.graph, cwd=self.root)
+
+    def test_locked_tray_graph_keeps_build_dependencies_and_excludes_dev_only_edges(self):
+        result = self.prepare(self.bom)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), json.dumps(self.bom).encode())
+        self.assertEqual(result.stdout.strip(), hashlib.sha256(self.output.read_bytes()).hexdigest())
+
+    def test_incomplete_or_substituted_inventory_stops_before_staging(self):
+        cli, library = self.bom["components"]
+        root = self.bom["metadata"]["component"]
+        edges = self.bom["dependencies"]
+        cases = [
+            {"specVersion": "1.4"}, {"bomFormat": "SPDX"},
+            {"metadata": {"component": {**root, "bom-ref": "wispkey"}}},
+            {"components": [cli]}, {"components": [cli, library, library]},
+            {"components": [cli, {**library, "version": "1.2.4"}]},
+            {"components": [cli, {**library, "hashes": []}]},
+            {"components": [cli, {**library, "hashes": [
+                *library["hashes"], {"alg": "SHA-256", "content": "c" * 64}]}]},
+            {"dependencies": [{**edges[0], "dependsOn": ["wispkey"]}, *edges[1:]]},
+            {"dependencies": [{**edges[0], "dependsOn": ["wispkey", "tray-icon", "tray-icon"]},
+                              *edges[1:]]},
+            {"dependencies": [*edges, edges[-1]]},
+        ]
+        for change in cases:
+            with self.subTest(change=change):
+                self.assertNotEqual(self.prepare({**self.bom, **change}).returncode, 0)
+                self.assertFalse(self.output.exists())
+        self.assertNotEqual(self.prepare(self.bom, "1.2.4").returncode, 0)
+        self.input.with_name("wispkey.cdx.json").write_text("{}")
+        self.assertNotEqual(self.prepare(self.bom).returncode, 0)
+        self.assertFalse(self.output.exists())
+
+    def test_malformed_inventory_reports_the_failed_check(self):
+        result = self.prepare({**self.bom, "metadata": {}})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid desktop inventory or Cargo metadata", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(self.output.exists())
 
 
 class DesktopReleaseAssetsTests(unittest.TestCase):
@@ -26,6 +108,10 @@ class DesktopReleaseAssetsTests(unittest.TestCase):
         work = self.enterContext(tempfile.TemporaryDirectory())
         self.artifacts = Path(work) / "artifacts"
         self.dist = Path(work) / "dist"
+        self.sbom = self.artifacts / f"desktop-sbom-{COMMIT}" / SBOM
+        self.sbom.parent.mkdir(parents=True)
+        self.sbom.write_bytes(b"checked desktop inventory")
+        self.sbom_hash = hashlib.sha256(self.sbom.read_bytes()).hexdigest()
         result = release_assets("matrix")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.matrix = json.loads(result.stdout)["include"]
@@ -41,11 +127,11 @@ class DesktopReleaseAssetsTests(unittest.TestCase):
 
     def stage(self):
         return release_assets("stage", "--artifacts", self.artifacts, "--dist", self.dist,
-                              "--commit", COMMIT)
+                              "--commit", COMMIT, "--sbom-sha256", self.sbom_hash)
 
     def verify(self, draft):
         return release_assets("verify-draft", "--dist", self.dist, "--tag", TAG,
-                              "--commit", COMMIT, release=draft)
+                              "--commit", COMMIT, payload=draft)
 
     def test_build_targets_match_the_updater_archive_contract(self):
         updater = (ROOT / "extensions/wispkey-tray/src/update.rs").read_text(encoding="utf-8")
@@ -68,14 +154,28 @@ class DesktopReleaseAssetsTests(unittest.TestCase):
         self.assertIn("checksum mismatch", result.stderr)
         self.assertFalse(self.dist.exists())
 
+    def test_inventory_must_match_the_checked_bytes_and_commit(self):
+        original = self.sbom.read_bytes()
+        self.sbom.unlink()
+        self.assertNotEqual(self.stage().returncode, 0)
+        self.sbom.write_bytes(b"substitute")
+        self.assertNotEqual(self.stage().returncode, 0)
+        self.sbom.write_bytes(original)
+        self.sbom.parent.rename(self.artifacts / f"desktop-sbom-{'c' * 40}")
+        self.assertNotEqual(self.stage().returncode, 0)
+        self.assertFalse(self.dist.exists())
+
     def test_draft_checks_the_uploaded_set_and_digests_before_publication(self):
         result = self.stage()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertCountEqual(self.dist.iterdir(),
-                              [self.dist / archive.name for archive in self.archives])
-        for archive in self.archives:
+        files = [*self.archives, self.sbom]
+        self.assertCountEqual(self.dist.iterdir(), [self.dist / asset.name for asset in files])
+        for archive in files:
             self.assertEqual((self.dist / archive.name).read_bytes(), archive.read_bytes())
-        (self.dist / "SHA256SUMS.txt").write_text("synthetic checksum asset\n")
+        checksums = self.dist / "SHA256SUMS.txt"
+        checksums.write_text("".join(
+            f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}\n"
+            for asset in sorted(self.dist.iterdir())))
         assets = [
             {"name": asset.name, "state": "uploaded",
              "digest": "sha256:" + hashlib.sha256(asset.read_bytes()).hexdigest()}
@@ -90,9 +190,17 @@ class DesktopReleaseAssetsTests(unittest.TestCase):
             {**draft, "tag_name": "desktop-v1.2.4"},
             {**draft, "target_commitish": "b" * 40},
             {**draft, "assets": assets[1:]},
+            {**draft, "assets": [asset for asset in assets if asset["name"] != SBOM]},
             {**draft, "assets": [*assets, assets[0]]},
             {**draft, "assets": [{**assets[0], "digest": None}, *assets[1:]]},
             {**draft, "assets": [{**assets[0], "state": "new"}, *assets[1:]]},
         ):
             with self.subTest(invalid=invalid):
                 self.assertNotEqual(self.verify(invalid).returncode, 0)
+
+        checksums.write_text("".join(line for line in checksums.read_text().splitlines(True)
+                                     if not line.endswith(f"  {SBOM}\n")))
+        for entry in assets:
+            if entry["name"] == checksums.name:
+                entry["digest"] = "sha256:" + hashlib.sha256(checksums.read_bytes()).hexdigest()
+        self.assertIn("checksums do not cover", self.verify(draft).stderr)

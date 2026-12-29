@@ -118,6 +118,7 @@ impl Vault {
                     let saved = self.insert_import(
                         project,
                         &ImportWrite {
+                            login: None,
                             name: &name,
                             value,
                             environment: partition,
