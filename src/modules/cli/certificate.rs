@@ -12,6 +12,15 @@ pub enum CertificateCommand {
         #[arg(long)]
         project: String,
     },
+    /// Permanently revoke one recorded fingerprint on this owner device.
+    Revoke {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        owner_id: String,
+        #[arg(long)]
+        fingerprint: String,
+    },
     /// Check one public leaf PEM from stdin against the local issuer and owner.
     Check {
         #[arg(long)]
@@ -46,6 +55,20 @@ fn run(command: CertificateCommand) -> Result<()> {
                 for leaf in leaves {
                     print_leaf(&leaf);
                 }
+            }
+        }
+        CertificateCommand::Revoke {
+            project,
+            owner_id,
+            fingerprint,
+        } => {
+            let at = vault.revoke_leaf(&project, &owner_id, &fingerprint)?;
+            if json_output() {
+                print_json(
+                    serde_json::json!({"fingerprint":fingerprint,"state":"revoked","revoked_at":at}),
+                );
+            } else {
+                println!("Revoked {fingerprint} at {at} (Unix seconds).");
             }
         }
         CertificateCommand::Check {

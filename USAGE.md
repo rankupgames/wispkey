@@ -233,13 +233,25 @@ wispkey --format json certificate list --project demo
 wispkey certificate check --project demo --partition personal --ca-credential signing-ca --owner-id OWNER_ID < leaf.pem
 ```
 
-Use the expected owner ID from issuance and one public PEM leaf. The check compares the signed DER fingerprint, serial, scope and live CA revision. A missing owner, moved or replaced CA, unavailable audit or changed registration prevents acceptance. Match the fingerprint with `CertificateIssued`, `CertificateChecked` and `CertificateDenied` events. The inventory's `issued` state records issuance only.
+Use the expected owner ID from issuance and one public PEM leaf. The check compares the signed DER fingerprint, serial, scope and live CA revision. A missing owner, moved or replaced CA, unavailable audit or changed registration prevents acceptance. Match the fingerprint with `CertificateIssued`, `CertificateChecked` and `CertificateDenied` events. An inventory entry alone grants no use.
 
 The schema 21 inventory belongs to this owner vault. It survives restarts and master password changes. Sync and backup restore do not transfer certificate authority. A new or restored vault cannot validate the previous owner's leaves. Reissue with the intended owner and reconfigure relying services.
 
 ### Validity checks
 
 The issuer backdates the signed start by one minute. The local check uses the signed UTC seconds without another clock allowance. It accepts the exact start and rejects the exact end. An inventory entry or an earlier successful check cannot extend the window. An early or expired leaf produces a `CertificateDenied` event with a fixed reason. Check the owner's UTC clock and the signed dates. Wait until the recorded start or request a replacement after expiry. Do not change the clock to extend validity.
+
+### Revoke a leaf
+
+Use the issuing owner vault, project, owner ID and exact fingerprint from the inventory.
+
+```sh
+wispkey certificate revoke --project demo --owner-id OWNER_ID --fingerprint SHA256
+```
+
+The local decision changes when the transaction commits. Every subsequent check reads the owner's current revision and authenticated events. A repeated request returns the original time and records a confirmation. Removal of the CA does not prevent revocation. Revocation is permanent. Issue a new leaf if the owner still needs access.
+
+A missing, stale or inconsistent status, including an older leaf without a status at issuance, blocks use. Reconcile the inventory against the owner's audit log. Keep use disabled and issue a replacement if the original state cannot be established. There is no cached approval, external revocation service or automatic update to relying systems. Apply their revocation controls separately.
 
 ## Local SSH and Git signing
 

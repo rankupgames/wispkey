@@ -5,6 +5,8 @@ use ring::digest;
 use rusqlite::{Transaction, TransactionBehavior};
 use x509_parser::{pem::parse_x509_pem, prelude::parse_x509_certificate};
 
+pub(super) mod revocation;
+
 const EXPIRED: &str = "leaf certificate expired";
 const FUTURE: &str = "leaf certificate is not yet valid";
 
@@ -30,6 +32,8 @@ fn denial_reason(error: &VaultError) -> &'static str {
     match error {
         VaultError::AuthRejected(EXPIRED) => EXPIRED,
         VaultError::AuthRejected(FUTURE) => FUTURE,
+        VaultError::AuthRejected(revocation::REVOKED) => revocation::REVOKED,
+        VaultError::AuthRejected(revocation::UNKNOWN) => revocation::UNKNOWN,
         _ => "ownership unavailable",
     }
 }
@@ -358,11 +362,16 @@ impl Vault {
             ))?;
             let mut rows = statement.query([project_id])?;
             while let Some(row) = rows.next()? {
-                let leaf = IssuedLeaf::read(row)?;
+                let mut leaf = IssuedLeaf::read(row)?;
                 leaf.authenticate(&key, &row.get::<_, String>(13)?)?;
                 if leaf.authority.owner_id != owner_id {
                     return Err(MISMATCH);
                 }
+                leaf.state = match self.leaf_status(&leaf) {
+                    Ok(status) => status.label(),
+                    Err(_) => "unavailable",
+                }
+                .to_owned();
                 leaves.push(leaf);
             }
         }
@@ -388,6 +397,7 @@ impl Vault {
         {
             return Err(MISMATCH);
         }
+        self.require_active_leaf(&leaf)?;
         Ok(leaf)
     }
 
@@ -424,7 +434,10 @@ impl Vault {
                 self.leaf_audit("CertificateChecked", scope.project, &identity, None)?;
                 // Keep the writer reservation while replacing a late allow
                 // with a denial. The session lock was acquired second.
-                if let Err(error) = leaf.identity.require_current(now()) {
+                if let Err(error) = self
+                    .require_active_leaf(&leaf)
+                    .and_then(|()| leaf.identity.require_current(now()))
+                {
                     allow.rollback()?;
                     allow.commit()?;
                     self.leaf_audit(
@@ -451,7 +464,10 @@ impl Vault {
         };
         pin.validate(self)?;
         tx.commit()?;
-        decision
+        decision.map(|mut leaf| {
+            leaf.state = "active".to_owned();
+            leaf
+        })
     }
 
     pub(crate) fn record_issued_leaf(
@@ -506,6 +522,7 @@ impl Vault {
         if added != 1 {
             return Err(DUPLICATE);
         }
+        self.register_leaf_status(&leaf)?;
         self.leaf_audit("CertificateIssued", scope.project, id, None)?;
         self.match_leaf(scope, &authority.owner_id, id)?;
         id.require_current(clock())?;
