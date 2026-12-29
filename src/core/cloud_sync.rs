@@ -1083,6 +1083,40 @@ mod auth_transport_tests {
     }
 
     #[test]
+    fn cloud_rejects_unknown_policy_format_before_apply_or_acknowledgement() {
+        let source = vault();
+        paired(&source);
+        let destination = vault();
+        add(&destination, "keep-key", true);
+        let before = current_hash(&destination);
+        let mut snapshot = source
+            .cloud_snapshot("default", "personal")
+            .unwrap()
+            .unwrap();
+        snapshot.version = 5;
+        let journal = "cloud_sync_v1:test:unsupported";
+        assert!(
+            destination
+                .cloud_apply(
+                    &snapshot,
+                    Some(&before),
+                    Some((journal, serde_json::json!({"revision": "unsupported"})))
+                )
+                .is_err()
+        );
+        assert!(current_hash(&destination) == before);
+        let written: bool = destination
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM vault_meta WHERE key=?1)",
+                [journal],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!written);
+    }
+
+    #[test]
     fn auth_transport_cloud_preserves_identity_bundle_and_deadlines() {
         let source = vault();
         paired(&source);

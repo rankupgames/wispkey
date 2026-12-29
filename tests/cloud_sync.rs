@@ -1,4 +1,6 @@
 mod common;
+#[path = "cloud_sync/paired.rs"]
+mod paired;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use common::*;
 use serde_json::{Value, json};
