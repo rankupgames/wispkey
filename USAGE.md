@@ -333,7 +333,9 @@ If the connection drops during a choice, run `wispkey cloud auto once` and check
 
 The healthy target is 95% of changes within 15 seconds. A delegated use needs an unchanged local partition and matching receipts less than 30 seconds old. Earlier credential deadlines still apply. Offline owner use remains subject to local policy. Losing a connection or revoking a pair cannot erase previously decrypted or copied data.
 
-**Turn off** in Settings or `wispkey cloud auto off` stops this device and clears its saved bundle passphrase. Use `on` again to resume. A master password change also requires fresh consent. The device key and consent are encrypted locally, outside the checkpoint and vault backup. Restore into a separate directory. A checkpoint cannot enroll a replacement device.
+Before you enable sync, choose **Cancel setup** in Settings or run `wispkey cloud auto off` to clear the local selection. You can then prepare another partition. Ask the operator to discard the old request. It can still be approved until it expires. WispKey keeps the encrypted device key for the same Cloud account and deployment so you can return to the original partition if that happens.
+
+After you enable sync, **Turn off** in Settings or `wispkey cloud auto off` stops this device and clears its saved bundle passphrase. Use `on` again to resume the same partition. A master password change also requires fresh consent. The device key and consent are encrypted locally, outside the checkpoint and vault backup. Restore into a separate directory. A checkpoint cannot enroll a replacement device.
 
 Run `wispkey cloud auto revoke` to stop both devices at the Worker. If the response is lost, retry while signed in. Local stop alone does not confirm remote revocation. The partition stays protected after either action. Revocation is final for this test pair.
 

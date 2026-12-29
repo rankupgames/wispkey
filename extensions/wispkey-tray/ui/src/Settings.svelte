@@ -87,8 +87,11 @@
           {#if automatic.scope}<span class="name muted" title={automatic.scope}>{automatic.scope}</span>{/if}
           {#if automatic.receipt}<span class="muted" title={automatic.revision}>{automatic.receipt}</span>{/if}
         </span>
-        {#if automatic.canStop}
-          <button class="text-button" aria-label="Turn off automatic sync" disabled={busy || saving} onclick={() => save({ automatic_sync: false })}>Turn off</button>
+        {#if automatic.canStop || automatic.canCancel}
+          <button class="text-button" aria-label={automatic.canCancel ? "Cancel setup for automatic sync" : "Turn off automatic sync"}
+            disabled={busy || saving} onclick={() => save({ automatic_sync: false })}>
+            {automatic.canCancel ? "Cancel setup" : "Turn off"}
+          </button>
         {/if}
       </div>
     {/if}

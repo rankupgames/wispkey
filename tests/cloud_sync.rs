@@ -793,9 +793,7 @@ mod automatic {
     use std::io::Write;
     use std::process::Stdio;
 
-    // The loopback fixture echoes the paired request timestamp. The local Worker
-    // suite separately exercises operator approval and signed requests.
-    fn enabled() -> (Server, tempfile::TempDir) {
+    fn prepared() -> (Server, tempfile::TempDir, String) {
         let server = Server::new();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
@@ -803,14 +801,42 @@ mod automatic {
         server.configure(path);
         add(path, "base-key", SECRET, "personal");
         transfer(path, "push");
-        let scope = ["personal", "--project", "default"];
-        let prepare = run_wispkey(path, &[&["cloud", "auto", "prepare"][..], &scope].concat());
-        assert!(prepare.status.success());
+        let key = prepare_key(path, "personal");
+        (server, dir, key)
+    }
+
+    fn prepare_args(partition: &str) -> [&str; 6] {
+        [
+            "cloud",
+            "auto",
+            "prepare",
+            partition,
+            "--project",
+            "default",
+        ]
+    }
+
+    fn prepare_key(path: &Path, partition: &str) -> String {
+        let args = [&["--format", "json"][..], &prepare_args(partition)].concat();
+        let response = run_wispkey_json(path, &args);
+        assert_eq!(response["state"], "prepared");
+        response["request"]
+            .as_str()
+            .unwrap()
+            .split('.')
+            .nth(4)
+            .unwrap()
+            .to_owned()
+    }
+
+    // The loopback fixture echoes the paired request timestamp. The local Worker
+    // suite separately exercises operator approval and signed requests.
+    fn enable(path: &Path) {
         let mut child = wispkey_bin()
             .env("WISPKEY_VAULT_PATH", path)
             .env("WISPKEY_PROTECTOR", "file")
             .args(["cloud", "auto", "on"])
-            .args(scope)
+            .args(["personal", "--project", "default"])
             .arg("--bundle-passphrase-stdin")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -823,8 +849,100 @@ mod automatic {
             .write_all(TEST_BUNDLE_PASSPHRASE.as_bytes())
             .unwrap();
         assert!(child.wait().unwrap().success());
+    }
+
+    fn enabled() -> (Server, tempfile::TempDir) {
+        let (server, dir, _) = prepared();
+        enable(dir.path());
         server.state.lock().unwrap().requests.clear();
         (server, dir)
+    }
+
+    #[test]
+    fn cancel_prepared_sync_and_choose_another_partition_after_restart() {
+        let (server, dir, original) = prepared();
+        let path = dir.path();
+        assert!(
+            run_wispkey(path, &["partition", "create", "other"])
+                .status
+                .success()
+        );
+        add(path, "second", SECRET, "other");
+        run_wispkey_bundle_json(path, &["--format", "json", "cloud", "push", "other"]);
+        server.state.lock().unwrap().requests.clear();
+        let status = || run_wispkey_json(path, &["--format", "json", "cloud", "auto", "status"]);
+        let off = || run_wispkey_json(path, &["--format", "json", "cloud", "auto", "off"]);
+        let switch = || run_wispkey(path, &prepare_args("other"));
+        assert!(!switch().status.success());
+        let lock = std::fs::File::open(path.join("cloud-sync.lock")).unwrap();
+        lock.try_lock().unwrap();
+        assert!(
+            !run_wispkey(path, &["cloud", "auto", "off"])
+                .status
+                .success()
+        );
+        drop(lock);
+        assert_eq!(status()["partition"], "personal");
+        assert_eq!(status()["enabled"], false);
+        assert_eq!(off(), json!({"state":"disabled"}));
+        assert_eq!(status(), json!({"state":"disabled"}));
+        assert_eq!(off(), json!({"state":"disabled"}));
+        assert!(!path.join("cloud-auto-checkpoint.json").exists());
+        assert!(
+            !run_wispkey(path, &["cloud", "auto", "once"])
+                .status
+                .success()
+        );
+        assert_eq!(prepare_key(path, "other"), original);
+        assert_eq!(status()["partition"], "other");
+        off();
+        assert_eq!(prepare_key(path, "personal"), original);
+        assert!(server.state.lock().unwrap().requests.is_empty());
+
+        enable(path);
+        // Once paired, even a repeated stop must preserve the binding.
+        assert_eq!(off()["enabled"], false);
+        assert_eq!(off()["partition"], "personal");
+        assert!(!switch().status.success());
+        enable(path);
+        assert_eq!(status()["enabled"], true);
+    }
+
+    #[test]
+    fn cancelled_setup_keeps_the_key_bound_to_the_account_and_deployment() {
+        let (server, dir, original) = prepared();
+        let path = dir.path();
+        run_wispkey_json(path, &["--format", "json", "cloud", "auto", "off"]);
+        let other = Server::new();
+        for (deployment, account, session) in [
+            (&server, "second-account", SECOND_SESSION),
+            (&other, "fixture-account", SESSION),
+        ] {
+            deployment.configure_account(path, account, session);
+            transfer(path, "push");
+            let attempt = run_wispkey(path, &prepare_args("personal"));
+            assert!(!attempt.status.success());
+            assert!(
+                String::from_utf8_lossy(&attempt.stderr).contains("automatic sync policy is stale")
+            );
+        }
+        server.configure(path);
+        assert_eq!(prepare_key(path, "personal"), original);
+    }
+
+    #[test]
+    fn cancellation_cannot_overwrite_an_unexpected_checkpoint() {
+        let (server, dir, _) = prepared();
+        let path = dir.path();
+        let checkpoint = path.join("cloud-auto-checkpoint.json");
+        write_private_test_file(&checkpoint, "interrupted");
+        let before = std::fs::read(path.join("cloud-auto.json")).unwrap();
+        server.state.lock().unwrap().requests.clear();
+        let attempt = run_wispkey(path, &["cloud", "auto", "off"]);
+        assert!(!attempt.status.success());
+        assert!(before == std::fs::read(path.join("cloud-auto.json")).unwrap());
+        assert_eq!(std::fs::read_to_string(checkpoint).unwrap(), "interrupted");
+        assert!(server.state.lock().unwrap().requests.is_empty());
     }
 
     #[test]
