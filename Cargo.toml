@@ -33,6 +33,7 @@ experimental-browser-receiver = []
 # Owner-side library only. No ingress, pairing or runtime activation.
 experimental-local-executor = []
 experimental-device-access = ["experimental-local-executor"]
+experimental-background-sync = ["experimental-sync", "experimental-device-access"]
 vsock = ["dep:tokio-vsock"]
 
 [dependencies]

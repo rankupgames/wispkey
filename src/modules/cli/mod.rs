@@ -67,6 +67,8 @@ pub use backup::{
 };
 #[cfg(feature = "experimental-sync")]
 pub use cloud::{AutoCommand, handle_cloud_auto, handle_cloud_watch};
+#[cfg(feature = "experimental-background-sync")]
+pub use cloud::{BackgroundCommand, handle_cloud_background};
 pub use cloud::{
     RelayUploadArgs, handle_cloud_download, handle_cloud_login, handle_cloud_logout,
     handle_cloud_recover, handle_cloud_relay_api, handle_cloud_relay_enroll,

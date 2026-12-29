@@ -24,6 +24,8 @@ mod requester;
 mod sync;
 #[cfg(feature = "experimental-sync")]
 pub use sync::auto;
+#[cfg(feature = "experimental-background-sync")]
+pub use sync::background;
 #[cfg(feature = "trusted-devices")]
 pub(crate) use sync::devices;
 #[cfg(feature = "experimental-sync")]

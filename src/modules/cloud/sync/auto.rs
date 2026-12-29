@@ -411,12 +411,13 @@ pub async fn enable(
         permit.policy(&vault)
     };
     guard()?;
+    let transfer = Transfer::manual(&guard);
     let remote = client
-        .remote(&permit.remote_id)
+        .remote(&permit.remote_id, transfer)
         .await?
         .ok_or_else(|| invalid("remote_partition_missing"))?;
     let (snapshot, _) = client
-        .download(&remote, &password, project, partition, &guard)
+        .download(&remote, &password, project, partition, transfer)
         .await?;
     let state = client.load_state(&vault, project, partition)?;
     // The other owner may have advanced the approved head while this

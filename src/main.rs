@@ -1395,6 +1395,12 @@ enum CloudRelayCommands {
 
 #[derive(Subcommand)]
 enum CloudCommands {
+    /// Schedule owner-approved encrypted reconciliation
+    #[cfg(feature = "experimental-background-sync")]
+    Background {
+        #[command(subcommand)]
+        command: cli::BackgroundCommand,
+    },
     /// Review device enrollment and per-credential permissions
     #[cfg(feature = "trusted-devices")]
     Devices {
@@ -2419,6 +2425,10 @@ async fn dispatch(command: Commands) {
 
 async fn dispatch_cloud(command: CloudCommands) {
     match command {
+        #[cfg(feature = "experimental-background-sync")]
+        CloudCommands::Background { command } => {
+            Box::pin(cli::handle_cloud_background(command)).await
+        }
         #[cfg(feature = "trusted-devices")]
         CloudCommands::Devices { command } => Box::pin(cli::handle_devices(command)).await,
         #[cfg(feature = "experimental-sync")]

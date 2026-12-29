@@ -350,6 +350,60 @@ Run `wispkey cloud watch personal work --bundle-passphrase-file PATH` to sync on
 
 When both sides change, bidirectional sync can acknowledge identical snapshots after verifying the encrypted remote copy and rechecking local state. Different contents still require explicit conflict resolution.
 
+### Scheduled owner sync
+
+`experimental-background-sync` is off by default. It needs the private
+[trusted-device adapter](https://github.com/rankupgames/wispkey-cloud/pull/115)
+and a current owner confirmation channel. There is no public route or automatic
+enrollment. A plugin, a selective replica or a Cloud login cannot enable it.
+
+1. Pair the two owner vaults manually. Confirm the same remote revision.
+   Select a partition of routine credentials with explicit hosts. Exclude
+   signup profiles. The owner is approving the entire partition, including
+   future routine items, for an already trusted owner.
+2. The trusted host compares the device request on both devices, completes
+   enrollment and calls `CloudClient::approve_background` for that exact
+   partition. Deliver the signed `SyncTicket` JSON in an owner-only file.
+   A separate owner approval is required for each device and partition.
+3. In the active project run `wispkey cloud background enable personal --approval PATH`.
+   Enter the separate partition passphrase at the hidden prompt. The client
+   verifies the acknowledged encrypted snapshot before sealing the passphrase
+   locally. The passphrase stays out of arguments, environment, exports and status.
+4. Owner IPC runs the scheduler in a feature build. On a headless client without
+   owner IPC use `wispkey cloud background run`. Stop that process with Ctrl+C.
+   Use `wispkey cloud background disable personal` to remove the local opt-in
+   and its sealed passphrase. Disabling cannot recall ciphertext already sent.
+
+Use `wispkey cloud background status` or Settings → Cloud Sync. Last confirmed
+is this client's acknowledgement. Pending edits can still be local. A lost
+upload response requires reconciliation with the same mutation. Only the
+original opt-in can retry it. If that approval is gone, inspect the remote
+revision and explicitly resolve the difference. Manual sync never resends
+a scheduled mutation. Offline means the last check failed or is too old.
+Unlock locally to resume after lock.
+Review access after a stale policy, expiry, scope change or withdrawal. Use
+`cloud status --remote` and `cloud resolve` for conflicts. Explicit resolution
+keeps an encrypted recovery copy. No automatic choice replaces a divergent edit.
+
+The scheduler polls the authenticated partition revision. It coalesces work
+to one slot per opt-in, up to ten, with one transfer at a time. Poll every
+15 seconds when healthy. After an error retry in 2 to 300 seconds. Reconcile
+the saved revision after restart or sleep. A cursor grants no access. Each
+operation needs a distinct recipient signature and live owner permit, including
+a fresh check before local commit. The full attempt has a 30-second deadline.
+The prototype enrollment expires within five minutes and cannot renew itself.
+Review the device again before re-enabling. No delegated or high-risk authority
+is extended offline. Withdrawal cannot erase plaintext or keys already copied.
+
+For synthetic verification, run `cargo test --locked --features experimental-background-sync --lib sync::background::tests:: -- --nocapture`.
+Use the peer test only through its parent. The fixture uses isolated vaults
+and a loopback TLS service. Record queue delay separately from transfer time.
+For ten samples with real poll intervals use the same command with
+`sync::background::tests::polling_latency -- --ignored --nocapture` as its test filter and options.
+The one-partition trial target is p95 below 45 seconds on a healthy connection,
+including both polls. Require the next authorized check to reject a withdrawn
+device within 30 seconds. These targets need separate installed-client proof.
+
 ### Local availability adapter
 
 The optional Rust feature `experimental-local-executor` exports `core::relay::local`. It adds no listener or CLI command. Personal use needs no account. Enable only in an isolated embedding with an approved target. Live enrollment and live provider use require a separate decision.

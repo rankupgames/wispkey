@@ -178,7 +178,14 @@ pub async fn serve_at(path: &Path) -> Result<(), OwnerIpcError> {
         #[cfg(not(feature = "experimental-sync"))]
         std::future::pending::<()>().await;
     };
+    let scheduled_sync = async {
+        #[cfg(feature = "experimental-background-sync")]
+        crate::cloud::background::run_worker().await;
+        #[cfg(not(feature = "experimental-background-sync"))]
+        std::future::pending::<()>().await;
+    };
     let result = tokio::select! {
+        () = scheduled_sync => unreachable!("scheduled sync runs until the server stops"),
         () = automatic_sync => unreachable!("automatic sync runs until the server stops"),
         () = sync_renewal => unreachable!("sync renewal runs until the server stops"),
         result = serve_platform(path) => result,

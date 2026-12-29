@@ -63,6 +63,14 @@ fn sync_account_status() -> Value {
             json!({"state":state})
         }
     };
+    #[cfg(feature = "experimental-background-sync")]
+    if status["state"] == "signed_in" {
+        let worker =
+            cloud::background::summary(&config).unwrap_or_else(|_| json!({"state":"unavailable"}));
+        if worker["state"] != "disabled" {
+            status["background"] = worker;
+        }
+    }
     if status["state"] == "signed_in" && require_unlocked_if_initialized().is_ok() {
         if let Some(username) = account_username(&config) {
             status["username"] = json!(username);
