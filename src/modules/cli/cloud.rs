@@ -688,7 +688,7 @@ pub enum AutoCommand {
         #[arg(long)]
         bundle_passphrase_stdin: bool,
     },
-    /// Stop local polling and discard the saved bundle passphrase
+    /// Cancel pending setup or stop local polling and discard the saved bundle passphrase
     Off,
     /// Stop both devices at the Worker. Previously copied data cannot be erased
     Revoke,

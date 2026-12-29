@@ -31,3 +31,13 @@ test("automatic sync exposes fixed states and hides scope when locked", () => {
   assert.equal(locked.canStop, false);
   assert.match(automaticSyncView({ state: "conflict", peer_conflict: true }).label, /other device/);
 });
+
+test("a prepared partition can be cancelled before polling starts", () => {
+  const prepared = automaticSyncView({ state: "prepared", enabled: false, project: "test", partition: "service" });
+  assert.equal(prepared.scope, "test / service");
+  assert.equal(prepared.canCancel, true);
+  assert.equal(prepared.canStop, false);
+  for (const state of ["locked", "stale_policy", "revoked"]) {
+    assert.equal(automaticSyncView({ state, enabled: false }).canCancel, false);
+  }
+});

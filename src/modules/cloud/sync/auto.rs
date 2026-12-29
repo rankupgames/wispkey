@@ -54,6 +54,56 @@ impl Drop for Permit {
     }
 }
 
+// A signed request may already be with the operator. Keep the device key so
+// the owner can select that partition again if approval arrives after cancel.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnselectedDevice {
+    endpoint: String,
+    account: String,
+    issuer: String,
+    client: String,
+    seed: [u8; 32],
+}
+
+impl Drop for UnselectedDevice {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+impl From<&Permit> for UnselectedDevice {
+    fn from(permit: &Permit) -> Self {
+        Self {
+            endpoint: permit.binding.endpoint.clone(),
+            account: permit.binding.account.clone(),
+            issuer: permit.issuer.clone(),
+            client: permit.client.clone(),
+            seed: permit.seed,
+        }
+    }
+}
+
+// Existing permits retain their on-disk representation.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredDevice {
+    Selected(Box<Permit>),
+    Unselected(UnselectedDevice),
+}
+
+impl StoredDevice {
+    fn load(vault: &Vault) -> CloudResult<Self> {
+        let device = open_record(&vault.cloud_relay_seal_key()?, &permit_path(), PERMIT)?;
+        if matches!(device, Self::Unselected(_))
+            && !matches!(progress_path().try_exists(), Ok(false))
+        {
+            return Err(stale().into());
+        }
+        Ok(device)
+    }
+}
+
 fn marker(partition_id: &str) -> String {
     format!("auto_sync_v1:{partition_id}")
 }
@@ -109,19 +159,30 @@ fn reseal_device(
     previous: &CloudRelaySealKey,
     next: &CloudRelaySealKey,
 ) -> CloudResult<()> {
-    let mut permit: Permit = open_record(previous, path, PERMIT)?;
-    permit.password.zeroize();
-    seal(next, path, PERMIT, &permit)
+    let mut device: StoredDevice = open_record(previous, path, PERMIT)?;
+    if let StoredDevice::Selected(permit) = &mut device {
+        permit.password.zeroize();
+    }
+    seal(next, path, PERMIT, &device)
 }
 
 impl Permit {
     fn load(vault: &Vault) -> CloudResult<Self> {
-        open_record(&vault.cloud_relay_seal_key()?, &permit_path(), PERMIT)
+        match StoredDevice::load(vault)? {
+            StoredDevice::Selected(permit) => Ok(*permit),
+            StoredDevice::Unselected(_) => Err(invalid("sync_device_not_enabled")),
+        }
     }
 
     fn check_saved_device(&self, vault: &Vault) -> crate::core::Result<()> {
         let saved = Self::load(vault).map_err(|_| stale())?;
-        if saved.generation != self.generation || saved.seed != self.seed || saved.revoked {
+        if saved.generation != self.generation
+            || saved.binding != self.binding
+            || saved.project_id != self.project_id
+            || saved.partition_id != self.partition_id
+            || saved.seed != self.seed
+            || saved.revoked
+        {
             return Err(stale());
         }
         Ok(())
@@ -136,6 +197,14 @@ impl Permit {
             return Err(stale());
         }
         Ok(())
+    }
+
+    fn for_scope(self, vault: &Vault, project: &str, partition: &str) -> CloudResult<Self> {
+        if self.binding.project != project || self.binding.partition != partition {
+            return Err(invalid("different_automatic_sync_scope"));
+        }
+        self.identity(vault)?;
+        Ok(self)
     }
 
     fn policy(&self, vault: &Vault) -> crate::core::Result<()> {
@@ -229,15 +298,6 @@ impl Permit {
     }
 }
 
-fn selected(vault: &Vault, project: &str, partition: &str) -> CloudResult<Permit> {
-    let permit = Permit::load(vault)?;
-    if permit.binding.project != project || permit.binding.partition != partition {
-        return Err(invalid("different_automatic_sync_scope"));
-    }
-    permit.identity(vault)?;
-    Ok(permit)
-}
-
 /// Return a signed, short-lived public request. It does not enable a worker or release a key.
 pub fn prepare(project: &str, partition: &str) -> CloudResult<serde_json::Value> {
     let vault = Vault::open_with_session()?;
@@ -254,16 +314,29 @@ pub fn prepare(project: &str, partition: &str) -> CloudResult<serde_json::Value>
     let revision = state
         .acknowledged_revision()
         .ok_or_else(|| invalid("manual_pairing_required"))?;
-    let mut permit = if permit_path()
+    let saved = permit_path()
         .try_exists()
         .map_err(|_| invalid("sync_device_unavailable"))?
-    {
-        selected(&vault, project, partition)?
+        .then(|| StoredDevice::load(&vault))
+        .transpose()?;
+    let mut permit = if let Some(StoredDevice::Selected(permit)) = saved {
+        permit.for_scope(&vault, project, partition)?
     } else {
         let mut seed = Zeroizing::new([0; 32]);
-        SystemRandom::new()
-            .fill(&mut *seed)
-            .map_err(|_| invalid("sync_device_key_unavailable"))?;
+        if let Some(StoredDevice::Unselected(device)) = saved {
+            if device.endpoint != client.base_url()?
+                || device.account != account.account_id
+                || device.issuer != account.issuer
+                || device.client != account.client_id
+            {
+                return Err(stale().into());
+            }
+            *seed = device.seed;
+        } else {
+            SystemRandom::new()
+                .fill(&mut *seed)
+                .map_err(|_| invalid("sync_device_key_unavailable"))?;
+        }
         Permit {
             binding: Binding {
                 endpoint: client.base_url()?,
@@ -326,7 +399,7 @@ pub async fn enable(
     }
     let vault = Vault::open_with_session()?;
     let _sync = SyncLock::acquire()?;
-    let mut permit = selected(&vault, project, partition)?;
+    let mut permit = Permit::load(&vault)?.for_scope(&vault, project, partition)?;
     if permit.password.is_some() {
         return Err(invalid("automatic_sync_already_enabled"));
     }
@@ -363,12 +436,32 @@ pub async fn enable(
 
 pub fn disable() -> CloudResult<serde_json::Value> {
     let vault = Vault::open_with_session()?;
-    let mut permit = Permit::load(&vault)?;
+    let StoredDevice::Selected(mut permit) = StoredDevice::load(&vault)? else {
+        return Ok(status());
+    };
     if permit.generation.is_empty() {
-        return Err(invalid("sync_device_not_enabled"));
+        // Serialize setup with prepare/on. An active pair must still be able
+        // to stop locally while a background transfer holds the sync lock.
+        let _sync = SyncLock::acquire()?;
+        let _lock = ConfigLock::acquire()?;
+        let _pin = vault.pin_loaded_session()?;
+        permit.check_saved_device(&vault)?;
+        if permit.password.is_some()
+            || generation(&vault, &permit.partition_id)?.is_some()
+            || !matches!(progress_path().try_exists(), Ok(false))
+        {
+            return Err(stale().into());
+        }
+        seal(
+            &vault.cloud_relay_seal_key()?,
+            &permit_path(),
+            PERMIT,
+            &UnselectedDevice::from(permit.as_ref()),
+        )?;
+    } else {
+        permit.password.zeroize();
+        permit.save(&vault, None)?;
     }
-    permit.password.zeroize();
-    permit.save(&vault, None)?;
     Ok(status())
 }
 
@@ -426,4 +519,15 @@ fn changing_the_vault_key_preserves_the_device_but_requires_fresh_consent() {
     assert!(updated.password.is_none());
     assert!(permit.seed == updated.seed);
     assert_eq!(permit.binding, updated.binding);
+
+    // A cancelled setup carries only the account-bound key through rotation.
+    seal(&previous, &file, PERMIT, &UnselectedDevice::from(&permit)).unwrap();
+    reseal_device(&file, &previous, &next).unwrap();
+    assert!(open_record::<StoredDevice>(&previous, &file, PERMIT).is_err());
+    let idle: UnselectedDevice = open_record(&next, &file, PERMIT).unwrap();
+    assert!(idle.seed == permit.seed);
+    assert_eq!(idle.account, permit.binding.account);
+    assert_eq!(idle.endpoint, permit.binding.endpoint);
+    assert_eq!(idle.issuer, permit.issuer);
+    assert_eq!(idle.client, permit.client);
 }

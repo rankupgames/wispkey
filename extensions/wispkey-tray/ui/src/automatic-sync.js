@@ -22,6 +22,8 @@ export function automaticSyncView(sync) {
   return {
     label: Object.prototype.hasOwnProperty.call(labels, sync.state) ? labels[sync.state] : "Sync status unavailable",
     warning: ["conflict", "offline", "stale_policy", "reconciliation_required", "revoked"].includes(sync.state),
-    scope, receipt, revision: receipt ? revision : "", canStop: !locked && sync.enabled === true,
+    scope, receipt, revision: receipt ? revision : "",
+    canStop: !locked && sync.enabled === true,
+    canCancel: sync.state === "prepared" && sync.enabled === false,
   };
 }

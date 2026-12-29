@@ -345,28 +345,31 @@ test("a refused lock clears trusted device details and returns to intake", async
   await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
 });
 
-test("turning off automatic sync needs a fresh owner status and leaves Cloud signed in", async ({ page }) => {
-  const automatic = { enabled: true, state: "pending", project: scope, partition: "default" };
-  await fixture(page, "settings", {
-    settings: { cloud_sync: { state: "signed_in", automatic } }, holdMethods: ["set_settings"],
+for (const [state, action] of [["prepared", "Cancel setup for automatic sync"], ["pending", "Turn off automatic sync"]]) {
+  test(`${action} needs a fresh owner status and leaves Cloud signed in`, async ({ page }) => {
+    const automatic = { enabled: state === "pending", state, project: scope, partition: "default" };
+    await fixture(page, "settings", {
+      settings: { cloud_sync: { state: "signed_in", automatic } }, holdMethods: ["set_settings"],
+    });
+    const stop = page.getByRole("button", { name: action });
+    await expect(page.getByText(`${scope} / default`, { exact: true })).toBeVisible();
+    await stop.click();
+    await expect(stop).toBeDisabled();
+    await page.evaluate(() => window.releaseReply("set_settings"));
+    await expect(page.getByRole("alert")).toHaveText("Could not confirm the setting");
+    await stop.click();
+    await expect(stop).toBeDisabled();
+    await page.evaluate(() => {
+      delete window.fixtureSettings.cloud_sync.automatic;
+      window.releaseReply("set_settings");
+    });
+    await expect(stop).toHaveCount(0);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Sign out of Cloud Sync" })).toBeVisible();
+    expect((await operations(page, "set_settings")).map((call) => call.params))
+      .toEqual([{ automatic_sync: false }, { automatic_sync: false }]);
   });
-  const stop = page.getByRole("button", { name: "Turn off automatic sync" });
-  await stop.click();
-  await expect(stop).toBeDisabled();
-  await page.evaluate(() => window.releaseReply("set_settings"));
-  await expect(page.getByRole("alert")).toHaveText("Could not confirm the setting");
-  await stop.click();
-  await expect(stop).toBeDisabled();
-  await page.evaluate(() => {
-    delete window.fixtureSettings.cloud_sync.automatic;
-    window.releaseReply("set_settings");
-  });
-  await expect(stop).toHaveCount(0);
-  await expect(page.getByRole("alert")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Sign out of Cloud Sync" })).toBeVisible();
-  expect((await operations(page, "set_settings")).map((call) => call.params))
-    .toEqual([{ automatic_sync: false }, { automatic_sync: false }]);
-});
+}
 
 test("changing Start at login saves once and shows the owner setting when reopened", async ({ page }) => {
   await fixture(page, "settings", { autostartSupported: true, holdMethods: ["set_settings"] });

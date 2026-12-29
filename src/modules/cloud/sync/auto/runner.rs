@@ -171,7 +171,9 @@ pub fn status() -> serde_json::Value {
 }
 
 fn current_status(vault: &Vault) -> CloudResult<serde_json::Value> {
-    let permit = Permit::load(vault)?;
+    let StoredDevice::Selected(permit) = StoredDevice::load(vault)? else {
+        return Ok(json!({"state":"disabled"}));
+    };
     let b = &permit.binding;
     let label = || -> CloudResult<serde_json::Value> {
         if permit.revoked || permit.password.is_none() {
@@ -243,7 +245,9 @@ impl Poller {
             return Ok(None);
         }
         let vault = Vault::open_with_session()?;
-        let permit = Permit::load(&vault)?;
+        let StoredDevice::Selected(permit) = StoredDevice::load(&vault)? else {
+            return Ok(None);
+        };
         let Some(password) = permit.password.as_deref() else {
             return Ok(None);
         };
@@ -399,7 +403,7 @@ pub(in crate::modules::cloud::sync) async fn resolve(
     choice: (&str, &str),
     password: &str,
 ) -> CloudResult<SyncManifest> {
-    let permit = selected(vault, project, partition)?;
+    let permit = Permit::load(vault)?.for_scope(vault, project, partition)?;
     if permit.password.as_deref() != Some(password) {
         return Err(invalid("bundle_authentication_failed"));
     }
