@@ -95,7 +95,9 @@ fn selections(fields: Vec<String>) -> CloudResult<Vec<GrantSpec>> {
         return Err(CloudError::ApiError("invalid_device_selections".into()));
     }
     fields
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|g| {
             Ok(GrantSpec {
                 name: g[0].clone(),
