@@ -1,3 +1,7 @@
+on:
+  push:
+    branches: [main, jenkins/cli-1.0.0]
+
 env:
   JENKINS_CI: |
     {

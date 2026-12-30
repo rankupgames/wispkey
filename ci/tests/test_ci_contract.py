@@ -52,6 +52,7 @@ class CiContractTests(unittest.TestCase):
 
     def test_independent_platform_checks_cover_main_with_separate_budgets(self):
         declaration = (ROOT / ".github/jenkins.yml").read_text()
+        self.assertEqual(blocks(declaration, "push"), ["push:\n  branches: [main, jenkins/cli-1.0.0]"])
         config = json.loads(blocks(declaration, "JENKINS_CI")[0].split("\n", 1)[1])
         self.assertIs(config["independent"], True)
         self.assertNotIn("release", config)
