@@ -439,7 +439,7 @@ fn stage_ssh_request(
                 project: "default".into(),
                 credential: credential.into(),
                 action: crate::core::relay::SSH_OPERATION_ACTION.into(),
-                target: "fixture-start".into(),
+                target: catalog["operation"][0]["id"].as_str().unwrap().into(),
             },
         )
         .unwrap();
@@ -448,6 +448,101 @@ fn stage_ssh_request(
         panic!("the paired operation must require a one-time decision");
     };
     *staged
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn paired_credential_set_returns_one_signed_outcome_after_one_owner_decision() {
+    if !isolated("paired_credential_set_returns_one_signed_outcome_after_one_owner_decision") {
+        return;
+    }
+    let fixture = fixture();
+    let ledger = RelayDeliveryLedger::new(Utc::now());
+    let helper = crate::operations::ssh::tests::spawn_helper_fixture(3).await;
+    let mut bindings = Vec::new();
+    for (name, kind, value) in [
+        (
+            "build-login",
+            CredentialType::BasicAuth,
+            "synthetic-owner:synthetic-password",
+        ),
+        (
+            "read-token",
+            CredentialType::BearerToken,
+            "synthetic-token-one",
+        ),
+        (
+            "source-token",
+            CredentialType::BearerToken,
+            "synthetic-token-two",
+        ),
+    ] {
+        let credential = fixture
+            .vault
+            .add_classified_credential(
+                AddCredentialRequest::new(name, kind, value).project(Some("default")),
+                Some(AccessRing::Restricted),
+            )
+            .unwrap();
+        bindings.push(
+            json!({"name":name, "credential_id":credential.id, "type":credential.credential_type.display_name()}),
+        );
+    }
+    let catalog = json!({
+        "version": 2,
+        "operation": [{
+            "id":"fixture-dispatch", "kind":"ssh-credential-set", "project_id":"default",
+            "credential_id":bindings[0]["credential_id"],
+            "requester_principal":format!("relay:{}", fixture.keys.signing_public_key().unwrap()),
+            "environment_id":"fixture", "target_id":"fixture-host",
+            "expires_at":"2099-01-01T00:00:00Z", "max_grant_seconds":60,
+            "max_runtime_seconds":30, "connect_timeout_seconds":10, "max_concurrency":1,
+            "ssh":helper.target,
+            "credential_set":{"helper_config_sha256":helper.config_sha256, "binding":bindings}
+        }]
+    });
+    let request = stage_ssh_request(&fixture, &catalog, "build-login", "dispatch-000001");
+    let id = request.request_id.to_string();
+    let epoch = {
+        let mut stage = bound_stage(&fixture);
+        stage.approvals.insert(id.clone(), request);
+        stage.epoch
+    };
+    let review = list_approvals().unwrap();
+    let approvals = review["approvals"].as_array().unwrap();
+    assert_eq!(approvals.len(), 1);
+    let destination = approvals[0]["destination"].as_str().unwrap();
+    assert!(destination.ends_with("credentials: build-login, read-token, source-token"));
+    assert!(!review.to_string().contains("synthetic-token"));
+    assert!(!review.to_string().contains("synthetic-password"));
+    assert!(!helper.dispatched());
+    let allow = json!({"id":id, "decision":"allow"});
+    decide_approval(&allow).unwrap();
+    assert!(decide_approval(&allow).is_err());
+    let staged = stage().unwrap().releases.pop_front().unwrap();
+    let completion = execute_release(
+        &staged,
+        epoch,
+        &ledger,
+        &mut PolicyEngine::load(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(helper.dispatched());
+    assert_eq!(completion.outcome, Outcome::Released);
+    let result = fixture
+        .keys
+        .open_result(
+            &fixture.device.signing_public_key,
+            staged.opened.context(),
+            &URL_SAFE_NO_PAD.encode(completion.sealed.unwrap()),
+        )
+        .unwrap();
+    assert_eq!(result.outcome(), RelayOutcome::Allowed);
+    assert_eq!(result.body(), Some(operation_relay::SUCCESS_BODY));
+    assert!(stage().unwrap().releases.is_empty());
 }
 
 #[tokio::test]
