@@ -1058,6 +1058,47 @@ test("late partition autofill requires destination confirmation again", async ({
   expect(await operations(page, "add_credential")).toHaveLength(0);
 });
 
+test("native picker survives a temporary hide but a blur discards its reply", async ({ page }) => {
+  await fixture(page, "intake", { holdMethods: ["choose_import_files"] });
+  const choose = page.getByRole("button", { name: "Choose files to import" });
+  for (const blur of [true, false]) {
+    await choose.click();
+    await page.waitForFunction(() => window.heldReplies.some(reply => reply.method === "choose_import_files"));
+    await page.evaluate(async (blur) => {
+      Object.defineProperty(document, "hidden", { configurable: true, value: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.releaseReply("choose_import_files");
+      await Promise.resolve();
+      if (blur) window.__wispkeyBlur();
+      delete document.hidden;
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, blur);
+    if (blur) expect(await operations(page, "import_preview")).toHaveLength(0);
+  }
+  await expect(page.getByRole("heading", { name: "Review import" })).toBeVisible();
+  expect(await operations(page, "import_preview")).toHaveLength(1);
+  expect(await operations(page, "import_commit")).toHaveLength(0);
+});
+
+test("a picker reply expires when the tray stays hidden", async ({ page }) => {
+  await page.clock.install();
+  await fixture(page, "intake", { holdMethods: ["choose_import_files"] });
+  await page.getByRole("button", { name: "Choose files to import" }).click();
+  await page.waitForFunction(() => window.heldReplies.some(reply => reply.method === "choose_import_files"));
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.releaseReply("choose_import_files");
+  });
+  await page.clock.runFor(1100);
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(page.getByRole("button", { name: "Choose files to import" })).toBeVisible();
+  expect(await operations(page, "import_preview")).toHaveLength(0);
+});
+
 test("abandoned preview cancels its late plan without replacing navigation", async ({ page }) => {
   await fixture(page, "intake", { holdMethods: ["import_preview"] });
   await page.getByRole("button", { name: "Choose files to import" }).click();

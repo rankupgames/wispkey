@@ -93,12 +93,12 @@
     confirmation.clear();
   }
 
-  function clearPrivateState() {
+  function clearPrivateState(reason) {
     pauseFailed = false;
     touchFailed = false;
     session.invalidate();
     clearSecrets();
-    intake.clearPrivate();
+    intake.clearPrivate(reason);
     if (view === "scanning") session.abandonPreview();
     inventory.clearPrivate();
     relay.clearPrivate();
@@ -508,7 +508,7 @@
     },
     setDragging: (active) => { dragging = active; },
     clearPrivate: (reason) => {
-      clearPrivateState();
+      clearPrivateState(reason);
       navigation.view = privateView();
       if (reason === "blur") {
         feedback.message = "";
