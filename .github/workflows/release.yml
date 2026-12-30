@@ -94,6 +94,9 @@ jobs:
           cargo test --doc
           cargo build --examples
 
+      - name: Verify paired sync and recovery with independent clients
+        run: python3 -B ci/checks/verify_paired_sync.py
+
       - name: Verify distribution identity in a disposable home
         if: ${{ github.repository == 'rankupgames/wispkey' }}
         env:

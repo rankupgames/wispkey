@@ -11,6 +11,7 @@ export function createIntake({ session, request, feedback, fail, isUnlocked, nav
   let clipboardName = $state("");
   let destinationConfirmed = $state(false);
   let previewSource = null;
+  let pendingPicker;
   const selectedItems = $derived(importItems.filter((item) => item.selected));
   const mixedEnvironments = $derived(new Set(importItems.map((item) => item.environment)).size > 1);
   const canRewrite = $derived(selectedItems.length > 0 && selectedItems.every(rewritable));
@@ -20,7 +21,9 @@ export function createIntake({ session, request, feedback, fail, isUnlocked, nav
     return item.tokenizable && !(item.conflict && item.action === "keep") && /(?:^|[\\/])\.env(?:\.[^\\/]+)?$/.test(item.source || "");
   }
 
-  function discardPlan() {
+  function discardPlan(reason) {
+    // A native file panel can temporarily hide the macOS webview.
+    if (reason !== "hidden") pendingPicker = undefined;
     session.invalidatePreview();
     const id = plan?.plan_id;
     plan = null;
@@ -81,9 +84,24 @@ export function createIntake({ session, request, feedback, fail, isUnlocked, nav
 
   async function chooseSource(directory) {
     feedback.message = "";
-    const epoch = session.previewGeneration;
+    const picker = Symbol();
+    pendingPicker = picker;
     const response = await request(directory ? "choose_import_directory" : "choose_import_files");
-    if (epoch !== session.previewGeneration) return;
+    // WebKit can deliver the selection just before the panel uncovers the tray.
+    if (pendingPicker === picker && document.hidden) {
+      await new Promise((resolve) => {
+        const finish = () => {
+          clearTimeout(timeout);
+          document.removeEventListener("visibilitychange", finish);
+          resolve();
+        };
+        const timeout = setTimeout(finish, 1000);
+        document.addEventListener("visibilitychange", finish);
+      });
+    }
+    if (pendingPicker !== picker) return;
+    pendingPicker = undefined;
+    if (document.hidden || navigation.view !== "intake") return;
     if (!response.ok) { fail(response); return; }
     if (response.result.cancelled === true) return;
     if (!Array.isArray(response.result.paths) || !response.result.paths.length) { feedback.message = "No source was selected"; return; }
@@ -126,9 +144,9 @@ export function createIntake({ session, request, feedback, fail, isUnlocked, nav
     destinationConfirmed = false;
   }
 
-  function clearPrivate() {
+  function clearPrivate(reason) {
     clearSecrets();
-    discardPlan();
+    discardPlan(reason);
     if (outcome) outcome = session.redactOutcome(outcome);
   }
 
