@@ -13,8 +13,13 @@ cargo test
 
 ### Development identity
 
-Use local binaries only for WispKey tests. Both debug and optimized source
-builds report a `-dev` version. WispKey Dev uses `~/.wispkey-dev` for the
+Use only WispKey Dev for development and agent tests. Verify the CLI reports
+`-dev` before using its matching tray. A release in a temporary folder is
+still production. Each user can run one Dev tray and one production tray,
+regardless of vault path or installation directory.
+
+Both debug and optimized source builds report a `-dev` version.
+WispKey Dev uses `~/.wispkey-dev` for the
 vault, session, IPC, relay pairing and proxy discovery. Its proxy chooses
 a free port. For unattended tests set `WISPKEY_VAULT_PATH` to a new private
 directory under the system temporary directory. Use synthetic credentials.

@@ -7,7 +7,6 @@
  * Last Modified: 2026-11-05
  */
 
-#[cfg(target_os = "macos")]
 mod activation;
 mod bridge;
 mod owner_client;
@@ -100,17 +99,21 @@ fn main() {
     let unlock = request.as_ref().is_some_and(|value| {
         value != wispkey::owner_ipc::LOGIN_UNLOCK || owner_client::is_locked()
     });
-    #[cfg(target_os = "macos")]
-    let instance = match activation::claim(
-        &wispkey::core::Vault::vault_dir(),
-        request.is_some(),
-        unlock,
-    ) {
-        Ok(Some(instance)) => instance,
-        // The running tray shows any unlock. Do not add a second icon.
-        Ok(None) => return,
+    // The main thread owns the lock even if the activation listener stops.
+    let _instance = match activation::claim() {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            #[cfg(target_os = "macos")]
+            if unlock
+                && let Err(error) = activation::request_unlock(&wispkey::core::Vault::vault_dir())
+            {
+                eprintln!("Error: could not show the running {APP_NAME} tray: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Err(error) => {
-            eprintln!("Error: could not show the running tray: {error}");
+            eprintln!("Error: could not claim the {APP_NAME} tray: {error}");
             std::process::exit(1);
         }
     };
@@ -130,7 +133,9 @@ fn main() {
     {
         let proxy = proxy.clone();
         std::thread::spawn(move || {
-            if let Err(error) = instance.listen(|| proxy.send_event(UserEvent::Unlock).is_ok()) {
+            if let Err(error) = activation::listen(&wispkey::core::Vault::vault_dir(), || {
+                proxy.send_event(UserEvent::Unlock).is_ok()
+            }) {
                 tracing::warn!(%error, "tray cannot receive unlock requests");
             }
         });
