@@ -5,7 +5,14 @@
 
 ## Development isolation
 
-Use source builds only for tests in this repository, with a disposable synthetic vault.
+For agent testing, use WispKey Dev only. Verify the paired source CLI reports
+`-dev` before testing. Use a disposable synthetic vault and test account.
+Never launch an installed, staged or published production build for testing.
+A temporary vault does not turn a release into Dev. If a check requires a
+release build, leave it for the release owner and report it as unverified.
+Never start a second tray of the same build type. Explicit permission for
+each Dev tray action is still required. Leave any existing tray alone.
+
 Never use a local build for owner credentials, including when a release reports an
 unsupported schema. Keep the installed tray and owner vault untouched. See
 [Development identity](CONTRIBUTING.md#development-identity).

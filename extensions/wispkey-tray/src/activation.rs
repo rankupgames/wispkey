@@ -1,88 +1,127 @@
-//! Lets a local command show the running tray instead of adding a second icon.
-//! A connection carries no data. The private vault directory limits it to the
-//! owner, and the tray applies its normal unlock rules.
-
-use std::fs::{self, File};
-use std::io;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+//! One icon per user and build identity, independent of the selected vault.
+//! Only an unlock request for the same vault can reach the macOS window.
 
 use fs2::FileExt;
+use std::fs::File;
+use std::io;
+use std::path::Path;
 
-pub(super) struct Instance {
-    lock: File,
-    socket: PathBuf,
+pub(super) fn claim() -> io::Result<Option<File>> {
+    let home = std::env::home_dir()
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| io::Error::other("cannot locate the user's home directory"))?;
+    claim_in(&home, wispkey::IS_DEV)
 }
 
-/// Returns `None` when a running tray keeps the only icon. `unlock` asks that
-/// tray to show the unlock. A normal launch is not `single` and keeps its icon:
-/// an update starts the new tray before the old one exits.
-pub(super) fn claim(vault_dir: &Path, single: bool, unlock: bool) -> io::Result<Option<Instance>> {
-    let instance = Instance {
-        lock: fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(vault_dir.join("tray.lock"))?,
-        socket: vault_dir.join("tray.sock"),
+fn claim_in(home: &Path, dev: bool) -> io::Result<Option<File>> {
+    let name = if dev {
+        ".wispkey-dev-tray.lock"
+    } else {
+        ".wispkey-tray.lock"
     };
-    if instance.lock.try_lock_exclusive().is_ok() || !single {
-        return Ok(Some(instance));
-    }
-    if !unlock {
-        return Ok(None);
-    }
-    // The running tray can hold the lock just before its socket is ready.
-    let mut attempts = 0;
-    loop {
-        match UnixStream::connect(&instance.socket) {
-            Ok(_) => return Ok(None),
-            Err(error) if attempts == 20 => return Err(error),
-            Err(_) => attempts += 1,
+    // Keep the file in place. Removing it would allow a racing process to lock
+    // a different inode while the first tray is still running.
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(home.join(name))?;
+    match lock.try_lock_exclusive() {
+        Ok(()) => Ok(Some(lock)),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Ok(None)
         }
-        std::thread::sleep(Duration::from_millis(100));
+        Err(error) => Err(error),
     }
 }
 
-impl Instance {
-    /// Waits for any earlier tray to exit, then reports requests until `show`
-    /// returns false.
-    pub(super) fn listen(self, show: impl Fn() -> bool) -> io::Result<()> {
-        self.lock.lock_exclusive()?;
-        match fs::remove_file(&self.socket) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
+#[cfg(target_os = "macos")]
+pub(super) fn request_unlock(vault: &Path) -> io::Result<()> {
+    use std::os::unix::net::UnixStream;
+    let socket = vault.join("tray.sock");
+    // A second launch can arrive before the first tray binds its socket.
+    let mut retries = 20;
+    loop {
+        match UnixStream::connect(&socket) {
+            Ok(_) => return Ok(()),
+            Err(error) if retries == 0 => return Err(error),
+            Err(_) => retries -= 1,
         }
-        for request in UnixListener::bind(&self.socket)?.incoming() {
-            request?;
-            if !show() {
-                break;
-            }
-        }
-        Ok(())
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn listen(vault: &Path, show: impl Fn() -> bool) -> io::Result<()> {
+    use std::os::unix::net::UnixListener;
+    let socket = vault.join("tray.sock");
+    match std::fs::remove_file(&socket) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    for request in UnixListener::bind(socket)?.incoming() {
+        request?;
+        if !show() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
 
     #[test]
-    fn an_unlock_request_reaches_the_running_tray_without_a_second_instance() {
-        let dir = tempfile::tempdir().unwrap();
-        // A socket left by a crashed tray must not block the next one.
-        drop(UnixListener::bind(dir.path().join("tray.sock")).unwrap());
-        let running = claim(dir.path(), true, true).unwrap().unwrap();
-        let (sender, shown) = mpsc::channel();
-        std::thread::spawn(move || running.listen(|| sender.send(()).is_ok()));
+    fn each_build_keeps_one_slot_until_exit() {
+        let home = tempfile::tempdir().unwrap();
+        let prod = claim_in(home.path(), false).unwrap().unwrap();
+        let dev = claim_in(home.path(), true).unwrap().unwrap();
+        for identity in [false, true] {
+            assert!(claim_in(home.path(), identity).unwrap().is_none());
+        }
+        drop(prod);
+        let _next_prod = claim_in(home.path(), false).unwrap().unwrap();
+        assert!(claim_in(home.path(), true).unwrap().is_none());
+        drop(dev);
+        assert!(claim_in(home.path(), true).unwrap().is_some());
+    }
 
-        assert!(claim(dir.path(), true, true).unwrap().is_none());
-        shown.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(claim(dir.path(), false, false).unwrap().is_some());
-        // A login start with an unlocked vault adds no icon and shows nothing.
-        assert!(claim(dir.path(), true, false).unwrap().is_none());
-        assert!(shown.try_recv().is_err());
+    #[test]
+    fn simultaneous_launches_have_one_winner() {
+        let home = tempfile::tempdir().unwrap();
+        let ready = std::sync::Barrier::new(2);
+        let launch = || {
+            ready.wait();
+            claim_in(home.path(), true).unwrap()
+        };
+        std::thread::scope(|scope| {
+            let contender = scope.spawn(launch);
+            let first = launch();
+            let second = contender.join().unwrap();
+            assert_ne!(first.is_some(), second.is_some());
+        });
+    }
+
+    #[test]
+    fn a_failed_lock_open_is_not_a_running_tray() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(claim_in(&home.path().join("missing"), true).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unlock_reaches_the_same_vault_and_listener_exit_does_not_release_the_slot() {
+        let home = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let _running = claim_in(home.path(), true).unwrap().unwrap();
+        drop(std::os::unix::net::UnixListener::bind(vault.path().join("tray.sock")).unwrap());
+        std::thread::scope(|scope| {
+            let listener = scope.spawn(|| listen(vault.path(), || false));
+            request_unlock(vault.path()).unwrap();
+            listener.join().unwrap().unwrap();
+        });
+        assert!(claim_in(home.path(), true).unwrap().is_none());
     }
 }
