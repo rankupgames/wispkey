@@ -565,6 +565,52 @@ async fn read_callback(stream: &mut TcpStream) -> CloudResult<Zeroizing<Vec<u8>>
     }
 }
 
+// Only fixed copy is rendered. The authorization code has not yet been exchanged.
+fn callback_response(received: bool, denied: bool) -> String {
+    let (title, message) = if received {
+        (
+            "Response received",
+            "Return to the terminal or tray to check that your account is verified.",
+        )
+    } else if denied {
+        (
+            "Sign-in cancelled",
+            "Return to the terminal or tray to try again.",
+        )
+    } else {
+        (
+            "This response is not valid",
+            "WispKey ignored it. Return to the original sign-in window to continue.",
+        )
+    };
+    let status = if received {
+        "200 OK"
+    } else {
+        "400 Bad Request"
+    };
+    let details = if received {
+        "<dl><div><dt>Sign-in response</dt><dd>Received</dd></div><div><dt>Account verification</dt><dd>Not confirmed here</dd></div></dl>"
+    } else {
+        ""
+    };
+    let logo = include_str!("../../../branding/wispkey-logo.svg");
+    let css = include_str!("oauth/callback.css").replace("\r\n", "\n");
+    let hash = base64::engine::general_purpose::STANDARD
+        .encode(digest::digest(&digest::SHA256, css.as_bytes()));
+    let body = format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} · WispKey</title><style>{css}</style></head>
+<body><header aria-label="WispKey">{logo}</header>
+<main><h1>{title}</h1><p>{message}</p>{details}</main></body></html>"#
+    );
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'sha256-{hash}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
 async fn receive_code(
     listener: TcpListener,
     secrets: &LoginSecrets,
@@ -577,25 +623,36 @@ async fn receive_code(
         .to_string();
     let outcome = tokio::time::timeout(timeout, async {
         loop {
-            let (mut stream, peer) = listener.accept().await.map_err(|_| invalid("callback_accept_failed"))?;
-            if !peer.ip().is_loopback() { continue; }
-            let parsed = match tokio::time::timeout(CALLBACK_REQUEST_TIMEOUT, read_callback(&mut stream)).await {
-                Ok(Ok(request)) => callback_code(&request, &authority, &secrets.state, issuer),
-                _ => Err(invalid("invalid_callback")),
-            };
-            let denied = parsed.as_ref().err().is_some_and(|e| e.to_string().contains("cloud_login_denied"));
-            let (status, message) = if parsed.is_ok() {
-                ("200 OK", "WispKey received the sign-in response. Return to the terminal to check account verification.")
-            } else if denied { ("400 Bad Request", "Sign-in was cancelled. Return to the terminal.") }
-            else { ("400 Bad Request", "Invalid sign-in callback. Return to the original sign-in window.") };
-            let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{message}", message.len());
+            let (mut stream, peer) = listener
+                .accept()
+                .await
+                .map_err(|_| invalid("callback_accept_failed"))?;
+            if !peer.ip().is_loopback() {
+                continue;
+            }
+            let parsed =
+                match tokio::time::timeout(CALLBACK_REQUEST_TIMEOUT, read_callback(&mut stream))
+                    .await
+                {
+                    Ok(Ok(request)) => callback_code(&request, &authority, &secrets.state, issuer),
+                    _ => Err(invalid("invalid_callback")),
+                };
+            let denied = parsed
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.to_string().contains("cloud_login_denied"));
+            let response = callback_response(parsed.is_ok(), denied);
             let _ = tokio::time::timeout(Duration::from_secs(1), async {
                 stream.write_all(response.as_bytes()).await?;
                 stream.shutdown().await
-            }).await;
-            if parsed.is_ok() || denied { return parsed; }
+            })
+            .await;
+            if parsed.is_ok() || denied {
+                return parsed;
+            }
         }
-    }).await;
+    })
+    .await;
     // Close the owned socket after the response attempt and before returning a
     // code, so any pending TCP handshake cannot lead to another callback exchange.
     drop(listener);
