@@ -2,19 +2,22 @@
 # Write a GNU coreutils-compatible SHA256SUMS file for every regular file in a directory.
 set -euo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/arguments.bash"
+
 usage() {
-  echo "Usage: sha256sums.sh --dir DIR --out PATH" >&2
-  exit 2
+  echo "Usage: sha256sums.sh [--dry-run] --dir DIR --out PATH" >&2
+  exit "${1:-2}"
 }
 
 dir=""
 out=""
 
 while [[ $# -gt 0 ]]; do
+  check_release_option "$@"
   case "$1" in
+    --dry-run) shift ;;
     --dir) dir="${2:-}"; shift 2 ;;
     --out) out="${2:-}"; shift 2 ;;
-    -h|--help) usage ;;
     *)
       echo "unknown argument: $1" >&2
       usage
@@ -29,6 +32,8 @@ if [[ ! -d "$dir" ]]; then
   echo "directory not found: $dir" >&2
   exit 1
 fi
+
+finish_preview
 
 dir="$(cd "$dir" && pwd)"
 out_dir="$(dirname "$out")"
