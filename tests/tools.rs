@@ -2059,6 +2059,168 @@ fn local_usage_counts_only_opted_in_feature_groups() {
     }
 }
 
+#[test]
+fn agent_previews_refuse_ambiguous_input_and_preserve_the_vault() {
+    let vault = VaultFixture::new();
+    let preview = vault.cli(
+        &[
+            "add",
+            "fixture",
+            "--value",
+            SECRET,
+            "--dry-run",
+            "--format",
+            "json",
+        ],
+        b"",
+    );
+    assert!(!String::from_utf8_lossy(&preview.stdout).contains(SECRET));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&preview.stdout).unwrap()["executed"],
+        false
+    );
+    assert!(!vault.directory.path().join("vault").exists());
+    for args in [
+        vec![
+            "add",
+            "fixture",
+            "--value",
+            SECRET,
+            "--value-file",
+            "-",
+            "--dry-run",
+        ],
+        vec!["list", "--project", "a", "--all-projects"],
+        vec!["list", "--limit", "0"],
+        vec!["remove", "fixture", "--dry-ru"],
+        vec!["add", "fixture", "--value", "--dry-run"],
+        vec!["inject", "-i", "-", "-o", "output", "--stdout", "--dry-run"],
+        vec![
+            "instance",
+            "join",
+            SECRET,
+            "--token-file",
+            "-",
+            "--name",
+            "fixture",
+            "--dry-run",
+        ],
+        vec![
+            "instance",
+            "scope",
+            "add",
+            "example",
+            "--project",
+            "a",
+            "--tag",
+            "b",
+            "--dry-run",
+        ],
+        vec![
+            "policy",
+            "test",
+            "--cases",
+            "-",
+            "--host",
+            "example.test",
+            "--dry-run",
+        ],
+        vec![
+            "exec",
+            "--credential",
+            "example",
+            "--stdin",
+            "--dry-rum",
+            "--",
+            "echo",
+        ],
+        vec!["run", "--dry-rum", "--", "echo"],
+        vec!["exec", "--credential", "example", "--dry-run", "--", "echo"],
+    ] {
+        let output = vault.command(&args, b"");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(!error.contains(SECRET));
+        assert_eq!(error.matches("Recovery:").count(), 1);
+    }
+    let output = vault.command(&["instance", "join", "--bad-option"], b"");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Recovery: wispkey instance join --help")
+    );
+    vault.cli(&["add", "fixture", "--value=-example", "--dry-run"], b"");
+    assert!(!vault.directory.path().join("vault").exists());
+    vault.cli(&["init"], b"");
+    let plan = body(vault.tool(
+        false,
+        "wispkey_set",
+        json!({"name":"fixture","value":SECRET,"dry_run":true}),
+        false,
+    ));
+    assert_eq!(plan["executed"], false);
+    assert!(!plan.to_string().contains(SECRET));
+    let invalid = vault.rpc(
+        false,
+        "tools/call",
+        json!({"name":"wispkey_set","arguments":{
+            "name":"fixture","value":SECRET,"description":null,"dry_run":true
+        }}),
+    );
+    assert_eq!(invalid["isError"], true);
+    assert!(
+        invalid["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("description")
+    );
+    for bad in [json!({"dry_rum":true}), json!({"dry_run":"true"})] {
+        let mut args = bad;
+        args["name"] = json!("fixture");
+        args["value"] = json!(SECRET);
+        let result = vault.rpc(
+            false,
+            "tools/call",
+            json!({"name":"wispkey_set","arguments":args}),
+        );
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["recovery"], "wispkey doctor");
+    }
+    vault.tool(
+        false,
+        "wispkey_generate_login",
+        json!({"name":"example","url":"https://example.test","profile":"example","dry_run":true}),
+        true,
+    );
+    let out = vault.cli(
+        &["mcp", "serve"],
+        br#"{"id":1,"method":"tools/call","params":{"name":"wispkey_set","arguments":{"name":"fixture","value":"synthetic","dry_run":true,"dry_run":false}}}
+{"id":2,"method":"ping"}
+"#);
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr)
+            .matches("Recovery:")
+            .count(),
+        1
+    );
+    assert_eq!(replies[0]["error"]["code"], -32700);
+    assert_eq!(replies[1]["id"], 2);
+    let oversized = json!({"id":"x".repeat(70000),"method":"tools/call","params":{
+        "name":"wispkey_set","arguments":{"name":"fixture","value":"synthetic"}}});
+    let response = vault.cli(&["mcp", "serve"], format!("{oversized}\n").as_bytes());
+    assert!(response.stdout.len() < 1024);
+    let error: Value = serde_json::from_slice(&response.stdout).unwrap();
+    assert_eq!(error["error"]["code"], -32600);
+    assert!(error["id"].is_null());
+    assert_eq!(
+        body(vault.tool(false, "wispkey_list", json!({}), false))["count"],
+        0
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn agent_deadline_stops_an_injected_child() {

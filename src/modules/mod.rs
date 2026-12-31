@@ -20,5 +20,6 @@ pub mod proxy;
 #[doc(hidden)]
 pub mod release;
 pub mod sharing;
+mod unique_json;
 pub mod usage;
 pub(crate) mod webhooks;
