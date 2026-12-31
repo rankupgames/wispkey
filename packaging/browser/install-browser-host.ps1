@@ -1,23 +1,34 @@
+[CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Mandatory = $true)]
     [ValidateSet('Chrome', 'Edge', 'Firefox')]
     [string]$Browser,
     [string]$ExtensionId,
-    [string]$HostPath = (Join-Path $PSScriptRoot '..\..\target\release\wispkey-browser-host.exe')
+    [Alias("dry-run")][switch]$DryRun,
+    [string]$HostPath = (Join-Path $PSScriptRoot '..\..\target\release\wispkey-browser-host.exe'),
+    [Parameter(ValueFromRemainingArguments=$true)][string[]]$Options
 )
 $ErrorActionPreference = 'Stop'
-
+trap {
+    [Console]::Error.WriteLine("Command failed: $($_.Exception.Message)")
+    [Console]::Error.WriteLine("Recovery: & '$PSCommandPath' -Browser Firefox -DryRun")
+    exit 1
+}
+# Windows PowerShell 5.1 passes the double-dash spelling as a literal argument.
+if ($Options.Count) {
+    if ($Options.Count -ne 1 -or $Options[0] -cne '--dry-run' -or $PSBoundParameters.ContainsKey('DryRun')) {
+        throw 'Unknown or repeated option.'
+    }
+    $DryRun = $true
+}
+if (-not $Browser) { throw 'Supply -Browser Chrome, Edge or Firefox.' }
 if ($env:OS -ne 'Windows_NT') { throw 'Browser handoff currently requires Windows Hello.' }
-$hostBinary = (Get-Item -LiteralPath $HostPath).FullName
-if (-not (Test-Path -LiteralPath $hostBinary -PathType Leaf)) { throw 'Build the native host first.' }
 $nativeName = 'com.wispkey.browser'
 $manifestDirectory = Join-Path $env:LOCALAPPDATA 'WispKey\BrowserHost'
-$null = New-Item -ItemType Directory -Path $manifestDirectory -Force
 $manifestPath = Join-Path $manifestDirectory "$($Browser.ToLowerInvariant()).json"
 $manifest = [ordered]@{
     name = $nativeName
     description = 'WispKey local browser approval host'
-    path = $hostBinary
+    path = $HostPath
     type = 'stdio'
 }
 switch ($Browser) {
@@ -39,6 +50,14 @@ switch ($Browser) {
         $registryPath = "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$nativeName"
     }
 }
+if ($DryRun) {
+    Write-Output "Dry run: register WispKey for $Browser using $manifestPath"
+    return
+}
+$hostBinary = (Get-Item -LiteralPath $HostPath).FullName
+if (-not (Test-Path -LiteralPath $hostBinary -PathType Leaf)) { throw 'Build the native host first.' }
+$manifest.path = $hostBinary
+$null = New-Item -ItemType Directory -Path $manifestDirectory -Force
 $json = $manifest | ConvertTo-Json -Depth 4
 [System.IO.File]::WriteAllText($manifestPath, $json, [System.Text.UTF8Encoding]::new($false))
 $null = New-Item -Path $registryPath -Force
