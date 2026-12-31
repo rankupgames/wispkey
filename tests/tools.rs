@@ -2058,3 +2058,39 @@ fn local_usage_counts_only_opted_in_feature_groups() {
         assert!(!String::from_utf8_lossy(&failed.stderr).contains("private-host"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn agent_deadline_stops_an_injected_child() {
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    vault.cli(
+        &["add", "fixture-api", "--value-file", "-"],
+        SECRET.as_bytes(),
+    );
+    let start = std::time::Instant::now();
+    let out = vault.command(
+        &[
+            "--timeout-seconds",
+            "1",
+            "exec",
+            "--credential",
+            "fixture-api",
+            "--env",
+            "FIXTURE",
+            "--",
+            "/bin/sh",
+            "-c",
+            "sleep 15 & wait",
+        ],
+        b"",
+    );
+    assert_eq!(out.status.code(), Some(124));
+    assert!(start.elapsed().as_secs() < 10);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr)
+            .matches("Recovery:")
+            .count(),
+        1
+    );
+}

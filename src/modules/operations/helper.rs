@@ -666,7 +666,7 @@ mod credential_set;
 
 #[cfg(windows)]
 #[path = "helper_windows.rs"]
-mod windows;
+pub(crate) mod windows;
 
 #[cfg(test)]
 mod tests {
