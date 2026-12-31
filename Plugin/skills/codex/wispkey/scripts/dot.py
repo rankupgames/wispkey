@@ -1,6 +1,7 @@
 """Run the installed WispKey requester in Dot's own persistent profile."""
 
 import argparse
+from itertools import takewhile
 import json
 import os
 from pathlib import Path
@@ -22,12 +23,14 @@ def terminal_state(result):
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--offer", help="Offer one named action to a hosted OAuth client")
     parser.add_argument("--client-id", help="Exact OAuth client ID for --offer. Omit it for Dot")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("status", "list", "proxy-status", "serve"):
         commands.add_parser(name)
+    commands.choices["list"].add_argument("--offset", type=int, default=0)
+    commands.choices["list"].add_argument("--limit", type=int, default=50)
     for name in ("enroll", "renew"):
         commands.add_parser(name).add_argument("invite")
     http = commands.add_parser("http")
@@ -41,6 +44,13 @@ def main():
     offer = commands.add_parser("import")
     offer.add_argument("file")
     offer.add_argument("keys", nargs="+")
+    for subcommand in commands.choices.values():
+        subcommand.allow_abbrev = False
+        subcommand.add_argument("--dry-run", action="store_true")
+    options = [arg.partition("=")[0] for arg in takewhile("--".__ne__, sys.argv[1:])
+               if arg.startswith("--")]
+    if len(options) != len(set(options)):
+        parser.error("Repeated option")
     args = parser.parse_args()
 
     profile = Path.home() / ".wispkey-dot"
@@ -51,7 +61,8 @@ def main():
         env.pop(key, None)
 
     def run(*arguments, **options):
-        return subprocess.run(["wispkey", *arguments], env=env, check=True, **options)
+        timeout = None if arguments[0] == "serve" else 370
+        return subprocess.run(["wispkey", *arguments], env=env, check=True, timeout=timeout, **options)
 
     relay = ("cloud", "relay")
     command = args.command
@@ -60,6 +71,11 @@ def main():
         parser.error("Only a fixed relay request can be offered")
     if args.client_id is not None and (not args.client_id or args.offer is None):
         parser.error("--client-id needs a value and --offer")
+    if command == "list" and not (0 <= args.offset < 2**64 and 1 <= args.limit <= 1000):
+        parser.error("Use a nonnegative offset and a limit from 1 to 1000")
+    if args.dry_run:
+        print(json.dumps({"command": command, "executed": False, "dry_run": True}))
+        return
     if command in ("enroll", "renew"):
         profile.mkdir(mode=0o700, exist_ok=True)
         flags = ["--renew"] if command == "renew" else []
@@ -82,12 +98,16 @@ def main():
             parser.error("WISPKEY_DOT_CLI must be an absolute executable path")
         client = [] if args.client_id is None else ["--client-id", args.client_id]
         claim = subprocess.run([signer, *relay, "dot-offer", args.offer, *client], env=env,
-                               stdout=subprocess.PIPE, check=True)
+                               stdout=subprocess.PIPE, check=True, timeout=60)
         ticket = str(UUID(json.loads(claim.stdout)["id"]))
-        result = subprocess.run(["wispkey", *arguments], env=env, stdout=subprocess.PIPE, check=False)
+        try:
+            result = subprocess.run(["wispkey", *arguments], env=env, stdout=subprocess.PIPE,
+                                    check=False, timeout=370)
+        except subprocess.TimeoutExpired:
+            result = subprocess.CompletedProcess(arguments, 124, b'{"outcome":"unconfirmed"}\n')
         # A closed output pipe must not lose the hosted result, and a failed finish must not hide the request ID.
         try:
-            subprocess.run([signer, *relay, "dot-finish", ticket, terminal_state(result)], env=env, check=True)
+            subprocess.run([signer, *relay, "dot-finish", ticket, terminal_state(result)], env=env, check=True, timeout=60)
         finally:
             sys.stdout.buffer.write(result.stdout)
             sys.stdout.buffer.flush()
@@ -97,7 +117,7 @@ def main():
         print(json.dumps({"project": project, "device": "Dot"}))
     elif command == "list":
         request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                   "params": {"name": "wispkey_relay_list", "arguments": {}}}
+                   "params": {"name": "wispkey_relay_list", "arguments": {"offset": args.offset, "limit": args.limit}}}
         reply = run("mcp", "serve", "--relay", input=(json.dumps(request) + "\n").encode(),
                     stdout=subprocess.PIPE)
         result = json.loads(reply.stdout)["result"]
@@ -119,4 +139,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as error:
+        if error.code:
+            print("Recovery: python3 Plugin/skills/codex/wispkey/scripts/dot.py --help",file=sys.stderr)
+        raise
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+        # Subprocess exceptions can include the caller's entire argument list.
+        raise SystemExit(f"{type(error).__name__}\nRecovery: python3 Plugin/skills/codex/wispkey/scripts/dot.py status") from None
