@@ -74,7 +74,7 @@ class CiContractTests(unittest.TestCase):
                 self.assertIn("steps.cleanup.outcome == 'success'", workflow)
                 self.assertIn('test "$(git rev-parse HEAD)" = "$SOURCE_SHA"', workflow)
             elif name != "windows":
-                self.assertIn(f"bash ci/jenkins-linux.sh {name}\n", script.read_text())
+                self.assertIn(f'exec bash ci/jenkins-linux.sh {name} "$@"\n', script.read_text())
 
     def test_cutover_keeps_manual_and_non_main_checks(self):
         for name in ("instabox", "automation-tests", "cross-node-acceptance", "ci"):

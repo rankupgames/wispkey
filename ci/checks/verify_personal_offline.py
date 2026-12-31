@@ -51,7 +51,7 @@ def run_isolated(binaries, tracer):
     interfaces = {line.split(":")[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:]}
     if interfaces != {"lo"} or len(Path("/proc/net/route").read_text().splitlines()) > 1:
         raise ValueError("requires a fresh network namespace with only loopback")
-    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+    subprocess.run(["ip", "link", "set", "lo", "up"], check=True, timeout=15)
     # Negative control occurs before tracing WispKey and must fail immediately.
     with socket.socket() as probe:
         probe.settimeout(1)
@@ -88,11 +88,15 @@ def run_isolated(binaries, tracer):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--sudo", action="store_true", help="use noninteractive sudo for the namespace on CI hosts")
     parser.add_argument("--isolated", nargs="+", help=argparse.SUPPRESS)
     parser.add_argument("--tracer", help=argparse.SUPPRESS)
+    parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.dry_run:
+        print(f"Dry run: {parser.prog} (arguments only)")
+        return
     if sys.platform != "linux":
         raise ValueError("Linux or WSL is required")
     if args.isolated:
@@ -121,7 +125,7 @@ def main():
                     "--isolated", *(artifacts[name] for name in TARGETS)], cwd=ROOT, check=True, timeout=1000)
 
 
-if __name__ == "__main__":
+def command():
     try:
         main()
     except ValueError as error:
@@ -133,3 +137,9 @@ if __name__ == "__main__":
         else:
             print("Personal offline proof failed. Check tools, namespace permissions or the build.", file=sys.stderr)
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from command_line import run as run_command
+    run_command(command)

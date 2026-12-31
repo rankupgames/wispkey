@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise supplied CLI/helper binaries in disposable Debian 12, without kind."""
 import argparse
+import sys
 import base64
 import hashlib
 import importlib.util
@@ -14,6 +15,9 @@ import tempfile
 import time
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from command_line import FixtureError, run as run_command
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("inspection", ROOT / "ci/checks/inspect_compatible_binaries.py")
 INSPECTION = importlib.util.module_from_spec(SPEC)
@@ -23,7 +27,7 @@ CANARY = b"synthetic-bookworm-artifact-canary-v1"
 
 def no_canary(data):
     if CANARY in data or base64.b64encode(CANARY) in data:
-        raise RuntimeError("fixture output contained a canary")
+        raise FixtureError("fixture output contained a canary")
 
 
 def run(argv, timeout=30):
@@ -47,12 +51,12 @@ def first_line(process):
         while len(value) < 4096:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not selector.select(remaining):
-                raise RuntimeError("SSH fixture readiness deadline")
+                raise FixtureError("SSH fixture readiness deadline")
             chunk = os.read(process.stdout.fileno(), 1)
             if not chunk or chunk == b"\n":
                 return bytes(value)
             value.extend(chunk)
-    raise RuntimeError("SSH fixture response bound")
+    raise FixtureError("SSH fixture response bound")
 
 
 def exchange(command, attempt, phase=None, expired=False):
@@ -94,10 +98,14 @@ def exchange(command, attempt, phase=None, expired=False):
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--commit", required=True)
+    parser.add_argument("--dry-run", action="store_true", help="preview without executing")
     args = parser.parse_args()
+    if args.dry_run:
+        print(f"Dry run: {parser.prog} (arguments only)")
+        return
     os.umask(0o077)
     for tool in ("docker", "ssh", "ssh-keygen"):
         if not shutil.which(tool):
@@ -107,10 +115,10 @@ def main():
     if (report["source_commit"] != args.commit or report["target"] != "x86_64-unknown-linux-gnu"
             or report["build_image"] != INSPECTION.BUILD_IMAGE
             or report["runtime_image"] != INSPECTION.RUNTIME_IMAGE):
-        raise RuntimeError("artifact provenance mismatch")
+        raise FixtureError("artifact provenance mismatch")
     for name in INSPECTION.BINARY_NAMES:
         if hashlib.sha256((directory / name).read_bytes()).hexdigest() != report["artifacts"][name]["sha256"]:
-            raise RuntimeError("artifact digest mismatch")
+            raise FixtureError("artifact digest mismatch")
     suffix = uuid.uuid4().hex[:12]
     image, container = f"wk-bookworm:{suffix}", f"wk-bookworm-{suffix}"
     with tempfile.TemporaryDirectory(prefix="wk-bookworm-") as temporary:
@@ -149,16 +157,16 @@ CMD ["/usr/sbin/sshd", "-D", "-e"]
             smoke = ["docker", "run", "--rm", "--platform", "linux/amd64", "--network", "none", image]
             libc = run(smoke + ["getconf", "GNU_LIBC_VERSION"]).decode().strip()
             if libc != "glibc 2.36":
-                raise RuntimeError("unexpected runtime libc")
+                raise FixtureError("unexpected runtime libc")
             version = run(smoke + ["/usr/local/bin/wispkey", "--version"]).decode().strip()
             if not version.startswith("wispkey "):
-                raise RuntimeError("CLI version smoke failed")
+                raise FixtureError("CLI version smoke failed")
             run(smoke + ["/usr/local/bin/wispkey", "--help"])
             dependencies = {}
             for path in ["/usr/local/bin/wispkey", "/usr/local/libexec/wispkey-operation-helper"]:
                 output = run(smoke + ["ldd", path]).decode()
                 if "not found" in output:
-                    raise RuntimeError("runtime dependency missing")
+                    raise FixtureError("runtime dependency missing")
                 dependencies[Path(path).name] = output.splitlines()
             packages = run(smoke + ["dpkg-query", "-W"]).decode().splitlines()
             run(["docker", "run", "-d", "--platform", "linux/amd64", "--name", container,
@@ -166,7 +174,7 @@ CMD ["/usr/sbin/sshd", "-D", "-e"]
                  "--label", "wispkey.acceptance=" + suffix, "-p", "127.0.0.1::22", image])
             port = run(["docker", "port", container, "22/tcp"]).decode().strip()
             if not port.startswith("127.0.0.1:") or not port.split(":")[1].isdigit():
-                raise RuntimeError("SSH destination must bind IPv4 loopback only")
+                raise FixtureError("SSH destination must bind IPv4 loopback only")
             public = run(["docker", "exec", container, "cat", "/etc/ssh/ssh_host_ed25519_key.pub"]).decode().strip()
             endpoint = f"[127.0.0.1]:{port.split(':')[1]}"
             write(scratch / "known_hosts", f"{endpoint} {public}\n")
@@ -183,29 +191,29 @@ CMD ["/usr/sbin/sshd", "-D", "-e"]
             deadline = time.monotonic() + 10
             while True:
                 check = subprocess.run(["docker", "exec", container, "python3", "-c",
-                    'import socket; s=socket.create_connection(("127.0.0.1",22),timeout=1); s.close()'], capture_output=True)
+                    'import socket; s=socket.create_connection(("127.0.0.1",22),timeout=1); s.close()'], capture_output=True, timeout=10)
                 no_canary(check.stdout + check.stderr)
                 if check.returncode == 0:
                     break
                 if time.monotonic() >= deadline:
-                    raise RuntimeError("SSH listener readiness deadline")
+                    raise FixtureError("SSH listener readiness deadline")
                 time.sleep(0.1)
             for cmd in [command(hosts="wrong_hosts"), command(key="wrong-identity")]:
                 if exchange(cmd, str(uuid.uuid4()))[0]:
-                    raise RuntimeError("invalid pin/key reached helper readiness")
+                    raise FixtureError("invalid pin/key reached helper readiness")
             attempt = str(uuid.uuid4())
             ready, result = exchange(command(), attempt, "deliver")
             if not ready or result != [{"version": 1, "attempt_id": attempt, "outcome": "succeeded", "count": 1, "exit_code": 0}]:
-                raise RuntimeError("artifact helper delivery failed")
+                raise FixtureError("artifact helper delivery failed")
             if exchange(command(), attempt)[0]:
-                raise RuntimeError("artifact helper accepted replay")
+                raise FixtureError("artifact helper accepted replay")
             ready, result = exchange(command(), str(uuid.uuid4()), "cancel")
             if not ready or any(row.get("outcome") == "succeeded" for row in result):
-                raise RuntimeError("cancel fixture failed")
+                raise FixtureError("cancel fixture failed")
             if exchange(command(), str(uuid.uuid4()), expired=True)[0]:
-                raise RuntimeError("expired attempt reached readiness")
+                raise FixtureError("expired attempt reached readiness")
             if run(["docker", "exec", container, "cat", "/var/lib/wispkey-helper/accepted"]) != b"accepted\n":
-                raise RuntimeError("destination executed more than once")
+                raise FixtureError("destination executed more than once")
             run(["docker", "logs", container])
             runtime = {"source_commit": args.commit, "runtime_image": INSPECTION.RUNTIME_IMAGE,
                        "libc": libc, "cli_version": version, "dependencies": dependencies,
@@ -220,4 +228,4 @@ CMD ["/usr/sbin/sshd", "-D", "-e"]
 
 
 if __name__ == "__main__":
-    main()
+    run_command(main)
