@@ -2221,6 +2221,92 @@ fn agent_previews_refuse_ambiguous_input_and_preserve_the_vault() {
     );
 }
 
+#[tokio::test]
+async fn agent_inventory_pages_and_http_delete_preview() {
+    let vault = VaultFixture::new();
+    vault.cli(&["init"], b"");
+    for name in ["one", "two"] {
+        vault.cli(
+            &["add", name, "--value-file", "-", "--hosts", "example.test"],
+            SECRET.as_bytes(),
+        );
+    }
+    let output = vault.cli(&["list", "--format", "json", "--limit", "1"], b"");
+    let page: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(page["next_offset"], 1);
+    let second = body(vault.tool(false, "wispkey_list", json!({"limit":1,"offset":1}), false));
+    assert_eq!(second["total"], 2);
+    assert_ne!(
+        page["credentials"][0]["name"],
+        second["credentials"][0]["name"]
+    );
+    let mut cmd = vault.process();
+    cmd.arg("serve");
+    let (_proxy, port) = start_proxy(cmd);
+    let meta: Value = serde_json::from_slice(
+        &std::fs::read(vault.directory.path().join("vault/proxy.json")).unwrap(),
+    )
+    .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let send = async |method, path: &str| {
+        client
+            .request(method, format!("http://127.0.0.1:{port}/api/{path}"))
+            .header(
+                "x-wispkey-management-token",
+                meta["management_token"].as_str().unwrap(),
+            )
+            .send()
+            .await
+            .unwrap()
+    };
+    for (method, path) in [
+        (reqwest::Method::DELETE, "credentials/one"),
+        (reqwest::Method::POST, "shutdown"),
+    ] {
+        let response = client
+            .request(method, format!("http://127.0.0.1:{port}/api/{path}"))
+            .header(
+                "x-wispkey-management-token",
+                meta["management_token"].as_str().unwrap(),
+            )
+            .body(r#"{"dry_run":true}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+    }
+    for arg in [
+        "dry_rum=true",
+        "dry_run=true&dry_run=false",
+        "dry_run=1",
+        "project=%2A",
+        "project=%20",
+    ] {
+        let response = send(reqwest::Method::DELETE, &format!("credentials/one?{arg}")).await;
+        assert_eq!(response.status(), 400);
+        assert!(response.headers().contains_key("x-wispkey-recovery"));
+    }
+    assert_eq!(
+        send(reqwest::Method::DELETE, "credentials/one?dry_run=true")
+            .await
+            .json::<Value>()
+            .await
+            .unwrap()["executed"],
+        false
+    );
+    let list = send(reqwest::Method::GET, "credentials?limit=1")
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(list["total"], 2);
+    assert_eq!(list["next_offset"], 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn agent_deadline_stops_an_injected_child() {

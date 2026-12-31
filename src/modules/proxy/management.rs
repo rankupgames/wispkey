@@ -5,6 +5,87 @@ use serde::Deserialize;
 
 use crate::audit;
 use crate::core::{self, Vault, VaultError};
+use crate::modules::limits::{MAX_REPLY, Page};
+use serde_json::json;
+
+/// True when a POST route asks for a preview. These routes accept no other query.
+pub(super) fn preview_requested(method: &hyper::Method, uri: &Uri) -> bool {
+    method == hyper::Method::POST && uri.query() == Some("dry_run=true")
+}
+
+pub(super) fn invalid_options() -> Response<Full<Bytes>> {
+    json_response(
+        StatusCode::BAD_REQUEST,
+        &json!({"error":"invalid or duplicate query parameter"}),
+    )
+}
+
+pub(super) fn preview() -> Response<Full<Bytes>> {
+    json_response(
+        StatusCode::OK,
+        &json!({"dry_run":true,"executed":false,"validation":"request shape only"}),
+    )
+}
+
+fn options(method: &hyper::Method, uri: &Uri) -> Option<(Page, bool)> {
+    let path = uri.path();
+    let list = matches!(
+        path,
+        "/api/projects" | "/api/partitions" | "/api/credentials"
+    ) || (path.starts_with("/api/partitions/") && path.ends_with("/credentials"));
+    if method == hyper::Method::DELETE
+        && path
+            .strip_prefix("/api/credentials/")
+            .or_else(|| path.strip_prefix("/api/partitions/"))
+            .is_some_and(|name| name.is_empty() || name.contains('/'))
+    {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let (mut offset, mut limit, mut dry) = (None, None, false);
+    for pair in uri.query().into_iter().flat_map(|s| s.split('&')) {
+        let (key, value) = pair.split_once('=')?;
+        if !seen.insert(key) || value.is_empty() {
+            return None;
+        }
+        match key {
+            "project"
+                if path == "/api/status"
+                    || path.starts_with("/api/credentials")
+                    || path.starts_with("/api/partitions") =>
+            {
+                let project = urlencoding::decode(value).ok()?;
+                if project.trim().is_empty() || (method == hyper::Method::DELETE && project == "*")
+                {
+                    return None;
+                }
+            }
+            "dry_run" if method == hyper::Method::DELETE => dry = value.parse().ok()?,
+            "limit" if list && method == hyper::Method::GET => limit = Some(value.parse().ok()?),
+            "offset" if list && method == hyper::Method::GET => offset = Some(value.parse().ok()?),
+            "last" if path == "/api/logs" && (1..=1000).contains(&value.parse::<usize>().ok()?) => {
+            }
+            "since" | "credential" if path == "/api/logs" => (),
+            _ => return None,
+        }
+    }
+    Some((Page::parse(offset, limit)?, dry))
+}
+
+fn inventory(page: Page, mut value: serde_json::Value) -> Response<Full<Bytes>> {
+    page.apply(&mut value);
+    bounded_response(value)
+}
+
+fn bounded_response(value: serde_json::Value) -> Response<Full<Bytes>> {
+    if value.to_string().len() > MAX_REPLY {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &json!({"error":"reduce limit or last, or narrow the query"}),
+        );
+    }
+    json_response(StatusCode::OK, &value)
+}
 
 fn query_param(uri: &Uri, key: &str) -> Option<String> {
     uri.query()?.split('&').find_map(|pair| {
@@ -27,12 +108,11 @@ fn requested_project(uri: &Uri) -> String {
     query_param(uri, "project").unwrap_or_else(core::resolve_active_project)
 }
 
-pub(super) async fn handle_management_api(
-    method: &hyper::Method,
-    uri: &Uri,
-    _headers: &hyper::HeaderMap,
-) -> Response<Full<Bytes>> {
+pub(super) fn handle_management_api(method: &hyper::Method, uri: &Uri) -> Response<Full<Bytes>> {
     let path = uri.path();
+    let Some((page, dry)) = options(method, uri) else {
+        return invalid_options();
+    };
 
     // The caller authenticates every management route before dispatch. Version
     // diagnostics do not need to open or unlock the vault.
@@ -104,9 +184,9 @@ pub(super) async fn handle_management_api(
         } {
             Ok(creds) => {
                 let list: Vec<serde_json::Value> = creds.iter().map(credential_to_json).collect();
-                json_response(
-                    StatusCode::OK,
-                    &serde_json::json!({
+                inventory(
+                    page,
+                    json!({
                         "project": requested_project(uri),
                         "credentials": list
                     }),
@@ -153,9 +233,9 @@ pub(super) async fn handle_management_api(
                         })
                     })
                     .collect();
-                json_response(
-                    StatusCode::OK,
-                    &serde_json::json!({
+                inventory(
+                    page,
+                    json!({
                         "project": requested_project(uri),
                         "partitions": list
                     }),
@@ -173,9 +253,9 @@ pub(super) async fn handle_management_api(
                 Ok(creds) => {
                     let list: Vec<serde_json::Value> =
                         creds.iter().map(credential_to_json).collect();
-                    json_response(
-                        StatusCode::OK,
-                        &serde_json::json!({
+                    inventory(
+                        page,
+                        json!({
                             "project": project,
                             "partition": segment,
                             "credentials": list
@@ -216,6 +296,9 @@ pub(super) async fn handle_management_api(
         ("DELETE", path) if path.starts_with("/api/partitions/") => {
             let name = &path["/api/partitions/".len()..];
             let project = requested_project(uri);
+            if dry {
+                return preview();
+            }
             match vault.delete_partition_in_project(&project, name) {
                 Ok(()) => {
                     audit::log_event(
@@ -242,11 +325,10 @@ pub(super) async fn handle_management_api(
         ("DELETE", path) if path.starts_with("/api/credentials/") => {
             let name = &path["/api/credentials/".len()..];
             let project = requested_project(uri);
-            match if project == "*" {
-                vault.remove_credential(name)
-            } else {
-                vault.remove_credential_in_project(&project, name)
-            } {
+            if dry {
+                return preview();
+            }
+            match vault.remove_credential_in_project(&project, name) {
                 Ok(()) => json_response(StatusCode::OK, &serde_json::json!({"deleted": name})),
                 Err(e) => json_response(
                     StatusCode::NOT_FOUND,
@@ -272,7 +354,7 @@ pub(super) async fn handle_management_api(
                         })
                     })
                     .collect();
-                json_response(StatusCode::OK, &serde_json::json!({"projects": list}))
+                inventory(page, json!({"projects": list}))
             }
             Err(e) => json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -312,12 +394,13 @@ pub(super) async fn handle_management_api(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JoinRequest {
     bootstrap_token: String,
     name: String,
 }
 
-pub(super) async fn handle_instance_join_api(body: &[u8]) -> Response<Full<Bytes>> {
+pub(super) fn handle_instance_join_api(body: &[u8], dry: bool) -> Response<Full<Bytes>> {
     let request = match serde_json::from_slice::<JoinRequest>(body) {
         Ok(request) => request,
         Err(_) => {
@@ -334,6 +417,9 @@ pub(super) async fn handle_instance_join_api(body: &[u8]) -> Response<Full<Bytes
         );
     }
 
+    if dry {
+        return preview();
+    }
     let vault = match Vault::open_with_session() {
         Ok(vault) => vault,
         Err(_) => {
@@ -448,7 +534,7 @@ fn logs_response(uri: &Uri) -> Response<Full<Bytes>> {
             })
         })
         .collect();
-    json_response(StatusCode::OK, &serde_json::json!({"entries": list}))
+    bounded_response(json!({"entries": list}))
 }
 
 fn credential_to_json(c: &crate::core::Credential) -> serde_json::Value {

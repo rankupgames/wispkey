@@ -317,16 +317,18 @@ Management API tokens are compared in constant time.
 
 When the proxy is running (`wispkey serve`):
 
+Inventory routes default to 50 rows. Pass `limit` (1–1000) and `offset` to page through results.
+
 | Endpoint | Returns |
 |----------|---------|
 | `GET /api/status` | Vault info, credential count, session state |
 | `GET /api/version` | Authenticated running proxy name, package version, and PID; available while locked |
-| `GET /api/credentials` | All credentials with tokens (no plaintext values); honors `?project=` |
+| `GET /api/credentials` | Credential page with tokens (no plaintext values); honors `?project=` |
 | `GET /api/credentials/{name}` | Single credential by name; honors `?project=` |
 | `DELETE /api/credentials/{name}` | Delete credential by name; honors `?project=` |
-| `GET /api/partitions` | All partitions with credential counts |
+| `GET /api/partitions` | Partition page with credential counts |
 | `DELETE /api/partitions/{name}` | Delete partition by name; honors `?project=` |
-| `GET /api/projects` | All projects with partition counts and active flag |
+| `GET /api/projects` | Project page with partition counts and active flag |
 | `GET /api/projects/{name}` | Single project details |
 | `POST /api/instances/join` | Redeem a bootstrap token for first-contact instance self-enrollment |
 
