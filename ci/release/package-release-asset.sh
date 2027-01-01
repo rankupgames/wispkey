@@ -4,12 +4,14 @@
 # Requires Bash and Python 3; PYTHON can select the Python interpreter.
 set -euo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/arguments.bash"
+
 usage() {
   cat >&2 <<'EOF'
-Usage: package-release-asset.sh --target TRIPLE --binary PATH --version VERSION \
+Usage: package-release-asset.sh [--dry-run] --target TRIPLE --binary PATH --version VERSION \
   --commit SHA --license PATH --readme PATH --out-dir DIR [--tray-binary PATH]
 EOF
-  exit 2
+  exit "${1:-2}"
 }
 
 target=""
@@ -22,7 +24,9 @@ out_dir=""
 tray_binary=""
 
 while [[ $# -gt 0 ]]; do
+  check_release_option "$@"
   case "$1" in
+    --dry-run) shift ;;
     --target) target="${2:-}"; shift 2 ;;
     --binary) binary="${2:-}"; shift 2 ;;
     --version) version="${2:-}"; shift 2 ;;
@@ -31,7 +35,6 @@ while [[ $# -gt 0 ]]; do
     --readme) readme="${2:-}"; shift 2 ;;
     --out-dir) out_dir="${2:-}"; shift 2 ;;
     --tray-binary) tray_binary="${2:-}"; shift 2 ;;
-    -h|--help) usage ;;
     *)
       echo "unknown argument: $1" >&2
       usage
@@ -81,6 +84,8 @@ if [[ -n "$tray_binary" ]]; then
   binaries+=("$tray_name")
   archive_stem="wispkey-with-tray-${target}"
 fi
+finish_preview
+
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 

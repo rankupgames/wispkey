@@ -22,6 +22,30 @@ class DotRequesterTests(unittest.TestCase):
         self.home = Path(directory.name)
         self.main = runpy.run_path(str(SCRIPT))["main"]
 
+    @patch("subprocess.run")
+    def test_preview_never_opens_profile_or_claims_an_offer(self, run):
+        with patch("sys.stdout"):
+            self.invoke("enroll", "invite", "--dry-run")
+            self.invoke("--offer", "example", "exec", "key", "op", "--dry-run")
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            self.invoke("enroll", "invite", "--dry")
+        run.assert_not_called()
+        self.assertFalse((self.home / ".wispkey-dot").exists())
+
+    @patch("subprocess.run")
+    def test_list_forwards_page_and_checks_bounds(self, run):
+        run.side_effect = [
+            subprocess.CompletedProcess([], 0, b'{"headless_enrollment_project":"fixture"}'),
+            subprocess.CompletedProcess([], 0, b'{"result":{"content":[{"text":"page"}]}}'),
+        ]
+        with patch("sys.stdout"):
+            self.invoke("list", "--offset", "50", "--limit", "10")
+        request = json.loads(run.call_args.kwargs["input"])
+        self.assertEqual(request["params"]["arguments"], {"offset": 50, "limit": 10})
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            self.invoke("list", "--limit", "0")
+        self.assertEqual(run.call_count, 2)
+
     def test_client_manifests_keep_local_and_hosted_tools_separate(self):
         codex = json.loads((PLUGIN / ".codex-plugin/plugin.json").read_text())
         cursor = json.loads((PLUGIN / ".cursor-plugin/plugin.json").read_text())

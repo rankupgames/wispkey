@@ -94,6 +94,14 @@ class Contract(unittest.TestCase):
                 self.client.probe(PROBE)
             self.assertEqual(call.call_count, 1)
 
+    def test_preview_checks_scope_without_invoking_cli(self):
+        args = [str(CLI), str(CONFIG), "inventory", "--dry-run"]
+        with patch.object(sdk, "_invoke") as invoke, patch("sys.stdout"), patch("sys.stderr"):
+            self.assertEqual(sdk.main(args), 0)
+            self.assertEqual(sdk.main(args + ["--dry-run"]), 2)
+            self.assertEqual(sdk.main([*args[:2], "other", "--dry-run"]), 2)
+            invoke.assert_not_called()
+
     def test_examples(self):
         for file, args, code in (("status", [], 0), ("probe", [CONFIG, "inventory"], 1)):
             result = subprocess.run(
@@ -102,7 +110,7 @@ class Contract(unittest.TestCase):
             )
             self.assertEqual(result.returncode, code)
             if code:
-                self.assertEqual(result.stderr.strip(), b"request_unconfirmed")
+                self.assertEqual(result.stderr.splitlines(), [b"request_unconfirmed", b"Recovery: wispkey cloud relay status"])
 
     def test_adapters(self):
         shell = ROOT.parent / "shell"
@@ -131,7 +139,7 @@ class Contract(unittest.TestCase):
                 result = subprocess.run([*adapter, provider], capture_output=True)
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stdout, b"")
-                self.assertEqual(result.stderr.strip(), expected)
+                self.assertEqual(result.stderr.splitlines(), [expected, b"Recovery: wispkey cloud relay status"])
 
 
 if __name__ == "__main__":

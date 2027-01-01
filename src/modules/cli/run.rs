@@ -1,4 +1,4 @@
-use std::process::Command;
+use tokio::process::Command;
 
 use crate::audit;
 use crate::core::Vault;
@@ -89,7 +89,7 @@ pub async fn handle_run_with_imports(args: RunArgs<'_>, imports: &[String]) {
         crate::cli::exit(1);
     }
     super::command_step("ToolChildStarting");
-    let mut child = match command.spawn() {
+    let (mut child, scope) = match super::exec::ChildScope::spawn(&mut command) {
         Ok(child) => {
             super::command_step("ToolChildStarted");
             child
@@ -103,13 +103,20 @@ pub async fn handle_run_with_imports(args: RunArgs<'_>, imports: &[String]) {
     drop(pin);
     drop(command);
     drop(resolved);
-    let status = match child.wait() {
+    let Ok(result) = tokio::time::timeout(super::remaining(), child.wait()).await else {
+        scope.stop(&mut child).await;
+        audit_credential_run(&vault, &credential_names, &args.command[0], None, &project);
+        eprintln!("Error: child deadline exceeded");
+        super::exit(124);
+    };
+    let status = match result {
         Ok(status) => status,
         Err(e) => {
             eprintln!("Error: failed to wait for child command: {}", e);
             crate::cli::exit(1);
         }
     };
+    scope.finished();
     let code = exit_code(status);
     audit_credential_run(
         &vault,

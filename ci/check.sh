@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run one Linux check from a clean checkout.
 set -euo pipefail
+[[ -n "${WISPKEY_CI_SUPERVISED:-}" ]] ||
+    exec "${PYTHON:-python3}" -B "$(dirname "$0")/command_line.py" "$BASH" "$0" "$@"
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 lane="${1:?usage: check.sh rust|tray|browser|postgres}"
@@ -8,6 +10,12 @@ case "$lane" in
     rust|tray|browser|postgres) ;;
     *) echo "unknown check: $lane" >&2; exit 2 ;;
 esac
+
+if [[ $# == 2 && $2 == --dry-run ]]; then
+    echo "Dry run: $lane check"
+    exit 0
+fi
+[[ $# == 1 ]] || exit 2
 
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/wispkey-check.XXXXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
@@ -30,21 +38,28 @@ rust)
     cargo fmt --all -- --check
     # The pinned audit tool needs no release optimization to perform the same audit.
     cargo install cargo-audit --version 0.22.2 --locked --debug --root "$scratch/tools"
-    PATH="$scratch/tools/bin:$PATH" cargo audit
+    export PATH="$scratch/tools/bin:$PATH"
+    python3 -B ci/checks/audit_dependencies.py Cargo.lock
+    cargo clippy --locked -- -D warnings -W clippy::suspicious -W clippy::style -W clippy::perf -W clippy::complexity
+    cargo test --locked
+    cargo build --locked --examples
+    python3 -B ci/checks/verify_paired_sync.py
     cargo clippy --locked --all-targets --features experimental-browser-receiver -- -D warnings \
         -W clippy::suspicious -W clippy::style -W clippy::perf -W clippy::complexity
     cargo clippy --locked --all-targets --features vsock,experimental-sync,experimental-browser-receiver -- -D warnings
     cargo test --locked --lib schema
     cargo test --locked --features experimental-browser-receiver
     cargo test --locked --features vsock,experimental-sync,experimental-browser-receiver
-    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
-        python3 ci/checks/verify_personal_offline.py --sudo
-    else
-        python3 ci/checks/verify_personal_offline.py
-    fi
+    python3 ci/checks/verify_personal_offline.py
     cargo publish --dry-run --locked
     cargo build --locked --release
     version="$(awk '/^\[package\]/{p=1} p&&/^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
+    lock_digest="$(sha256sum Cargo.lock)"
+    cargo install cargo-cyclonedx --version 0.5.9 --locked --debug --root "$scratch/tools"
+    cargo metadata --locked --format-version 1 > "$scratch/graph.json"
+    cargo cyclonedx --format json --spec-version 1.5 --all --target all --override-filename wispkey
+    [[ "$(sha256sum Cargo.lock)" == "$lock_digest" ]]
+    python3 -B ci/release/desktop_release_assets.py inventory --version "$version" < "$scratch/graph.json"
     revision='$Format:%H$'
     if [[ -e .git ]]; then
         revision="$(git rev-parse --verify HEAD)"

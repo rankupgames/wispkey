@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+- Inventory queries default to 50 rows. Use limit and offset for more.
+- Finite CLI commands default to 360 seconds and exit 124 on timeout.
+  Use --timeout-seconds to change the deadline.
+- Preview mutations with --dry-run or dry_run. MCP tools reject unknown
+  fields and invalid argument types. Omit unused optional fields.
+
 ## 1.0.0
 
 - Approve one agent run from the desktop. Add `--request-approval` to

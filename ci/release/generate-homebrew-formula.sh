@@ -2,13 +2,15 @@
 # Fill packaging/homebrew/wispkey.rb.tmpl with a version, base URL, and SHA-256 digests.
 set -euo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/arguments.bash"
+
 usage() {
   cat >&2 <<'EOF'
-Usage: generate-homebrew-formula.sh --version VERSION --base-url URL --out PATH \
+Usage: generate-homebrew-formula.sh [--dry-run] --version VERSION --base-url URL --out PATH \
   --sha-aarch64-apple-darwin SHA --sha-x86_64-apple-darwin SHA \
   --sha-aarch64-unknown-linux-gnu SHA --sha-x86_64-unknown-linux-gnu SHA
 EOF
-  exit 2
+  exit "${1:-2}"
 }
 
 is_sha256() {
@@ -25,7 +27,9 @@ sha_x86_64_unknown_linux_gnu=""
 template=""
 
 while [[ $# -gt 0 ]]; do
+  check_release_option "$@"
   case "$1" in
+    --dry-run) shift ;;
     --version) version="${2:-}"; shift 2 ;;
     --base-url) base_url="${2:-}"; shift 2 ;;
     --out) out="${2:-}"; shift 2 ;;
@@ -34,7 +38,6 @@ while [[ $# -gt 0 ]]; do
     --sha-x86_64-apple-darwin) sha_x86_64_apple_darwin="${2:-}"; shift 2 ;;
     --sha-aarch64-unknown-linux-gnu) sha_aarch64_unknown_linux_gnu="${2:-}"; shift 2 ;;
     --sha-x86_64-unknown-linux-gnu) sha_x86_64_unknown_linux_gnu="${2:-}"; shift 2 ;;
-    -h|--help) usage ;;
     *)
       echo "unknown argument: $1" >&2
       usage
@@ -91,6 +94,8 @@ if [[ "$content" == *'{{'* ]]; then
   echo "unreplaced template placeholders remain" >&2
   exit 1
 fi
+
+finish_preview
 
 mkdir -p "$(dirname "$out")"
 printf '%s\n' "$content" > "$out"

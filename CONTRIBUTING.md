@@ -28,8 +28,7 @@ Never copy an owner vault into a test directory.
 Use the installed CLI and tray for owner operations. If the installed release
 cannot read a newer schema, use a compatible published release. Do not launch
 a source build as a repair tool or change the database version by hand.
-The release workflow sets `WISPKEY_RELEASE_VERSION` only while building
-distribution binaries. Cargo registry packages also use the release identity.
+Jenkins must leave `WISPKEY_RELEASE_VERSION` unset for every validation build. Cargo registry packages also use the release identity.
 
 Source builds can send feature counts to a local WispKey Cloud development
 service. This is off by default. In a `wispkey-cloud` checkout with the
@@ -138,7 +137,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 ```
 
-Default `cargo test` and `cargo clippy` build the CLI crate only (`default-members = ["."]`). InstaBox runs the Linux checks. Windows and macOS have [separate native checks](.github/workflows/ci.yml). GUI dependencies remain optional for CLI development. To reproduce the native tray checks on Debian/Ubuntu:
+Default `cargo test` and `cargo clippy` build the CLI crate only (`default-members = ["."]`). InstaBox runs the Linux checks. Windows and macOS have [separate native checks](.github/jenkins.yml). GUI dependencies remain optional for CLI development. To reproduce the native tray checks on Debian/Ubuntu:
 
 ```bash
 sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev
@@ -189,27 +188,20 @@ When changing authentication, verify that checks, status reporting and authorize
 automation and compares the extracted extension archive with the build.
 Windows runs both native suites. The two Mac jobs run one suite each.
 
-Jenkins sends a Git archive to Linux and Windows. Keep the `export-subst`
-rule for the CLI package revision. Provision Git, Python, stable Rust, Clippy,
-rustfmt, Node 24 and npm with the seven-day age gate on the relevant workers.
-Linux also needs the tracing, GTK, browser and Docker dependencies used by the
-Actions checks. The two dispatch-only Mac workflows must match the server-configs
-`mac_workflow` template, including the dispatcher actor, phase and 40-minute
-job timeout. Each Mac lane reserves another 12 minutes for startup and cleanup.
+Jenkins sends the reviewed source archive to reserved workers. Keep the
+`export-subst` rules for the CLI and desktop revision checks. Same-repository
+Linux PR jobs also receive the head history without Git credentials. Workers
+need Git, Python 3.11+, stable Rust, Clippy, rustfmt, Node 24 and npm with the
+seven-day age gate. Linux needs tracing, GTK, browser and Docker support.
+Windows uses Git Bash. The Apple Silicon worker needs Java 21, Xcode tools,
+the Intel Rust target and Rosetta to test both Mac bundles.
 
-Enable independent checks in the private Jenkins binding and enroll all eight
-lanes. Verify each status, artifact and worker deletion on the same main and
-PR revisions before requiring the statuses. Set the GitHub repository variable
-`WISPKEY_MAIN_CI` to `jenkins` only after that verification. Clear it to
-restore overlapping Actions runs. Manual, non-main, scheduled, specialist
-artifact and release workflows keep their triggers. Promotion stays separate.
+Set `independent` in the private Jenkins binding. Reserve each worker by
+cloud and label. Both Mac checks use the same dedicated per-minute profile.
+Jenkins runs cleanup even if a check fails. No project command needs a
+dispatcher token or release credential.
 
 ### InstaBox checks
-
-[InstaBox CI](.github/workflows/instabox.yml) checks pushes to `main` and
-`development`, plus same-repository PRs into those branches or `release`.
-Each job checks out the exact head with read-only access. Release jobs handle
-signing, provenance and publication separately.
 
 On a disposable Linux runner, run one check with `bash ci/check.sh rust`.
 Replace `rust` with `tray`, `browser` or `postgres` for the other jobs.
@@ -225,35 +217,27 @@ Codex uses the hosted Cloud endpoint and [Codex skills](Plugin/skills/codex/).
 
 ## Cutting a Release
 
-Standalone CLI releases use `v*` tags. `.github/workflows/release.yml` requires tests, clippy, `cargo audit`, `cargo publish --dry-run`, native packaging, downloaded-binary smoke tests, Homebrew formula install/test, checksums, Sigstore signatures, provenance, and the Cargo registry token preflight before publication.
-
-1. Set `version` in the root `Cargo.toml` (and keep `extensions/wispkey-tray` in lockstep if it changed).
-2. Update [`CHANGES.md`](CHANGES.md) and [`INSTALL.md`](INSTALL.md) if the install path changed.
-3. Push an annotated tag that matches the crate version, for example `v0.4.0`.
-4. Configure the `CARGO_REGISTRY_TOKEN` repository secret before the first crates.io publish. The non-dry-run tag path checks it before any external publication.
-5. After the workflow finishes, verify a downloaded archive with the instructions in [`INSTALL.md`](INSTALL.md).
-
-External publication is sequential rather than atomic. If a post-publication job fails, inspect the existing GitHub Release and crates.io version before using `Re-run failed jobs`; do not republish a version already present on crates.io.
-
 ### Desktop releases from `publish`
 
-Desktop releases go through the `publish` branch. The workflow creates the tag.
-The supported desktop targets and runners are in [`ci/desktop-targets.json`](ci/desktop-targets.json).
+Jenkins can prepare one reviewed PR from `publish-candidate` to `publish`.
+Each successful lane wakes promotion. The trusted job checks all eight
+statuses for the exact `main` head before binding the release writer.
+[The promotion command](ci/pipeline.json) checks the newest status per lane
+again, including the reporter ID, login and exact Jenkins build URL.
+It fetches the full history before comparing the published and candidate
+trees. The candidate records the source in `.github/release.json`.
 
-1. After InstaBox checks pass on `main`, run `release.promoteCommand` from [ci/pipeline.json](ci/pipeline.json) in a trusted release environment. Set `SOURCE_SHA` to the checked-out `main` head and `RELEASE_SOURCE_REPOSITORY` to `release.repository` from that file. The command waits up to ten minutes for a successful Release run on that commit, then opens or updates one PR from `publish-candidate` to `publish`. The candidate records the accepted source in `.github/release.json` and takes a higher version from `main` or increments the highest published patch.
-2. Review and merge the release PR when ready to publish. Keep the generated release tree intact.
-3. Release checks the candidate tree and the successful run on the exact `main` commit. It builds the macOS and Windows bundles from `publish` and checks the tray's CycloneDX inventory against the resolved Cargo graph and `Cargo.lock`.
-4. The signing job attests the inventory and binds it to the desktop archives. The publication job verifies the signature against the `publish` commit, compares the checksums with the signing job and checks every draft asset before publishing `desktop-vX.Y.Z`.
+Protect `publish` with required reviews. Limit the writer to this repository,
+commit status reads, candidate updates and pull requests. CI workers get no writer.
+For verification use `release_candidate.py verify` on the reviewed tree with
+`RELEASE_SHA`, `RELEASE_SOURCE_REPOSITORY` and the same trusted Jenkins settings.
 
-Record publication with the `publish` commit, the successful Desktop GitHub Release job, and the published tag. Record the `main` verification run on its own commit.
-
-Protect `publish` with required pull requests. Limit the release writer to WispKey and keep it separate from CI. Verify that it can read Actions runs and write contents and pull requests. Before merging, check that the candidate records the exact `main` commit that passed InstaBox and Release and that `publish` still points to the last release. If packaging exceeds the timeout, rerun promotion for the same current `main` SHA after Release passes.
-
-Run **Promote & Backmerge** manually when you need to reconcile `development`, `release`, and `main`.
-
-If an upload fails, the assets remain on the draft. Rerun the failed publish job for the same commit to finish the draft.
-
-Third-party GitHub Actions in CI and release workflows are pinned to commit SHAs. When bumping an Action, update the pin and the version comment on the same line.
+Signing, distribution identity, attestation and publication stay separate.
+The [desktop targets](ci/desktop-targets.json) are checked as Dev bundles.
+A merge does not publish a release. Keep the signer and digest checks for
+already published archives in [INSTALL.md](INSTALL.md). Publishing requires
+a trusted release builder and verified provenance for the exact commit,
+inventory, checksums and assets. No Jenkins CI worker may sign or upload them.
 
 ## What We're Looking For
 

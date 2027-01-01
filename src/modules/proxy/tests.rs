@@ -317,3 +317,25 @@ fn self_target_detects_connect_authorities() {
         7700
     ));
 }
+
+#[tokio::test]
+async fn stalled_api_calls_return_one_recovery_header() {
+    for route in ["management", "operation", "relay-api", "relay-upload"] {
+        let reply = audited_response(
+            route,
+            std::future::pending(),
+            std::time::Duration::from_millis(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            reply.headers().get_all("x-wispkey-recovery").iter().count(),
+            1
+        );
+        assert_eq!(
+            reply.headers()["x-wispkey-recovery"],
+            "wispkey proxy status"
+        );
+    }
+}

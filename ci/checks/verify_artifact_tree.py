@@ -2,6 +2,7 @@
 """Compare uploaded/downloaded artifact paths and bytes, not ZIP permissions."""
 
 import argparse
+import sys
 import hashlib
 from pathlib import Path
 
@@ -27,7 +28,7 @@ def verify(source, downloaded):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("source", type=Path)
     parser.add_argument("downloaded", type=Path)
     args = parser.parse_args()
@@ -39,4 +40,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from command_line import run as run_command
+    run_command(main)

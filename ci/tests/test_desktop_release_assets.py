@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +22,49 @@ SBOM = "wispkey-desktop.cyclonedx.json"
 def release_assets(*args, payload=None, cwd=None):
     return subprocess.run([sys.executable, "-B", str(SCRIPT), *map(str, args)],
                           input=json.dumps(payload), cwd=cwd, capture_output=True, text=True)
+
+
+class JenkinsDesktopTests(unittest.TestCase):
+    def test_wrong_source_fails_before_any_build(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.pop, 0)
+        import check_desktop
+        with (
+            patch.dict(os.environ, SOURCE_SHA="0" * 40),
+            patch.object(sys, "argv", ["check_desktop.py"]),
+            patch.object(check_desktop, "check_bundle") as build,
+        ):
+            with self.assertRaisesRegex(SystemExit, "source archive"):
+                check_desktop.main()
+            build.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "POSIX packaging fixture")
+    def test_jenkins_bundle_round_trip_checks_dev_identity_and_never_starts_the_tray(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.pop, 0)
+        import check_desktop as desktop
+        row = next(row for row in desktop.desktop_matrix()["include"] if row["target"] == "aarch64-apple-darwin")
+        with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, CARGO_TARGET_DIR=scratch, PYTHON=sys.executable):
+            output = Path(scratch) / row["target"] / "release"
+            output.mkdir(parents=True)
+            (output / "wispkey").write_bytes(b"synthetic cli")
+            (output / "wispkey-tray").write_bytes(b"synthetic ui")
+            execute = subprocess.run
+            def fixture(args, **kwargs):
+                name = Path(args[0]).name
+                if name in ("cargo", "otool"):
+                    return subprocess.CompletedProcess(args, 0, "")
+                if name == "wispkey":
+                    self.assertEqual(args[1:], ("--version",))
+                    return subprocess.CompletedProcess(args, 0, identity)
+                self.assertIn(name, ("tar", "bash"))
+                return execute(args, cwd=ROOT, **kwargs)
+            with patch.object(subprocess, "run", side_effect=fixture):
+                identity = "wispkey 1.2.3-dev"
+                desktop.check_bundle(row, "1.2.3", COMMIT, Path(scratch) / "valid")
+                identity = "wispkey 1.2.3"
+                with self.assertRaisesRegex(SystemExit, "CLI identity"):
+                    desktop.check_bundle(row, "1.2.3", COMMIT, Path(scratch) / "invalid")
 
 
 class DesktopInventoryTests(unittest.TestCase):
@@ -58,6 +103,13 @@ class DesktopInventoryTests(unittest.TestCase):
             "dependencies": [{"ref": tray, "dependsOn": [cli, library]},
                              {"ref": cli}, {"ref": library}],
         }
+
+    def test_dry_run_verifies_inventory_without_moving_it(self):
+        self.input.write_text(json.dumps(self.bom))
+        result = release_assets("inventory", "--version", "1.2.3", "--dry-run", payload=self.graph, cwd=self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.input.exists())
+        self.assertFalse(self.output.exists())
 
     def prepare(self, bom, version="1.2.3"):
         self.input.write_text(json.dumps(bom))
@@ -124,6 +176,12 @@ class DesktopReleaseAssetsTests(unittest.TestCase):
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             (folder / "SHA256SUMS.txt").write_text(f"{digest}  {archive.name}\n")
             self.archives.append(archive)
+
+    def test_preview_keeps_verified_assets_in_place(self):
+        result = release_assets("stage", "--artifacts", self.artifacts, "--dist", self.dist,
+                                "--commit", COMMIT, "--sbom-sha256", self.sbom_hash, "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.dist.exists())
 
     def stage(self):
         return release_assets("stage", "--artifacts", self.artifacts, "--dist", self.dist,

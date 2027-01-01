@@ -415,13 +415,24 @@ mod tests {
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let url = format!("{}{}", metadata.address, crate::core::signing::PATH);
             assert_eq!(client.post(&url).send().await.unwrap().status(), 401);
-            let reply = client
-                .post(&url)
-                .header("content-type", "application/octet-stream")
-                .header("x-wispkey-instance-id", instance)
-                .header("x-wispkey-instance-secret", secret)
-                .header("x-wispkey-project", "default")
-                .header("x-wispkey-credential", "artifact")
+            let post = |target: &str| {
+                client
+                    .post(target)
+                    .header("content-type", "application/octet-stream")
+                    .header("x-wispkey-instance-id", instance)
+                    .header("x-wispkey-instance-secret", secret)
+                    .header("x-wispkey-project", "default")
+                    .header("x-wispkey-credential", "artifact")
+            };
+            for target in [
+                format!("{url}?dry_run=true"),
+                format!("{url}?unknown=true"),
+                format!("{}/api/operations/execute", metadata.address),
+            ] {
+                let rejected = post(&target).body("synthetic").send().await.unwrap();
+                assert_eq!(rejected.status(), 401);
+            }
+            let reply = post(&url)
                 .body(vec![42u8; 11 * 1024 * 1024])
                 .send()
                 .await

@@ -441,9 +441,13 @@ class Suite:
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="preview without executing")
     args = parser.parse_args()
+    if args.dry_run:
+        print(f"Dry run: {parser.prog} (arguments only)")
+        return
     try:
         with tempfile.TemporaryDirectory(prefix="wk-", dir=scratch_parent()) as scratch:
             Suite(Path(scratch).resolve(), args.debug).check()
@@ -456,4 +460,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from command_line import run as run_command
+    run_command(main)

@@ -4,6 +4,16 @@
 # WISPKEY_FIXTURE_CONTAINER_NAME selects an exact container name for CI cleanup
 # checks. The run fails without removal when that name already exists.
 set -euo pipefail
+[[ -n "${WISPKEY_CI_SUPERVISED:-}" ]] ||
+    exec "${PYTHON:-python3}" -B "$(dirname "$0")/../command_line.py" "$BASH" "$0" "$@"
+
+if [[ $# -eq 1 && "$1" == --dry-run ]]; then
+    echo "Dry run: disposable PostgreSQL fixture and issuer test"
+    exit 0
+elif [[ $# -ne 0 && !( $# -eq 2 && "$1" == --hold && "$2" == /* ) ]]; then
+    echo "Unknown fixture option" >&2
+    exit 2
+fi
 
 engine="${WISPKEY_CONTAINER_ENGINE:-docker}"
 name="${WISPKEY_FIXTURE_CONTAINER_NAME:-wkpg-operation-$$-$RANDOM}"
