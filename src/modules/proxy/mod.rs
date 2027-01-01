@@ -28,6 +28,7 @@ pub mod lifecycle;
 mod management;
 pub(crate) mod relay;
 mod requester;
+mod signing;
 mod target;
 #[cfg(test)]
 mod tests;
@@ -384,6 +385,15 @@ async fn handle_request(
                 .get(INSTANCE_SECRET_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
+            if uri.path() == core::signing::PATH {
+                return Ok(signing::handle(
+                    req,
+                    id,
+                    secret,
+                    runtime.project_scope.as_ref().as_deref(),
+                )
+                .await);
+            }
             let (status, body) = Box::pin(crate::operations::runtime::handle_api(
                 method.as_str(),
                 uri.path(),

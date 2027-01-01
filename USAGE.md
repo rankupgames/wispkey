@@ -386,6 +386,31 @@ One-use operations require an owner-reviewed catalog, a finite session, and a fr
 
 Webhook verification uses a noncritical credential in the owner vault. The calling receiver owns delivery deduplication. [Webhook verification](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/webhook-verification.md)
 
+### Sign original bytes
+
+Send `POST /api/operations/sign` to the owner proxy over a trusted local transport.
+Use the enrolled instance headers `X-WispKey-Instance-Id` and
+`X-WispKey-Instance-Secret`, plus `X-WispKey-Project` and
+`X-WispKey-Credential`. Use `Content-Type: application/octet-stream` and stream
+the original bytes (1 byte to 4 GiB, 210 seconds). Do not send a digest, JSON,
+a query string or compressed content.
+
+The instance must have access to the key and must not be session-only. Use a
+dedicated critical `api_key` containing an unencrypted P-256 PKCS#8 PEM,
+tagged `signing` with no host patterns. Policy checks use the instance principal,
+`sign.wispkey.invalid` and `POST /api/operations/sign`. No network request goes to
+that host. Every signature requires a new owner decision within 120 seconds,
+even for a lower ring. Compare the caller, key, byte count and full SHA-256 in
+the desktop review. Confirm with Touch ID when enrolled and available, otherwise
+use the master password. A declined scan ends the request.
+
+On HTTP 200, JSON contains `request_id`, `key_id`, `algorithm` (`ECDSA-P256-SHA256`)
+and standard Base64 fields `sha256`, `signature_der` and `public_key_spki`.
+Verify the DER signature over the original bytes with an independently trusted
+public key, for example `crypto.verify('sha256', bytes, publicKey, Buffer.from(result.signature_der, 'base64'))`.
+The returned SPKI alone cannot establish trust. On denial or timeout, no
+signature is returned. A retry needs a new review.
+
 ## Desktop and browser handoff
 
 ### Review a password manager export

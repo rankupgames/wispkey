@@ -26,6 +26,7 @@ fn clear_pending_work() {
     #[cfg(feature = "trusted-devices")]
     super::trusted_devices::clear();
     agent_runs::clear();
+    super::signing::clear();
     imports::clear_imports();
     relay::clear_relay();
 }
@@ -84,6 +85,8 @@ pub(super) fn handle_request(mut request: Value) -> Value {
         "import_review" => imports::review(params),
         "import_commit" => imports::commit(params),
         "import_cancel" => imports::cancel(params),
+        "sign_request" => super::signing::request(params),
+        "sign_collect" => super::signing::collect(params),
         "agent_run_request" => agent_runs::request(params),
         "agent_run_collect" => agent_runs::collect(params),
         "agent_run_list" => agent_runs::list(),

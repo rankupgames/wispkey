@@ -58,6 +58,9 @@ pub(super) fn clear() {
 }
 
 pub(super) fn attention(vault: &Vault) -> Result<Option<String>, Value> {
+    if let Some(id) = super::signing::attention(vault)? {
+        return Ok(Some(id));
+    }
     Ok(pending(vault)?
         .iter()
         .find(|item| item.confirmed.is_none())
@@ -126,7 +129,7 @@ fn metadata(run: &AgentSession, runner: &str, state: &str) -> Value {
 
 pub(super) fn list() -> Result<Value, Value> {
     let vault = Vault::open_with_session().map_err(vault_error)?;
-    let mut runs = Vec::new();
+    let mut runs = super::signing::list(&vault)?;
     for review in pending(&vault)?.iter() {
         let state = if review.confirmed.is_some() {
             "starting"
@@ -151,6 +154,12 @@ pub(super) fn revoke(params: &Value) -> Result<Value, Value> {
 }
 
 pub(super) fn decide(params: &Value) -> Result<Value, Value> {
+    if params["id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("sign-"))
+    {
+        return super::signing::decide(params);
+    }
     decide_with(params, touch_id_scan())
 }
 

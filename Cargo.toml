@@ -52,6 +52,7 @@ clap = { version = "4", features = ["derive", "env"] }
 
 # Encryption
 ring = "0.17"
+p256 = { version = "0.14", features = ["ecdsa", "pem"] }
 hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "x25519", "aes", "getrandom"] }
 argon2 = { version = "0.5", features = ["std"] }
 
