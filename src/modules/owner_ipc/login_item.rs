@@ -122,11 +122,19 @@ impl LoginItem {
         let bin = contents.join("MacOS");
         if fs::symlink_metadata(&bundle).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
         {
-            let stage = tempfile::tempdir_in(apps)?;
+            let stage = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(apps)?;
             let staged = stage.path().join("Contents");
             let executables = staged.join("MacOS");
-            fs::create_dir_all(&executables)?;
-            fs::write(staged.join("Info.plist"), INFO)?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(&executables)?;
+            secure_files::replace_private_in_existing_directory(
+                &staged.join("Info.plist"),
+                INFO.as_bytes(),
+            )?;
             let script = executables.join("WispKey");
             fs::write(&script, OPEN)?;
             fs::set_permissions(script, fs::Permissions::from_mode(0o755))?;
@@ -343,6 +351,24 @@ mod tests {
             file: root.join("Library/LaunchAgents").join(FILE_NAME),
             launcher,
         }
+    }
+
+    #[test]
+    fn spotlight_rejects_an_existing_group_writable_bundle() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let app = item(&root, Some(release(&root, "first").join("wispkey")));
+        app.install_desktop().unwrap();
+        let bundle = app.applications.join("WispKey.app");
+        for path in ["", "Contents", "Contents/MacOS", "Contents/Info.plist"] {
+            assert!(owned(&fs::symlink_metadata(bundle.join(path)).unwrap()));
+        }
+        fs::set_permissions(&bundle, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(matches!(
+            app.install_desktop(),
+            Err(VaultError::AuthRejected("Unsafe application directory"))
+        ));
+        assert_eq!(fs::metadata(bundle).unwrap().mode() & 0o777, 0o775);
     }
 
     #[test]
