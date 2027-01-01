@@ -1,7 +1,6 @@
 """Run a fresh RustSec audit and emit only a bounded dependency summary."""
 
 import json
-import os
 import re
 import subprocess
 import sys
@@ -70,9 +69,6 @@ def run(lockfile):
 def main():
     report, code = run(sys.argv[1])
     print(report)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:
-            output.write(report)
     return code if 0 <= code < 256 else 2
 
 

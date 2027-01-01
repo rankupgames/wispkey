@@ -23,7 +23,6 @@ $originalAffinity = $currentProcess.ProcessorAffinity
 $mask = $originalAffinity.ToInt64()
 $singleCpu = $mask -band (-$mask)
 if ($singleCpu -le 0) { throw 'No usable processor affinity bit.' }
-$rows = @('| Run | CPU count | Test threads | Elapsed seconds | Exit |', '| --- | --- | --- | --- | --- |')
 try {
     # Windows children inherit the parent affinity; set it before launching
     # the harness so its vault-initialization/server children are constrained.
@@ -50,7 +49,6 @@ try {
             Get-Content -LiteralPath $stdoutPath
             Get-Content -LiteralPath $stderrPath
             $seconds = [Math]::Round($timer.Elapsed.TotalSeconds, 2)
-            $rows += "| $iteration | 1 | $TestThreads | $seconds | $($childProcess.ExitCode) |"
             Write-Host "Owner IPC contention run ${iteration}: ${seconds}s, exit $($childProcess.ExitCode)"
             if ($childProcess.ExitCode -ne 0) { throw 'Owner IPC contention failed; subsequent runs are not retries.' }
         } finally {
@@ -61,7 +59,4 @@ try {
 } finally {
     $currentProcess.ProcessorAffinity = $originalAffinity
     $currentProcess.Dispose()
-    if ($env:GITHUB_STEP_SUMMARY) {
-        @('## Windows owner IPC contention', '') + $rows | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
-    }
 }

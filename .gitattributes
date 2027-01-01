@@ -1,1 +1,3 @@
 ci/check.sh export-subst
+ci/jenkins-macos.sh export-subst
+ci/release/check_desktop.py export-subst
