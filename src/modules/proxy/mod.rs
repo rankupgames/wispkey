@@ -28,6 +28,7 @@ pub mod lifecycle;
 mod management;
 pub(crate) mod relay;
 mod requester;
+mod signing;
 mod target;
 #[cfg(test)]
 mod tests;
@@ -397,15 +398,17 @@ async fn handle_request(
     let headers = req.headers().clone();
 
     if uri.path().starts_with("/api/") {
-        // These routes take options only in the URI. Never ignore a misplaced
-        // dry_run field and perform the write anyway.
+        // Never ignore a misplaced dry_run field and perform the write anyway.
         let has_body = !hyper::body::Body::is_end_stream(req.body());
         let preview = management::preview_requested(&method, &uri);
         let has_other_query = uri.query().is_some() && !preview;
         if uri.path().starts_with("/api/operations/") {
             // This is a requester API, never authenticated by the management token.
             // Cross-node use requires a trusted local/VM transport or external TLS tunnel.
-            if has_body
+            // Signing consumes original bytes and accepts no query, even a preview.
+            let signing = uri.path() == core::signing::PATH;
+            if (has_body && !signing)
+                || (signing && preview)
                 || has_other_query
                 || headers.contains_key("origin")
                 || headers.get_all(INSTANCE_ID_HEADER).iter().count() != 1
@@ -425,6 +428,15 @@ async fn handle_request(
                 .get(INSTANCE_SECRET_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
+            if signing {
+                return Ok(signing::handle(
+                    req,
+                    id,
+                    secret,
+                    runtime.project_scope.as_ref().as_deref(),
+                )
+                .await);
+            }
             let (status, body) = Box::pin(crate::operations::runtime::handle_api(
                 method.as_str(),
                 uri.path(),

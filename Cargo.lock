@@ -6221,6 +6221,7 @@ dependencies = [
  "keyring",
  "libc",
  "open",
+ "p256",
  "rcgen",
  "regex",
  "reqwest",

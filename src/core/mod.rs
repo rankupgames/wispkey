@@ -39,6 +39,7 @@ mod operation_session;
 mod password_rotation;
 pub mod random;
 pub mod relay;
+pub(crate) mod signing;
 pub use password_rotation::MasterPasswordChange;
 mod protector;
 mod rows;

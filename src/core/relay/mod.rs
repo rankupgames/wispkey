@@ -52,7 +52,6 @@ pub(crate) use upload::{
     UploadMeta, UploadSource, seal_chunks,
 };
 
-#[cfg(all(feature = "trusted-devices", any(target_os = "macos", test)))]
 pub(crate) use approval::ApprovalEnrollment;
 pub(crate) use approval::{CriticalConfirmation, RelayTouchIdApproval, VerifiedOwner};
 pub use approval::{
