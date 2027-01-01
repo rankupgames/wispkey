@@ -107,9 +107,6 @@ def main():
     steps, code = reconcile(os.environ.get("GH_REPO", ""), args.dry_run or mode == "true")
     report = summary(steps)
     print(report)
-    if not args.dry_run and os.environ.get("GITHUB_STEP_SUMMARY"):
-        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as stream:
-            stream.write(report)
     return code
 
 

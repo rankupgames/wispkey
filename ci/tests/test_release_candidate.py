@@ -109,18 +109,52 @@ class VersionTests(unittest.TestCase):
                 rc.bump(path, (root / path).read_text(), patterns, "999.0.0")
 
 
+AUTHORITY = {
+    "JENKINS_REPORTER_LOGIN": "fixture", "JENKINS_REPORTER_ID": "42",
+    "JENKINS_PUBLIC_URL": "https://ci.example.invalid", "JENKINS_CHECK_CONTEXT": "jenkins/wispkey/linux-rust",
+    "JENKINS_CHECK_JOB": "checks/wispkey-linux-rust/linux-rust",
+}
+
+
+def statuses(source):
+    return [{"context": f"jenkins/wispkey/{lane}", "state": "success", "id": number,
+             "target_url": f"https://ci.example.invalid/job/checks/job/wispkey-{lane}/job/{lane}/71/",
+             "url": f"https://api.github.com/repos/owner/wispkey/statuses/{source}",
+             "creator": {"login": "fixture", "id": 42}} for number, lane in enumerate(rc.LANES, 1)]
+
+
+@patch.dict(os.environ, AUTHORITY)
 class CandidateTests(ReleaseFixture):
-    def test_promotion_waits_for_packaging_before_updating_candidate(self):
+    def test_shallow_jenkins_checkout_recovers_the_main_and_publish_history(self):
+        shallow = self.repo.parent / "jenkins"
+        run(self.repo.parent, "init", "-b", "main", str(shallow))
+        run(shallow, "remote", "add", "origin", self.origin.as_uri())
+        run(shallow, "fetch", "--no-tags", "--depth=1", "origin", self.main)
+        run(shallow, "checkout", "--detach", self.main)
+        self.assertEqual(run(shallow, "rev-parse", "--is-shallow-repository"), "true")
+        with patch.object(rc, "checked_repository", return_value="owner/wispkey"):
+            def api(path, *args):
+                if "git/ref" in path:
+                    return {"object": {"sha": self.main}}
+                if "statuses?" in path:
+                    return statuses(self.main)
+                return FakeApi()(path, *args)
+            result = rc.promote_accepted_source(shallow, self.main, "fixture", api)
+        self.assertIn("opened #7", result)
+        self.assertEqual(run(shallow, "rev-parse", "--is-shallow-repository"), "false")
+        self.assertTrue(rc.is_ancestor(shallow, self.released, self.main))
+
+    def test_promotion_requires_all_jenkins_results_before_updating_candidate(self):
         repository = "owner/wispkey"
         source_repository = f"https://github.com/{repository}.git"
         github = FakeApi()
-        release_runs = []
+        results = []
 
         def api(path, payload=None, method="GET"):
             if path == f"repos/{repository}/git/ref/heads/main":
                 return {"object": {"sha": self.main}}
-            if path.startswith(f"repos/{repository}/actions/workflows/release.yml/runs?"):
-                return {"workflow_runs": release_runs}
+            if path == f"repos/{repository}/commits/{self.main}/statuses?per_page=100&page=1":
+                return results
             return github(path, payload, method)
 
         real_git = rc.git
@@ -131,14 +165,13 @@ class CandidateTests(ReleaseFixture):
             return real_git(*args, **kwargs)
 
         with patch.object(rc, "git", side_effect=git):
-            with self.assertRaisesRegex(rc.ReleaseError, "needs a successful Release run"):
-                rc.promote_accepted_source(str(self.repo), self.main, source_repository, api, wait_seconds=0)
+            with self.assertRaisesRegex(rc.ReleaseError, "needs trusted Jenkins success"):
+                rc.promote_accepted_source(str(self.repo), self.main, source_repository, api)
             self.assertEqual(github.calls, [])
             self.assertEqual(run(self.repo, "ls-remote", "--heads", "origin", rc.CANDIDATE), "")
 
-            release_runs.append({"head_sha": self.main, "head_repository": {"full_name": repository},
-                                 "head_branch": "main", "event": "push", "conclusion": "success"})
-            result = rc.promote_accepted_source(str(self.repo), self.main, source_repository, api, wait_seconds=0)
+            results.extend(statuses(self.main))
+            result = rc.promote_accepted_source(str(self.repo), self.main, source_repository, api)
         self.assertEqual(result, "opened #7: Release WispKey Desktop 0.8.5")
         self.assertEqual(github.calls[-1][2]["base"], rc.PUBLISH)
         self.assertEqual(run(self.repo, "rev-parse", "origin/publish"), self.released)
@@ -251,29 +284,32 @@ class VerifyTests(ReleaseFixture):
             rc.verify(str(self.repo), head, "0.8.5")
 
 
+@patch.dict(os.environ, AUTHORITY)
 class MainReleaseChecksTests(unittest.TestCase):
-    def test_requires_success_for_the_exact_main_push(self):
+    def test_requires_every_current_status_from_the_trusted_job_and_reporter(self):
         source = "a" * 40
-        repository = "owner/wispkey"
-        accepted = {
-            "head_sha": source,
-            "head_repository": {"full_name": repository},
-            "head_branch": "main",
-            "event": "push",
-            "conclusion": "success",
-        }
-        rc.require_main_release_checks(lambda _: {"workflow_runs": [accepted]}, repository, source)
-        for field, value in (
-            ("head_sha", "b" * 40),
-            ("head_branch", "release"),
-            ("event", "pull_request"),
-            ("conclusion", "failure"),
-            ("head_repository", {"full_name": "fork/wispkey"}),
-        ):
-            with self.subTest(field=field), self.assertRaisesRegex(rc.ReleaseError, "needs a successful Release run"):
-                rc.require_main_release_checks(
-                    lambda _: {"workflow_runs": [{**accepted, field: value}]}, repository, source,
-                )
+        rows = statuses(source)
+        def check(values):
+            rc.require_main_release_checks(lambda _: values, "owner/wispkey", source)
+        check(rows)
+        for row in rows:
+            with self.subTest(missing=row["context"]), self.assertRaises(rc.ReleaseError):
+                check([value for value in rows if value != row])
+        for change in ({"state": "failure"}, {"state": "pending"}, {"state": "error"},
+                       {"creator": {"id": 43, "login": "fixture"}}, {"creator": {"id": 42, "login": "other"}},
+                       {"url": rows[0]["url"][:-1] + "b"}, {"context": rows[0]["context"].upper()},
+                       {"target_url": rows[1]["target_url"]}, {"target_url": rows[0]["target_url"] + "extra/"}):
+            with self.subTest(change=change), self.assertRaises(rc.ReleaseError):
+                check([{**rows[0], "id": 99, **change}, *rows])
+        with patch.dict(os.environ, {"JENKINS_REPORTER_ID": ""}), self.assertRaises(rc.ReleaseError):
+            check(rows)
+
+    def test_newest_result_across_pages_wins(self):
+        source = "b" * 40
+        rows = statuses(source)
+        older = {**rows[-1], "id": 1, "state": "failure"}
+        pages = iter([[*rows, *[{"context": "other"}] * 92], [older]])
+        rc.require_main_release_checks(lambda _: next(pages), "owner/wispkey", source)
 
 
 if __name__ == "__main__":

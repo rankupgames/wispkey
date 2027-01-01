@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
@@ -82,9 +81,6 @@ def main():
         print(report.encode()[:65000].decode(errors="ignore"), "\nReport truncated. Use --full-output.")
     else:
         print(report)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:
-            output.write(report)
     return code if 0 <= code < 256 else 2
 
 
