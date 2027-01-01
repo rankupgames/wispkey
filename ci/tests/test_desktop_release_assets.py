@@ -29,7 +29,11 @@ class JenkinsDesktopTests(unittest.TestCase):
         sys.path.insert(0, str(SCRIPT.parent))
         self.addCleanup(sys.path.pop, 0)
         import check_desktop
-        with patch.dict(os.environ, SOURCE_SHA="0" * 40), patch.object(check_desktop, "check_bundle") as build:
+        with (
+            patch.dict(os.environ, SOURCE_SHA="0" * 40),
+            patch.object(sys, "argv", ["check_desktop.py"]),
+            patch.object(check_desktop, "check_bundle") as build,
+        ):
             with self.assertRaisesRegex(SystemExit, "source archive"):
                 check_desktop.main()
             build.assert_not_called()
