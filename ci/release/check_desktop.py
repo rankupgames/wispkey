@@ -1,5 +1,6 @@
 """Build and verify unsigned Dev bundles on disposable Jenkins desktop workers."""
 
+import argparse
 import os
 from pathlib import Path
 import re
@@ -63,6 +64,12 @@ def check_bundle(row, version, revision, directory):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--dry-run", action="store_true", help="list configured targets without building")
+    if parser.parse_args().dry_run:
+        for row in desktop_matrix()["include"]:
+            print(f"Dry run: check unsigned bundle for {row['target']}")
+        return
     revision = "$Format:%H$"
     if not re.fullmatch("[0-9a-f]{40}", revision) or os.environ.get("SOURCE_SHA") != revision:
         raise SystemExit("expected the exact Jenkins source archive")
@@ -84,4 +91,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from command_line import run as run_command
+    run_command(main)
