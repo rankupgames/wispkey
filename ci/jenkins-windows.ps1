@@ -25,6 +25,9 @@ if ($env:OS -ne 'Windows_NT') { throw 'Windows worker required' }
 $env:AWS_LC_SYS_PREBUILT_NASM = '1'
 $env:WISPKEY_PROTECTOR = 'file'
 $env:DO_NOT_TRACK = '1'
+# Preserve UTF-8 compiler diagnostics when PowerShell captures Python output.
+$env:PYTHONUTF8 = '1'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $env:npm_config_min_release_age = '7'
 
 # Run only on the disposable Jenkins worker. WindowsApps can shadow Python with a Store shortcut.
