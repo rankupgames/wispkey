@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run one Linux check from a clean checkout.
 set -euo pipefail
+[[ -n "${WISPKEY_CI_SUPERVISED:-}" ]] ||
+    exec "${PYTHON:-python3}" -B "$(dirname "$0")/command_line.py" "$BASH" "$0" "$@"
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 lane="${1:?usage: check.sh rust|tray|browser|postgres}"
@@ -8,6 +10,12 @@ case "$lane" in
     rust|tray|browser|postgres) ;;
     *) echo "unknown check: $lane" >&2; exit 2 ;;
 esac
+
+if [[ $# == 2 && $2 == --dry-run ]]; then
+    echo "Dry run: $lane check"
+    exit 0
+fi
+[[ $# == 1 ]] || exit 2
 
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/wispkey-check.XXXXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT

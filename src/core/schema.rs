@@ -59,7 +59,7 @@ impl Vault {
                 }
             });
         if let Err(error) = Self::check_dev_directory(&dir) {
-            eprintln!("WispKey Dev: {error}");
+            eprintln!("WispKey Dev: {error}\nRecovery: wispkey --help");
             std::process::exit(2);
         }
         dir

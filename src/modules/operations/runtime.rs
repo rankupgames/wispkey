@@ -365,6 +365,7 @@ pub(crate) async fn handle_api(
     path: &str,
     instance_id: &str,
     secret: &str,
+    preview: bool,
 ) -> (u16, Value) {
     let requester = match authenticate(instance_id, secret) {
         Ok(value) => value,
@@ -380,6 +381,30 @@ pub(crate) async fn handle_api(
     {
         audit_denial(Some(&requester), None);
         return (404, json!({"error":"operation route unavailable"}));
+    }
+    if preview
+        && method == "POST"
+        && matches!(
+            (parts[2], parts.get(4).copied()),
+            ("grants", Some("execute" | "cancel")) | ("attempts", Some("cancel"))
+        )
+    {
+        let Ok(vault) = Vault::open_with_session() else {
+            return (403, json!({"error":"session unavailable"}));
+        };
+        let allowed = if parts[2] == "grants" {
+            grants::requester_grant_status(&vault, &requester, parts[3]).is_ok()
+        } else {
+            grants::requester_attempt_status(&vault, &requester, parts[3]).is_ok()
+        };
+        if !allowed {
+            audit_denial(Some(&requester), None);
+            return (403, json!({"error":"operation unavailable"}));
+        }
+        return (
+            200,
+            json!({"dry_run":true,"executed":false,"validation":"requester and resource only"}),
+        );
     }
     if method == "POST" && parts[2] == "grants" && parts.get(4) == Some(&"execute") {
         return match Box::pin(execute(&requester, parts[3])).await {
@@ -661,22 +686,25 @@ mod tests {
                 Some("synthetic-test-master-password")).unwrap();
             let grant = authorize(&vault, "maintenance", 60, None).unwrap();
             let route = format!("/api/operations/grants/{}/execute", grant.grant_id);
-            assert_eq!(handle_api("POST", &route, &other.instance.id, &other.secret).await.0, 403);
-            assert_eq!(handle_api("POST", &route, &worker.instance.id, "wrong-secret").await.0, 401);
+            assert_eq!(handle_api("POST", &route, &other.instance.id, &other.secret, false).await.0, 403);
+            assert_eq!(handle_api("POST", &route, &worker.instance.id, "wrong-secret", false).await.0, 401);
             assert_eq!(server.received.load(Ordering::SeqCst), 0);
-            let (code, status) = handle_api("POST", &route, &worker.instance.id, &worker.secret).await;
+            let (code, plan) = handle_api("POST", &route, &worker.instance.id, &worker.secret, true).await;
+            assert_eq!(code,200);
+            assert_eq!(plan["executed"],false);
+            let (code, status) = handle_api("POST", &route, &worker.instance.id, &worker.secret, false).await;
             assert_eq!(code, 200);
             assert_eq!(status["state"], "succeeded");
             assert!(server.saw_secret.load(Ordering::SeqCst));
             assert!(!status.to_string().contains(CANARY));
-            assert_eq!(handle_api("POST", &route, &worker.instance.id, &worker.secret).await.0, 403);
+            assert_eq!(handle_api("POST", &route, &worker.instance.id, &worker.secret, false).await.0, 403);
             let audit = serde_json::to_value(grants::owner_audit(&vault, 100).unwrap()).unwrap();
             assert!(!audit.to_string().contains(CANARY));
             assert!(audit.as_array().unwrap().iter().all(|row| row.as_object().unwrap().len()==8));
             let unused = authorize(&vault, "maintenance", 60, None).unwrap();
             Vault::lock_session().unwrap();
             let locked_route = format!("/api/operations/grants/{}/execute", unused.grant_id);
-            assert_eq!(handle_api("POST", &locked_route, &worker.instance.id, &worker.secret).await.0, 401);
+            assert_eq!(handle_api("POST", &locked_route, &worker.instance.id, &worker.secret, false).await.0, 401);
             server.server_task.abort();
         });
     }

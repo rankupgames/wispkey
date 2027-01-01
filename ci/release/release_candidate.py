@@ -35,7 +35,7 @@ class ReleaseError(Exception):
 def git(*args, repo=".", env=None, input=None, check=True):
     result = subprocess.run(
         ["git", *args], cwd=repo, input=input, capture_output=True, text=True,
-        env={**os.environ, **(env or {})}, check=False,
+        env={**os.environ, **(env or {})}, check=False, timeout=60,
     )
     if check and result.returncode:
         raise ReleaseError(f"git {args[0]} failed (exit {result.returncode})")
@@ -285,13 +285,18 @@ def gh_api(path, payload=None, method="GET"):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     sub = parser.add_subparsers(dest="mode", required=True)
-    sub.add_parser("candidate")
-    check = sub.add_parser("verify")
+    candidate = sub.add_parser("candidate", allow_abbrev=False)
+    check = sub.add_parser("verify", allow_abbrev=False)
     check.add_argument("--version", required=True)
     check.add_argument("--notes", type=Path, required=True)
+    for command in (candidate, check):
+        command.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.dry_run:
+        print(f"Dry run: {args.mode} (arguments only, no Git or release operations)")
+        return 0
     try:
         head = os.environ.get("SOURCE_SHA" if args.mode == "candidate" else "RELEASE_SHA", "")
         if not re.fullmatch(r"[0-9a-f]{40}", head) or resolve(".", "HEAD") != head:
@@ -308,10 +313,13 @@ def main(argv=None):
             args.notes.write_text(notes or f"WispKey Desktop {args.version}.\n")
         print(f"{'publish ' + plan[0] if plan else 'skip: already released'}")
         return 0
-    except ReleaseError as error:
-        print(error, file=sys.stderr)
+    except (ReleaseError, OSError, subprocess.TimeoutExpired, KeyError) as error:
+        reason = error if isinstance(error, ReleaseError) else type(error).__name__
+        print(reason, file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from command_line import run as run_command
+    run_command(main)

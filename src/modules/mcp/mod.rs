@@ -25,6 +25,7 @@ use crate::owner_unlock;
 use crate::pki::{IssueCertRequest, LeafKeyType, issue_certificate};
 use crate::proxy::lifecycle;
 
+mod contract;
 mod relay;
 
 type ServeResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -80,15 +81,31 @@ fn overloaded_reader_stops_before_retimestamping_the_backlog() {
     assert_eq!(input, b"third\n");
 }
 
+const PROTOCOL_RECOVERY: &str = "wispkey mcp serve --help";
+
+/// Parses one line, or returns the JSON-RPC error code and message.
+fn parse_request(line: &str) -> Result<Value, (i32, String)> {
+    let request = crate::modules::unique_json::parse(line.as_bytes())
+        .map_err(|error| (-32700, format!("parse error: {error}")))?;
+    // An arbitrary id must not turn even a tiny error into a large reply.
+    match request.get("id") {
+        None | Some(Value::Null | Value::Number(_)) => Ok(request),
+        Some(Value::String(id)) if id.len() <= 1024 => Ok(request),
+        _ => Err((-32600, "invalid request id".into())),
+    }
+}
+
 async fn serve(mode: Mode) -> ServeResult {
     let mut stdout = io::stdout();
 
     tracing::info!("MCP server started (stdio transport)");
 
     // The server's own inventory is the allowlist. Never log a caller-supplied tool name.
-    let inventory = handle_jsonrpc(&json!({"method":"tools/list","id":0}), "", mode, Utc::now())
-        .await
-        .unwrap();
+    let mut inventory =
+        handle_jsonrpc(&json!({"method":"tools/list","id":0}), "", mode, Utc::now())
+            .await
+            .unwrap();
+    contract::extend(&mut inventory["result"]["tools"]);
     let names: Vec<_> = inventory["result"]["tools"]
         .as_array()
         .unwrap()
@@ -104,24 +121,51 @@ async fn serve(mode: Mode) -> ServeResult {
             continue;
         }
 
-        let request: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(e) => {
-                let error_resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("parse error: {}", e) }
-                });
-                writeln!(stdout, "{}", serde_json::to_string(&error_resp)?)?;
+        let request = match parse_request(&line) {
+            Ok(request) => request,
+            Err((code, message)) => {
+                let error = json!({"jsonrpc":"2.0","id":null,"error":{"code":code,
+                    "message":message,"data":{"recovery":PROTOCOL_RECOVERY}}});
+                eprintln!("Recovery: {PROTOCOL_RECOVERY}");
+                writeln!(stdout, "{error}")?;
                 stdout.flush()?;
                 continue;
             }
         };
-
+        let is_call = request["method"] == "tools/call" && request.get("id").is_some();
         let respond = async {
-            if let Some(response) = handle_jsonrpc(&request, &line, mode, arrived).await {
+            let reply = async {
+                if request["method"] == "tools/list" && request.get("id").is_some() {
+                    return Some(
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":inventory["result"]}),
+                    );
+                }
+                if is_call {
+                    return Some(
+                        contract::call(
+                            &request,
+                            &line,
+                            mode,
+                            arrived,
+                            &inventory["result"]["tools"],
+                        )
+                        .await,
+                    );
+                }
+                handle_jsonrpc(&request, &line, mode, arrived).await
+            };
+            if let Some(mut response) = reply.await {
+                if let Some(error) = response.get_mut("error") {
+                    error["data"] = json!({"recovery":PROTOCOL_RECOVERY});
+                }
                 let failed =
                     response["result"]["isError"] == true || response.get("error").is_some();
+                if failed {
+                    let recovery = response["result"]["recovery"]
+                        .as_str()
+                        .unwrap_or(PROTOCOL_RECOVERY);
+                    eprintln!("Recovery: {recovery}");
+                }
                 audit::tools::step(
                     if failed {
                         "ToolFailed"
@@ -144,7 +188,7 @@ async fn serve(mode: Mode) -> ServeResult {
             }
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
         };
-        if request["method"] == "tools/call" && request.get("id").is_some() {
+        if is_call {
             let name = names
                 .iter()
                 .copied()
@@ -402,7 +446,7 @@ async fn handle_jsonrpc(
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "error": { "code": -32601, "message": format!("method not found: {}", method) }
+                "error": { "code": -32601, "message": "method not found" }
             })
         }
     };
@@ -906,17 +950,6 @@ fn handle_tool_generate_login(arguments: &Value, arrived: DateTime<Utc>) -> Valu
         Some(n) => n,
         None => return tool_error("missing required argument: name"),
     };
-    for field in ["username", "profile", "profile_revision"] {
-        if arguments.get(field).is_some_and(|v| !v.is_string()) {
-            return tool_error("identity selection fields must be strings");
-        }
-    }
-    if arguments
-        .get("profile_username")
-        .is_some_and(|v| !v.is_boolean())
-    {
-        return tool_error("profile_username must be a boolean");
-    }
     let username = arguments.get("username").and_then(Value::as_str);
     let profile = arguments.get("profile").and_then(Value::as_str);
     if username.is_some() == profile.is_some() {
@@ -1098,19 +1131,6 @@ fn handle_tool_delete(arguments: &Value, arrived: DateTime<Utc>) -> Value {
 }
 
 fn handle_tool_issue_cert(arguments: &Value, arrived: DateTime<Utc>) -> Value {
-    if [
-        "owner",
-        "owner_id",
-        "issuer_id",
-        "partition",
-        "partition_id",
-        "project_id",
-    ]
-    .iter()
-    .any(|field| arguments.get(*field).is_some())
-    {
-        return tool_error("certificate ownership and placement come from the vault");
-    }
     let request_id = match arguments.get("request_id") {
         None => uuid::Uuid::new_v4(),
         Some(value) => match value.as_str().and_then(|v| uuid::Uuid::parse_str(v).ok()) {
@@ -1244,9 +1264,6 @@ fn parse_san_argument(value: Option<&Value>) -> Result<Vec<String>, String> {
     let Some(value) = value else {
         return Ok(Vec::new());
     };
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
     let Some(items) = value.as_array() else {
         return Err("san must be an array of strings".into());
     };
@@ -1264,9 +1281,6 @@ fn parse_validity_days(value: Option<&Value>) -> Result<Option<u32>, String> {
     let Some(value) = value else {
         return Ok(None);
     };
-    if value.is_null() {
-        return Ok(None);
-    }
     let Some(days) = value.as_u64() else {
         return Err("validity_days must be a positive integer".into());
     };

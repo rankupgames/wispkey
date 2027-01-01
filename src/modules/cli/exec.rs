@@ -13,6 +13,64 @@ use crate::secure_files;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+/// Noninteractive launches can own a process group without taking the
+/// foreground terminal away from an interactive child.
+pub(super) struct ChildScope {
+    #[cfg(unix)]
+    grouped: bool,
+    #[cfg(windows)]
+    job: crate::operations::helper::windows::Job,
+}
+
+impl ChildScope {
+    pub(super) fn spawn(command: &mut Command) -> std::io::Result<(Child, Self)> {
+        #[cfg(unix)]
+        {
+            use std::io::IsTerminal;
+            let grouped = !std::io::stdin().is_terminal();
+            if grouped {
+                command.process_group(0);
+            }
+            Ok((command.spawn()?, Self { grouped }))
+        }
+        #[cfg(windows)]
+        {
+            crate::operations::helper::windows::Job::spawn(command)
+                .map(|(child, job)| (child, Self { job }))
+                .map_err(|_| std::io::Error::other("cannot supervise child process"))
+        }
+        #[cfg(not(any(unix, windows)))]
+        Ok((command.spawn()?, Self {}))
+    }
+
+    pub(super) fn finished(&self) {
+        #[cfg(windows)]
+        if self.job.keep_running().is_err() {
+            eprintln!("Error: cannot release child process group");
+            super::exit(1);
+        }
+    }
+
+    pub(super) async fn stop(&self, child: &mut Child) {
+        #[cfg(unix)]
+        if self.grouped
+            && let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok())
+        {
+            // SAFETY: the unreaped child leads a new group. Keep its PID
+            // reserved until the final signal, even if it exits on TERM.
+            unsafe {
+                libc::kill(-pid, libc::SIGTERM);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+
+        let _ = child.kill().await;
+    }
+}
+
 const ASKPASS_HANDOFF_ENV: &str = "WISPKEY_ASKPASS_HANDOFF";
 const ASKPASS_HANDOFF_MAX_BYTES: u64 = 4096;
 /// How long a child may run after a forwarded terminate or hangup.
@@ -109,7 +167,7 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
 
     super::command_step("ToolChildStarting");
     stop_before_release(&mut session_signals, askpass_handoff.as_deref());
-    let mut child = match command.spawn() {
+    let (mut child, scope) = match super::exec::ChildScope::spawn(&mut command) {
         Ok(child) => {
             super::command_step("ToolChildStarted");
             child
@@ -144,15 +202,26 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
 
     let supervise = session_signals.supervise(child.id());
     // `audited` is None when the child result is unknown.
-    let (status, audited) = match wait_for_child(&mut child, stdin, &secret, supervise).await {
-        Ok(ChildEnd::Exited(status)) => (Some(status), Some(exit_code(status))),
-        Ok(ChildEnd::DeliveryFailed(e)) => {
+    let outcome = tokio::time::timeout(
+        super::remaining(),
+        wait_for_child(&mut child, stdin, &secret, supervise),
+    )
+    .await;
+    let timed_out = outcome.is_err();
+    let (status, audited) = match outcome {
+        Err(_) => {
+            scope.stop(&mut child).await;
+            eprintln!("Error: child deadline exceeded");
+            (None, None)
+        }
+        Ok(Ok(ChildEnd::Exited(status))) => (Some(status), Some(exit_code(status))),
+        Ok(Ok(ChildEnd::DeliveryFailed(e))) => {
             // Never report the child status when the secret was not fully written.
             let _ = child.kill().await;
             eprintln!("Error: failed to write secret to child stdin: {}", e);
             (None, Some(1))
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             let _ = child.kill().await;
             eprintln!("Error: failed to wait for child command: {}", e);
             (None, None)
@@ -167,6 +236,12 @@ pub async fn handle_exec(args: ExecArgs<'_>) {
         audited,
         &project,
     );
+    if timed_out {
+        super::exit(124);
+    }
+    if status.is_some() {
+        scope.finished();
+    }
     if audited == Some(0) && !args.askpass {
         crate::usage::record(crate::usage::Event::CredentialUsed).await;
     }

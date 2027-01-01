@@ -1,5 +1,6 @@
 """Build/verify/smoke the bounded Windows receiver staging bundle; stdlib only."""
 import argparse
+import sys
 import hashlib
 import json
 import os
@@ -11,6 +12,9 @@ import tempfile
 import threading
 import time
 import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ci"))
+from command_line import CheckError, run as run_command
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = "x86_64-pc-windows-msvc"
@@ -48,30 +52,30 @@ def write_checksum_manifest(path, content):
     """Canonicalize record terminators only; filename bytes are never stripped."""
     records = content.split(b"\n")
     if len(records) < 2 or records[-1] != b"":
-        raise ValueError("checksum records must end with LF or CRLF")
+        raise CheckError("checksum records must end with LF or CRLF")
     lines = []
     for record in records[:-1]:
         line = record.removesuffix(b"\r")
         if not re.fullmatch(rb"[0-9a-f]{64}  [^\x00\r\n]+", line):
-            raise ValueError("invalid checksum record")
+            raise CheckError("invalid checksum record")
         lines.append(line)
     Path(path).write_bytes(b"\n".join(lines) + b"\n")
 
 
 def commit(value):
     if not re.fullmatch(r"[0-9a-f]{40}", value):
-        raise ValueError("invalid source commit")
+        raise CheckError("invalid source commit")
     return value
 
 
 def pe_x64(data):
     if len(data) < 64 or data[:2] != b"MZ":
-        raise ValueError("not a PE executable")
+        raise CheckError("not a PE executable")
     offset = struct.unpack_from("<I", data, 60)[0]
     if offset + 26 > len(data) or data[offset:offset + 4] != b"PE\0\0":
-        raise ValueError("invalid PE header")
+        raise CheckError("invalid PE header")
     if struct.unpack_from("<H", data, offset + 4)[0] != 0x8664 or struct.unpack_from("<H", data, offset + 24)[0] != 0x20B:
-        raise ValueError("not a Windows x64 PE32+ executable")
+        raise CheckError("not a Windows x64 PE32+ executable")
 
 
 def compiler_binaries(log):
@@ -84,25 +88,25 @@ def compiler_binaries(log):
         if path.name not in BINARIES:
             continue
         if sorted(row["features"]) != FEATURES or row["profile"]["test"] or str(row["profile"]["opt_level"]) != "z":
-            raise ValueError("wrong executable compiler features/profile")
+            raise CheckError("wrong executable compiler features/profile")
         if TARGET not in path.parts:
-            raise ValueError("wrong compiler target path")
+            raise CheckError("wrong compiler target path")
         if path.name in records:
-            raise ValueError("duplicate compiler executable")
+            raise CheckError("duplicate compiler executable")
         records[path.name] = path
     if set(records) != BINARIES:
-        raise ValueError("missing receiver-enabled compiler executable")
+        raise CheckError("missing receiver-enabled compiler executable")
     return records
 
 
 def package(log, output, source):
     source = commit(source)
-    actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=30).strip()
     if actual != source:
-        raise ValueError("checkout does not match source commit")
+        raise CheckError("checkout does not match source commit")
     files = {name: path.read_bytes() for name, path in compiler_binaries(log).items()}
     if b"Receiver transport binding:" not in files["wispkey-browser-host.exe"]:
-        raise ValueError("receiver-enabled native host marker absent")
+        raise CheckError("receiver-enabled native host marker absent")
     for name, relative in STATIC.items():
         files[name] = (ROOT / relative).read_bytes()
     for family in ("chromium", "firefox"):
@@ -127,40 +131,40 @@ def verify(path, source):
     source = commit(source)
     path = Path(path)
     if path.stat().st_size > MAX_ARCHIVE:
-        raise ValueError("archive exceeds bound")
+        raise CheckError("archive exceeds bound")
     with zipfile.ZipFile(path) as archive:
         members = archive.infolist()
         if len(members) != len(CONTENTS) or {m.filename for m in members} != CONTENTS:
-            raise ValueError("unexpected/duplicate archive paths")
+            raise CheckError("unexpected/duplicate archive paths")
         if any(m.file_size > MAX_MEMBER or m.is_dir() or (m.external_attr >> 16) & 0o170000 == 0o120000 for m in members):
-            raise ValueError("unsupported archive entry")
+            raise CheckError("unsupported archive entry")
         if sum(m.file_size for m in members) > MAX_ARCHIVE:
-            raise ValueError("expanded archive exceeds bound")
+            raise CheckError("expanded archive exceeds bound")
         files = {m.filename: archive.read(m) for m in members}
     for name in BINARIES:
         pe_x64(files[name])
     report = json.loads(files["BUILD.json"])
     if report.get("source_commit") != source or report.get("target") != TARGET or report.get("features") != FEATURES:
-        raise ValueError("wrong artifact source/target/features")
+        raise CheckError("wrong artifact source/target/features")
     if set(report) != {"source_commit", "target", "features", "cargo_lock_sha256", "activation", "test_artifact", "files"}:
-        raise ValueError("unexpected build metadata")
+        raise CheckError("unexpected build metadata")
     if report["cargo_lock_sha256"] != sha((ROOT / "Cargo.lock").read_bytes()):
-        raise ValueError("wrong source dependency lockfile")
+        raise CheckError("wrong source dependency lockfile")
     if report.get("activation") != "none" or report.get("test_artifact") is not True:
-        raise ValueError("not a staging artifact")
+        raise CheckError("not a staging artifact")
     expected = {name: sha(data) for name, data in files.items() if name != "BUILD.json"}
     if report.get("files") != expected:
-        raise ValueError("contained-file hash mismatch")
+        raise CheckError("contained-file hash mismatch")
     if f"commit: {source}\n".encode() not in files["VERSION"]:
-        raise ValueError("VERSION source mismatch")
+        raise CheckError("VERSION source mismatch")
     if b"Receiver transport binding:" not in files["wispkey-browser-host.exe"]:
-        raise ValueError("receiver marker missing")
+        raise CheckError("receiver marker missing")
     return report
 
 
 def run(binary, args, env, data=b"", timeout=15):
     if len(data) > 4096:
-        raise ValueError("smoke input exceeds bound")
+        raise CheckError("smoke input exceeds bound")
     child = subprocess.Popen([str(binary), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, env=env)
     exceeded = threading.Event()
@@ -189,7 +193,7 @@ def run(binary, args, env, data=b"", timeout=15):
         deadline = time.monotonic() + timeout
         while child.poll() is None:
             if exceeded.is_set() or time.monotonic() >= deadline:
-                raise ValueError("smoke deadline/output bound exceeded")
+                raise CheckError("smoke deadline/output bound exceeded")
             time.sleep(0.01)
     finally:
         if child.poll() is None:
@@ -198,24 +202,24 @@ def run(binary, args, env, data=b"", timeout=15):
         for thread in threads:
             thread.join(timeout=1)
     if exceeded.is_set() or any(t.is_alive() for t in threads) or set(captured) != {"stdout", "stderr"}:
-        raise ValueError("smoke output capture failed")
+        raise CheckError("smoke output capture failed")
     return subprocess.CompletedProcess([str(binary), *args], child.returncode, captured["stdout"], captured["stderr"])
 
 
 def smoke(archive, extracted, source):
     if os.name != "nt":
-        raise ValueError("native Windows smoke required")
+        raise CheckError("native Windows smoke required")
     report = verify(archive, source)
     extracted = Path(extracted).resolve()
     actual = {p.relative_to(extracted).as_posix(): p for p in extracted.rglob("*") if p.is_file()}
     if set(actual) != CONTENTS:
-        raise ValueError("extracted inventory mismatch")
+        raise CheckError("extracted inventory mismatch")
     with zipfile.ZipFile(archive) as original:
         if actual["BUILD.json"].read_bytes() != original.read("BUILD.json"):
-            raise ValueError("extracted build metadata mismatch")
+            raise CheckError("extracted build metadata mismatch")
     for name, digest in report["files"].items():
         if sha(actual[name].read_bytes()) != digest:
-            raise ValueError("extracted file hash mismatch")
+            raise CheckError("extracted file hash mismatch")
     with tempfile.TemporaryDirectory(prefix="wispkey-receiver-smoke-") as tmp:
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("WISPKEY_")}
         env.update(WISPKEY_VAULT_PATH=str(Path(tmp) / "empty-vault"), USERPROFILE=tmp,
@@ -224,20 +228,20 @@ def smoke(archive, extracted, source):
         for args in (["--version"], ["--help"], ["login", "update-existing", "--help"], ["replace-value", "--help"]):
             response = run(cli, args, env)
             if response.returncode != 0 or not response.stdout:
-                raise ValueError("CLI metadata probe failed")
+                raise CheckError("CLI metadata probe failed")
         if run(cli, ["receiver", "start"], env).returncode == 0:
-            raise ValueError("unexpected receiver activation command")
+            raise CheckError("unexpected receiver activation command")
         body = json.dumps({"method": "pending", "origin": "https://artifact.synthetic.invalid"}).encode()
         response = run(actual["wispkey-browser-host.exe"], [], env, struct.pack("<I", len(body)) + body)
         if response.returncode != 0 or response.stderr or len(response.stdout) < 4:
-            raise ValueError("native host probe failed")
+            raise CheckError("native host probe failed")
         length = struct.unpack("<I", response.stdout[:4])[0]
         if length != len(response.stdout) - 4:
-            raise ValueError("invalid native framing")
+            raise CheckError("invalid native framing")
         if json.loads(response.stdout[4:]) != {"ok": False, "error": "unlock WispKey before using browser handoff"}:
-            raise ValueError("unconfigured native admission was not denied")
+            raise CheckError("unconfigured native admission was not denied")
         if Path(env["WISPKEY_VAULT_PATH"]).exists():
-            raise ValueError("metadata probes created a vault")
+            raise CheckError("metadata probes created a vault")
     return {"source_commit": source, "platform": "Windows", "target": TARGET,
             "features": FEATURES, "archive_sha256": sha(Path(archive).read_bytes()),
             "checks": ["exact_archive_inventory", "native_expand_archive", "extracted_hashes", "cli_help_version",
@@ -246,13 +250,17 @@ def smoke(archive, extracted, source):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("operation", choices=["package", "verify", "smoke"])
     parser.add_argument("--commit", required=True, type=commit)
     parser.add_argument("--cargo-log")
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--extracted", type=Path)
+    parser.add_argument("--dry-run", action="store_true", help="preview without executing")
     args = parser.parse_args()
+    if args.dry_run:
+        print(f"Dry run: {parser.prog} {args.operation} (arguments only)")
+        return
     if args.operation == "package":
         package(args.cargo_log, args.directory, args.commit)
     elif args.operation == "verify":
@@ -266,4 +274,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_command(main)

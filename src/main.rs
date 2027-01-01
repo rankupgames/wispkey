@@ -23,6 +23,15 @@ struct Cli {
     /// Output format for machine consumers such as WispKey Desktop
     #[arg(long = "format", global = true, value_enum, default_value_t = OutputFormat::Text)]
     output_format: OutputFormat,
+    /// Allow verbose inventory output beyond 64 KiB (pagination still applies)
+    #[arg(long, global = true)]
+    full_output: bool,
+    /// Preview command syntax without executing (restore performs its native preflight)
+    #[arg(long, global = true)]
+    dry_run: bool,
+    /// Deadline for finite commands in seconds
+    #[arg(long, global = true, default_value_t = 360, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    timeout_seconds: u64,
 
     #[command(subcommand)]
     command: Commands,
@@ -50,11 +59,11 @@ struct AddArgs {
     description: Option<String>,
 
     /// The secret value to store; exposed in shell history and process listings
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long)]
     value: Option<String>,
 
     /// Read the secret value from a file, or '-' for stdin
-    #[arg(long)]
+    #[arg(long, conflicts_with = "value")]
     value_file: Option<String>,
 
     /// Allowed target hosts (comma-separated, glob patterns)
@@ -144,7 +153,7 @@ struct ExecArgs {
     project: Option<String>,
 
     /// Write the secret plus a newline to the child's stdin, then close stdin
-    #[arg(long = "stdin")]
+    #[arg(long = "stdin", required_unless_present_any = ["env_vars", "askpass"])]
     stdin_channel: bool,
 
     /// Set a child-only environment variable to the secret value
@@ -156,7 +165,7 @@ struct ExecArgs {
     askpass: bool,
 
     /// Child command and arguments after --
-    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    #[arg(required = true, trailing_var_arg = true)]
     command: Vec<String>,
 }
 
@@ -213,7 +222,7 @@ struct RunArgs {
     project: Option<String>,
 
     /// Child command and arguments after --
-    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    #[arg(required = true, trailing_var_arg = true)]
     command: Vec<String>,
 }
 
@@ -232,7 +241,7 @@ struct InjectArgs {
     project: Option<String>,
 
     /// Write rendered plaintext to stdout instead of an owner-only file
-    #[arg(long)]
+    #[arg(long, conflicts_with = "output", required_unless_present = "output")]
     stdout: bool,
 }
 
@@ -289,8 +298,12 @@ enum Commands {
         project: Option<String>,
 
         /// Show credentials across all projects
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["project", "partition"])]
         all_projects: bool,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..=1000))]
+        limit: u64,
     },
 
     /// Get details for a credential
@@ -783,9 +796,6 @@ enum BackupCommands {
     Restore {
         /// Path to a .wkbackup file
         path: String,
-        /// Plan the restore without writing
-        #[arg(long)]
-        dry_run: bool,
         /// Restore into this vault directory instead of WISPKEY_VAULT_PATH
         #[arg(long)]
         target: Option<String>,
@@ -1098,7 +1108,7 @@ enum LoginCommands {
         #[arg(long)]
         project: Option<String>,
         /// Show logins across all projects
-        #[arg(long)]
+        #[arg(long, conflicts_with = "project")]
         all_projects: bool,
         /// Show only logins whose review date is due (never deletes)
         #[arg(long)]
@@ -1166,7 +1176,7 @@ enum PolicyCommands {
         #[arg(long)]
         at: Option<String>,
         /// Versioned JSON fixture path; use '-' for stdin
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["credential","host","path","method","agent"])]
         cases: Option<String>,
     },
     /// Explain one request against the installed or candidate policy file
@@ -1225,7 +1235,11 @@ enum InstanceCommands {
         /// Plaintext bootstrap token (prefer --token-file)
         bootstrap_token: Option<String>,
         /// Read the bootstrap token from a file, or '-' for stdin
-        #[arg(long)]
+        #[arg(
+            long,
+            conflicts_with = "bootstrap_token",
+            required_unless_present = "bootstrap_token"
+        )]
         token_file: Option<String>,
         /// Instance name to create
         #[arg(long)]
@@ -1286,6 +1300,7 @@ enum InstanceBootstrapCommands {
 #[derive(Subcommand)]
 enum InstanceScopeCommands {
     /// Add one or more scope selectors
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["partition","project","credential","tag"])))]
     Add {
         name: String,
         #[arg(long, num_args = 1..)]
@@ -1298,6 +1313,7 @@ enum InstanceScopeCommands {
         tag: Vec<String>,
     },
     /// Remove one or more scope selectors
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["partition","project","credential","tag"])))]
     Remove {
         name: String,
         #[arg(long, num_args = 1..)]
@@ -1585,10 +1601,49 @@ async fn main() {
 
     let parsed = match Cli::command().try_get_matches() {
         Ok(mut matches) => {
+            let path = cli::command_path(&matches);
+            if matches.get_flag("dry_run") && path != "backup restore" {
+                if matches!(
+                    matches.get_one::<OutputFormat>("output_format"),
+                    Some(OutputFormat::Json)
+                ) {
+                    println!(
+                        "{}",
+                        serde_json::json!({"dry_run":true,"command":path,"executed":false})
+                    );
+                } else {
+                    println!("Dry run: wispkey {path} (arguments parsed only, no action taken)");
+                }
+                return;
+            }
+            // Arm the timer before opening the audit store or reading any input.
+            let follow = matches
+                .subcommand_matches("audit")
+                .and_then(|audit| audit.subcommand_matches("tail"))
+                .is_some_and(|tail| tail.get_flag("follow"));
+            if !follow
+                && !matches!(
+                    path.as_str(),
+                    "serve"
+                        | "tray"
+                        | "mcp serve"
+                        | "cloud watch"
+                        | "cloud background run"
+                        | "cloud auto run"
+                        | "cloud devices serve"
+                        | "ssh agent serve"
+                )
+            {
+                cli::start_deadline(
+                    *matches
+                        .get_one::<u64>("timeout_seconds")
+                        .expect("default timeout"),
+                );
+            }
             cli::begin_command(&matches);
             Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| {
-                cli::finish_command(error.exit_code());
-                error.exit()
+                eprintln!("Error: invalid command arguments");
+                cli::exit(error.exit_code())
             })
         }
         Err(error)
@@ -1601,12 +1656,38 @@ async fn main() {
             cli::handle_askpass().await;
             return;
         }
+        Err(error) if error.use_stderr() => {
+            let reason = match error.kind() {
+                clap::error::ErrorKind::InvalidValue => {
+                    if error.to_string().contains("value is required") {
+                        "a value is required"
+                    } else {
+                        "invalid value"
+                    }
+                }
+                kind => kind.as_str().unwrap_or("invalid arguments"),
+            };
+            // Only print known command names. Arguments can contain credentials.
+            let root = Cli::command();
+            let mut command = &root;
+            let mut recovery = String::from("wispkey");
+            for word in std::env::args_os().skip(1) {
+                let Some(next) = word.to_str().and_then(|arg| command.find_subcommand(arg)) else {
+                    break;
+                };
+                recovery.push(' ');
+                recovery.push_str(next.get_name());
+                command = next;
+            }
+            eprintln!("Error: {reason}\nRecovery: {recovery} --help");
+            std::process::exit(error.exit_code());
+        }
         Err(error) => error.exit(),
     };
     cli::set_json_output(matches!(parsed.output_format, OutputFormat::Json));
 
     count_usage(&parsed.command);
-    dispatch(parsed.command).await;
+    dispatch(parsed.command, parsed.dry_run).await;
     cli::finish_command(0);
 }
 
@@ -1631,7 +1712,7 @@ fn count_usage(command: &Commands) {
     }
 }
 
-async fn dispatch(command: Commands) {
+async fn dispatch(command: Commands, dry_run: bool) {
     match command {
         Commands::Analytics { action } => cli::handle_analytics(action),
         Commands::Init => {
@@ -1725,8 +1806,17 @@ async fn dispatch(command: Commands) {
             partition,
             project,
             all_projects,
+            offset,
+            limit,
         } => {
-            cli::handle_list(partition.as_deref(), project.as_deref(), all_projects).await;
+            cli::handle_list_page(
+                partition.as_deref(),
+                project.as_deref(),
+                all_projects,
+                offset,
+                limit as usize,
+            )
+            .await;
         }
         Commands::Get { name, show_token } => {
             cli::handle_get(&name, show_token).await;
@@ -2063,7 +2153,6 @@ async fn dispatch(command: Commands) {
             } => cli::handle_backup_verify(&path, bundle_passphrase_file.as_deref()).await,
             BackupCommands::Restore {
                 path,
-                dry_run,
                 target,
                 replace,
                 on_conflict,

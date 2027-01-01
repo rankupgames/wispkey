@@ -74,4 +74,4 @@ class CiContractTests(unittest.TestCase):
                 self.assertIn("native-rust", script.read_text())
                 self.assertIn("native-tray", script.read_text())
             elif name != "windows":
-                self.assertIn(f"bash ci/jenkins-linux.sh {name}\n", script.read_text())
+                self.assertIn(f'exec bash ci/jenkins-linux.sh {name} "$@"\n', script.read_text())

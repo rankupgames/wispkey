@@ -100,6 +100,13 @@ class DesktopInventoryTests(unittest.TestCase):
                              {"ref": cli}, {"ref": library}],
         }
 
+    def test_dry_run_verifies_inventory_without_moving_it(self):
+        self.input.write_text(json.dumps(self.bom))
+        result = release_assets("inventory", "--version", "1.2.3", "--dry-run", payload=self.graph, cwd=self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.input.exists())
+        self.assertFalse(self.output.exists())
+
     def prepare(self, bom, version="1.2.3"):
         self.input.write_text(json.dumps(bom))
         return release_assets("inventory", "--version", version, payload=self.graph, cwd=self.root)
@@ -165,6 +172,12 @@ class DesktopReleaseAssetsTests(unittest.TestCase):
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             (folder / "SHA256SUMS.txt").write_text(f"{digest}  {archive.name}\n")
             self.archives.append(archive)
+
+    def test_preview_keeps_verified_assets_in_place(self):
+        result = release_assets("stage", "--artifacts", self.artifacts, "--dist", self.dist,
+                                "--commit", COMMIT, "--sbom-sha256", self.sbom_hash, "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.dist.exists())
 
     def stage(self):
         return release_assets("stage", "--artifacts", self.artifacts, "--dist", self.dist,

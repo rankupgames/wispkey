@@ -1,10 +1,13 @@
 """Reconcile the release chain without bypassing branch protection."""
 
+import argparse
 import json
 import os
 import re
 import subprocess
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 CHAIN = (("development", "release"), ("release", "main"), ("main", "development"))
 
@@ -95,11 +98,19 @@ def summary(steps):
 
 
 def main():
-    steps, code = reconcile(os.environ.get("GH_REPO", ""), os.environ.get("DRY_RUN", "true").lower() == "true")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    mode = os.environ.get("DRY_RUN", "true").lower()
+    if mode not in ("true", "false"):
+        parser.error("DRY_RUN must be true or false")
+    steps, code = reconcile(os.environ.get("GH_REPO", ""), args.dry_run or mode == "true")
     report = summary(steps)
     print(report)
     return code
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from command_line import run as run_command
+    run_command(main)

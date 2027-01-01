@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import signal
 import stat
 import sys
 import tempfile
@@ -192,11 +194,13 @@ def install(destination, manifest, home):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--browser", choices=LOCATIONS, required=True)
     parser.add_argument("--extension-id")
     parser.add_argument("--host-path", type=Path, required=True)
-    parser.add_argument("--install", action="store_true", help="explicitly write the displayed per-user registration; default is a read-only plan")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="display the plan without writing")
+    mode.add_argument("--install", action="store_true", help="explicitly write the displayed per-user registration; default is a read-only plan")
     args = parser.parse_args(argv)
     try:
         if sys.platform != "darwin":
@@ -214,4 +218,24 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # This file is also distributed by itself in the macOS archive.
+    if sys.platform == "darwin":
+        def expired(*_):
+            raise TimeoutError
+        signal.signal(signal.SIGALRM, expired)
+        signal.alarm(60)
+    try:
+        options = [arg.partition("=")[0] for arg in sys.argv[1:] if arg.startswith("--")]
+        if len(set(options)) != len(options):
+            print("Repeated option.", file=sys.stderr)
+            code = 2
+        else:
+            code = main()
+    except SystemExit as error:
+        code = error.code
+    except Exception as error:
+        print(f"Registration failed ({type(error).__name__}).", file=sys.stderr)
+        code = 1
+    if code:
+        print(f"Recovery: python3 {shlex.quote(sys.argv[0])} --help", file=sys.stderr)
+    sys.exit(code)

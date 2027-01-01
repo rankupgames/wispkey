@@ -1,4 +1,25 @@
+[CmdletBinding(PositionalBinding=$false)]
+param(
+    [Alias("dry-run")][switch]$DryRun,
+    [Parameter(ValueFromRemainingArguments=$true)][string[]]$Options
+)
 $ErrorActionPreference = 'Stop'
+trap {
+    [Console]::Error.WriteLine("Command failed: $($_.Exception.Message)")
+    [Console]::Error.WriteLine("Recovery: & '$PSCommandPath' -DryRun")
+    exit 1
+}
+# Windows PowerShell 5.1 passes the double-dash spelling as a literal argument.
+if ($Options.Count) {
+    if ($Options.Count -ne 1 -or $Options[0] -cne '--dry-run' -or $PSBoundParameters.ContainsKey('DryRun')) {
+        throw 'Unknown or repeated option.'
+    }
+    $DryRun = $true
+}
+if ($DryRun) {
+    Write-Output 'Dry run: Windows Rust and tray checks'
+    return
+}
 if ($env:OS -ne 'Windows_NT') { throw 'Windows worker required' }
 # Use the Windows assembly objects shipped in the locked aws-lc-sys crate when NASM is absent.
 $env:AWS_LC_SYS_PREBUILT_NASM = '1'

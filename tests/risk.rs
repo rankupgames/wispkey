@@ -197,7 +197,14 @@ fn file_bounds_make_the_result_incomplete() {
     fixture.scan(&[absolute.to_str().unwrap()], 2);
 
     fixture.write("many.txt", format!("{}\n", canary()).repeat(10_001));
-    let report = fixture.scan(&["many.txt"], 2);
+    let capped = fixture.0.command(&["risk", "scan", "many.txt"], b"");
+    assert_eq!(capped.status.code(), Some(2));
+    assert!(capped.stdout.is_empty());
+    let error = String::from_utf8(capped.stderr).unwrap();
+    assert!(error.contains("--full-output"));
+    assert_eq!(error.matches("Recovery:").count(), 1);
+
+    let report = fixture.scan(&["--full-output", "many.txt"], 2);
     assert_eq!(findings(&report).len(), 10_001);
     assert_eq!(reasons(&report), ["finding_limit"]);
 }
