@@ -11,6 +11,45 @@ fn cli(home: &Path) -> Command {
     cmd
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_starts_with_a_bounded_main_stack() {
+    use std::os::unix::process::CommandExt;
+
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(home.path().join("scratch")).unwrap();
+    for args in [
+        &["--version"][..],
+        &["cloud", "relay", "upload", "--help"],
+        &["init"],
+    ] {
+        let mut command = cli(home.path());
+        command
+            .args(args)
+            .env("WISPKEY_PASSWORD", "synthetic-dev-test-only");
+        // Leave 128 KiB of headroom below the Windows default main-thread stack.
+        // SAFETY: Only setrlimit and errno access run between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 896 * 1024,
+                    rlim_max: 896 * 1024,
+                };
+                if libc::setrlimit(libc::RLIMIT_STACK, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} failed with {}",
+            output.status
+        );
+    }
+}
+
 #[test]
 #[ignore = "release workflow only, with distribution identity"]
 fn distribution_identity() {
