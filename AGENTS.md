@@ -365,7 +365,7 @@ Read the [desktop release checks](CONTRIBUTING.md#desktop-releases-from-publish)
 
 ## Cursor Cloud specific instructions
 
-Workspace crate with an optional `wispkey-tray` GUI member. Default `cargo test` / `cargo clippy` build the CLI only (`default-members = ["."]`). SQLite is bundled via `rusqlite`. Standard dev commands live in `CONTRIBUTING.md` (`cargo build`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`) with Linux checks in [InstaBox CI](.github/workflows/instabox.yml) and [native Windows and macOS checks](.github/workflows/ci.yml).
+Workspace crate with an optional `wispkey-tray` GUI member. Default `cargo test` / `cargo clippy` build the CLI only (`default-members = ["."]`). SQLite is bundled via `rusqlite`. Standard dev commands live in `CONTRIBUTING.md` (`cargo build`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`) with Linux, Windows and macOS checks in [Jenkins CI](.github/jenkins.yml).
 
 - Toolchain: the base image's default Rust is too old to compile this crate (`edition = "2024"` needs Rust ≥ 1.85; the project targets 1.94+). The startup update script installs and defaults the `stable` toolchain (currently 1.98) with `clippy`/`rustfmt`, so just use `cargo`/`clippy`/`fmt` normally. If a session ever lands on old Rust, run `rustup default stable`.
 - `cargo test` compiles and boots real loopback TCP proxies; the full suite takes ~2-3 min. This is expected, not a hang.

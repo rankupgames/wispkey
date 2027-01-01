@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 [[ $# == 2 && $2 =~ ^macos(-tray)?$ && $1 =~ ^(check|cleanup)$ ]] || exit 2
-[[ ${DISPATCH_KEY:-} =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]] || exit 2
+[[ ${BUILD_NUMBER:-} =~ ^[1-9][0-9]*$ ]] || exit 2
 [[ ${RUNNER_TEMP:-} == /* && -d $RUNNER_TEMP && $RUNNER_TEMP != / ]] || exit 2
-work="$RUNNER_TEMP/wispkey-$DISPATCH_KEY"
+work="$RUNNER_TEMP/wispkey-$BUILD_NUMBER"
 [[ ! -L $work ]] || exit 1
 if [[ $1 == cleanup ]]; then
     rm -rf -- "$work"
@@ -11,13 +11,15 @@ if [[ $1 == cleanup ]]; then
     exit
 fi
 
-[[ $(uname -s) == Darwin && $(git rev-parse --verify HEAD) == "${SOURCE_SHA:?}" ]] || exit 1
+[[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || exit 1
+[[ ${SOURCE_SHA:-} =~ ^[0-9a-f]{40}$ && '$Format:%H$' == "$SOURCE_SHA" ]] || exit 1
 mkdir -m 700 "$work"
 export TMPDIR="$work" CARGO_TARGET_DIR="$work/target" RUSTC_WRAPPER=''
-export WISPKEY_PROTECTOR=file DO_NOT_TRACK=1
+export WISPKEY_VAULT_PATH="$work/vault" WISPKEY_PROTECTOR=file DO_NOT_TRACK=1
 export PATH="$HOME/.cargo/bin:$PATH" npm_config_min_release_age=7
 if [[ $2 == macos-tray ]]; then
     python3 -B ci/verify.py --suite native-tray
+    python3 -B ci/release/check_desktop.py
 else
     python3 -B ci/verify.py --suite native-rust
 fi

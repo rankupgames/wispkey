@@ -5,7 +5,6 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass
-from pathlib import Path
 
 CHAIN = (("development", "release"), ("release", "main"), ("main", "development"))
 
@@ -99,9 +98,6 @@ def main():
     steps, code = reconcile(os.environ.get("GH_REPO", ""), os.environ.get("DRY_RUN", "true").lower() == "true")
     report = summary(steps)
     print(report)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as stream:
-            stream.write(report)
     return code
 
 
