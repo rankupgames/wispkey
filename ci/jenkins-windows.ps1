@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows worker required' }
-$env:RUSTC_WRAPPER = ''
+# Use the Windows assembly objects shipped in the locked aws-lc-sys crate when NASM is absent.
+$env:AWS_LC_SYS_PREBUILT_NASM = '1'
 $env:WISPKEY_PROTECTOR = 'file'
 $env:DO_NOT_TRACK = '1'
 $env:npm_config_min_release_age = '7'
@@ -13,6 +14,7 @@ if ($env:SOURCE_SHA -cnotmatch '^[a-f0-9]{40}$' -or -not $env:BUILD_NUMBER -or
 $tools = Join-Path $env:SystemDrive ('wk-' + [Guid]::NewGuid().ToString('N').Substring(0, 12))
 New-Item -ItemType Directory -Path $tools | Out-Null
 $env:TEMP = $env:TMP = $env:TMPDIR = $tools
+$env:CARGO_TARGET_DIR = Join-Path $tools 'target'
 $env:PATH = "$tools\python;$tools\node-v24.21.0-win-x64;$env:USERPROFILE\.cargo\bin;$env:PATH"
 
 function Get-VerifiedTool([string]$Url, [string]$Sha256) {
