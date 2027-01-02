@@ -25,6 +25,22 @@ def release_assets(*args, payload=None, cwd=None):
 
 
 class JenkinsDesktopTests(unittest.TestCase):
+    def test_windows_uses_the_bash_beside_gits_shell(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.pop, 0)
+        import check_desktop as desktop
+        with tempfile.TemporaryDirectory() as scratch:
+            tools = Path(scratch) / "Git with spaces/usr/bin"
+            tools.mkdir(parents=True)
+            with patch.object(desktop, "run", return_value=str(tools / "sh.exe")) as run:
+                with self.assertRaisesRegex(SystemExit, "Bash is missing"):
+                    desktop.windows_bash()
+                run.assert_called_once_with("git", "var", "GIT_SHELL_PATH")
+                (tools / "bash.exe").touch()
+                bash, env = desktop.windows_bash()
+                self.assertEqual(bash, tools / "bash.exe")
+                self.assertEqual(env["PATH"], str(tools) + os.pathsep + os.environ["PATH"])
+
     def test_wrong_source_fails_before_any_build(self):
         sys.path.insert(0, str(SCRIPT.parent))
         self.addCleanup(sys.path.pop, 0)
