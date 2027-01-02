@@ -6201,7 +6201,7 @@ dependencies = [
 
 [[package]]
 name = "wispkey"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "argon2 0.5.3",
  "base64 0.22.1",
@@ -6221,6 +6221,7 @@ dependencies = [
  "keyring",
  "libc",
  "open",
+ "p256",
  "rcgen",
  "regex",
  "reqwest",
@@ -6255,7 +6256,7 @@ dependencies = [
 
 [[package]]
 name = "wispkey-tray"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "arboard",
  "fs2",

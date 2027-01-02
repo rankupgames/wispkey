@@ -18,6 +18,7 @@ use crate::core::{Vault, VaultError};
 use crate::secure_files;
 
 mod agent_runs;
+mod signing;
 #[cfg(feature = "trusted-devices")]
 mod trusted_devices;
 #[cfg(all(test, feature = "trusted-devices"))]
@@ -77,6 +78,7 @@ const SECRET_FIELD_NAMES: &[&str] = &[
     "consumer_key",
     "approval_passphrase",
     "receipt",
+    "instance_secret",
     "capability",
     "confirm_approval_passphrase",
 ];

@@ -4,6 +4,8 @@
 Requires Docker, kind 0.33+, ssh-keygen, Python 3.10+, and the Rust toolchain.
 No existing cluster/context, vault, SSH config, or provider credentials are used.
 """
+import argparse
+import sys
 import base64
 from contextlib import contextmanager
 import hashlib
@@ -26,7 +28,7 @@ SECRET = b"synthetic-cross-node-canary-v1"
 
 def run(argv, *, data=None, env=None, visible=False):
     result = subprocess.run(argv, input=data, stdout=None if visible else subprocess.PIPE,
-                            stderr=None if visible else subprocess.PIPE, env=env, cwd=ROOT)
+                            stderr=None if visible else subprocess.PIPE, env=env, cwd=ROOT, timeout=900)
     if result.returncode:
         # Commands can return a bearer token or decrypted Secret; never echo them.
         raise RuntimeError(f"{Path(argv[0]).name} failed (exit {result.returncode})")
@@ -46,14 +48,14 @@ def docker_id(path):
 def kind_nodes(cluster, mount):
     """Return kind node IDs whose bind mount proves this run created them; same-named nodes stay."""
     listed = subprocess.run(["docker", "ps", "-a", "-q", "--no-trunc", "--filter", "label=io.x-k8s.kind.cluster=" + cluster],
-                            capture_output=True)
+                            capture_output=True, timeout=60)
     if listed.returncode:
         return None
     owned = []
     for container in listed.stdout.decode().split():
         if not re.fullmatch(r"[a-f0-9]{64}", container):
             return None
-        mounts = subprocess.run(["docker", "container", "inspect", "--format", "{{json .Mounts}}", container], capture_output=True)
+        mounts = subprocess.run(["docker", "container", "inspect", "--format", "{{json .Mounts}}", container], capture_output=True, timeout=60)
         if mounts.returncode:
             return None
         if any(entry.get("Source") == mount and entry.get("Destination") == "/etc/kubernetes/wispkey-encryption.json"
@@ -71,7 +73,7 @@ def cleanup(cluster, scratch):
     if image := docker_id(scratch / "image.id"):
         commands.append(["docker", "image", "rm", image])
     for command in commands:
-        result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
         failed = failed or result.returncode != 0
     if failed:
         raise RuntimeError("cross-node fixture cleanup failed; owned resources require reconciliation")
@@ -225,7 +227,7 @@ apiServer:
             ]
             kubectl("apply", "-f", "-", data=json.dumps({"apiVersion":"v1","kind":"List","items":resources}).encode())
             for verb, resource in [("create","secrets"),("list","secrets"),("delete","secrets"),("create","pods")]:
-                result = subprocess.run(["docker","exec",node,"kubectl","--kubeconfig=/etc/kubernetes/admin.conf","auth","can-i",verb,resource,"-n","wk-acceptance","--as=system:serviceaccount:wk-acceptance:delivery"], capture_output=True)
+                result = subprocess.run(["docker","exec",node,"kubectl","--kubeconfig=/etc/kubernetes/admin.conf","auth","can-i",verb,resource,"-n","wk-acceptance","--as=system:serviceaccount:wk-acceptance:delivery"], capture_output=True, timeout=60)
                 if result.stdout.strip() != b"no" or result.returncode != 1:
                     raise RuntimeError("fixture RBAC is broader than intended")
             raw = kubectl("exec", "-n", "kube-system", "etcd-" + cluster + "-control-plane", "--", "etcdctl",
@@ -261,7 +263,7 @@ apiServer:
                     or revoked["metadata"]["annotations"]["owner"] != "preserved"):
                 raise RuntimeError("Kubernetes delivery/revocation did not preserve the selected Secret")
             for argv in [["docker","logs",ssh_container],["docker","logs",node]]:
-                result = subprocess.run(argv, capture_output=True)
+                result = subprocess.run(argv, capture_output=True, timeout=60)
                 if result.returncode:
                     raise RuntimeError("container log collection failed")
                 if SECRET in result.stdout + result.stderr:
@@ -271,5 +273,22 @@ apiServer:
             cleanup(cluster, scratch)
 
 
+def command():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--dry-run", action="store_true")
+    if parser.parse_args().dry_run:
+        print("Dry run: disposable SSH and Kubernetes fixture")
+    else:
+        try:
+            main()
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+            reason = error if isinstance(error, RuntimeError) else type(error).__name__
+            if isinstance(error.__context__, RuntimeError):
+                reason = f"{error.__context__}. {reason}"
+            raise SystemExit(f"{reason}") from None
+
+
 if __name__ == "__main__":
-    main()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from command_line import run as run_command
+    run_command(command)

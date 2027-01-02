@@ -16,9 +16,23 @@ COMMIT = "1" * 40
 # Windows resolves bare `bash` to its WSL launcher before searching PATH.
 BASH = (Path(shutil.which("git")).parent.parent / "bin/bash.exe"
         if os.name == "nt" else "bash")
+# These tests start their own supervisor, also when a supervised job runs them.
+os.environ.pop("WISPKEY_CI_SUPERVISED", None)
 
 
 class ReleaseArchiveTests(unittest.TestCase):
+    def test_script_previews_and_bad_flags_never_write(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "out" / "checksums"
+            command = [str(BASH), "ci/release/sha256sums.sh", "--dir", directory, "--out"]
+            for flags, expected in [([str(target), "--dry-run"], 0), (["--dry-run"], 2),
+                                    ([str(target), "--out", str(target)], 2)]:
+                result = subprocess.run(command + flags, cwd=root, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, expected)
+                self.assertFalse(target.parent.exists())
+                self.assertEqual(result.stderr.count(b"Recovery:"), int(expected != 0))
+
     def run_script(self, root, target, binary, *extra):
         (root / "LICENSE").write_bytes(b"synthetic license\n")
         (root / "README.md").write_bytes(b"synthetic readme\n")

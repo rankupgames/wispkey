@@ -42,11 +42,11 @@ pub(super) fn production_config() -> Result<(Config, PathBuf), ()> {
     Ok((config, store))
 }
 
-pub(super) struct Job(OwnedHandle);
+pub(crate) struct Job(OwnedHandle);
 
 impl Job {
     /// Starts the fixed child only after its cleanup job is active.
-    pub(super) fn spawn(command: &mut Command) -> Result<(Child, Self), ()> {
+    pub(crate) fn spawn(command: &mut Command) -> Result<(Child, Self), ()> {
         let job = Self::new()?;
         let child = command
             .kill_on_drop(true)
@@ -78,7 +78,7 @@ impl Job {
         Ok(job)
     }
 
-    pub(super) fn keep_running(&self) -> Result<(), ()> {
+    pub(crate) fn keep_running(&self) -> Result<(), ()> {
         self.set_limit(0)
     }
 

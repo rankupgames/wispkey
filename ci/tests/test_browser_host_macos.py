@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import sys
+import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
@@ -18,6 +19,15 @@ spec.loader.exec_module(installer)
 
 @unittest.skipUnless(os.name == "posix", "macOS per-user filesystem contract")
 class NativeHostInstallerTests(unittest.TestCase):
+    def test_standalone_installer_has_no_checkout_dependency(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "install-browser-host-macos.py"
+            script.write_bytes(Path(installer.__file__).read_bytes())
+            result = subprocess.run([sys.executable, "-B", str(script), "--help"],
+                                    cwd=directory, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"--dry-run", result.stdout)
+
     def setUp(self):
         if sys.platform != "darwin":
             # POSIX filesystem tests are portable; only Darwin jobs exercise

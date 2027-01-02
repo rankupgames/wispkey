@@ -109,3 +109,26 @@ test("an expired run never opens a confirmation", async (t) => {
   assert.equal(owner.sent.length, 0);
   assert.equal(feedback.message, "This run expired or is no longer pending.");
 });
+
+test("signing reviews bind the complete digest and key without sending them as approval", async () => {
+  const run = pending({ id: "sign-one", method: "SIGN", key_id: "key-id", credential: "test-key", bytes: 4097, sha256: "a".repeat(64) });
+  const { owner, runs } = await open({ run });
+  await runs.decide("allow");
+  assert.match(owner.confirmed[0].label, /test-key/);
+  assert.ok(owner.confirmed[0].label.includes(run.sha256));
+  assert.deepEqual(owner.sent[0].params, { id: "sign-one", decision: "allow" });
+  assert.equal((await open({ run: { ...run, sha256: "bad" } })).runs.selected, undefined);
+});
+
+test("a changed digest invalidates a signing confirmation", async () => {
+  const run = pending({ id: "sign-change", method: "SIGN", key_id: "key-id", credential: "test-key", bytes: 12, sha256: "a".repeat(64) });
+  const { runs, owner } = await open({ run, confirm: async ({ owner, runs, isCurrent }) => {
+    assert.equal(isCurrent(), true);
+    owner.runs = [{ ...run, sha256: "b".repeat(64) }];
+    await runs.load();
+    assert.equal(isCurrent(), false);
+    return null;
+  } });
+  await runs.decide("allow");
+  assert.equal(owner.sent.length, 0);
+});

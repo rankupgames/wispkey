@@ -7,6 +7,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+/// Call only inside the isolated password-change child. Rotation clears the OS
+/// protector even in file mode. A Windows service has no interactive keyring.
+pub fn isolate_rotation_keyring() {
+    assert_eq!(std::env::var("WISPKEY_PROTECTOR").as_deref(), Ok("file"));
+    #[cfg(windows)]
+    keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+}
+
 pub fn wispkey_bin() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_wispkey"));
     command

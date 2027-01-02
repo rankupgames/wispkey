@@ -2,6 +2,24 @@
 
 Start with the [README](README.md) and [security model](SECURITY.md). Run `wispkey <command> --help` for the options in your installed build. The detailed guides below are pinned to the source revision that preceded this consolidation.
 
+## Automation limits and previews
+
+| Interface | Preview | Failure guidance |
+| --- | --- | --- |
+| CLI | `wispkey --dry-run remove example` | One recovery command on stderr |
+| MCP | Set `dry_run` to `true` in a supported tool's `arguments` | Read `result.recovery` or `error.data.recovery` |
+| Local HTTP API | Append `?dry_run=true` to a supported mutation | Read the `X-WispKey-Recovery` response header |
+
+Put CLI options before the child command separator (`--`). A preview checks argument shape. It does not guarantee a target exists, a session is unlocked or the owner will approve. Backup restore keeps its existing preflight. The local API supports previews for credential and partition deletion, instance join, shutdown, relay submission and operation execution or cancellation. Operation previews check requester access without consuming the grant. Authentication and audit rules still apply. Never send a preview flag to an older server that may ignore it.
+
+Credential lists default to 50 rows. Use `wispkey list --limit 50 --offset 50` for the second page. MCP credential, project, relay and profile lists and HTTP inventory routes accept `limit` (1–1000) and `offset`. Use `next_offset` when present and non-null. For HTTP logs use `last` (default 50, maximum 1000).
+
+Large query results have a 64 KiB budget. Human-readable CLI queries also stop after 200 lines. Narrow the query or request fewer rows if a complete JSON response cannot fit. CLI `--full-output` removes the byte limit and keeps pagination. File exports, child stdout, secret delivery and forwarded traffic retain their original data.
+
+Finite CLI commands default to 360 seconds. Set `--timeout-seconds` to 1–86400. A timeout exits with 124 and allows up to one extra second for cleanup. Servers, watchers and follow mode keep their own lifetimes. Cloud auto runs, device serving and SSH agent serving use their command-specific time limits. MCP tools and local API requests have a separate 360-second deadline. Queued MCP calls use the time left since receipt. A timeout does not roll back a write. Check its outcome before retrying.
+
+Use `python3 ci/verify.py --suite cli --dry-run` to inspect a suite. Each step defaults to 3600 seconds and shows the last 200 lines within 64 KiB. Override with `--timeout-seconds` and `--full-output`.
+
 ## Offline risk checks
 
 ```bash
@@ -37,7 +55,9 @@ To block a commit with a supported finding, add this to an executable `.git/hook
 exec wispkey risk scan --staged
 ```
 
-Use `--sarif` for SARIF 2.1.0 output. If a finding is a real credential, revoke it at the provider first. Removing it from the latest commit does not remove it from history.
+Use `--sarif` for SARIF 2.1.0 output. If a JSON or SARIF report exceeds 64 KiB, the command exits with code 2 and leaves stdout empty. Use `--full-output` when a report consumer needs all results. Scan limits still apply.
+
+If a finding is a real credential, revoke it at the provider first. Removing it from the latest commit does not remove it from history.
 
 Run `wispkey risk vault --project default` in an unlocked owner session. The check flags passed provider and local-use deadlines, eligible website passwords shorter than 12 characters or consisting of one repeated character, and password reuse within the selected project. It omits login fields and comparison tags. Archived or denied logins are unevaluated.
 
@@ -385,6 +405,31 @@ Expiry is in Unix seconds. Runs survive a restart. Revocation affects only the s
 One-use operations require an owner-reviewed catalog, a finite session, and a fresh grant for the exact request. The supported operation kinds in source cover a [fixed SSH command](#run-one-fixed-ssh-command), SSH helpers with one or more inputs, a Kubernetes Secret adapter, and a scoped PostgreSQL password change. Check the destination before approval and reconcile an uncertain post-dispatch outcome before retrying. [Runtime and recovery](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-runtime.md) · [Catalog preflight](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/operation-preflight.md) · [PostgreSQL issuer](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/postgres-issuer.md)
 
 Webhook verification uses a noncritical credential in the owner vault. The calling receiver owns delivery deduplication. [Webhook verification](https://github.com/rankupgames/wispkey/blob/3fc261294d158054e0779bb0df0d52ab1c2e5ce2/docs/webhook-verification.md)
+
+### Sign original bytes
+
+Send `POST /api/operations/sign` to the owner proxy over a trusted local transport.
+Use the enrolled instance headers `X-WispKey-Instance-Id` and
+`X-WispKey-Instance-Secret`, plus `X-WispKey-Project` and
+`X-WispKey-Credential`. Use `Content-Type: application/octet-stream` and stream
+the original bytes (1 byte to 4 GiB, 210 seconds). Do not send a digest, JSON,
+a query string or compressed content.
+
+The instance must have access to the key and must not be session-only. Use a
+dedicated critical `api_key` containing an unencrypted P-256 PKCS#8 PEM,
+tagged `signing` with no host patterns. Policy checks use the instance principal,
+`sign.wispkey.invalid` and `POST /api/operations/sign`. No network request goes to
+that host. Every signature requires a new owner decision within 120 seconds,
+even for a lower ring. Compare the caller, key, byte count and full SHA-256 in
+the desktop review. Confirm with Touch ID when enrolled and available, otherwise
+use the master password. A declined scan ends the request.
+
+On HTTP 200, JSON contains `request_id`, `key_id`, `algorithm` (`ECDSA-P256-SHA256`)
+and standard Base64 fields `sha256`, `signature_der` and `public_key_spki`.
+Verify the DER signature over the original bytes with an independently trusted
+public key, for example `crypto.verify('sha256', bytes, publicKey, Buffer.from(result.signature_der, 'base64'))`.
+The returned SPKI alone cannot establish trust. On denial or timeout, no
+signature is returned. A retry needs a new review.
 
 ## Desktop and browser handoff
 

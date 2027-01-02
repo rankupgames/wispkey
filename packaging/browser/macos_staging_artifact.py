@@ -1,5 +1,6 @@
 """Package and validate a default-off Apple Silicon staging bundle; stdlib only."""
 import argparse
+import sys
 import json
 from pathlib import Path
 import platform
@@ -8,6 +9,9 @@ import struct
 import subprocess
 import tempfile
 import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ci"))
+from command_line import CheckError, run as run_command
 
 # Reuse the existing bounded child runner and canonical checksum writer.
 from windows_receiver_artifact import (
@@ -37,24 +41,24 @@ MAX_MEMBER = 100 * 1024 * 1024
 def macho_arm64(data):
     """Require a thin ARM64 macOS executable, not an iOS/fat/object file."""
     if len(data) < 32:
-        raise ValueError("truncated Mach-O")
+        raise CheckError("truncated Mach-O")
     magic, cpu, _, kind, count, size, _, _ = struct.unpack_from("<8I", data)
     if (magic, cpu, kind) != (0xFEEDFACF, 0x0100000C, 2) or size > len(data) - 32:
-        raise ValueError("not an Apple Silicon Mach-O executable")
+        raise CheckError("not an Apple Silicon Mach-O executable")
     offset, macos = 32, False
     for _ in range(count):
         if offset + 8 > 32 + size:
-            raise ValueError("truncated load command")
+            raise CheckError("truncated load command")
         command, length = struct.unpack_from("<2I", data, offset)
         if length < 8 or length % 8 or offset + length > 32 + size:
-            raise ValueError("invalid load command")
+            raise CheckError("invalid load command")
         if command == 0x32:  # LC_BUILD_VERSION
             if length < 24 or struct.unpack_from("<I", data, offset + 8)[0] != 1:
-                raise ValueError("non-macOS build platform")
+                raise CheckError("non-macOS build platform")
             macos = True
         offset += length
     if offset != 32 + size or not macos:
-        raise ValueError("missing macOS build platform")
+        raise CheckError("missing macOS build platform")
 
 
 def compiler_binaries(log):
@@ -71,12 +75,12 @@ def compiler_binaries(log):
                 or str(row["profile"]["opt_level"]) != "z"
                 or target.get("name") != path.name or target.get("kind") != ["bin"]
                 or path.parent.parts[-2:] != (TARGET, "release") or path.is_symlink()):
-            raise ValueError("wrong compiler target/features/profile")
+            raise CheckError("wrong compiler target/features/profile")
         if path.name in records:
-            raise ValueError("duplicate compiler executable")
+            raise CheckError("duplicate compiler executable")
         records[path.name] = path
     if set(records) != BINARIES:
-        raise ValueError("missing CLI or native host compiler record")
+        raise CheckError("missing CLI or native host compiler record")
     return records
 
 
@@ -108,15 +112,15 @@ def validate_manifest(data, family):
             "gecko": {"id": "browser-handoff@wispkey.local", "strict_min_version": "128.0",
                       "data_collection_permissions": {"required": ["none"]}}})
     if manifest != expected:
-        raise ValueError("extension manifest changed; review permissions and package contract")
+        raise CheckError("extension manifest changed; review permissions and package contract")
 
 
 def package(log, directory, source):
     source = commit(source)
-    if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != source:
-        raise ValueError("checkout does not match source commit")
+    if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=30).strip() != source:
+        raise CheckError("checkout does not match source commit")
     if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT):
-        raise ValueError("tracked source must be clean")
+        raise CheckError("tracked source must be clean")
     files = source_files()
     files.update({name: path.read_bytes() for name, path in compiler_binaries(log).items()})
     for family in ("chromium", "firefox"):
@@ -124,7 +128,7 @@ def package(log, directory, source):
             data = (ROOT / BROWSER_ROOT / "dist" / family / name).read_bytes()
             key = f"extensions/{family}/{name}"
             if key in files and files[key] != data:
-                raise ValueError("built extension differs from source")
+                raise CheckError("built extension differs from source")
             files[key] = data
     report = {"source_commit": source, "target": TARGET, "features": [],
               "cargo_lock_sha256": sha((ROOT / "Cargo.lock").read_bytes()),
@@ -144,20 +148,20 @@ def package(log, directory, source):
 
 def verify(path, source):
     source = commit(source)
-    if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != source:
-        raise ValueError("verification requires the matching source checkout")
+    if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=30).strip() != source:
+        raise CheckError("verification requires the matching source checkout")
     path = Path(path)
     if path.stat().st_size > MAX_ARCHIVE:
-        raise ValueError("archive exceeds bound")
+        raise CheckError("archive exceeds bound")
     with zipfile.ZipFile(path) as archive:
         members = archive.infolist()
         if len(members) != len(CONTENTS) or {m.filename for m in members} != CONTENTS:
-            raise ValueError("unexpected/duplicate archive paths")
+            raise CheckError("unexpected/duplicate archive paths")
         if any(m.file_size > MAX_MEMBER or m.is_dir() or not stat.S_ISREG(m.external_attr >> 16)
                or m.flag_bits & 1 for m in members):
-            raise ValueError("unsupported archive entry")
+            raise CheckError("unsupported archive entry")
         if sum(m.file_size for m in members) > MAX_ARCHIVE:
-            raise ValueError("expanded archive exceeds bound")
+            raise CheckError("expanded archive exceeds bound")
         files = {m.filename: archive.read(m) for m in members}
     for name in BINARIES:
         macho_arm64(files[name])
@@ -165,14 +169,14 @@ def verify(path, source):
         validate_manifest(files[f"extensions/{family}/manifest.json"], family)
     for name, data in source_files().items():
         if files[name] != data:
-            raise ValueError("packaged source file mismatch")
+            raise CheckError("packaged source file mismatch")
     report = json.loads(files["BUILD.json"])
     expected = {"source_commit": source, "target": TARGET, "features": [],
                 "cargo_lock_sha256": sha((ROOT / "Cargo.lock").read_bytes()),
                 "activation": "none", "test_artifact": True,
                 "files": {name: sha(data) for name, data in files.items() if name != "BUILD.json"}}
     if report != expected:
-        raise ValueError("source/target/features or contained-file hash mismatch")
+        raise CheckError("source/target/features or contained-file hash mismatch")
     return report, files
 
 
@@ -180,22 +184,22 @@ def synthetic_login_metadata(output):
     """Require the saved fixture, so two empty inventories cannot pass restore."""
     data = json.loads(output)
     if not isinstance(data, dict) or data.get("project") != "default":
-        raise ValueError("synthetic login inventory has wrong project")
+        raise CheckError("synthetic login inventory has wrong project")
     logins = data.get("logins")
     if not isinstance(logins, list) or len(logins) != 1:
-        raise ValueError("expected exactly one saved synthetic login")
+        raise CheckError("expected exactly one saved synthetic login")
     login = logins[0]
     expected = {"name": "staging-login", "type": "website_login",
                 "origin": "https://artifact.synthetic.invalid", "lifecycle_state": "pending"}
     if (not isinstance(login, dict) or not isinstance(login.get("id"), str) or not login["id"]
             or any(login.get(key) != value for key, value in expected.items())):
-        raise ValueError("saved synthetic login identity or metadata differs")
+        raise CheckError("saved synthetic login identity or metadata differs")
     return login
 
 
 def smoke(path, source):
     if platform.system() != "Darwin" or platform.machine() != "arm64":
-        raise ValueError("native Apple Silicon smoke required")
+        raise CheckError("native Apple Silicon smoke required")
     report, files = verify(path, source)
     with tempfile.TemporaryDirectory(prefix="wispkey-macos-staging-") as tmp:
         root = Path(tmp)
@@ -206,7 +210,7 @@ def smoke(path, source):
             target.write_bytes(data)
             target.chmod(0o700 if name in BINARIES else 0o600)
             if target.read_bytes() != data:
-                raise ValueError("extracted file mismatch")
+                raise CheckError("extracted file mismatch")
         env = {"HOME": str(root / "home"), "PATH": "/usr/bin:/bin", "TMPDIR": tmp,
                "WISPKEY_VAULT_PATH": str(root / "vault"), "WISPKEY_PROTECTOR": "file"}
         Path(env["HOME"]).mkdir()
@@ -215,12 +219,12 @@ def smoke(path, source):
         def command(args, expected=0, child_env=None, data=b""):
             response = run(cli, args, child_env or env, data=data, timeout=30)
             if response.returncode != expected:
-                raise ValueError("synthetic CLI probe failed")
+                raise CheckError("synthetic CLI probe failed")
             return response.stdout
 
         version = json.loads((ROOT / BROWSER_ROOT / "package.json").read_text())["version"]
         if command(["--version"]).strip() != f"wispkey {version}".encode():
-            raise ValueError("unexpected CLI version")
+            raise CheckError("unexpected CLI version")
         for args in (["signup-profile", "--help"], ["login", "add-existing", "--help"],
                      ["cloud", "resolve", "--help"]):
             command(args)
@@ -232,16 +236,16 @@ def smoke(path, source):
         if (response.returncode or response.stderr or len(response.stdout) < 4
                 or struct.unpack("<I", response.stdout[:4])[0] != len(response.stdout) - 4
                 or json.loads(response.stdout[4:]) != expected):
-            raise ValueError("unconfigured native admission was not denied")
+            raise CheckError("unconfigured native admission was not denied")
         if Path(env["WISPKEY_VAULT_PATH"]).exists():
-            raise ValueError("metadata probes created a vault")
+            raise CheckError("metadata probes created a vault")
         env.update(WISPKEY_PASSWORD="synthetic-staging-master-only",
                    WISPKEY_BUNDLE_PASSPHRASE="synthetic-staging-bundle-only")
         command(["init"])
         generated = command(["--format", "json", "login", "generate", "staging-login",
                              "--username", "staging@example.invalid", "--url", "https://artifact.synthetic.invalid"])
         if b"staging@example.invalid" in generated or b'"password"' in generated:
-            raise ValueError("login generation disclosed identity or password")
+            raise CheckError("login generation disclosed identity or password")
         original_login = synthetic_login_metadata(command(["--format", "json", "login", "list"]))
         backup = root / "synthetic.wkbackup"
         command(["backup", "create", "--output", str(backup)])
@@ -255,7 +259,7 @@ def smoke(path, source):
         restored_login = synthetic_login_metadata(command(
             ["--format", "json", "login", "list"], child_env=restored_env))
         if original_login != restored_login:
-            raise ValueError("restored synthetic login metadata differs")
+            raise CheckError("restored synthetic login metadata differs")
     return {"source_commit": report["source_commit"], "target": TARGET, "features": [],
             "archive_sha256": sha(Path(path).read_bytes()),
             "checks": ["bounded_inventory_and_source_hashes", "arm64_macos_executables", "extracted_hashes",
@@ -267,12 +271,16 @@ def smoke(path, source):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("operation", choices=["package", "verify", "smoke"])
     parser.add_argument("--commit", required=True, type=commit)
     parser.add_argument("--cargo-log")
     parser.add_argument("--directory", required=True, type=Path)
+    parser.add_argument("--dry-run", action="store_true", help="preview without executing")
     args = parser.parse_args()
+    if args.dry_run:
+        print(f"Dry run: {parser.prog} {args.operation} (arguments only)")
+        return
     path = args.directory / ARCHIVE
     if args.operation == "package":
         package(args.cargo_log, args.directory, args.commit)
@@ -287,4 +295,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_command(main)

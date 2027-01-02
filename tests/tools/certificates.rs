@@ -195,6 +195,7 @@ fn leaf_inventory_rolls_back_missing_audit_and_rejects_broken_ownership() {
 fn leaf_inventory_survives_owner_password_rotation() {
     const CHILD: &str = "WISPKEY_TEST_LEAF_PASSWORD";
     if std::env::var_os(CHILD).is_some() {
+        crate::common::isolate_rotation_keyring();
         let next = "synthetic-rewrapped-leaf-password";
         assert!(
             wispkey::core::Vault::change_master_password(super::PASSWORD, next, next)

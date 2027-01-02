@@ -1,8 +1,19 @@
 // Keep only review metadata. Neither the CLI receipt nor the grant belongs in a webview.
 const fields = ["id", "runner", "runner_id", "project", "partition", "bundle", "alternative", "method", "origin"];
+const signingFields = ["id", "runner", "runner_id", "project", "key_id", "credential", "method", "sha256"];
 function projectRun(item) {
+  if (item?.method === "SIGN") {
+    if (!signingFields.every(key => typeof item[key] === "string" && item[key].trim()) ||
+        !item.id.startsWith("sign-") || !/^[0-9a-f]{64}$/.test(item.sha256) ||
+        !Number.isSafeInteger(item.bytes) || item.bytes <= 0 || item.bytes > 2 ** 32 ||
+        !Number.isSafeInteger(item.expires) || !Number.isFinite(new Date(item.expires * 1000).valueOf()) ||
+        !["pending", "starting"].includes(item.state)) return null;
+    const review = { state: item.state, expires: item.expires, bytes: item.bytes };
+    for (const key of signingFields) review[key] = item[key];
+    return review;
+  }
   if (!fields.every((key) => typeof item?.[key] === "string" && item[key].trim()) ||
-      !["pending", "starting", "active", "revoked"].includes(item.state) ||
+      item.id.startsWith("sign-") || !["pending", "starting", "active", "revoked"].includes(item.state) ||
       !["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].includes(item.method) ||
       !Number.isSafeInteger(item.expires) || !Number.isFinite(new Date(item.expires * 1000).valueOf())) return null;
   try {
@@ -60,7 +71,8 @@ export function createAgentRuns({ session, request, feedback, fail, confirmItem 
     const epoch = session.generation;
     const isCurrent = () => epoch === session.generation && selected?.state === "pending" &&
       selected.expires === run.expires && run.expires * 1000 > Date.now() &&
-      fields.every((key) => selected[key] === run[key]);
+      selected.bytes === run.bytes &&
+      (run.method === "SIGN" ? signingFields : fields).every((key) => selected[key] === run[key]);
     if (decision === "allow" && !isCurrent()) {
       feedback.message = "This run expired or is no longer pending.";
       return;
@@ -72,7 +84,9 @@ export function createAgentRuns({ session, request, feedback, fail, confirmItem 
     const owner = session.begin();
     try {
       const response = decision === "allow"
-        ? await confirmItem("agent_run_decide", params, `Allow ${run.runner} to use ${run.bundle} on ${run.origin}`, isCurrent)
+        ? await confirmItem("agent_run_decide", params, run.method === "SIGN"
+          ? `Sign ${run.bytes} bytes for ${run.runner} with ${run.project} / ${run.credential} (SHA-256 ${run.sha256})`
+          : `Allow ${run.runner} to use ${run.bundle} on ${run.origin}`, isCurrent)
         : await request(revoke ? "agent_run_revoke" : "agent_run_decide", params);
       // Only a confirmation returns null: the owner cancelled or the run went stale.
       if (epoch !== session.generation || response === null) return;
@@ -85,7 +99,7 @@ export function createAgentRuns({ session, request, feedback, fail, confirmItem 
       }
       if (decision === "deny") {
         select(null);
-        feedback.notice = "Agent run denied.";
+        feedback.notice = run.method === "SIGN" ? "Signature denied." : "Agent run denied.";
       }
       await load();
     } finally {

@@ -79,10 +79,16 @@ impl Drop for OwnerServer {
 }
 
 fn start_owner_ipc(vault_dir: &std::path::Path) -> OwnerServer {
+    spawn_owner_ipc(vault_dir, wispkey_bin().args(["tray", "--ipc-only"]))
+}
+
+fn spawn_owner_ipc(
+    vault_dir: &std::path::Path,
+    command: &mut std::process::Command,
+) -> OwnerServer {
     let started = Instant::now();
     let mut child = ChildGuard(
-        wispkey_bin()
-            .args(["tray", "--ipc-only"])
+        command
             .env("WISPKEY_VAULT_PATH", vault_dir)
             .env("WISPKEY_PASSWORD", "test-password")
             .env("WISPKEY_PROTECTOR", "file")
@@ -184,7 +190,11 @@ async fn abandon_owner_response(vault_dir: &std::path::Path, mut request: serde_
     // this client closes without reading. No handler delay or test hook is used.
     request["id"] = json!("x".repeat(2 * 1024 * 1024));
     let mut encoded = serde_json::to_vec(&request).expect("encode raw request");
-    encoded.push(b'\n');
+    // On Windows, let EOF finish the JSON request. Otherwise the server can
+    // queue a reply while the named pipe client still has a pending write.
+    if !cfg!(windows) {
+        encoded.push(b'\n');
+    }
     let mut client = raw_owner_connection(vault_dir).await;
     tokio::time::timeout(Duration::from_secs(5), client.write_all(&encoded))
         .await
@@ -772,8 +782,33 @@ async fn owner_ipc_duplicate_name_fails_closed() {
 
 #[tokio::test]
 async fn owner_ipc_changes_master_password_and_fails_closed() {
+    const CHILD: &str = "WISPKEY_TEST_ROTATION_SERVER";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let dir = wispkey::core::Vault::vault_dir();
+        assert_eq!(dir, std::path::Path::new(&path));
+        assert_eq!(
+            dir.canonicalize().unwrap().parent(),
+            Some(std::env::temp_dir().canonicalize().unwrap().as_path())
+        );
+        isolate_rotation_keyring();
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .init();
+        owner_ipc::serve_at(&dir.join("owner.sock")).await.unwrap();
+        return;
+    }
     let dir = tempfile::tempdir().expect("vault dir");
-    let mut server = start_owner_ipc(dir.path());
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "owner_ipc_changes_master_password_and_fails_closed",
+            "--nocapture",
+        ])
+        .env(CHILD, dir.path())
+        .env_remove("WISPKEY_PROJECT")
+        .env_remove("WISPKEY_SESSION_TIMEOUT");
+    let mut server = spawn_owner_ipc(dir.path(), &mut command);
     let initialized = owner_call(
         dir.path(),
         json!({"id":"create","method":"initialize","params":{

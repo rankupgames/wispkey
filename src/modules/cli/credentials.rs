@@ -130,6 +130,16 @@ pub async fn handle_add(args: AddCredentialArgs<'_>) {
 
 /// Lists credentials for a partition, the active or named project, or all projects.
 pub async fn handle_list(partition: Option<&str>, project: Option<&str>, all_projects: bool) {
+    handle_list_page(partition, project, all_projects, 0, 50).await
+}
+
+pub async fn handle_list_page(
+    partition: Option<&str>,
+    project: Option<&str>,
+    all_projects: bool,
+    offset: usize,
+    limit: usize,
+) {
     let vault = match Vault::open_with_session() {
         Ok(v) => v,
         Err(e) => {
@@ -154,6 +164,9 @@ pub async fn handle_list(partition: Option<&str>, project: Option<&str>, all_pro
 
     match list_result {
         Ok(credentials) => {
+            let total = credentials.len();
+            let end = offset.saturating_add(limit).min(total);
+            let credentials = &credentials[offset.min(total)..end];
             if json_output() {
                 let active = project
                     .map(String::from)
@@ -162,10 +175,22 @@ pub async fn handle_list(partition: Option<&str>, project: Option<&str>, all_pro
                     credentials.iter().map(credential_json).collect();
                 print_json(serde_json::json!({
                     "credentials": list,
+                    "total": total,
+                    "next_offset": (end<total).then_some(end),
                     "project": if all_projects { serde_json::Value::String("*".to_string()) } else { serde_json::Value::String(active) },
                     "all_projects": all_projects,
                     "partition": partition,
                 }));
+                return;
+            }
+            if end < total {
+                eprintln!(
+                    "Showing {} of {total}. Continue with --offset {end}",
+                    credentials.len()
+                );
+            }
+            if offset > 0 && credentials.is_empty() {
+                println!("No more credentials.");
                 return;
             }
             if credentials.is_empty() {
@@ -189,7 +214,7 @@ pub async fn handle_list(partition: Option<&str>, project: Option<&str>, all_pro
                 "NAME", "TYPE", "DESCRIPTION", "CREATED"
             );
             println!("{}", "-".repeat(102));
-            for cred in &credentials {
+            for cred in credentials {
                 let tags = if cred.tags.is_empty() {
                     String::new()
                 } else {
