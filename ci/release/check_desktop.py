@@ -23,6 +23,9 @@ def windows_packager():
         raise SystemExit("Git for Windows Bash is missing")
     # Calling usr/bin/bash.exe directly skips the Git Bash launcher's PATH setup.
     env = dict(os.environ, PATH=str(bash.parent) + os.pathsep + os.environ["PATH"])
+    # The ZIP script passes an MSYS output path to native Python.
+    env.pop("MSYS_NO_PATHCONV", None)
+    env.pop("MSYS2_ARG_CONV_EXCL", None)
     # Pass the native path directly to the supervisor. MSYS can report $BASH as /usr/bin/bash.
     return (sys.executable, "-B", "ci/command_line.py", bash), env
 

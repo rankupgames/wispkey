@@ -28,7 +28,9 @@ if ($env:OS -ne 'Windows_NT') { throw 'This contention check requires Windows.' 
 # Compile before constraining CPU: the experiment measures IPC, not rustc.
 $buildOutput = [IO.Path]::GetTempFileName()
 try {
-    $build = Start-Process -FilePath 'cargo' -ArgumentList 'test --locked --test owner_ipc --no-run --message-format=json' `
+    # Keep debug assertions and the real hash parameters under single-core contention.
+    $build = Start-Process -FilePath 'cargo' `
+        -ArgumentList 'test --locked --config profile.test.package.argon2.opt-level=3 --test owner_ipc --no-run --message-format=json' `
         -PassThru -NoNewWindow -RedirectStandardOutput $buildOutput
     # Windows PowerShell 5.1 needs the process handle to read ExitCode after a timed wait.
     $null = $build.Handle

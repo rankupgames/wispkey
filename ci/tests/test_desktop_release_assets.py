@@ -37,7 +37,11 @@ class JenkinsDesktopTests(unittest.TestCase):
                     desktop.windows_packager()
                 run.assert_called_once_with("git", "var", "GIT_SHELL_PATH")
                 (tools / "bash.exe").touch()
-                command, env = desktop.windows_packager()
+                with patch.dict(os.environ, MSYS_NO_PATHCONV="1", MSYS2_ARG_CONV_EXCL="*"):
+                    command, env = desktop.windows_packager()
+                    self.assertNotIn("MSYS_NO_PATHCONV", env)
+                    self.assertNotIn("MSYS2_ARG_CONV_EXCL", env)
+                    self.assertEqual(os.environ["MSYS_NO_PATHCONV"], "1")
                 self.assertEqual(command, (sys.executable, "-B", "ci/command_line.py", tools / "bash.exe"))
                 self.assertEqual(env["PATH"], str(tools) + os.pathsep + os.environ["PATH"])
 
