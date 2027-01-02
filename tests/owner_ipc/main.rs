@@ -190,7 +190,11 @@ async fn abandon_owner_response(vault_dir: &std::path::Path, mut request: serde_
     // this client closes without reading. No handler delay or test hook is used.
     request["id"] = json!("x".repeat(2 * 1024 * 1024));
     let mut encoded = serde_json::to_vec(&request).expect("encode raw request");
-    encoded.push(b'\n');
+    // On Windows, let EOF finish the JSON request. Otherwise the server can
+    // queue a reply while the named pipe client still has a pending write.
+    if !cfg!(windows) {
+        encoded.push(b'\n');
+    }
     let mut client = raw_owner_connection(vault_dir).await;
     tokio::time::timeout(Duration::from_secs(5), client.write_all(&encoded))
         .await
