@@ -337,6 +337,33 @@ class Suite:
             raise LocalError("incomplete trusted-device proof")
         self.detail(f"two devices, rejection in {duration} ms, 0 plaintext matches")
 
+    def windows_quick(self):
+        if sys.platform != "win32":
+            raise LocalError("windows-quick requires Windows")
+        # Reuse the native checkout's debug artifacts, with no downloads or owner configuration.
+        for key in ("CARGO_INCREMENTAL", "CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"):
+            self.env.pop(key)
+        self.env.update(CARGO_NET_OFFLINE="true", AWS_LC_SYS_PREBUILT_NASM="1")
+        # MSVC discovers the installed linker through the Windows system directories.
+        for key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "SystemDrive", "windir", "OS"):
+            if key in os.environ:
+                self.env[key] = os.environ[key]
+        self.run("ZIP and receiver fixtures", sys.executable, "-B", "-m", "unittest",
+                 "ci.tests.test_desktop_release_assets.JenkinsDesktopTests",
+                 "ci.tests.test_windows_receiver_artifact", tests="python")
+        # Match the contention fixture so Cargo can reuse the same CLI for both runs.
+        cargo = ("cargo", "test", "--locked", "--config", "profile.test.package.argon2.opt-level=3")
+        self.run("compile Windows fixtures", *cargo, "--test", "risk", "--test", "owner_ipc_diagnostics", "--no-run")
+        self.stage_cli(self.scratch)
+        for target, name in (("risk", "history_scan_does_not_claim_absent_objects"),
+                             ("owner_ipc_diagnostics", "controlled_pipe_delivery_after_delayed_application_read")):
+            self.run(name, *cargo, "--test", target, name, "--", "--exact", tests=(name,))
+        self.run("single-core owner IPC", "powershell.exe", "-NoProfile", "-NonInteractive", "-File",
+                 "ci/fixtures/test-owner-ipc-contention.ps1", "-Runs", "1",
+                 tests=("abandoned_shutdown_response_still_exits_successfully",
+                        "owner_ipc_changes_master_password_and_fails_closed"))
+        print(f"[local] {self.total} Windows tests passed", flush=True)
+
     def check(self):
         common = Path(self.run("resolve peers", "git", "rev-parse", "--path-format=absolute", "--git-common-dir"))
         cloud_source = peer(common, "wispkey-cloud", "WISPKEY_CLOUD_DIR")
@@ -443,6 +470,7 @@ class Suite:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--windows-quick", action="store_true", help="run cached Windows regression tests only")
     parser.add_argument("--dry-run", action="store_true", help="preview without executing")
     args = parser.parse_args()
     if args.dry_run:
@@ -450,7 +478,11 @@ def main():
         return
     try:
         with tempfile.TemporaryDirectory(prefix="wk-", dir=scratch_parent()) as scratch:
-            Suite(Path(scratch).resolve(), args.debug).check()
+            suite = Suite(Path(scratch).resolve(), args.debug)
+            if args.windows_quick:
+                suite.windows_quick()
+            else:
+                suite.check()
     except LocalError as error:
         sys.exit(f"[local] {error}")
     except subprocess.TimeoutExpired as error:

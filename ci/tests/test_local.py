@@ -44,6 +44,18 @@ class LocalTests(unittest.TestCase):
             self.assertNotIn(str(ROOT), plan.stdout)
             self.assertFalse(list(Path(caller).iterdir()))
 
+    def test_windows_quick_requires_windows_and_uses_the_local_runner(self):
+        preview = subprocess.run([sys.executable, "-B", ROOT / "ci/verify.py", "--suite", "windows-quick",
+                                  "--dry-run", "--debug"], capture_output=True, text=True, check=True)
+        self.assertIn("ci/fixtures/local.py --windows-quick --debug", preview.stdout)
+        self.assertNotIn("PASSED", preview.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            suite = local.Suite(Path(tmp), debug=False)
+            with patch.object(sys, "platform", "linux"), patch.object(suite, "run") as run:
+                with self.assertRaisesRegex(local.LocalError, "requires Windows"):
+                    suite.windows_quick()
+                run.assert_not_called()
+
     def test_peer_resolution_uses_main_git_directory_or_an_explicit_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
