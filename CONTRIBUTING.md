@@ -43,6 +43,12 @@ For [optional product analytics](USAGE.md#optional-product-analytics), configure
 
 ### Local verification
 
+On Windows, run `python ci/verify.py --suite windows-quick --debug` with Python 3.11+,
+Git for Windows and a populated Cargo cache. This offline check tests the ZIP and receiver
+fixtures, Git history, named pipes and one single-core IPC pass with isolated Dev vaults.
+It starts headless Dev IPC processes. Jenkins still builds the real bundle and runs all
+three contention passes.
+
 Run this from the WispKey checkout or a linked worktree.
 
 ```bash

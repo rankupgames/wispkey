@@ -58,26 +58,29 @@ class JenkinsDesktopTests(unittest.TestCase):
                 check_desktop.main()
             build.assert_not_called()
 
-    @unittest.skipIf(os.name == "nt", "POSIX packaging fixture")
     def test_jenkins_bundle_round_trip_checks_dev_identity_and_never_starts_the_tray(self):
         sys.path.insert(0, str(SCRIPT.parent))
         self.addCleanup(sys.path.pop, 0)
         import check_desktop as desktop
-        row = next(row for row in desktop.desktop_matrix()["include"] if row["target"] == "aarch64-apple-darwin")
+        target = "x86_64-pc-windows-msvc" if os.name == "nt" else "aarch64-apple-darwin"
+        row = next(row for row in desktop.desktop_matrix()["include"] if row["target"] == target)
         with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, CARGO_TARGET_DIR=scratch, PYTHON=sys.executable):
             output = Path(scratch) / row["target"] / "release"
             output.mkdir(parents=True)
-            (output / "wispkey").write_bytes(b"synthetic cli")
-            (output / "wispkey-tray").write_bytes(b"synthetic ui")
+            (output / ("wispkey" + row["suffix"])).write_bytes(b"synthetic cli")
+            (output / ("wispkey-tray" + row["suffix"])).write_bytes(b"synthetic ui")
             execute = subprocess.run
             def fixture(args, **kwargs):
                 name = Path(args[0]).name
                 if name in ("cargo", "otool"):
                     return subprocess.CompletedProcess(args, 0, "")
-                if name == "wispkey":
+                if name == "wispkey" + row["suffix"]:
                     self.assertEqual(args[1:], ("--version",))
                     return subprocess.CompletedProcess(args, 0, identity)
-                self.assertIn(name, ("tar", "bash"))
+                if os.name == "nt":
+                    self.assertIn(name, ("git", Path(sys.executable).name, "powershell.exe"))
+                else:
+                    self.assertIn(name, ("tar", "bash"))
                 return execute(args, cwd=ROOT, **kwargs)
             with patch.object(subprocess, "run", side_effect=fixture):
                 identity = "wispkey 1.2.3-dev"

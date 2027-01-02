@@ -45,6 +45,8 @@ def suites(root=ROOT, *, debug=False):
             (root, ["cargo", "build", "--locked", "-p", "wispkey-tray"]),
             (root, ["cargo", "test", "--locked", "-p", "wispkey-tray"]),
         ],
+        "windows-quick": [(root, [sys.executable, "-I", "-B", "ci/fixtures/local.py", "--windows-quick",
+                                  *(["--debug"] if debug else [])])],
         "local": [(root, [sys.executable, "-I", "-B", "ci/fixtures/local.py", *(["--debug"] if debug else [])])],
         "cli": [
             (root, ["cargo", "fmt", "--all", "--", "--check"]),
@@ -98,7 +100,7 @@ def run(selected, catalog, *, dry_run=False, execute=supervise, find=shutil.whic
     failed = []
     for name in dict.fromkeys(selected):
         for directory, argv in catalog[name]:
-            if name == "local":
+            if name in ("local", "windows-quick"):
                 print(f"[local] python3 {' '.join(argv[1:])}", flush=True)
             else:
                 print(f"[{name}] {directory}: {' '.join(argv)}", flush=True)
@@ -163,8 +165,8 @@ def main(argv=None):
     if not 1 <= args.timeout_seconds <= 86400:
         parser.error("--timeout-seconds must be between 1 and 86400")
     selected = (["cli", "browser", "automation"] if args.all else []) + (args.suite or [])
-    if args.debug and "local" not in selected:
-        parser.error("--debug requires --suite local")
+    if args.debug and not {"local", "windows-quick"}.intersection(selected):
+        parser.error("--debug requires --suite local or --suite windows-quick")
     try:
         return run(selected or ["cli"], suites(debug=args.debug), dry_run=args.dry_run,
                    timeout=args.timeout_seconds, full_output=args.full_output)
