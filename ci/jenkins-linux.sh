@@ -13,6 +13,11 @@ if [[ $# == 2 && $2 == --dry-run ]]; then
 fi
 [[ $# == 1 && $(uname -s) == Linux ]] || exit 2
 export PATH="$HOME/.cargo/bin:$PATH" RUSTC_WRAPPER='' CARGO_BUILD_JOBS=2
+if [[ $lane == linux-rust ]]; then
+    # Leave memory for the linker on the shared 16 GiB worker profile.
+    cpus="$(nproc)"
+    export CARGO_BUILD_JOBS="$((cpus < 6 ? cpus : 6))"
+fi
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 export DOCKER_CONFIG="$scratch/docker"
