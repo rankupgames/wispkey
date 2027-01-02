@@ -16,17 +16,19 @@ def run(*args, env=None):
     return subprocess.run(args, env=env, check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
 
 
-def windows_bash():
+def windows_packager():
     # A shim or mingw64/bin/git.exe need not be next to Git's bin directory.
     bash = Path(run("git", "var", "GIT_SHELL_PATH")).with_name("bash.exe")
     if not bash.is_absolute() or not bash.is_file():
         raise SystemExit("Git for Windows Bash is missing")
     # Calling usr/bin/bash.exe directly skips the Git Bash launcher's PATH setup.
-    return bash, dict(os.environ, PATH=str(bash.parent) + os.pathsep + os.environ["PATH"])
+    env = dict(os.environ, PATH=str(bash.parent) + os.pathsep + os.environ["PATH"])
+    # Pass the native path directly to the supervisor. MSYS can report $BASH as /usr/bin/bash.
+    return (sys.executable, "-B", "ci/command_line.py", bash), env
 
 
 def check_bundle(row, version, revision, directory):
-    bash, shell_env = windows_bash() if os.name == "nt" else ("bash", None)
+    packager, shell_env = windows_packager() if os.name == "nt" else (("bash",), None)
     target = row["target"]
     binaries = [name + row["suffix"] for name in ("wispkey", "wispkey-tray")]
     output = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / target / "release"
@@ -34,12 +36,12 @@ def check_bundle(row, version, revision, directory):
                     "-p", "wispkey", "-p", "wispkey-tray", "--bin", "wispkey", "--bin", "wispkey-tray"], check=True)
     subprocess.run(["cargo", "test", "--release", "--locked", "--target", target, "-p", "wispkey-tray"], check=True)
     dist, extracted = directory / "dist", directory / "extracted"
-    run(bash, "ci/release/package-release-asset.sh", "--target", target, "--binary", output / binaries[0],
+    run(*packager, "ci/release/package-release-asset.sh", "--target", target, "--binary", output / binaries[0],
         "--tray-binary", output / binaries[1], "--version", version, "--commit", revision,
         "--license", "LICENSE", "--readme", "README.md", "--out-dir", dist, env=shell_env)
     archive = dist / row["archive"]
     sums = dist / "SHA256SUMS.txt"
-    run(bash, "ci/release/sha256sums.sh", "--dir", dist, "--out", sums, env=shell_env)
+    run(*packager, "ci/release/sha256sums.sh", "--dir", dist, "--out", sums, env=shell_env)
     if sums.read_text().splitlines() != [f"{sha256(archive)}  {archive.name}"]:
         raise SystemExit("archive checksum mismatch")
     if row["suffix"]:
