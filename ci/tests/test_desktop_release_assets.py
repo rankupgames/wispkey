@@ -34,11 +34,11 @@ class JenkinsDesktopTests(unittest.TestCase):
             tools.mkdir(parents=True)
             with patch.object(desktop, "run", return_value=str(tools / "sh.exe")) as run:
                 with self.assertRaisesRegex(SystemExit, "Bash is missing"):
-                    desktop.windows_bash()
+                    desktop.windows_packager()
                 run.assert_called_once_with("git", "var", "GIT_SHELL_PATH")
                 (tools / "bash.exe").touch()
-                bash, env = desktop.windows_bash()
-                self.assertEqual(bash, tools / "bash.exe")
+                command, env = desktop.windows_packager()
+                self.assertEqual(command, (sys.executable, "-B", "ci/command_line.py", tools / "bash.exe"))
                 self.assertEqual(env["PATH"], str(tools) + os.pathsep + os.environ["PATH"])
 
     def test_wrong_source_fails_before_any_build(self):
