@@ -30,10 +30,13 @@ $buildOutput = [IO.Path]::GetTempFileName()
 try {
     $build = Start-Process -FilePath 'cargo' -ArgumentList 'test --locked --test owner_ipc --no-run --message-format=json' `
         -PassThru -NoNewWindow -RedirectStandardOutput $buildOutput
+    # Windows PowerShell 5.1 needs the process handle to read ExitCode after a timed wait.
+    $null = $build.Handle
     if (-not $build.WaitForExit(1200000)) {
         & taskkill.exe /PID $build.Id /T /F | Out-Null
         throw 'Owner IPC build timed out.'
     }
+    $build.WaitForExit() # Drain the redirected Cargo JSON after the bounded wait succeeds.
     if ($build.ExitCode -ne 0) { throw 'Failed to build owner IPC tests.' }
     $artifacts = Get-Content -LiteralPath $buildOutput
 } finally {
