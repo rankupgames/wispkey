@@ -365,6 +365,7 @@ fn history_password_change_rewraps_existing_rows() {
     const CHILD: &str = "WISPKEY_TEST_HISTORY_ROTATE";
     if std::env::var_os(CHILD).is_some() {
         use wispkey::core::Vault;
+        crate::common::isolate_rotation_keyring();
         let next = "synthetic-rotated-history-password";
         assert!(
             Vault::change_master_password(PASSWORD, next, next)

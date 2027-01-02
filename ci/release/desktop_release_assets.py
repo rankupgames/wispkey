@@ -40,7 +40,7 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def prepare_inventory(metadata, version):
+def prepare_inventory(metadata, version, dry_run=False):
     """Compare the generated tray graph with Cargo's locked, resolved build graph."""
     tray = Path("extensions/wispkey-tray")
     inputs = [path for path in (tray / "wispkey.json", tray / "wispkey.cdx.json") if path.is_file()]
@@ -97,11 +97,13 @@ def prepare_inventory(metadata, version):
             hashes = [h["content"] for h in entry.get("hashes", []) if h["alg"] == "SHA-256"]
             if not digest or hashes != [digest]:
                 raise SystemExit(f"{pkg['name']}: desktop inventory checksum differs from Cargo.lock")
+    if dry_run:
+        return f"Dry run: verified inventory for {version}, no file moved"
     inputs[0].replace(DESKTOP_SBOM)
     return sha256(Path(DESKTOP_SBOM))
 
 
-def stage(artifacts, dist, commit, sbom_sha256):
+def stage(artifacts, dist, commit, sbom_sha256, dry_run=False):
     bundles = {
         f"desktop-tray-{row['target']}-{commit}": row["archive"]
         for row in desktop_matrix()["include"]
@@ -121,6 +123,9 @@ def stage(artifacts, dist, commit, sbom_sha256):
         if checksum != [f"{sha256(archive)}  {name}"]:
             raise SystemExit(f"{name}: checksum mismatch")
         assets.append(archive)
+    if dry_run:
+        print(f"Dry run: verified {len(assets)} assets, no files copied")
+        return
     dist.mkdir()
     for asset in assets:
         shutil.copy2(asset, dist / asset.name)
@@ -146,15 +151,17 @@ def verify_draft(release, dist, tag, commit):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("matrix")
-    inventory = commands.add_parser("inventory")
+    commands.add_parser("matrix", allow_abbrev=False)
+    inventory = commands.add_parser("inventory", allow_abbrev=False)
+    inventory.add_argument("--dry-run", action="store_true")
     inventory.add_argument("--version", required=True)
-    prepare = commands.add_parser("stage")
+    prepare = commands.add_parser("stage", allow_abbrev=False)
+    prepare.add_argument("--dry-run", action="store_true")
     prepare.add_argument("--artifacts", required=True, type=Path)
     prepare.add_argument("--sbom-sha256", required=True)
-    verify = commands.add_parser("verify-draft")
+    verify = commands.add_parser("verify-draft", allow_abbrev=False)
     verify.add_argument("--tag", required=True)
     for command in (prepare, verify):
         command.add_argument("--dist", required=True, type=Path)
@@ -165,17 +172,19 @@ def main():
         return
     if args.command == "inventory":
         try:
-            print(prepare_inventory(json.load(sys.stdin), args.version))
+            print(prepare_inventory(json.load(sys.stdin), args.version, args.dry_run))
         except (AttributeError, KeyError, TypeError, ValueError):
             raise SystemExit("invalid desktop inventory or Cargo metadata") from None
         return
     if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         parser.error("--commit must be a full Git commit SHA")
     if args.command == "stage":
-        stage(args.artifacts, args.dist, args.commit, args.sbom_sha256)
+        stage(args.artifacts, args.dist, args.commit, args.sbom_sha256, args.dry_run)
     else:
         verify_draft(json.load(sys.stdin), args.dist, args.tag, args.commit)
 
 
 if __name__ == "__main__":
-    main()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from command_line import run as run_command
+    run_command(main)

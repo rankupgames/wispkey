@@ -18,10 +18,19 @@ pub(super) fn json_output() -> bool {
 }
 
 pub(super) fn print_json(value: serde_json::Value) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&value).expect("json output must serialize")
-    );
+    let text = serde_json::to_string(&value).expect("json output must serialize");
+    if text.len() > crate::modules::limits::MAX_REPLY && super::bounded_query() {
+        eprintln!("Response exceeds 64 KiB. Narrow the query or pass --full-output.");
+        super::exit_undelivered(2);
+    }
+    if text.len() < 4096 {
+        let pretty = serde_json::to_string_pretty(&value).expect("json output must serialize");
+        if pretty.lines().count() <= 200 || !super::bounded_query() {
+            std::println!("{pretty}");
+            return;
+        }
+    }
+    std::println!("{text}");
 }
 
 pub(super) fn credential_json(cred: &core::Credential) -> serde_json::Value {

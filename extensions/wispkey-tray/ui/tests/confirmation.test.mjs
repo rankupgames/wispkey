@@ -207,3 +207,19 @@ test("a wrong unlock phrase is cleared and never reused as the master password",
   assert.equal(await result, ok);
   assert.deepEqual(calls[1], { method: "unlock", params: { password: "synthetic-right" } });
 });
+
+test("signing requires a master password when Touch ID is unavailable and stops on decline", async () => {
+  const sign = flow => flow.confirmItem("agent_run_decide", { id: "sign-test", decision: "allow" }, "Sign", () => true);
+  const manual = fixture({ touch_id_supported: false });
+  const pending = sign(manual.flow);
+  assert.equal(manual.flow.screen.step, "master");
+  manual.flow.submit("synthetic-only");
+  assert.equal(await pending, ok);
+  assert.equal(manual.calls[0].params.master_password, "synthetic-only");
+  const biometric = fixture({}, [declined]);
+  const scan = sign(biometric.flow);
+  assert.equal(biometric.flow.screen.next, undefined);
+  assert.equal(await scan, declined);
+  assert.equal(biometric.calls.length, 1);
+  assert.equal(biometric.flow.screen, null);
+});

@@ -197,7 +197,14 @@ fn file_bounds_make_the_result_incomplete() {
     fixture.scan(&[absolute.to_str().unwrap()], 2);
 
     fixture.write("many.txt", format!("{}\n", canary()).repeat(10_001));
-    let report = fixture.scan(&["many.txt"], 2);
+    let capped = fixture.0.command(&["risk", "scan", "many.txt"], b"");
+    assert_eq!(capped.status.code(), Some(2));
+    assert!(capped.stdout.is_empty());
+    let error = String::from_utf8(capped.stderr).unwrap();
+    assert!(error.contains("--full-output"));
+    assert_eq!(error.matches("Recovery:").count(), 1);
+
+    let report = fixture.scan(&["--full-output", "many.txt"], 2);
     assert_eq!(findings(&report).len(), 10_001);
     assert_eq!(reasons(&report), ["finding_limit"]);
 }
@@ -328,15 +335,16 @@ fn history_scan_does_not_claim_absent_objects() {
     fixture.commit("second");
     fixture.git(&["config", "uploadpack.allowFilter", "true"]);
     let parent = fixture.root().join("clones");
-    let source = url::Url::from_directory_path(fixture.root()).unwrap();
+    // Clone from the fixture working directory. Force the transport so Git honors depth and filters.
     let clone = |name: &str, filter: &str| {
         let target = parent.join(name);
         fixture.git(&[
             "clone",
             "-q",
             "--no-checkout",
+            "--no-local",
             filter,
-            source.as_str(),
+            ".",
             target.to_str().unwrap(),
         ]);
         target

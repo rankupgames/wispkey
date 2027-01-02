@@ -406,7 +406,11 @@ async fn serve_relay_listener(listener: TcpListener, runtime: RelayRuntime) {
                     RELAY_OPERATION_PATH => "relay-operation",
                     _ => "relay-management",
                 };
-                super::audited_response(route, handle_relay_request(req, runtime.clone()))
+                super::audited_response(
+                    route,
+                    handle_relay_request(req, runtime.clone()),
+                    crate::modules::limits::REQUEST_TIMEOUT,
+                )
             });
             if let Err(e) = http1::Builder::new()
                 .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
@@ -430,7 +434,8 @@ async fn handle_relay_request(
         return Ok(relay_error(StatusCode::UNAUTHORIZED, "unauthorized", None));
     }
     let uri = req.uri();
-    if uri.scheme().is_some() || uri.authority().is_some() || uri.query().is_some() {
+    let preview = super::management::preview_requested(req.method(), uri);
+    if uri.scheme().is_some() || uri.authority().is_some() || (uri.query().is_some() && !preview) {
         return Ok(relay_error(
             StatusCode::NOT_FOUND,
             "unavailable_in_relay_mode",
@@ -447,6 +452,10 @@ async fn handle_relay_request(
                 "mode": RELAY_MODE,
             }),
         ),
+        (&Method::POST, "/api/shutdown") if !hyper::body::Body::is_end_stream(req.body()) => {
+            super::management::invalid_options()
+        }
+        (&Method::POST, "/api/shutdown") if preview => super::management::preview(),
         (&Method::POST, "/api/shutdown") => {
             lifecycle::record_event(
                 "shutdown_requested",
@@ -458,14 +467,14 @@ async fn handle_relay_request(
             json_response(StatusCode::OK, &json!({ "stopping": true }))
         }
         (&Method::POST, RELAY_API_PATH) => {
-            relay_request(req.into_body(), &runtime, parse_api_input).await
+            relay_request(req.into_body(), &runtime, preview, parse_api_input).await
         }
-        (&Method::POST, RELAY_UPLOAD_PATH) => relay_upload(req, &runtime).await,
+        (&Method::POST, RELAY_UPLOAD_PATH) => relay_upload(req, &runtime, preview).await,
         (&Method::POST, RELAY_HTTP_PATH) => {
-            relay_request(req.into_body(), &runtime, parse_relay_input).await
+            relay_request(req.into_body(), &runtime, preview, parse_relay_input).await
         }
         (&Method::POST, RELAY_OPERATION_PATH) => {
-            relay_request(req.into_body(), &runtime, parse_operation_input).await
+            relay_request(req.into_body(), &runtime, preview, parse_operation_input).await
         }
         _ => relay_error(StatusCode::NOT_FOUND, "unavailable_in_relay_mode", None),
     };
@@ -475,6 +484,7 @@ async fn handle_relay_request(
 async fn relay_request(
     body: Incoming,
     runtime: &RelayRuntime,
+    preview: bool,
     parse: fn(&[u8]) -> Result<RelayRequest, &'static str>,
 ) -> Response<Full<Bytes>> {
     let Ok(_permit) = runtime.permits.clone().try_acquire_owned() else {
@@ -488,6 +498,9 @@ async fn relay_request(
         Ok(request) => request,
         Err(code) => return relay_error(StatusCode::BAD_REQUEST, code, None),
     };
+    if preview {
+        return super::management::preview();
+    }
     send_once(&request, None).await
 }
 
@@ -502,7 +515,11 @@ async fn read_body(body: Incoming, limit: usize) -> Result<Bytes, Box<Response<F
     Err(Box::new(relay_error(status, code, None)))
 }
 
-async fn relay_upload(req: Request<Incoming>, runtime: &RelayRuntime) -> Response<Full<Bytes>> {
+async fn relay_upload(
+    req: Request<Incoming>,
+    runtime: &RelayRuntime,
+    preview: bool,
+) -> Response<Full<Bytes>> {
     use base64::Engine;
     let request = match req
         .headers()
@@ -523,6 +540,7 @@ async fn relay_upload(req: Request<Incoming>, runtime: &RelayRuntime) -> Respons
     };
     let limit = crate::core::relay::MAX_UPLOAD_BYTES as usize;
     match read_body(req.into_body(), limit).await {
+        Ok(_) if preview => super::management::preview(),
         Ok(body) => send_once(&request, Some(&body)).await,
         Err(response) => *response,
     }

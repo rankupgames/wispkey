@@ -23,6 +23,15 @@ struct Cli {
     /// Output format for machine consumers such as WispKey Desktop
     #[arg(long = "format", global = true, value_enum, default_value_t = OutputFormat::Text)]
     output_format: OutputFormat,
+    /// Allow verbose inventory output beyond 64 KiB (pagination still applies)
+    #[arg(long, global = true)]
+    full_output: bool,
+    /// Preview command syntax without executing (restore performs its native preflight)
+    #[arg(long, global = true)]
+    dry_run: bool,
+    /// Deadline for finite commands in seconds
+    #[arg(long, global = true, default_value_t = 360, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    timeout_seconds: u64,
 
     #[command(subcommand)]
     command: Commands,
@@ -50,11 +59,11 @@ struct AddArgs {
     description: Option<String>,
 
     /// The secret value to store; exposed in shell history and process listings
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long)]
     value: Option<String>,
 
     /// Read the secret value from a file, or '-' for stdin
-    #[arg(long)]
+    #[arg(long, conflicts_with = "value")]
     value_file: Option<String>,
 
     /// Allowed target hosts (comma-separated, glob patterns)
@@ -144,7 +153,7 @@ struct ExecArgs {
     project: Option<String>,
 
     /// Write the secret plus a newline to the child's stdin, then close stdin
-    #[arg(long = "stdin")]
+    #[arg(long = "stdin", required_unless_present_any = ["env_vars", "askpass"])]
     stdin_channel: bool,
 
     /// Set a child-only environment variable to the secret value
@@ -156,7 +165,7 @@ struct ExecArgs {
     askpass: bool,
 
     /// Child command and arguments after --
-    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    #[arg(required = true, trailing_var_arg = true)]
     command: Vec<String>,
 }
 
@@ -213,7 +222,7 @@ struct RunArgs {
     project: Option<String>,
 
     /// Child command and arguments after --
-    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    #[arg(required = true, trailing_var_arg = true)]
     command: Vec<String>,
 }
 
@@ -232,8 +241,74 @@ struct InjectArgs {
     project: Option<String>,
 
     /// Write rendered plaintext to stdout instead of an owner-only file
-    #[arg(long)]
+    #[arg(long, conflicts_with = "output", required_unless_present = "output")]
     stdout: bool,
+}
+
+#[derive(Args)]
+struct ListArgs {
+    /// Filter by partition
+    #[arg(long)]
+    partition: Option<String>,
+
+    /// Filter by project (default: active project)
+    #[arg(long)]
+    project: Option<String>,
+
+    /// Show credentials across all projects
+    #[arg(long, conflicts_with_all = ["project", "partition"])]
+    all_projects: bool,
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..=1000))]
+    limit: u64,
+}
+
+#[derive(Args)]
+struct ImportArgs {
+    /// Path to the .env file
+    path: String,
+
+    /// Prefix for imported credential names
+    #[arg(long)]
+    prefix: Option<String>,
+
+    /// Partition to import into (default: personal)
+    #[arg(long)]
+    partition: Option<String>,
+
+    /// Project to import into (default: active project)
+    #[arg(long)]
+    project: Option<String>,
+}
+
+#[derive(Args)]
+struct LogArgs {
+    /// Number of recent entries to show
+    #[arg(long, default_value = "50")]
+    last: usize,
+
+    /// Filter by credential name
+    #[arg(long)]
+    credential: Option<String>,
+
+    /// Filter entries since this date (YYYY-MM-DD)
+    #[arg(long)]
+    since: Option<String>,
+}
+
+#[derive(Args)]
+struct IntegrateArgs {
+    /// Target client: cursor, codex, claude-code, or generic-mcp
+    client: IntegrateClient,
+
+    /// Print the generated config without writing
+    #[arg(long)]
+    print: bool,
+
+    /// Override the destination config path
+    #[arg(long)]
+    path: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -279,19 +354,7 @@ enum Commands {
     Certificate(cli::CertificateCommand),
 
     /// List all credentials (names only, never values)
-    List {
-        /// Filter by partition
-        #[arg(long)]
-        partition: Option<String>,
-
-        /// Filter by project (default: active project)
-        #[arg(long)]
-        project: Option<String>,
-
-        /// Show credentials across all projects
-        #[arg(long)]
-        all_projects: bool,
-    },
+    List(ListArgs),
 
     /// Get details for a credential
     Get {
@@ -347,22 +410,7 @@ enum Commands {
     Serve(ServeArgs),
 
     /// Import credentials from a .env file
-    Import {
-        /// Path to the .env file
-        path: String,
-
-        /// Prefix for imported credential names
-        #[arg(long)]
-        prefix: Option<String>,
-
-        /// Partition to import into (default: personal)
-        #[arg(long)]
-        partition: Option<String>,
-
-        /// Project to import into (default: active project)
-        #[arg(long)]
-        project: Option<String>,
-    },
+    Import(ImportArgs),
 
     /// Discover and attach .env files to WispKey projects and environments
     Env {
@@ -383,18 +431,7 @@ enum Commands {
     Doctor,
 
     /// Generate or write MCP client configuration
-    Integrate {
-        /// Target client: cursor, codex, claude-code, or generic-mcp
-        client: IntegrateClient,
-
-        /// Print the generated config without writing
-        #[arg(long)]
-        print: bool,
-
-        /// Override the destination config path
-        #[arg(long)]
-        path: Option<String>,
-    },
+    Integrate(IntegrateArgs),
 
     /// Manage the local WispKey proxy control plane
     Proxy {
@@ -403,19 +440,7 @@ enum Commands {
     },
 
     /// Query the audit log
-    Log {
-        /// Number of recent entries to show
-        #[arg(long, default_value = "50")]
-        last: usize,
-
-        /// Filter by credential name
-        #[arg(long)]
-        credential: Option<String>,
-
-        /// Filter entries since this date (YYYY-MM-DD)
-        #[arg(long)]
-        since: Option<String>,
-    },
+    Log(LogArgs),
 
     /// Export or stream audit events for SIEM egress
     Audit {
@@ -783,9 +808,6 @@ enum BackupCommands {
     Restore {
         /// Path to a .wkbackup file
         path: String,
-        /// Plan the restore without writing
-        #[arg(long)]
-        dry_run: bool,
         /// Restore into this vault directory instead of WISPKEY_VAULT_PATH
         #[arg(long)]
         target: Option<String>,
@@ -1098,7 +1120,7 @@ enum LoginCommands {
         #[arg(long)]
         project: Option<String>,
         /// Show logins across all projects
-        #[arg(long)]
+        #[arg(long, conflicts_with = "project")]
         all_projects: bool,
         /// Show only logins whose review date is due (never deletes)
         #[arg(long)]
@@ -1166,7 +1188,7 @@ enum PolicyCommands {
         #[arg(long)]
         at: Option<String>,
         /// Versioned JSON fixture path; use '-' for stdin
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["credential","host","path","method","agent"])]
         cases: Option<String>,
     },
     /// Explain one request against the installed or candidate policy file
@@ -1225,7 +1247,11 @@ enum InstanceCommands {
         /// Plaintext bootstrap token (prefer --token-file)
         bootstrap_token: Option<String>,
         /// Read the bootstrap token from a file, or '-' for stdin
-        #[arg(long)]
+        #[arg(
+            long,
+            conflicts_with = "bootstrap_token",
+            required_unless_present = "bootstrap_token"
+        )]
         token_file: Option<String>,
         /// Instance name to create
         #[arg(long)]
@@ -1286,6 +1312,7 @@ enum InstanceBootstrapCommands {
 #[derive(Subcommand)]
 enum InstanceScopeCommands {
     /// Add one or more scope selectors
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["partition","project","credential","tag"])))]
     Add {
         name: String,
         #[arg(long, num_args = 1..)]
@@ -1298,6 +1325,7 @@ enum InstanceScopeCommands {
         tag: Vec<String>,
     },
     /// Remove one or more scope selectors
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["partition","project","credential","tag"])))]
     Remove {
         name: String,
         #[arg(long, num_args = 1..)]
@@ -1309,6 +1337,38 @@ enum InstanceScopeCommands {
         #[arg(long, num_args = 1..)]
         tag: Vec<String>,
     },
+}
+
+#[derive(Args)]
+struct RelayUploadArgs {
+    #[arg(long)]
+    project: String,
+    #[arg(long)]
+    credential: String,
+    #[arg(long, default_value = "post", value_parser = ["post", "put", "patch"])]
+    method: String,
+    #[arg(long)]
+    url: String,
+    #[arg(long)]
+    content_type: String,
+    /// File to upload, or `-` for stdin
+    #[arg(long)]
+    file: std::path::PathBuf,
+    /// JSON pointer to one public scalar in a 2xx response
+    #[arg(long)]
+    select: Option<String>,
+}
+
+#[derive(Args)]
+struct RelayRequestArgs {
+    #[arg(long)]
+    project: String,
+    #[arg(long)]
+    credential: String,
+    #[arg(long, default_value = "get", value_parser = ["get", "head"])]
+    method: String,
+    #[arg(long)]
+    url: String,
 }
 
 #[derive(Subcommand)]
@@ -1381,37 +1441,38 @@ enum CloudRelayCommands {
     /// Submit a one-use HTTPS API request from JSON on stdin through the relay proxy
     Api,
     /// Upload a file once through the relay proxy after owner review of its size and digest
-    Upload {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        credential: String,
-        #[arg(long, default_value = "post", value_parser = ["post", "put", "patch"])]
-        method: String,
-        #[arg(long)]
-        url: String,
-        #[arg(long)]
-        content_type: String,
-        /// File to upload, or `-` for stdin
-        #[arg(long)]
-        file: std::path::PathBuf,
-        /// JSON pointer to one public scalar in a 2xx response
-        #[arg(long)]
-        select: Option<String>,
-    },
+    Upload(RelayUploadArgs),
     /// Request an HTTPS read and return its status
-    Request {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        credential: String,
-        #[arg(long, default_value = "get", value_parser = ["get", "head"])]
-        method: String,
-        #[arg(long)]
-        url: String,
-    },
+    Request(RelayRequestArgs),
     /// Clear the local relay grant, then try remote revocation
     Logout,
+}
+
+#[derive(Args)]
+struct PullArgs {
+    partition: String,
+    #[arg(long, conflicts_with = "download_to")]
+    bundle_passphrase_file: Option<String>,
+    /// Save the verified encrypted snapshot to this new file; no vault, decryption or import
+    #[arg(long, requires = "project")]
+    download_to: Option<String>,
+    /// Project of the snapshot to download (required with --download-to)
+    #[arg(long, requires = "download_to")]
+    project: Option<String>,
+    /// Fail unless the remote snapshot has this revision
+    #[arg(long, requires = "download_to")]
+    expected_revision: Option<String>,
+}
+
+#[derive(Args)]
+struct ResolveArgs {
+    partition: String,
+    #[arg(long, value_parser = ["local", "remote"])]
+    keep: String,
+    #[arg(long)]
+    remote_revision: String,
+    #[arg(long)]
+    bundle_passphrase_file: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -1464,35 +1525,14 @@ enum CloudCommands {
         bundle_passphrase_file: Option<String>,
     },
     /// Authenticate and atomically import a partition
-    Pull {
-        partition: String,
-        #[arg(long, conflicts_with = "download_to")]
-        bundle_passphrase_file: Option<String>,
-        /// Save the verified encrypted snapshot to this new file; no vault, decryption or import
-        #[arg(long, requires = "project")]
-        download_to: Option<String>,
-        /// Project of the snapshot to download (required with --download-to)
-        #[arg(long, requires = "download_to")]
-        project: Option<String>,
-        /// Fail unless the remote snapshot has this revision
-        #[arg(long, requires = "download_to")]
-        expected_revision: Option<String>,
-    },
+    Pull(PullArgs),
     /// Sync tracked partitions in the active project
     Sync {
         #[arg(long)]
         bundle_passphrase_file: Option<String>,
     },
     /// Resolve a conflict explicitly, preserving an encrypted recovery copy
-    Resolve {
-        partition: String,
-        #[arg(long, value_parser = ["local", "remote"])]
-        keep: String,
-        #[arg(long)]
-        remote_revision: String,
-        #[arg(long)]
-        bundle_passphrase_file: Option<String>,
-    },
+    Resolve(ResolveArgs),
     /// Restore an encrypted sync recovery file into the active project
     Recover {
         path: String,
@@ -1585,10 +1625,49 @@ async fn main() {
 
     let parsed = match Cli::command().try_get_matches() {
         Ok(mut matches) => {
+            let path = cli::command_path(&matches);
+            if matches.get_flag("dry_run") && path != "backup restore" {
+                if matches!(
+                    matches.get_one::<OutputFormat>("output_format"),
+                    Some(OutputFormat::Json)
+                ) {
+                    println!(
+                        "{}",
+                        serde_json::json!({"dry_run":true,"command":path,"executed":false})
+                    );
+                } else {
+                    println!("Dry run: wispkey {path} (arguments parsed only, no action taken)");
+                }
+                return;
+            }
+            // Arm the timer before opening the audit store or reading any input.
+            let follow = matches
+                .subcommand_matches("audit")
+                .and_then(|audit| audit.subcommand_matches("tail"))
+                .is_some_and(|tail| tail.get_flag("follow"));
+            if !follow
+                && !matches!(
+                    path.as_str(),
+                    "serve"
+                        | "tray"
+                        | "mcp serve"
+                        | "cloud watch"
+                        | "cloud background run"
+                        | "cloud auto run"
+                        | "cloud devices serve"
+                        | "ssh agent serve"
+                )
+            {
+                cli::start_deadline(
+                    *matches
+                        .get_one::<u64>("timeout_seconds")
+                        .expect("default timeout"),
+                );
+            }
             cli::begin_command(&matches);
             Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| {
-                cli::finish_command(error.exit_code());
-                error.exit()
+                eprintln!("Error: invalid command arguments");
+                cli::exit(error.exit_code())
             })
         }
         Err(error)
@@ -1601,12 +1680,38 @@ async fn main() {
             cli::handle_askpass().await;
             return;
         }
+        Err(error) if error.use_stderr() => {
+            let reason = match error.kind() {
+                clap::error::ErrorKind::InvalidValue => {
+                    if error.to_string().contains("value is required") {
+                        "a value is required"
+                    } else {
+                        "invalid value"
+                    }
+                }
+                kind => kind.as_str().unwrap_or("invalid arguments"),
+            };
+            // Only print known command names. Arguments can contain credentials.
+            let root = Cli::command();
+            let mut command = &root;
+            let mut recovery = String::from("wispkey");
+            for word in std::env::args_os().skip(1) {
+                let Some(next) = word.to_str().and_then(|arg| command.find_subcommand(arg)) else {
+                    break;
+                };
+                recovery.push(' ');
+                recovery.push_str(next.get_name());
+                command = next;
+            }
+            eprintln!("Error: {reason}\nRecovery: {recovery} --help");
+            std::process::exit(error.exit_code());
+        }
         Err(error) => error.exit(),
     };
     cli::set_json_output(matches!(parsed.output_format, OutputFormat::Json));
 
     count_usage(&parsed.command);
-    dispatch(parsed.command).await;
+    dispatch(parsed.command, parsed.dry_run).await;
     cli::finish_command(0);
 }
 
@@ -1618,7 +1723,7 @@ fn count_usage(command: &Commands) {
         Commands::Env {
             command: EnvCommands::List { .. },
         } => count(Feature::CliEnvironment),
-        Commands::Integrate { .. } => count(Feature::CliIntegration),
+        Commands::Integrate(_) => count(Feature::CliIntegration),
         Commands::Project {
             command:
                 ProjectCommands::List
@@ -1631,7 +1736,7 @@ fn count_usage(command: &Commands) {
     }
 }
 
-async fn dispatch(command: Commands) {
+async fn dispatch(command: Commands, dry_run: bool) {
     match command {
         Commands::Analytics { action } => cli::handle_analytics(action),
         Commands::Init => {
@@ -1721,12 +1826,21 @@ async fn dispatch(command: Commands) {
         }
         Commands::History(command) => cli::handle_history(command),
         Commands::Certificate(command) => cli::handle_certificate(command),
-        Commands::List {
+        Commands::List(ListArgs {
             partition,
             project,
             all_projects,
-        } => {
-            cli::handle_list(partition.as_deref(), project.as_deref(), all_projects).await;
+            offset,
+            limit,
+        }) => {
+            cli::handle_list_page(
+                partition.as_deref(),
+                project.as_deref(),
+                all_projects,
+                offset,
+                limit as usize,
+            )
+            .await;
         }
         Commands::Get { name, show_token } => {
             cli::handle_get(&name, show_token).await;
@@ -1933,12 +2047,12 @@ async fn dispatch(command: Commands) {
                 .await;
             }
         }
-        Commands::Import {
+        Commands::Import(ImportArgs {
             path,
             prefix,
             partition,
             project,
-        } => {
+        }) => {
             cli::handle_import(
                 &path,
                 prefix.as_deref(),
@@ -1988,11 +2102,11 @@ async fn dispatch(command: Commands) {
         Commands::Doctor => {
             Box::pin(cli::handle_doctor()).await;
         }
-        Commands::Integrate {
+        Commands::Integrate(IntegrateArgs {
             client,
             print,
             path,
-        } => {
+        }) => {
             cli::handle_integrate(client.into(), print, path).await;
         }
         Commands::Proxy { command } => match command {
@@ -2000,11 +2114,11 @@ async fn dispatch(command: Commands) {
             ProxyCommands::Stop => cli::handle_proxy_stop().await,
             ProxyCommands::Cleanup => cli::handle_proxy_cleanup().await,
         },
-        Commands::Log {
+        Commands::Log(LogArgs {
             last,
             credential,
             since,
-        } => {
+        }) => {
             cli::handle_log(last, credential.as_deref(), since.as_deref()).await;
         }
         Commands::Audit { command } => match command {
@@ -2063,7 +2177,6 @@ async fn dispatch(command: Commands) {
             } => cli::handle_backup_verify(&path, bundle_passphrase_file.as_deref()).await,
             BackupCommands::Restore {
                 path,
-                dry_run,
                 target,
                 replace,
                 on_conflict,
@@ -2518,7 +2631,7 @@ async fn dispatch_cloud(command: CloudCommands) {
                 Box::pin(cli::handle_cloud_relay_import(&env_file, &keys)).await
             }
             CloudRelayCommands::Api => cli::handle_cloud_relay_api().await,
-            CloudRelayCommands::Upload {
+            CloudRelayCommands::Upload(RelayUploadArgs {
                 project,
                 credential,
                 method,
@@ -2526,7 +2639,7 @@ async fn dispatch_cloud(command: CloudCommands) {
                 content_type,
                 file,
                 select,
-            } => {
+            }) => {
                 cli::handle_cloud_relay_upload(cli::RelayUploadArgs {
                     project,
                     credential,
@@ -2538,12 +2651,12 @@ async fn dispatch_cloud(command: CloudCommands) {
                 })
                 .await
             }
-            CloudRelayCommands::Request {
+            CloudRelayCommands::Request(RelayRequestArgs {
                 project,
                 credential,
                 method,
                 url,
-            } => cli::handle_cloud_relay_request(&project, &credential, &method, &url).await,
+            }) => cli::handle_cloud_relay_request(&project, &credential, &method, &url).await,
             CloudRelayCommands::Logout => cli::handle_cloud_relay_logout().await,
         },
         CloudCommands::Push {
@@ -2558,13 +2671,13 @@ async fn dispatch_cloud(command: CloudCommands) {
             ))
             .await
         }
-        CloudCommands::Pull {
+        CloudCommands::Pull(PullArgs {
             partition,
             download_to: Some(destination),
             project: Some(project),
             expected_revision,
             ..
-        } => {
+        }) => {
             cli::handle_cloud_download(
                 &project,
                 &partition,
@@ -2573,11 +2686,11 @@ async fn dispatch_cloud(command: CloudCommands) {
             )
             .await
         }
-        CloudCommands::Pull {
+        CloudCommands::Pull(PullArgs {
             partition,
             bundle_passphrase_file,
             ..
-        } => {
+        }) => {
             Box::pin(cli::handle_cloud_transfer(
                 Some(&partition),
                 cloud::SyncMode::Pull,
@@ -2597,12 +2710,12 @@ async fn dispatch_cloud(command: CloudCommands) {
             ))
             .await
         }
-        CloudCommands::Resolve {
+        CloudCommands::Resolve(ResolveArgs {
             partition,
             keep,
             remote_revision,
             bundle_passphrase_file,
-        } => {
+        }) => {
             Box::pin(cli::handle_cloud_transfer(
                 Some(&partition),
                 cloud::SyncMode::Sync,

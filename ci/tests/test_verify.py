@@ -1,6 +1,9 @@
 import contextlib
 import importlib.util
 import io
+import os
+import select
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +17,8 @@ spec.loader.exec_module(verify)
 offline_spec = importlib.util.spec_from_file_location("offline", Path(__file__).parents[1] / "checks/verify_personal_offline.py")
 offline = importlib.util.module_from_spec(offline_spec)
 offline_spec.loader.exec_module(offline)
+# These tests start their own supervisor, also when a supervised job runs them.
+os.environ.pop("WISPKEY_CI_SUPERVISED", None)
 
 
 class VerifyTests(unittest.TestCase):
@@ -35,6 +40,74 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(calls, [["bad"], ["good"]])
         self.assertNotIn("[first] PASSED", output)
         self.assertIn("[second] PASSED", output)
+
+    def test_timeout_reports_one_safe_recovery_and_bounds_output(self):
+        def execute(argv, **options):
+            self.assertEqual(options["timeout"], 3)
+            options["stdout"].write(b"omitted" + b"x" * 65536)
+            raise subprocess.TimeoutExpired(argv, 3)
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
+            code = verify.run(["cli"], {"cli": [(Path.cwd(), ["sample"])]},
+                              execute=execute, find=lambda name: name, timeout=3)
+        self.assertEqual(code, 1)
+        self.assertNotIn("omitted", output.getvalue())
+        self.assertEqual(errors.getvalue().count("Recovery: python3 ci/verify.py --suite cli --dry-run"), 1)
+
+    def test_script_entry_points_reject_unknown_and_duplicate_options_safely(self):
+        root = Path(__file__).resolve().parents[2]
+        for pattern in ("ci/checks/*.py","ci/release/*.py","ci/fixtures/*.py","packaging/browser/*.py","ci/verify.py"):
+            for script in root.glob(pattern):
+                for options in (["--dry-rum"], ["--dry-run", "--dry-run"]):
+                    with self.subTest(script=script.name, options=options):
+                        result = subprocess.run([sys.executable, "-B", str(script), *options],
+                                                cwd=root, capture_output=True, text=True, timeout=5)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn("Traceback", result.stderr)
+                        self.assertEqual(result.stderr.count("Recovery:"), 1, result.stderr)
+                        self.assertIn(f"{script.name} --help", result.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "Uses a disposable Bash process group")
+    def test_shell_job_deadline_and_log_limit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ci = root / "ci"
+            ci.mkdir()
+            shutil.copyfile(verify.ROOT / "ci/command_line.py", ci / "command_line.py")
+            (ci / "jenkins-linux.sh").write_text("bash ci/check.sh rust\n")
+            (ci / "check.sh").write_text(
+                '[[ -n "${WISPKEY_CI_SUPERVISED:-}" ]] || exec python3 -B ci/command_line.py "$BASH" "$0" "$@"\n'
+                "exec 9>alive\nprintf 'log line %s\\n' {1..2000}\nsleep 30\n")
+            os.mkfifo(root / "alive")
+            alive = os.open(root / "alive", os.O_RDONLY | os.O_NONBLOCK)
+            self.addCleanup(os.close, alive)
+            code = ("import sys; sys.path.insert(0, 'ci'); import command_line; "
+                    "sys.exit(command_line.run_shell('bash', 'ci/jenkins-linux.sh', [], seconds=2))")
+            result = subprocess.run([sys.executable, "-B", "-c", code], cwd=root,
+                                    capture_output=True, text=True, timeout=8)
+            self.assertEqual(result.returncode, 124, result.stderr)
+            # The pipe closes only after every process of the nested job ends.
+            self.assertTrue(select.select([alive], [], [], 5)[0], "nested job outlived the deadline")
+            self.assertEqual(len(result.stdout.splitlines()), 200)
+            self.assertIn("log line 2000", result.stdout)
+            self.assertEqual(result.stderr.count("Recovery:"), 1)
+
+    @unittest.skipUnless(os.name == "posix", "Uses a POSIX TERM handler")
+    def test_nested_timeout_allows_cleanup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            script = "trap 'touch cleaned; exit 0' TERM; while true; do sleep 0.1; done"
+            with patch.dict(os.environ, WISPKEY_CI_SUPERVISED="1"):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    verify.supervise(["bash", "-c", script], cwd=folder, timeout=1)
+            self.assertTrue((Path(folder) / "cleaned").exists())
+
+    def test_standalone_deadline_interrupts_blocked_input(self):
+        root = Path(__file__).resolve().parents[2]
+        code = "import sys,time; sys.path.insert(0,'ci'); import command_line; sys.argv[0]='ci/checks/verify_paired_sync.py'; command_line.run(lambda: time.sleep(30), seconds=0.1)"
+        result = subprocess.run([sys.executable, "-B", "-c", code], cwd=root,
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(result.stderr.count("Recovery:"), 1)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_missing_tool_and_start_failure_are_failures(self):
         catalog = {"suite": [(Path.cwd(), ["unavailable"])]}

@@ -26,6 +26,8 @@ python sdk/python/examples/status.py "$CLI"
 python sdk/python/examples/probe.py "$CLI" "$CONFIG" inventory
 ```
 
+Append `--dry-run` to a probe command or shell adapter call to check the reviewed scope without invoking the CLI or requesting approval.
+
 ## Review a provider
 
 Copy the [sample](python/examples/probe.json) into a private configuration directory.

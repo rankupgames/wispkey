@@ -1,3 +1,3 @@
 #!/usr/bin/env bash
 set -euo pipefail
-bash ci/jenkins-linux.sh linux-postgres
+exec bash ci/jenkins-linux.sh linux-postgres "$@"

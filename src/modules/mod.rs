@@ -6,6 +6,7 @@ pub mod cloud;
 pub mod doctor;
 pub mod env_sideload;
 pub mod integrate;
+pub(crate) mod limits;
 pub mod local_import;
 pub mod mcp;
 pub mod migrate;
@@ -19,5 +20,6 @@ pub mod proxy;
 #[doc(hidden)]
 pub mod release;
 pub mod sharing;
+mod unique_json;
 pub mod usage;
 pub(crate) mod webhooks;

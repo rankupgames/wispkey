@@ -43,7 +43,8 @@ export function createConfirmation({ session, request, vault }) {
     const state = vault();
     const phrase = unlock ? state.passphrase_unlock_enabled : state.approval_passphrase_set;
     const context = { label: label.replace(/[\p{Cc}\p{Bidi_Control}]/gu, ""), unlock };
-    let step = phrase === true ? "passphrase" : "master";
+    const signing = method === "agent_run_decide" && params.id?.startsWith("sign-");
+    let step = !signing && phrase === true ? "passphrase" : "master";
     try {
       // Enrollment already requires the master password. A second password
       // cannot replace the scan that creates the device-bound enrollment.
@@ -53,10 +54,10 @@ export function createConfirmation({ session, request, vault }) {
         return live() ? reply : null;
       }
       if (touchReady(state)) {
-        screen = { ...context, step: "touch", next: step };
+        screen = { ...context, step: "touch", next: signing ? undefined : step };
         const reply = await request(unlock ? "unlock_touch_id" : method, params);
         if (!live()) return null;
-        if (reply.ok || reply.error?.code !== "touch_id_declined") return reply;
+        if (signing || reply.ok || reply.error?.code !== "touch_id_declined") return reply;
       }
       let message = "";
       while (live()) {

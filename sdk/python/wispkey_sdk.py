@@ -107,10 +107,13 @@ class Client:
 
     cli: Path
 
-    def _request(self, args: list[str]) -> tuple[int, dict]:
+    def _check_path(self) -> None:
         executable = "wispkey.exe" if os.name == "nt" else "wispkey"
         if not self.cli.is_absolute() or self.cli.name != executable:
             raise Error("invalid_cli")
+
+    def _request(self, args: list[str]) -> tuple[int, dict]:
+        self._check_path()
         code, version = _invoke(self.cli, ["--version"])
         if code or version.strip() not in (b"wispkey 1.0.0", b"wispkey 1.0.0-dev"):
             raise Error("unsupported_cli")
@@ -159,17 +162,32 @@ class Client:
         return receipt
 
 
-def main(args: list[str]) -> int:
-    if len(args) != 3:
-        print("expected CLI CONFIG PROVIDER", file=sys.stderr)
+def main(args: list[str], *, example=False) -> int:
+    preview = args[-1:] == ["--dry-run"]
+    if preview:
+        args = args[:-1]
+    if len(args) != 3 or any(arg.startswith("-") for arg in args):
+        print("expected CLI CONFIG PROVIDER [--dry-run]\nRecovery: wispkey cloud relay request --help", file=sys.stderr)
         return 2
     try:
-        receipt = Client(Path(args[0])).probe(Probe.read(Path(args[1]), args[2]))
+        client = Client(Path(args[0]))
+        client._check_path()
+        scope = Probe.read(Path(args[1]), args[2])
+        if preview:
+            print(json.dumps({"dry_run": True, "executed": False, "method": scope.method}))
+            return 0
+        receipt = client.probe(scope)
     except Error as error:
-        print(error, file=sys.stderr)
-        return 2
-    print(json.dumps(asdict(receipt)))
-    return 0 if receipt.outcome == "released" else 1
+        print(f"{error}\nRecovery: wispkey cloud relay status", file=sys.stderr)
+        return 1 if example else 2
+    if example:
+        print(receipt.request_id, receipt.outcome, receipt.http_status)
+    else:
+        print(json.dumps(asdict(receipt)))
+    if receipt.outcome != "released" or (example and not 200 <= receipt.http_status < 300):
+        print("Recovery: wispkey cloud relay status", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

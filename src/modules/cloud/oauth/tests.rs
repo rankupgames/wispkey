@@ -396,7 +396,7 @@ async fn assert_replay_not_acknowledged(address: std::net::SocketAddr, state: &s
     }).await;
     if let Ok(Ok(bytes)) = response {
         assert!(
-            !String::from_utf8_lossy(&bytes).contains("WispKey received the sign-in response"),
+            !bytes.starts_with(b"HTTP/1.1 200"),
             "consumed callback acknowledged a replay"
         );
     }
@@ -421,19 +421,30 @@ async fn listener_rejects_injection_then_accepts_once_and_closes() {
         )
         .await
     });
-    assert!(
-        send_callback(address, "/callback?token=synthetic-bearer&state=wrong")
-            .await
-            .starts_with("HTTP/1.1 400")
-    );
-    assert!(
-        send_callback(
-            address,
-            &format!("/callback?code=synthetic-code&state={state}")
-        )
-        .await
-        .contains("no-store")
-    );
+    let rejected = send_callback(address, "/callback?token=synthetic-bearer&state=wrong").await;
+    assert!(rejected.starts_with("HTTP/1.1 400"));
+    assert!(rejected.contains("This response is not valid"));
+    assert!(!rejected.contains("synthetic-bearer"));
+    let received = send_callback(
+        address,
+        &format!("/callback?code=synthetic-code&state={state}"),
+    )
+    .await;
+    assert!(received.starts_with("HTTP/1.1 200"));
+    assert!(received.contains("Response received"));
+    assert!(received.contains("Not confirmed here"));
+    assert!(!received.contains("synthetic-code"));
+    assert!(!received.contains(&state));
+    for response in [received, rejected, callback_response(false, true)] {
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("Content-Type: text/html"));
+        assert!(headers.contains(&format!("Content-Length: {}", body.len())));
+        assert!(headers.contains("Cache-Control: no-store"));
+        assert!(headers.contains("Referrer-Policy: no-referrer"));
+        assert!(headers.contains("default-src 'none'; style-src 'sha256-"));
+        assert!(!body.contains("<script"));
+        assert!(!body.contains("https://"));
+    }
     assert_eq!(task.await.unwrap().unwrap().as_str(), "synthetic-code");
     assert_replay_not_acknowledged(address, &state).await;
 }

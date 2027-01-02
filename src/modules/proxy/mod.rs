@@ -28,6 +28,7 @@ pub mod lifecycle;
 mod management;
 pub(crate) mod relay;
 mod requester;
+mod signing;
 mod target;
 #[cfg(test)]
 mod tests;
@@ -282,6 +283,7 @@ async fn serve_listener(listener: BoundTransport, runtime: ProxyRuntime) {
                 audited_response(
                     route,
                     handle_request(req, remote_label, listener_runtime, runtime),
+                    crate::modules::limits::REQUEST_TIMEOUT,
                 )
             });
 
@@ -337,11 +339,30 @@ fn request_route(req: &Request<Incoming>) -> &'static str {
 async fn audited_response(
     route: &'static str,
     response: impl Future<Output = Result<Response<Full<Bytes>>, hyper::Error>>,
+    deadline: std::time::Duration,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     use crate::audit::tools::{CURRENT, Call, step};
     CURRENT
         .scope(Call::start("proxy", route), async {
-            let result = response.await;
+            let passthrough = matches!(route, "forward" | "reverse" | "connect");
+            // Limit the initial request and CONNECT handshake. Once upgraded,
+            // an established tunnel has its own transport lifetime.
+            let mut result = match tokio::time::timeout(deadline, response).await {
+                Ok(response) => response,
+                Err(_) => Ok(json_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    &serde_json::json!({"error":"deadline exceeded; check outcome before retrying"}),
+                )),
+            };
+            if let Ok(reply) = &mut result
+                && !passthrough
+                && (reply.status().is_client_error() || reply.status().is_server_error())
+            {
+                reply.headers_mut().insert(
+                    "x-wispkey-recovery",
+                    hyper::header::HeaderValue::from_static("wispkey proxy status"),
+                );
+            }
             match &result {
                 Ok(reply) => step("ToolResponseReady", Some(reply.status().as_u16())),
                 Err(_) => step("ToolFailed", None),
@@ -349,6 +370,21 @@ async fn audited_response(
             result
         })
         .await
+}
+
+// Keep blocking database and filesystem work off the request deadline timer.
+async fn management_task(
+    work: impl FnOnce() -> Response<Full<Bytes>> + Send + 'static,
+) -> Response<Full<Bytes>> {
+    let audit = crate::audit::tools::CURRENT.with(Clone::clone);
+    tokio::task::spawn_blocking(move || crate::audit::tools::CURRENT.sync_scope(audit, work))
+        .await
+        .unwrap_or_else(|_| {
+            json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &serde_json::json!({"error":"management request failed"}),
+            )
+        })
 }
 
 async fn handle_request(
@@ -362,10 +398,18 @@ async fn handle_request(
     let headers = req.headers().clone();
 
     if uri.path().starts_with("/api/") {
+        // Never ignore a misplaced dry_run field and perform the write anyway.
+        let has_body = !hyper::body::Body::is_end_stream(req.body());
+        let preview = management::preview_requested(&method, &uri);
+        let has_other_query = uri.query().is_some() && !preview;
         if uri.path().starts_with("/api/operations/") {
             // This is a requester API, never authenticated by the management token.
             // Cross-node use requires a trusted local/VM transport or external TLS tunnel.
-            if uri.query().is_some()
+            // Signing consumes original bytes and accepts no query, even a preview.
+            let signing = uri.path() == core::signing::PATH;
+            if (has_body && !signing)
+                || (signing && preview)
+                || has_other_query
                 || headers.contains_key("origin")
                 || headers.get_all(INSTANCE_ID_HEADER).iter().count() != 1
                 || headers.get_all(INSTANCE_SECRET_HEADER).iter().count() != 1
@@ -384,11 +428,21 @@ async fn handle_request(
                 .get(INSTANCE_SECRET_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
+            if signing {
+                return Ok(signing::handle(
+                    req,
+                    id,
+                    secret,
+                    runtime.project_scope.as_ref().as_deref(),
+                )
+                .await);
+            }
             let (status, body) = Box::pin(crate::operations::runtime::handle_api(
                 method.as_str(),
                 uri.path(),
                 id,
                 secret,
+                preview,
             ))
             .await;
             return Ok(json_response(
@@ -408,11 +462,16 @@ async fn handle_request(
             return Ok(cors_preflight());
         }
         if method == Method::POST && uri.path() == "/api/instances/join" {
+            if has_other_query {
+                return Ok(management::invalid_options());
+            }
             let body_bytes = match collect_limited_body(req.into_body()).await {
                 Ok(bytes) => bytes,
                 Err(response) => return Ok(*response),
             };
-            return Ok(handle_instance_join_api(&body_bytes).await);
+            return Ok(
+                management_task(move || handle_instance_join_api(&body_bytes, preview)).await,
+            );
         }
         if !management_request_authorized(&headers, runtime.management_token.as_ref()) {
             return Ok(json_response(
@@ -420,7 +479,16 @@ async fn handle_request(
                 &serde_json::json!({"error": "missing or invalid management token"}),
             ));
         }
+        if has_body && (method == Method::DELETE || uri.path() == "/api/shutdown") {
+            return Ok(management::invalid_options());
+        }
         if method == Method::POST && uri.path() == "/api/shutdown" {
+            if has_other_query {
+                return Ok(management::invalid_options());
+            }
+            if preview {
+                return Ok(management::preview());
+            }
             lifecycle::record_event(
                 "shutdown_requested",
                 "management API requested shutdown",
@@ -435,7 +503,7 @@ async fn handle_request(
                 &serde_json::json!({"stopping": true}),
             ));
         }
-        return Ok(handle_management_api(&method, &uri, &headers).await);
+        return Ok(management_task(move || handle_management_api(&method, &uri)).await);
     }
 
     let instance = match authenticate_instance(&headers, &listener) {
@@ -613,6 +681,11 @@ async fn handle_request(
     }
 
     crate::audit::tools::step("ToolForwarding", None);
+    let audit = ForwardAudit {
+        vault,
+        context: &context,
+        used: &used_credentials,
+    };
     let response = if target_uri.starts_with("https://") {
         runtime.https_client.request(forward_req).await
     } else {
@@ -623,14 +696,7 @@ async fn handle_request(
             .map_err(Into::into)
     };
 
-    Ok(upstream_response(
-        response,
-        vault,
-        &context,
-        &used_credentials,
-        "Upstream error",
-    )
-    .await)
+    Ok(upstream_response(response, audit, "Upstream error").await)
 }
 
 /// Reverse proxy mode for HTTPS targets. Agent sends to the proxy with `X-Target-Url` header
@@ -774,41 +840,84 @@ async fn handle_reverse_proxy(
         return *response;
     }
 
-    let response = if let Some(run) = instance.as_ref().and_then(|i| i.run.as_ref()) {
-        match https_client.connect(forward_req.uri()).await {
-            Ok(connection) => {
-                if let Err(response) = release_run_credentials(run, &context, &used_credentials) {
-                    return *response;
-                }
-                crate::audit::tools::step("ToolForwarding", None);
-                connection.send(forward_req).await
-            }
-            Err(error) => Err(error),
+    // A denied grant never starts forwarding and must not log credential use.
+    let connection = if let Some(run) = instance.as_ref().and_then(|i| i.run.as_ref()) {
+        let result = https_client.connect(forward_req.uri()).await;
+        if result.is_ok()
+            && let Err(response) = release_run_credentials(run, &context, &used_credentials)
+        {
+            return *response;
         }
+        Some(result)
     } else {
-        crate::audit::tools::step("ToolForwarding", None);
-        https_client.request(forward_req).await
+        None
     };
-    upstream_response(
-        response,
+    let audit = ForwardAudit {
         vault,
-        &context,
-        &used_credentials,
-        "HTTPS upstream error",
-    )
-    .await
+        context: &context,
+        used: &used_credentials,
+    };
+    let response = match connection {
+        Some(Err(error)) => Err(error),
+        Some(Ok(connection)) => {
+            crate::audit::tools::step("ToolForwarding", None);
+            connection.send(forward_req).await
+        }
+        None => {
+            crate::audit::tools::step("ToolForwarding", None);
+            https_client.request(forward_req).await
+        }
+    };
+    upstream_response(response, audit, "HTTPS upstream error").await
+}
+
+// Cancellation can occur during send or body collection. Consume the vault
+// once so a dropped request records an unknown outcome without double logging.
+struct ForwardAudit<'a> {
+    vault: Option<Vault>,
+    context: &'a TokenRequestContext<'a>,
+    used: &'a [UsedCredential],
+}
+
+impl ForwardAudit<'_> {
+    fn finish(&mut self, status: Option<u16>, detail: Option<&str>) {
+        if let Some(vault) = self.vault.take() {
+            for credential in self.used {
+                audit::log_event(
+                    vault.db(),
+                    "CredentialUsed",
+                    Some(&credential.name),
+                    Some(&credential.token),
+                    Some(self.context.target_host),
+                    Some(self.context.target_path),
+                    Some(self.context.http_method),
+                    status,
+                    false,
+                    detail,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+impl Drop for ForwardAudit<'_> {
+    fn drop(&mut self) {
+        self.finish(None, Some("forwarding interrupted; outcome unknown"));
+    }
 }
 
 /// Both proxy modes audit each substitution, but count at most one successful
 /// vault-backed use after the complete upstream response arrives.
 async fn upstream_response(
     response: Result<Response<Incoming>, upstream::UpstreamError>,
-    vault: Option<Vault>,
-    context: &TokenRequestContext<'_>,
-    used: &[UsedCredential],
+    mut audit: ForwardAudit<'_>,
     error_label: &str,
 ) -> Response<Full<Bytes>> {
-    let instance = context.instance.map(|i| format!("instance={}", i.name));
+    let instance = audit
+        .context
+        .instance
+        .map(|i| format!("instance={}", i.name));
     let failure = |error: String| {
         let reply = error_response(StatusCode::BAD_GATEWAY, &format!("{error_label}: {error}"));
         let detail = match &instance {
@@ -824,7 +933,8 @@ async fn upstream_response(
             crate::audit::tools::step("ToolUpstreamReplied", Some(status));
             match body.collect().await {
                 Ok(collected) => {
-                    if parts.status.is_success() && used.iter().any(|c| c.vault_id.is_some()) {
+                    if parts.status.is_success() && audit.used.iter().any(|c| c.vault_id.is_some())
+                    {
                         tokio::spawn(crate::usage::record(crate::usage::Event::CredentialUsed));
                     }
                     let mut reply = Response::new(Full::new(collected.to_bytes()));
@@ -840,23 +950,7 @@ async fn upstream_response(
         }
         Err(error) => failure(error.to_string()),
     };
-    if let Some(vault) = vault {
-        for credential in used {
-            audit::log_event(
-                vault.db(),
-                "CredentialUsed",
-                Some(&credential.name),
-                Some(&credential.token),
-                Some(context.target_host),
-                Some(context.target_path),
-                Some(context.http_method),
-                status,
-                false,
-                detail.as_deref(),
-                None,
-            );
-        }
-    }
+    audit.finish(status, detail.as_deref());
     reply
 }
 
