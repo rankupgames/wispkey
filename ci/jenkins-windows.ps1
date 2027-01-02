@@ -93,6 +93,13 @@ if ($LASTEXITCODE -or $age -ne '7') { throw 'npm must enforce a seven-day minimu
 $excluded = & npm.cmd config get min-release-age-exclude
 if ($LASTEXITCODE -or $excluded) { throw 'Unexpected npm release age exclusion' }
 
+# Use the same target directory as the desktop build so Cargo can reuse compiled dependencies.
+$hostTarget = & rustc --print host-tuple
+if ($LASTEXITCODE -or -not $hostTarget) { throw 'Rust host target unavailable' }
+$env:CARGO_BUILD_TARGET = $hostTarget
+$env:CARGO_PROFILE_DEV_DEBUG = '0'
+$env:CARGO_PROFILE_TEST_DEBUG = '0'
+
 New-Item -ItemType Directory -Path proof | Out-Null
 python -B ci/verify.py --suite native-rust --suite native-tray | Tee-Object -FilePath proof/windows.txt
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
