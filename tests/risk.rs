@@ -335,15 +335,16 @@ fn history_scan_does_not_claim_absent_objects() {
     fixture.commit("second");
     fixture.git(&["config", "uploadpack.allowFilter", "true"]);
     let parent = fixture.root().join("clones");
-    let source = url::Url::from_directory_path(fixture.root()).unwrap();
+    // Clone from the fixture working directory. Force the transport so Git honors depth and filters.
     let clone = |name: &str, filter: &str| {
         let target = parent.join(name);
         fixture.git(&[
             "clone",
             "-q",
             "--no-checkout",
+            "--no-local",
             filter,
-            source.as_str(),
+            ".",
             target.to_str().unwrap(),
         ]);
         target
